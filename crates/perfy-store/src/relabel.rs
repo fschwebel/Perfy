@@ -5,7 +5,7 @@
 //! computes the new labels from the stored measurements, builds the block's new chunks ([`patch_chunk`]) and hands
 //! a [`Rewrite`] to the writer thread, which applies it in one transaction ([`apply`], through
 //! `Writer::relabel_block`): the block's `label.*` chunks, the spans of their series, the episodes and workload
-//! sessions of an older version that start in the block, the day's label rollups and the numeric rollups of the
+//! sessions that start at its relabelled seconds, the day's label rollups and the numeric rollups of the
 //! day's label series when the daily job already wrote them, and the `relabel/kept/*` row of a block that keeps
 //! older seconds. The block's ticks row is never rewritten: it must still be the one the worker read, so a block
 //! compacted or deleted meanwhile is left as it is ([`Applied::Stale`]) and planned again.
@@ -516,17 +516,16 @@ pub struct Rewrite {
     pub ticks_blob: Vec<u8>,
     /// The new chunk of each changed series.
     pub chunks: Vec<NewChunk>,
-    /// The episodes and sessions that start in the block at a relabelled second.
+    /// The episodes and sessions that start in the block at a relabelled second. They replace every stored episode and
+    /// session that starts in `replace_rows_in`, whatever its version ([`delete_rows_of_runs`], item 607).
     pub episodes: Vec<EpisodeRow>,
     pub sessions: Vec<SessionRow>,
-    /// The episodes and sessions of a version below this that start in `replace_rows_in` are deleted first.
-    pub replace_below: u32,
     /// The block keeps seconds of an older version (their inputs are gone): it is recorded as kept for this
     /// version.
     pub kept_for: Option<u32>,
-    /// The runs `[first, last + 1 µs)` of the relabelled seconds ([`runs_of`]): only the older rows that start in
-    /// them are replaced, and every inserted row starts in one, so the rows of kept seconds, of later hours and of a
-    /// block gone from the day stay (N3R-F03).
+    /// The runs `[first, last + 1 µs)` of the relabelled seconds ([`runs_of`]): only the rows that start in them are
+    /// replaced, and every inserted row starts in one, so the rows of kept seconds, of seconds of the current version,
+    /// of later hours and of a block gone from the day stay (N3R-F03).
     pub replace_rows_in: Vec<(Timestamp, Timestamp)>,
     /// The block's `label.version` series and its chunk as the plan read it ([`chunk_read`]): the rewrite applies only
     /// to those labels, so a rewrite applied a second time (after a commit timeout, the same plan queued twice) is
@@ -562,8 +561,8 @@ pub fn runs_of(ticks: &[Timestamp], mask: &[bool], period_us: i64) -> Vec<(Times
 }
 
 impl Rewrite {
-    /// A rewrite of the block at `start` (its ticks row `ticks_blob`) to `version` that changes nothing yet.
-    pub fn new(group: GroupId, start: Timestamp, ticks_blob: Vec<u8>, version: u32) -> Rewrite {
+    /// A rewrite of the block at `start` (its ticks row `ticks_blob`) that changes nothing yet.
+    pub fn new(group: GroupId, start: Timestamp, ticks_blob: Vec<u8>) -> Rewrite {
         Rewrite {
             group,
             start,
@@ -571,7 +570,6 @@ impl Rewrite {
             chunks: Vec::new(),
             episodes: Vec::new(),
             sessions: Vec::new(),
-            replace_below: version,
             kept_for: None,
             replace_rows_in: Vec::new(),
             labels_read: None,
@@ -622,27 +620,33 @@ pub fn block_end(
     ))
 }
 
-/// Deletes the episodes or sessions (`table`, one of a fixed list) of a version below `below` that start in
-/// `[from, to)`; returns how many.
-fn delete_older_rows(
+/// Deletes the episodes or sessions (`table`, one of a fixed list) that start in `[from, to)`, a run of relabelled
+/// seconds, whatever their version; returns how many.
+///
+/// Item 607 (BC-3700): a row that starts at a relabelled second was derived from that second's label, which the
+/// rewrite replaces, and the rewrite inserts the replay's rows of every such second, so the stored rows are replaced
+/// whatever their version. Deleting only the rows of a version below the current one left the rows the live classifier
+/// wrote at the current version beside the replay's whenever a block's seconds were relabelled although they were of
+/// the current version, their `label.version` chunk moved to quarantine (unknown versions are relabelled): the
+/// episode and the session of such a block were then stored twice. A second of the current version is never in a run
+/// (it is not relabelled), so its rows stay; the runs end at the block's last tick and at a gap, so the rows of kept
+/// seconds, of a gap and of later blocks stay (N3R-F03, N3R-F17).
+fn delete_rows_of_runs(
     conn: &Connection,
     table: &str,
     (from, to): (Timestamp, Timestamp),
-    below: u32,
 ) -> rusqlite::Result<usize> {
     conn.execute(
-        &delete_older_rows_sql(table),
-        (from.micros(), to.micros(), i64::from(below)),
+        &delete_rows_of_runs_sql(table),
+        (from.micros(), to.micros()),
     )
 }
 
-/// The delete of [`delete_older_rows`]. A row that starts in `[?1, ?2)` ends after `?1` (CHECK `end_ts > start_ts`),
+/// The delete of [`delete_rows_of_runs`]. A row that starts in `[?1, ?2)` ends after `?1` (CHECK `end_ts > start_ts`),
 /// so `end_ts > ?1` changes nothing but lets SQLite search the end index (`episode_end`, `workload_session_end`)
 /// instead of scanning the whole table, which is kept forever (N3R-F06; `the_row_delete_searches_the_end_index`).
-fn delete_older_rows_sql(table: &str) -> String {
-    format!(
-        "DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?1 AND start_ts < ?2 AND version < ?3"
-    )
+fn delete_rows_of_runs_sql(table: &str) -> String {
+    format!("DELETE FROM {table} WHERE end_ts > ?1 AND start_ts >= ?1 AND start_ts < ?2")
 }
 
 /// Applies `rewrite` in one transaction (the writer thread's `Writer::relabel_block`); `spans` are the grown spans
@@ -772,7 +776,7 @@ pub(crate) fn apply(
     if rewrite.relabels() {
         for table in ["episode", "workload_session"] {
             for run in &rewrite.replace_rows_in {
-                rows_deleted += delete_older_rows(&tx, table, *run, rewrite.replace_below)?;
+                rows_deleted += delete_rows_of_runs(&tx, table, *run)?;
             }
         }
         for e in &rewrite.episodes {

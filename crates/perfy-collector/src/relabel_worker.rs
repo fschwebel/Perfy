@@ -850,7 +850,7 @@ pub(crate) fn keep(
     version: u32,
     block: &PlannedBlock,
 ) -> Result<Applied, RelabelRefusal> {
-    let mut rewrite = Rewrite::new(block.group, block.start, block.ticks_blob.clone(), version);
+    let mut rewrite = Rewrite::new(block.group, block.start, block.ticks_blob.clone());
     rewrite.kept_for = Some(version);
     rewrite.labels_read = Some(block.labels_read.clone());
     sender.relabel(rewrite)

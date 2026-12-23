@@ -1257,8 +1257,8 @@ impl Writer {
     }
 
     /// Applies the relabel of one sealed block of the label group (RELABEL, DEC-153; [`crate::relabel::apply`]):
-    /// its label chunks, the spans of their series, its older episodes and sessions and the day's rollups, in one
-    /// transaction. Not while the disk is full (the block stays pending).
+    /// its label chunks, the spans of their series, the episodes and sessions of its relabelled seconds and the day's
+    /// rollups, in one transaction. Not while the disk is full (the block stays pending).
     pub fn relabel_block(
         &mut self,
         rewrite: &crate::relabel::Rewrite,

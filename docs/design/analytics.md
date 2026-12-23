@@ -861,6 +861,10 @@ before it runs as a service (AGENTS.md §6).
     rows at the boundary.
   - The oldest block within raw retention has no warm-up (the inputs before it are gone), and the older-version
     rows of the day deleted before it that run into it stay next to the new rows.
+  - A block whose seconds are relabelled although they are of the current version (their `label.version` chunk moved
+    to quarantine) can hold an episode or session that the live classifier still runs when the tail reaches its 24 h
+    limit: the rewrite ends it there, and the live classifier stores it again when it ends (item 607; read in the
+    code, not run).
   - A dropped second (queue full) at the boundary with a newer block already relabelled reads as a restart (a
     version change across a gap) and ends the replay's episodes and session there; the online classifier continued
     them.
@@ -1024,19 +1028,24 @@ before it runs as a service (AGENTS.md §6).
   `label.version` chunk, read in the view in which the plan found the block's older seconds, so a rewrite applied a
   second time, or after another rewrite of the block applied during its plan (a commit the worker stopped waiting
   for), is skipped instead of inserting its rows again, N3R-F04, item 604); the spans of
-  these series (they only grow); the episodes and workload sessions of an older version that start at a relabelled
-  second of the block (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap
-  of more than the label group's period between two stored labels, so the rows of kept seconds, of a gap and of a
-  later block gone from the day stay, N3R-F03, N3R-F17), and the replay's ones that start at a relabelled
-  second (inserted with the current version); the day's label rollups (L1 and L2) when the day is before the
-  `label_rollup` mark, and the numeric rollups of the rewritten `label.*` series when it is before the `rollup` mark,
-  each only when every sealed row it reads decodes and no sealed row of the day is in quarantine (a row moved there
-  after the daily job rolled the day up, N3R-F18): otherwise the stored rollups stay (partial rollups, kept forever,
-  would lose those seconds; N3R-F03 option A, accepted by the orchestrator from the reviewer's recommendation,
-  2026-10-16; only the relabelling in the background was decided), and the day's labels and rollups then differ for
-  the relabelled seconds; the worker logs such a day once per pass and counts it in the pass totals. Inputs, process
-  rows, events, inventory snapshots and annotations are untouched. A crash before the commit leaves the old block,
-  after it the new one (failpoint `relabel.before_commit`).
+  these series (they only grow); the episodes and workload sessions that start at a relabelled second of the block,
+  whatever their version (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap
+  of more than the label group's period between two stored labels, so the rows of kept seconds, of seconds of the
+  current version, of a gap and of a later block gone from the day stay, N3R-F03, N3R-F17), and the replay's ones
+  that start at a relabelled second (inserted with the current version). Item 607 (BC-3700): a second whose
+  `label.version` is unknown (its chunk moved to quarantine, or missing while `label.state` is present) is
+  relabelled although the live classifier may have written its rows at the current version; the delete took only
+  the rows of a version below the current one, so the episode and the session of F10d's 00:00 block, its version
+  chunk moved, were stored twice after the relabel, for every reader of the stored rows (test
+  `a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_sessions`); the day's label rollups
+  (L1 and L2) when the day is before the `label_rollup` mark, and the numeric rollups of the rewritten `label.*`
+  series when it is before the `rollup` mark, each only when every sealed row it reads decodes and no sealed row of
+  the day is in quarantine (a row moved there after the daily job rolled the day up, N3R-F18): otherwise the stored
+  rollups stay (partial rollups, kept forever, would lose those seconds; N3R-F03 option A, accepted by the
+  orchestrator from the reviewer's recommendation, 2026-10-16; only the relabelling in the background was decided),
+  and the day's labels and rollups then differ for the relabelled seconds; the worker logs such a day once per pass
+  and counts it in the pass totals. Inputs, process rows, events, inventory snapshots and annotations are untouched.
+  A crash before the commit leaves the old block, after it the new one (failpoint `relabel.before_commit`).
 - **Cursor, no schema change.** The stored data is the cursor: a block is pending while the minimum of its
   `label.version` chunk (`raw_chunk.min_value`) is below the version, or its version chunk counts fewer valid
   samples than its state chunk; plus the `relabel/kept/*` rows. A restart lists the pending blocks again and goes on;

@@ -264,7 +264,7 @@ pub(crate) fn stamp(path: &Path, until: Timestamp, version: u32, v4: bool) {
             .map(|s| v4 && s.value == Some(i64::from(State::Capped.code())))
             .collect();
         let mask: Vec<bool> = block.ticks.iter().map(|t| *t < until).collect();
-        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
+        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone());
         for (id, res) in &labels.series {
             let value = |v: f64| store::stored_sample(*res, Some(v));
             let m = metric(*id);
@@ -1852,7 +1852,7 @@ fn age_with_idle0(path: &Path, idle0: &[Timestamp]) {
             }
         };
         let mask: Vec<bool> = vec![true; n];
-        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone(), u32::MAX);
+        let mut rewrite = Rewrite::new(labels.group, start, block.ticks_blob.clone());
         for (id, res) in &labels.series {
             let value = |v: f64| store::stored_sample(*res, Some(v));
             let m = metric(*id);
@@ -2556,8 +2556,9 @@ fn names_labels_not_read(db: &Path) -> ((bool, bool, bool, bool), String) {
 /// reads the runs' fields, tags among them, and not the version). Before the relabel, `query timeline` per second,
 /// the pipe's `TimelineNotRead`, Explain's stored record and `quarantined_at` name the block's labels as not read; the
 /// moved version makes the block pending, and once the relabel wrote its label series again, none of them does,
-/// although the quarantine rows stay. Before the fix they kept naming the rewritten seconds as not read until
-/// retention deleted the quarantine rows. A moved `label.state` chunk is not written again: the relabel keeps the
+/// although the quarantine rows stay, and the store holds the episodes and sessions it held before (item 607). Before
+/// the fix they kept naming the rewritten seconds as not read until retention deleted the quarantine rows. A moved
+/// `label.state` chunk is not written again: the relabel keeps the
 /// seconds whose stored state it cannot read, which hold no sample and stay not read.
 #[test]
 fn a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain() {
@@ -2568,12 +2569,55 @@ fn a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_
     }
     assert_eq!(move_spoiled(&db, at(0)), 2);
     let (before, before_text) = names_labels_not_read(&db);
+    let rows_before = row_spans(&db);
     relabel_all(&db);
     let (after, after_text) = names_labels_not_read(&db);
+    // Item 607 (BC-3700): the rewrite's episodes and sessions replace the live ones; they were stored twice.
+    let rows_after = row_spans(&db);
     assert_eq!(
-        (before, after),
-        ((true, true, true, true), (false, false, false, false)),
-        "before:\n{before_text}\nafter:\n{after_text}"
+        (before, after, rows_after == rows_before),
+        ((true, true, true, true), (false, false, false, false), true),
+        "before:\n{before_text}\nafter:\n{after_text}\nrows before: {rows_before:?}\nrows after: {rows_after:?}"
+    );
+}
+
+/// Item 607 (BC-3700): the relabel of F10d's 00:00 block with no label chunk moved (the block is not pending), with its
+/// `label.version` chunk moved to quarantine, and with its `label.version` and `label.tags` chunks moved. The live
+/// classifier wrote the block's episodes and sessions at this build's version; a moved version chunk makes every
+/// second of the block one of an unknown version, so the relabel writes the block's labels again with its own rows.
+/// Those replace the stored ones: the store holds the same episodes and sessions (start, end, version) after the
+/// relabel as before it. Before the fix the rewrite deleted only the rows of a version below this build's, so the
+/// episode and the session that run from the block into the 04:00 block were stored twice.
+#[test]
+fn a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_sessions() {
+    let mut found = Vec::new();
+    let cases: [&[&str]; 3] = [&[], &["label.version"], &["label.version", "label.tags"]];
+    for moved in cases {
+        let dir = TestDir::new(&format!("relabel-double-{}", moved.len()));
+        let db = f10d_live(&dir, false);
+        for metric in moved {
+            assert_eq!(spoil_chunks(&db, metric, at(0)), 1, "{metric}");
+        }
+        assert_eq!(move_spoiled(&db, at(0)), moved.len());
+        let pending = pending_starts(&db).contains(&at(0));
+        let before = row_spans(&db);
+        relabel_all(&db);
+        let after = row_spans(&db);
+        found.push((
+            moved.len(),
+            pending,
+            (before.0.len(), before.1.len()),
+            (after.0.len(), after.1.len()),
+            before == after,
+        ));
+    }
+    assert_eq!(
+        found
+            .iter()
+            .map(|(n, pending, _, _, same)| (*n, *pending, *same))
+            .collect::<Vec<_>>(),
+        [(0, false, true), (1, true, true), (2, true, true)],
+        "(chunks moved, pending, (episodes, sessions) before, after, same rows): {found:?}"
     );
 }
 

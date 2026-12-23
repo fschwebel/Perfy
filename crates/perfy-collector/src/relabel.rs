@@ -707,7 +707,7 @@ pub(crate) fn plan_block_with(
         OldChunks::Changed => return Ok(Planned::Changed),
         OldChunks::Stopped => return Ok(Planned::Stopped),
     }
-    let mut rewrite = Rewrite::new(labels.group, a, block.ticks_blob.clone(), version);
+    let mut rewrite = Rewrite::new(labels.group, a, block.ticks_blob.clone());
     rewrite.chunks = chunks;
     rewrite.episodes = episodes;
     rewrite.sessions = sessions;

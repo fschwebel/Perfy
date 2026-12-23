@@ -230,7 +230,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
     builds).
   - `compare-game-then-build`: the two Compare tests that copy `compare-game-then-build`; one of them also copies
     `compare-builds`.
-  - `live-f10d` (item 522): the 56 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, twelve of
+  - `live-f10d` (item 522): the 57 tests of perfy-collector (`relabel::tests`, `relabel_worker::tests`, twelve of
     `timeline::tests`, one of `recompute::tests` and two of `ipc::timeline_wire::tests`) that copy `live-f10d`, the
     live store of F10d across the 04:00 block boundary (`relabel_tests.rs`: `f10d_live`); two of them also copy
     `live-f10d-daily`, the same store after the next day's daily job, and two copy that one alone.
@@ -254,7 +254,7 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   time limits one after another (BC-3451): when a regression hangs every test of a group, the group holds the run
   for its number of tests times their limit. The tests of `relabel-template` and of the three `live-f10d` groups,
   whose longest took 1.2 s and 7.5 s in the gates of 2026-12-21 (templates built), are therefore ended after 60 s
-  (two periods of 30 s): at most 26 and 56 minutes for the two large groups, instead of 52 and 112; the waits of the
+  (two periods of 30 s): at most 26 and 57 minutes for the two large groups, instead of 52 and 114; the waits of the
   relabel worker tests give up after 25 s (`relabel_worker_tests.rs`: `STATE_WAIT`), so that such a test fails with
   the worker's status before nextest ends it. The other groups keep the default 120 s: the Compare groups, whose
   tests that build a template took 11 and 14 s in a gate (at most 10 minutes for the 5 tests of `compare-builds`),

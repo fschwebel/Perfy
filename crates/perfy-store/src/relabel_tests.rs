@@ -195,7 +195,7 @@ fn rewrite(w: &Writer, labels: &LabelSeries, series: &[(String, SeriesId)], star
         .expect("read")
         .expect("block");
     let mask = block.older(NEW);
-    let mut out = Rewrite::new(labels.group, ts(start), block.ticks_blob.clone(), NEW);
+    let mut out = Rewrite::new(labels.group, ts(start), block.ticks_blob.clone());
     out.replace_rows_in = runs_of(&block.ticks, &mask, STEP);
     out.labels_read = Some((
         labels.version,
@@ -403,13 +403,18 @@ fn session(start: i64, version: u32) -> SessionRow {
     }
 }
 
+/// The rows that start at a relabelled second are replaced, whatever their version: those of an older version, and one
+/// of the current version at a second relabelled because its version is unknown (its `label.version` chunk moved to
+/// quarantine: item 607, BC-3700; before the fix it stayed beside the rewrite's row). The rows of a second of the
+/// current version (not relabelled), of a kept second and of an earlier block stay.
 #[test]
-fn the_older_episodes_and_sessions_of_the_block_are_replaced() {
+fn the_episodes_and_sessions_of_the_relabelled_seconds_are_replaced() {
     let dir = TestDir::new("relabel-rows");
     let (mut w, series, labels) = store(&dir);
     let start = BASE + DAY + 4 * HOUR;
     for (t, v) in [
         (start + HOUR, OLD),
+        (start + HOUR / 2, NEW),
         (start + 2 * HOUR, NEW),
         (start - HOUR, OLD),
     ] {
@@ -422,10 +427,12 @@ fn the_older_episodes_and_sessions_of_the_block_are_replaced() {
     let mut r = rewrite(&w, &labels, &series, start);
     r.episodes = vec![episode(start + HOUR + 60 * SECOND, NEW)];
     r.sessions = vec![session(start + HOUR + 60 * SECOND, NEW)];
-    // The seconds of 07:00 to 07:01 kept (their inputs gone): the relabelled runs leave them out.
+    // The relabelled runs leave out the seconds of 06:00 to 06:01, of the current version, and those of 07:00 to
+    // 07:01, kept (their inputs gone).
     let block_last = ts(start + 4 * HOUR - STEP + 1);
     r.replace_rows_in = vec![
-        (ts(start), ts(start + 3 * HOUR)),
+        (ts(start), ts(start + 2 * HOUR)),
+        (ts(start + 2 * HOUR + 60 * SECOND), ts(start + 3 * HOUR)),
         (ts(start + 3 * HOUR + 60 * SECOND), block_last),
     ];
     let done = w.relabel_block(&r).expect("relabel");
@@ -433,7 +440,7 @@ fn the_older_episodes_and_sessions_of_the_block_are_replaced() {
         matches!(
             done,
             Applied::Done {
-                rows_deleted: 2,
+                rows_deleted: 4,
                 rows_inserted: 2,
                 ..
             }
@@ -450,7 +457,7 @@ fn the_older_episodes_and_sessions_of_the_block_are_replaced() {
     assert_eq!(
         eps,
         [(-3600, OLD), (3660, NEW), (7200, NEW), (10800, OLD)],
-        "the block's older row replaced; the earlier block's, the current one and the kept one stay"
+        "the rows of the relabelled seconds replaced; the earlier block's, the current second's and the kept one stay"
     );
     let ses: Vec<(i64, u32)> = labels::sessions(conn, ts(BASE), ts(BASE + 2 * DAY))
         .expect("sessions")
@@ -578,7 +585,7 @@ fn a_kept_block_is_not_pending_until_it_changes() {
         .expect("row");
     let kept = Rewrite {
         kept_for: Some(NEW),
-        ..Rewrite::new(labels.group, ts(start), ticks_blob, NEW)
+        ..Rewrite::new(labels.group, ts(start), ticks_blob)
     };
     w.relabel_block(&kept).expect("kept");
     assert_eq!(pending(&w, &labels, NEW), [32, 24, 0]);
@@ -676,7 +683,7 @@ fn a_new_series_gets_its_span_from_the_rewrite() {
     };
     let r = Rewrite {
         chunks: vec![(id, chunk, Some((block.ticks[a], block.ticks[b])))],
-        ..Rewrite::new(labels.group, ts(start), block.ticks_blob.clone(), NEW)
+        ..Rewrite::new(labels.group, ts(start), block.ticks_blob.clone())
     };
     w.relabel_block(&r).expect("relabel");
     let span = w.series_span(id);
@@ -1065,8 +1072,8 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
     assert_eq!(values(&w, series[0].1, start, start + 4 * HOUR), before);
 }
 
-/// N3R-F06: the delete of older episodes and sessions searches the end index; it never scans the whole table (both
-/// are kept forever, so a scan would grow every commit with the store's age).
+/// N3R-F06: the delete of the episodes and sessions of the relabelled seconds searches the end index; it never scans
+/// the whole table (both are kept forever, so a scan would grow every commit with the store's age).
 #[test]
 fn the_row_delete_searches_the_end_index() {
     let dir = TestDir::new("relabel-delete-plan");
@@ -1075,10 +1082,10 @@ fn the_row_delete_searches_the_end_index() {
         ("episode", "episode_end"),
         ("workload_session", "workload_session_end"),
     ] {
-        let sql = format!("EXPLAIN QUERY PLAN {}", delete_older_rows_sql(table));
+        let sql = format!("EXPLAIN QUERY PLAN {}", delete_rows_of_runs_sql(table));
         let mut stmt = w.connection().prepare(&sql).expect("plan");
         let plan: Vec<String> = stmt
-            .query_map((ts(BASE).micros(), ts(BASE + HOUR).micros(), 6i64), |r| {
+            .query_map((ts(BASE).micros(), ts(BASE + HOUR).micros()), |r| {
                 r.get::<_, String>(3)
             })
             .expect("rows")

@@ -290,12 +290,12 @@ fn oversized_label_rows_are_refused_without_being_read() {
     let mut w = crate::writer::Writer::resume(conn, StagePolicy::default()).expect("resume");
     crate::testutil::no_flush(&w);
     let stale = w
-        .relabel_block(&Rewrite::new(labels.group, ts(BASE), Vec::new(), 99))
+        .relabel_block(&Rewrite::new(labels.group, ts(BASE), Vec::new()))
         .map_err(|e| e.to_string());
     let kept = Rewrite {
         kept_for: Some(99),
         labels_read: Some((labels.version, version_read)),
-        ..Rewrite::new(labels.group, ts(BASE + 4 * HOUR), second_ticks, 99)
+        ..Rewrite::new(labels.group, ts(BASE + 4 * HOUR), second_ticks)
     };
     let recorded = w
         .relabel_block(&kept)
