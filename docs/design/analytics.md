@@ -1068,8 +1068,9 @@ before it runs as a service (AGENTS.md §6).
   start, are not spaced as the worker's evaluations are (two callers may each ask again as soon as they have their
   answer, so one always runs or waits), so an evaluation or an Explain that ends while the relabel waits gives the
   relabel the next turn, before those that wait; they wait for one step, which ends at its next pacing point (an
-  Advice evaluation still at most 10 s). The relabel thus waits for the turn held when it asks, never for a stream
-  of them. What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
+  Advice evaluation still at most 10 s; one on the query pool gives up at its request's deadline, the 5 s query
+  timeout, without reading, as an Explain does, item 602). The relabel thus waits for the turn held when it asks,
+  never for a stream of them. What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
   gives its turn back during the replay, it leaves its kept blocks (Replay, below) with the turns, and an
   evaluation that takes its turn frees them before it reads; when the evaluation asked during a step, the relabel
   frees them itself as it ends that step, before the evaluation reads. The evaluation's timing line shows the part

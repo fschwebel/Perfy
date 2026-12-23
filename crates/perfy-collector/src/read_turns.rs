@@ -19,7 +19,8 @@
 //!   are held once, and beside an evaluation's own peak only when an Explain reads for longer than [`ADVICE_WAIT`]:
 //!   the Advice evaluation waits for an Explain at most that long, then reads anyway, as for a relabel step. An
 //!   Explain waits for its turn until its request's deadline (the query timeout) and does not read once it has
-//!   passed: its caller has had the timeout's answer.
+//!   passed: its caller has had the timeout's answer. So does the Advice evaluated on the query pool
+//!   ([`ReadTurns::advice_by`], item 602): it waits at most [`ADVICE_WAIT`] and never past its request's deadline.
 //! - The relabel takes its turn ([`ReadTurns::take_relabel`]) before every read phase: the listing of the pending
 //!   blocks, the read of a block before its plan and each step of the plan. It gives it back while it sleeps for its
 //!   budget, pauses, waits for a commit (the writer thread's work) or idles.
@@ -164,6 +165,36 @@ impl ReadTurns {
         let mut s = self.lock();
         s.evaluations = s.evaluations.saturating_add(1);
         let (s, after_explain) = self.wait_turn(s, deadline);
+        self.advice_turn(s, asked, after_explain)
+    }
+
+    /// [`ReadTurns::advice`] for a request with a deadline (item 602): the Advice evaluated on the query pool waits as
+    /// long as `wait` allows but never past `deadline`. `None`, without the turn, whenever `deadline` has passed after
+    /// the wait: its caller has had the request's timeout, so the evaluation does not run, and the relabel plan's
+    /// parked blocks stay parked.
+    pub fn advice_by(&self, wait: Duration, deadline: Instant) -> Option<AdviceTurn<'_>> {
+        let asked = Instant::now();
+        let until = asked
+            .checked_add(wait)
+            .map_or(deadline, |w| w.min(deadline));
+        let mut s = self.lock();
+        s.evaluations = s.evaluations.saturating_add(1);
+        let (s, after_explain) = self.wait_turn(s, until);
+        if Instant::now() >= deadline {
+            self.give_up(s);
+            return None;
+        }
+        Some(self.advice_turn(s, asked, after_explain))
+    }
+
+    /// Takes the Advice evaluation's turn held in `s` after its wait: late when a relabel step or an Explain still
+    /// reads.
+    fn advice_turn<'s>(
+        &'s self,
+        s: MutexGuard<'s, State>,
+        asked: Instant,
+        after_explain: bool,
+    ) -> AdviceTurn<'s> {
         let late = s.relabel;
         let late_explain = s.explaining > 0;
         let freed = self.take_turn(s, false);
@@ -184,20 +215,25 @@ impl ReadTurns {
     pub fn explain(&self, deadline: Instant) -> Option<ExplainTurn<'_>> {
         let mut s = self.lock();
         s.evaluations = s.evaluations.saturating_add(1);
-        let (mut s, _) = self.wait_turn(s, deadline);
+        let (s, _) = self.wait_turn(s, deadline);
         if s.turn_waits() || Instant::now() >= deadline {
-            s.evaluations = s.evaluations.saturating_sub(1);
-            if s.evaluations == 0 {
-                s.freed = 0;
-            }
-            drop(s);
-            // A relabel that waits for its turn may take it now.
-            self.changed.notify_all();
+            self.give_up(s);
             return None;
         }
         // The bytes freed count for the Advice evaluation's timing line only.
         self.take_turn(s, true);
         Some(ExplainTurn { turns: self })
+    }
+
+    /// Ends the wait of an Advice evaluation or an Explain that does not take its turn, past its request's deadline.
+    fn give_up(&self, mut s: MutexGuard<'_, State>) {
+        s.evaluations = s.evaluations.saturating_sub(1);
+        if s.evaluations == 0 {
+            s.freed = 0;
+        }
+        drop(s);
+        // A relabel that waits for its turn may take it now.
+        self.changed.notify_all();
     }
 
     /// Whether an Advice evaluation or an Explain runs or waits for its turn: the relabel ends its step at its next

@@ -2094,6 +2094,67 @@ fn os_an_advice_on_the_pool_waits_while_an_explain_reads() {
     assert_eq!((waiting, during), (true, alone));
 }
 
+/// A server on `name`'s store with a query timeout of 300 ms, whose read turn a relabel step holds with 1 MiB of
+/// kept blocks parked, as while the relabel reads a slice (item 602).
+fn pool_advice_held_past_its_deadline(name: &str) -> (crate::analytics::tests::Harness, IpcServer) {
+    let (h, _) = explain_store(name);
+    let limits = Limits {
+        query_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let (server, _name) = start(limits, LiveRing::default(), h.dir.join("perfy.db"));
+    let turns = &server.ctx.turns;
+    assert!(turns.take_relabel(&std::sync::atomic::AtomicBool::new(false)));
+    turns.park(Some(perfy_store::kept_blocks::DecodedBlocks::new(1 << 20)));
+    (h, server)
+}
+
+/// Item 602 (BC-3625): an `Advice` on the query pool whose turn a relabel step holds past the query timeout answers
+/// `Timeout`, and its job leaves its query thread and its caller's job slots by its deadline instead of waiting the
+/// whole `ADVICE_WAIT` (10 s). Before the item the job waited 10 s, holding a thread and a slot.
+#[test]
+fn os_a_pool_advice_held_past_its_deadline_times_out_and_leaves_its_thread_and_slot() {
+    let (_h, server) = pool_advice_held_past_its_deadline("ipc-pool-advice-deadline");
+    let sid = "S-1-5-21-1";
+    let answer = session::advice_on_pool(&server.ctx, sid, None).map_err(|e| e.0);
+    // Both job slots of the caller are free once the job has ended (its slot is dropped as its closure returns).
+    let t = Instant::now();
+    let both_slots_free = || {
+        let first = server.ctx.begin_job(sid);
+        first.is_some() && server.ctx.begin_job(sid).is_some()
+    };
+    let mut left = both_slots_free();
+    while !left && t.elapsed() < Duration::from_secs(1) {
+        std::thread::sleep(Duration::from_millis(10));
+        left = both_slots_free();
+    }
+    server.ctx.turns.release_relabel();
+    server.stop();
+    assert_eq!((answer.err(), left), (Some(ErrorCode::Timeout), true));
+}
+
+/// Item 602 (BC-3625): the job of a pool `Advice` whose deadline passed while it waited never takes the turn nor
+/// evaluates: the relabel's parked blocks stay parked and `AdviceStatus` records no evaluation (before the item it
+/// took the turn late, freed them and recorded a failed evaluation 'past its deadline').
+#[test]
+fn os_a_pool_advice_past_its_deadline_neither_takes_the_turn_nor_records_an_evaluation() {
+    let (_h, server) = pool_advice_held_past_its_deadline("ipc-pool-advice-no-turn");
+    let answer = session::advice_on_pool(&server.ctx, "S-1-5-21-1", None).map_err(|e| e.0);
+    // Wait for the job to end, whichever way it ends (before the item: after `ADVICE_WAIT`).
+    let t = Instant::now();
+    while server.ctx.turns.evaluation_waits() && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let status = server.ctx.advice.status();
+    let parked = server.ctx.turns.unpark().is_some();
+    server.ctx.turns.release_relabel();
+    server.stop();
+    assert_eq!(
+        (answer.err(), status.evaluations, status.last, parked),
+        (Some(ErrorCode::Timeout), 0, None, true)
+    );
+}
+
 #[test]
 fn notes_are_limited_per_minute_and_per_utc_day() {
     let mut notes = Notes::default();

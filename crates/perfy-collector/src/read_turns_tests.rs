@@ -354,8 +354,10 @@ fn relabel_beside_two_callers_that_ask_again_at_once(explain: bool) -> (bool, Du
                             read();
                             drop(turn);
                         }
-                    } else {
-                        let turn = turns.advice(ADVICE_WAIT);
+                    } else if let Some(turn) =
+                        turns.advice_by(ADVICE_WAIT, Instant::now() + Duration::from_secs(30))
+                    {
+                        // The pool Advice's turn (item 602), with a deadline the test never reaches.
                         read();
                         drop(turn);
                     }
@@ -409,5 +411,44 @@ fn a_relabel_takes_its_turn_between_the_pool_evaluations_of_two_callers_that_ask
     assert!(
         took && waited < Duration::from_secs(1),
         "took {took} after {waited:?}"
+    );
+}
+
+/// Item 602 (BC-3625): an Advice turn with a deadline that a relabel step holds past the deadline is not taken: the
+/// wait ends at the deadline, not after `ADVICE_WAIT`, the relabel's parked blocks stay parked, and the relabel may
+/// take its next turn at once.
+#[test]
+fn an_advice_turn_held_past_its_deadline_is_not_taken_and_leaves_the_parked_blocks() {
+    let turns = ReadTurns::default();
+    let stop = AtomicBool::new(false);
+    assert!(turns.take_relabel(&stop));
+    turns.park(Some(DecodedBlocks::new(1 << 20)));
+    let asked = Instant::now();
+    let turn = turns.advice_by(ADVICE_WAIT, asked + Duration::from_millis(100));
+    let waited = asked.elapsed();
+    let outcome = (
+        turn.is_none(),
+        turns.evaluation_waits(),
+        turns.unpark().is_some(),
+    );
+    assert_eq!(
+        (outcome, waited < Duration::from_secs(2)),
+        ((true, false, true), true),
+        "waited {waited:?}"
+    );
+}
+
+/// Item 602: an Advice turn with a deadline is taken when it is free before the deadline, and never once the
+/// deadline has passed, even when it is free.
+#[test]
+fn an_advice_turn_with_a_deadline_is_taken_only_before_it() {
+    let turns = ReadTurns::default();
+    let before = turns
+        .advice_by(ADVICE_WAIT, Instant::now() + ADVICE_WAIT)
+        .is_some();
+    let after = turns.advice_by(ADVICE_WAIT, Instant::now()).is_some();
+    assert_eq!(
+        (before, after, turns.evaluation_waits()),
+        (true, false, false)
     );
 }

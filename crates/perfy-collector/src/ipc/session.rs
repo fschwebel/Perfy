@@ -696,7 +696,9 @@ pub(super) fn explain_in_turn(
 
 /// `Advice` for caller `sid` when the background worker did not start: evaluated on the query pool, one of the
 /// caller's costly store reads, in the Advice evaluation's read turn (item 572, BC-3625), so that its peak does not
-/// add to an Explain's or a relabel step's.
+/// add to an Explain's or a relabel step's. Its job waits for that turn until the request's deadline (the query
+/// timeout, item 602) and, past it, neither takes the turn nor evaluates: its caller has had the timeout's answer, and
+/// the job leaves its query thread and its caller's job slot.
 pub(super) fn advice_on_pool(
     ctx: &Arc<Context>,
     sid: &str,
@@ -709,8 +711,13 @@ pub(super) fn advice_on_pool(
     let at = at.unwrap_or(started);
     let refresh = super::advice_bg::live_refresh(ctx.refresh.get(), at, started);
     let turns = Arc::clone(&ctx.turns);
+    let deadline = Instant::now()
+        .checked_add(ctx.limits.query_timeout)
+        .unwrap_or_else(Instant::now);
     on_pool_capped(ctx, sid, move || {
-        let turn = turns.advice(crate::read_turns::ADVICE_WAIT);
+        let Some(turn) = turns.advice_by(crate::read_turns::ADVICE_WAIT, deadline) else {
+            return Err((ErrorCode::Timeout, "the query timed out".to_owned()));
+        };
         let reply = super::advice_bg::evaluate_timed(
             (&db, &shared),
             at,

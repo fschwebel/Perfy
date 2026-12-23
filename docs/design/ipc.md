@@ -711,8 +711,13 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   (up to 30 s). When an Advice evaluation or another `Explain` ends while the relabel waits, the relabel has the
   next turn, so that two callers asking again at once cannot hold it off (analytics.md §11.3): an `Explain` that
   waits then also waits for that one step. An `Advice` evaluated on the pool, when the
-  background worker did not start, takes the same turn. The refusals that clear by themselves (the pool queue full,
-  the job slots, a running `Explain`) end with `perfy_wire::ui::RETRY_LATER` ("retry later");
+  background worker did not start, takes the same turn, and since item 602 waits for it as an `Explain` does: at
+  most until its request's deadline (the 5 s query timeout, counted from the request; the worker's evaluations wait
+  up to 10 s). A job still waiting at that deadline neither takes the turn (the relabel's parked blocks stay parked)
+  nor evaluates (`AdviceStatus` records no evaluation for it); its caller has the request's `Timeout`, and the job
+  leaves its query thread and its job slot at once, where before it waited up to 10 s, so that two reader accounts
+  sending two such requests each held the 4 query threads and the other readers' queries timed out. The refusals
+  that clear by themselves (the pool queue full, the job slots, a running `Explain`) end with `perfy_wire::ui::RETRY_LATER` ("retry later");
   `ErrorReply::is_busy` is true for them and for a request's `Timeout`, and the window handles such a reply as its own
   time-out (BUSY-1, DEC-134): the busy notice, the values kept, the request or the status refresh asked again on the
   backoff, never a lost connection (H3-03). An error without a request (`idle for too long`) still ends the pipe.
