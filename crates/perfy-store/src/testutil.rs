@@ -50,6 +50,7 @@ pub const SERIES_PER_GROUP: usize = 3;
 /// writer and the series of each group.
 pub fn fixture(dir: &Path, policy: StagePolicy) -> (Writer, BTreeMap<GroupId, Vec<SeriesId>>) {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    // keeps FULL: the caller chooses: a test of content calls no_flush after fixture.
     let mut w = Writer::resume(conn, policy).expect("resume");
     let mut series = BTreeMap::new();
     for (g, period) in GROUPS {
@@ -966,4 +967,27 @@ pub fn query_plan(conn: &Connection, sql: &str) -> Vec<String> {
         out.push(r.get::<_, String>(3).expect("detail"));
     }
     out
+}
+
+/// BC-3334 (item 560): every store writer of perfy-store's tests commits without a flush (`no_flush` after it) or
+/// says why it keeps `FULL`; a new test writer that forgets it fails here, not only slowly. `bench_tests.rs` and
+/// `recovery_tests.rs` keep `FULL` for all their writers (benchmarks of the production commit, the kill harness).
+#[test]
+fn every_test_writer_commits_without_a_flush_or_says_why_not() {
+    use perfy_testkit::sources::{flushing_store_writers, rust_files};
+    let sources = rust_files(Path::new(env!("CARGO_MANIFEST_DIR")), &["src", "tests"]);
+    assert!(
+        sources.iter().any(|s| s.path == "src/testutil.rs"),
+        "the scan reads the crate's sources"
+    );
+    let found = flushing_store_writers(
+        &sources,
+        &["fixture", "Writer::new", "Writer::resume"],
+        &["src/bench_tests.rs", "src/recovery_tests.rs"],
+    );
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "call no_flush after each writer below, or mark it `// keeps FULL: <reason>` on its line or the 3 lines above (docs/dev/testing.md section 4)"
+    );
 }

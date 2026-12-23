@@ -378,3 +378,24 @@ fn ranges_past_the_raw_retention_give_the_same_energy() {
         check(&format!("{label} 15 min"), tier, &d, phase1 * 0.25);
     }
 }
+
+/// BC-3334 (item 560): every store writer of perfy's tests commits without a flush ([`no_flush`] after it) or says
+/// why it keeps `FULL`; a new test writer that forgets it fails here, not only slowly.
+#[test]
+fn every_test_writer_commits_without_a_flush_or_says_why_not() {
+    use perfy_testkit::sources::{flushing_store_writers, rust_files};
+    let sources = rust_files(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &["src", "tests"],
+    );
+    assert!(
+        sources.iter().any(|s| s.path == "tests/power_tiers.rs"),
+        "the scan reads the crate's sources"
+    );
+    let found = flushing_store_writers(&sources, &["Writer::new", "Writer::resume"], &[]);
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "call no_flush after each writer below, or mark it `// keeps FULL: <reason>` on its line or the 3 lines above (docs/dev/testing.md section 4)"
+    );
+}

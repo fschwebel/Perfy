@@ -357,8 +357,8 @@ Rules per tier:
   commit that `db::open` sets (`synchronous=FULL`), such a test mostly waits for the disk, longer while other builds
   and tests write to it (BC-87); the rows and what a reader sees are the same, and a killed or crashed test process
   loses nothing it committed either way (the operating system keeps the written pages), only a power loss would. Since
-  2026-12-23 (items 523 and 560) every test writer of perfy-store, perfy-collector and perfy `tests/power_tiers.rs`
-  that checks content calls it: perfy-store `testutil::no_flush` and `no_flush_conn`, after each `testutil::fixture`
+  2026-12-23 (items 523 and 560) every store writer (`Writer`) that a test of perfy-store, perfy-collector or perfy
+  makes to check content calls it: perfy-store `testutil::no_flush` and `no_flush_conn`, after each `testutil::fixture`
   and each `Writer::new` or `Writer::resume` of a test; perfy-collector `analytics::tests::no_flush`; a helper of
   its own in each integration test under `tests/` (`query.rs`, `query_advice.rs` and perfy's `power_tiers.rs`), since
   those cannot import a crate-private one. `rg -n "no_flush|\"synchronous\", \"OFF\"" crates` finds each of them.
@@ -379,11 +379,21 @@ Rules per tier:
     takes its store from the relabel template, which is built without flushes: a kill ends the child process, not the
     operating system's cache;
   - the console host's own connection (`host::run_with`), as in the replays of `analytics::tests::replay`: opening it
-    without flushes needs a collector setting (item 523, open).
+    without flushes needs a collector setting (item 523, open);
+  - the connections that a test opens with `db::open` to write a few rows without a `Writer` (for example
+    `recompute_facts_tests.rs` with one transaction, `ipc/last_names.rs` with an `inventory::record`,
+    `timeline_tests.rs` with a job-state delete and inventory records, `tests/diagnostics.rs` with one batch): a few
+    commits each, so their flushes cost little. The scan below does not look at them.
 
   A new test writer calls `no_flush` after it is made, unless its test is one of the above. `testutil::fixture` also
   makes the crash matrix's template and the kill harness's child writer, so a writer without flushes is opt-in per
-  test, not a default of `fixture`.
+  test, not a default of `fixture`. A test of each crate scans its own test code (`perfy_testkit::sources`, item
+  560): perfy-store `testutil::every_test_writer_commits_without_a_flush_or_says_why_not`, perfy-collector
+  `analytics::tests::every_test_writer_commits_without_a_flush_or_says_why_not` and perfy
+  `power_tiers::every_test_writer_commits_without_a_flush_or_says_why_not` fail on a call of `Writer::new` or
+  `Writer::resume` with an argument (and in perfy-store of `fixture`) that `no_flush` does not follow within 12 lines
+  of the same test, unless the comment `// keeps FULL: <reason>` stands on its line or one of the 3 lines above.
+  `bench_tests.rs` and `recovery_tests.rs` are left out whole: all their writers keep `FULL`.
 - **Clock and locale**: a manual clock (`perfy_model::time::ManualClock`) and explicit `FormatProfile` values; tests
   never sleep to wait for time to pass.
 - **Runtime test providers**: scheduler and watchdog tests may use purpose-built providers that hang, panic or run

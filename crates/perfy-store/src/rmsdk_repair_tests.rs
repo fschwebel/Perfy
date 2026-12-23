@@ -1554,6 +1554,7 @@ fn repair_child() {
         return; // Only the crash tests run this as their child.
     };
     let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
+    // keeps FULL: the crash tests' child writer.
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     passes(&mut w, 16);
 }
@@ -1600,6 +1601,7 @@ fn a_kill_before_each_commit_leaves_the_day_as_it_was_and_the_next_start_ends_th
         let path = dir.join("perfy.db");
         assert_eq!(run_child(&path, hit), Some(crate::failpoint::EXIT_CODE));
         let conn = db::open(&path, Access::ReadWrite).expect("open");
+        // keeps FULL: the writer after the crash.
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
         assert_eq!(integrity(&w), "ok");
         assert!(
@@ -1629,6 +1631,7 @@ fn days_in(dir: &Path, days: i64) -> Store {
         interval_us: HOUR,
         ..StagePolicy::default()
     };
+    // keeps FULL: the store of the kill harness.
     let (mut w, series) = fixture(dir, policy);
     let (rmsdk, pawnio) = register(&mut w);
     let others = series.get(&GROUP).cloned().unwrap_or_default();
@@ -1681,6 +1684,7 @@ fn repair_step_child() {
         return; // Only the kill harness runs this as its child.
     };
     let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
+    // keeps FULL: the kill harness's child writer.
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     let mut out = std::io::stdout();
     for _ in 0..64 {
@@ -1754,6 +1758,7 @@ fn kill_harness(label: &str, iterations: usize, min_partial: usize) {
         let _ = child.kill();
         let _ = child.wait();
         let conn = db::open(&path, Access::ReadWrite).expect("open");
+        // keeps FULL: the writer after a kill.
         let w = Writer::resume(conn, StagePolicy::default()).expect("resume");
         let fail =
             |m: String| panic!("{m} at iteration {iteration}; replay: PERFY_TEST_SEED={seed}");
@@ -1796,6 +1801,7 @@ fn kill_harness(label: &str, iterations: usize, min_partial: usize) {
         "{partial} kill(s) between two repaired days, {min_partial} expected (seed {seed})"
     );
     let conn = db::open(&path, Access::ReadWrite).expect("open");
+    // keeps FULL: the writer after the kills.
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     let seen = passes(&mut w, 8);
     assert!(

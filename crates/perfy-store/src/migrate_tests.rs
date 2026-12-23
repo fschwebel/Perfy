@@ -291,6 +291,7 @@ fn a_v1_store_moves_to_v2_and_keeps_its_data() {
             .stored,
         1
     );
+    // keeps FULL: only the check that the writer resumes after the step; it writes nothing more.
     crate::writer::Writer::resume(conn, StagePolicy::default()).expect("the writer resumes");
 }
 
@@ -537,6 +538,7 @@ fn crash_migration(path: &Path) -> Option<i32> {
 #[test]
 fn a_crash_in_the_blob_rewrite_leaves_the_older_blob() {
     let dir = TestDir::new("migrate-crash");
+    // keeps FULL: a crash test (BC-660).
     let (w, _) = fixture(dir.path(), StagePolicy::default());
     w.connection()
         .execute(

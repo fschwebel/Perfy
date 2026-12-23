@@ -1,6 +1,7 @@
 //! Test helpers for Perfy: golden-file assertions (`PERFY_BLESS=1` rewrites), unique temporary
-//! directories, a small deterministic property-test runner, the built artefacts of a test run, and fixtures
-//! built once per test executable and copied by each test (`template`).
+//! directories, a small deterministic property-test runner, the built artefacts of a test run, fixtures
+//! built once per test executable and copied by each test (`template`), and scans of a crate's own test sources
+//! (`sources`).
 //!
 //! Allowed dependencies: none (std only). Used as a dev-dependency only. The property runner replaces a
 //! third-party property-testing crate to keep the dev dependency tree small (see docs/decisions.md):
@@ -13,6 +14,7 @@ pub mod built;
 pub mod golden;
 pub mod prop;
 pub mod rng;
+pub mod sources;
 pub mod tempdir;
 pub mod template;
 

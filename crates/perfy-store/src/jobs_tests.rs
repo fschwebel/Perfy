@@ -530,6 +530,7 @@ fn sealed_fixture(dir: &Path, days: i64) {
         interval_us: HOUR,
         ..StagePolicy::default()
     };
+    // keeps FULL: the crash matrix's template, written with the production durability.
     let (mut w, mut series) = fixture(dir, policy);
     // Label series (M6b) in group 1, so the label rollups are part of the crash runs.
     for m in [

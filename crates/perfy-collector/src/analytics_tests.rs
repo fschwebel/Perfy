@@ -3077,3 +3077,25 @@ fn the_held_out_warning_names_no_part_of_an_interface_guid_or_disk_serial() {
     assert_eq!(held_out_text(&disk), "disk Example SSD");
     assert_eq!(held_out_text(&EntityKey::memory()), "mem");
 }
+
+/// BC-3334 (item 560): every store writer of perfy-collector's tests commits without a flush ([`no_flush`] after it,
+/// or a helper of its own under `tests/`) or says why it keeps `FULL`; a new test writer that forgets it fails here,
+/// not only slowly.
+#[test]
+fn every_test_writer_commits_without_a_flush_or_says_why_not() {
+    use perfy_testkit::sources::{flushing_store_writers, rust_files};
+    let sources = rust_files(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+        &["src", "tests"],
+    );
+    assert!(
+        sources.iter().any(|s| s.path == "src/analytics_tests.rs"),
+        "the scan reads the crate's sources"
+    );
+    let found = flushing_store_writers(&sources, &["Writer::new", "Writer::resume"], &[]);
+    assert_eq!(
+        found,
+        Vec::<String>::new(),
+        "call no_flush after each writer below, or mark it `// keeps FULL: <reason>` on its line or the 3 lines above (docs/dev/testing.md section 4)"
+    );
+}

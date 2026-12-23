@@ -824,6 +824,7 @@ fn relabel_child() {
         return; // Only the crash test runs this as its child.
     };
     let conn = db::open(Path::new(&target), Access::ReadWrite).expect("open");
+    // keeps FULL: the crash test's child writer.
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     let labels = label_series(w.connection()).expect("labels").expect("some");
     let series = label_metrics(&w);
@@ -854,6 +855,7 @@ fn a_crash_before_the_commit_leaves_the_block_as_it_was() {
         .expect("child");
     assert_eq!(status.code(), Some(crate::failpoint::EXIT_CODE));
     let conn = db::open(&path, Access::ReadWrite).expect("open");
+    // keeps FULL: the writer after the crash.
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
     let integrity: String = w
         .connection()
