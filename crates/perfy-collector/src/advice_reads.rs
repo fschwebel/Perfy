@@ -502,7 +502,8 @@ const DAY_US: i64 = 86_400_000_000;
 /// envelope takes those spans as not read, never as time without data.
 ///
 /// Item 584 (BC-977): the raw rows of `e` moved to quarantine (item 529). Where the query read raw data
-/// (`QueryResult::raw_from` on: the raw tier, and the days not rolled up yet on a rollup tier), such a row reads as a
+/// (`QueryResult::raw_from` on: the raw tier, and on a rollup tier the days that start at or after the rollup mark,
+/// `raw_from` being the first such day's start, item 610), such a row reads as a
 /// gap, so its block gives a span, as the same row left undecodable in place does. A rolled-up day reads its stored
 /// rollup: one written while the row decoded holds the block's samples, as for the row left in place, and the block
 /// gives no span; one written once the row no longer decoded (the daily job's rollup step meets such a row, then the
@@ -514,6 +515,10 @@ const DAY_US: i64 = 86_400_000_000;
 /// moved after its day's rollup was written, also reads as not read. A moved part that a span already held covers (a
 /// rollup row of the day that does not decode) is not added again (review 584-tests-1). A rollup row moved to
 /// quarantine reads as a gap on every tier: it keeps no series (advisor.md §12.5a).
+///
+/// What a span costs depends on the reader. Item 610: H1-01's memory need (`workload_cmd::memory_need`) gives no
+/// result for its whole 30-day window as soon as one span exists, so one moved `mem.*` block that reads as not read
+/// withholds the need while it lies in the window, not only on its own day.
 pub(crate) fn query_known(
     view: &StoreView,
     e: &SeriesEntry,

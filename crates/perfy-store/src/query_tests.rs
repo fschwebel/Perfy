@@ -480,6 +480,33 @@ fn a_query_names_where_it_read_rollups_and_raw_data() {
     );
 }
 
+/// Item 610 (BC-977): with a rollup mark and a retention mark that are not midnights (a damaged or edited store; the
+/// daily job writes midnights), the parts a query names start on the day boundaries its day loop used: the day that
+/// holds the retention mark starts before it and reads as a gap, and the day that holds the rollup mark starts before
+/// it and reads its stored rollup, so the rollups start at the next midnight after the first mark and the raw data at
+/// the next midnight after the second, not at the marks themselves.
+#[test]
+fn a_query_names_its_parts_on_the_day_boundaries_it_read_by() {
+    let dir = TestDir::new("query-parts-off-midnight");
+    let (w, s) = two_days(&dir);
+    let set = |key: &str, t: i64| {
+        w.connection()
+            .execute(
+                "INSERT OR REPLACE INTO job_state (name, done_until) VALUES (?1, ?2)",
+                (key, t),
+            )
+            .expect("mark");
+    };
+    set(RETENTION_L2_KEY, BASE + 2 * HOUR);
+    set(ROLLUP_KEY, BASE + DAY + 10 * HOUR);
+    let end = BASE + 2 * DAY + 10 * MINUTE;
+    let r = columns(&w, s, BASE + HOUR, end, 24, Tier::L2);
+    assert_eq!(
+        (r.rolled_from.micros(), r.raw_from.micros()),
+        (BASE + DAY, BASE + 2 * DAY)
+    );
+}
+
 /// BC-66: client ranges at the ends of the `i64` range are refused before any arithmetic (they used to
 /// overflow in `day_start` and `block_start`); ranges at the ends of the accepted window are answered.
 #[test]

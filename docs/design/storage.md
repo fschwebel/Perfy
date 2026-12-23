@@ -1107,11 +1107,16 @@ Resolution = max(sensor LSB, analysis step):
   (today, and yesterday before the daily job ran) from raw samples and the open block with the same function; a
   bucket enters the envelope at its start, or at `from` for a partial first bucket, with its min, max and mean.
   The result names its parts (item 584, BC-977): `rolled_from`, where its stored rollups start (the range's start, or
-  the end of the days the tier's retention deleted), and `raw_from`, where the part read from raw data starts (the
-  range's start on the raw tier, the `rollup` mark within the range on a rollup tier); the range reads stored rollups
-  over `[rolled_from, raw_from)` and raw data from `raw_from` on. A reader tells by them whether a raw row moved to
-  quarantine lay in data the query read raw, where it reads as a gap, or in a day read from its rollup (advisor.md
-  §12.5a). Tested: `query_tests::a_query_names_where_it_read_rollups_and_raw_data`.
+  the start of the first day the tier's retention did not delete), and `raw_from`, where the part read from raw data
+  starts (the range's start on the raw tier; on a rollup tier the start of the first day that starts at or after the
+  `rollup` mark, or the range's start when later); the range reads stored rollups over `[rolled_from, raw_from)` and
+  raw data from `raw_from` on, and either is the range's end when the query read no such part. A day goes whole to
+  the part its start falls in, so both are day boundaries the query used (item 610): the daily job writes the marks
+  at midnights, and a mark off a midnight (a damaged or edited store) lies inside a day read whole from its rollup or
+  left out whole. A reader tells by them whether a raw row moved to quarantine lay in data the query read raw, where
+  it reads as a gap, or in a day read from its rollup (advisor.md §12.5a). Tested:
+  `query_tests::a_query_names_where_it_read_rollups_and_raw_data`,
+  `query_tests::a_query_names_its_parts_on_the_day_boundaries_it_read_by`.
   Gaps: on the raw tier, intervals between consecutive ticks of the group (and the range ends) longer than 1.5
   periods; on rollup tiers, runs of empty buckets and days without a rollup; clipped to the range. Rollup gaps that
   touch are merged; raw-tier gaps that touch stay apart (item 548): they touch only at a tick, which holds a sample,

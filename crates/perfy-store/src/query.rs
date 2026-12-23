@@ -108,14 +108,17 @@ pub struct QueryResult {
     /// Stored rows that failed to decode (their data reads as a gap).
     pub corrupt: Vec<CorruptRow>,
     /// Item 584 (BC-977): where the stored rollups the query read start within the range: the range's start, or on a
-    /// rollup tier the end of the days the tier's retention deleted (they read as gaps, whatever else is stored),
-    /// whichever is later. The range reads stored rollups over `[rolled_from, raw_from)`.
+    /// rollup tier the start of the first day the tier's retention did not delete (the days that start before its
+    /// mark read as gaps, whatever else is stored), whichever is later; the range's end when the retention deleted
+    /// every day of it. The range reads stored rollups over `[rolled_from, raw_from)`. Item 610: a day boundary the
+    /// query used, not the mark itself, which only a damaged or edited store holds off a midnight.
     pub rolled_from: Timestamp,
     /// Item 584 (BC-977): where the part of the range read from raw data starts; it runs to the range's end. The
-    /// range's start on the raw tier; on a rollup tier, the first day the daily job has not rolled up yet (its rollup
-    /// mark, [`crate::jobs::ROLLUP_KEY`]), within the range, and never before [`QueryResult::rolled_from`]. The range's
-    /// end when the query read no raw data. A reader learns from it whether a raw row moved to quarantine lay in what
-    /// the query read from raw data (where it reads as a gap) or in a day read from its stored rollup.
+    /// range's start on the raw tier; on a rollup tier, the start of the first day that starts at or after the daily
+    /// job's rollup mark ([`crate::jobs::ROLLUP_KEY`]; the days that start before it read their stored rollups) and
+    /// that the retention did not delete, or the range's start when later; the range's end when the query read no raw
+    /// data. Never before [`QueryResult::rolled_from`]. A reader learns from it whether a raw row moved to quarantine
+    /// lay in what the query read from raw data (where it reads as a gap) or in a day read from its stored rollup.
     pub raw_from: Timestamp,
 }
 
@@ -604,15 +607,23 @@ pub(crate) fn tier_in(
             let first_day = day_start(from);
             let stored_end = rolled.map_or(first_day, |r| r.max(first_day)).min(to);
             // Item 584: the days before `deleted_until` read as gaps, those before `stored_end` their stored rollups,
-            // the others raw data, in that order of precedence.
-            rolled_from = Timestamp::from_micros(deleted_until.max(from.micros()).min(to.micros()));
-            raw_from = stored_end.max(from).min(to).max(rolled_from);
+            // the others raw data, in that order of precedence. Item 610 (BC-977): a day goes whole to the part its
+            // start falls in, so the parts start at the day the loop first reads that way (the range's end when it
+            // never does), not at the marks: a mark that is not a midnight (a damaged or edited store) lies inside a
+            // day read whole one way.
+            let (mut rolled_at, mut raw_at) = (None, None);
             let stored = rollup::load(conn, series, level, first_day, stored_end)?;
             corrupt.extend(stored.corrupt);
             let mut days = stored.days.into_iter().peekable();
             let mut day = first_day;
             while day < to {
                 let next = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
+                if day.micros() >= deleted_until {
+                    rolled_at.get_or_insert(day.max(from));
+                    if day >= stored_end {
+                        raw_at.get_or_insert(day.max(from));
+                    }
+                }
                 let buckets: Option<Vec<BucketEnvelope>> = if day.micros() < deleted_until {
                     None
                 } else if day < stored_end {
@@ -666,6 +677,8 @@ pub(crate) fn tier_in(
                 }
                 day = next;
             }
+            rolled_from = rolled_at.unwrap_or(to);
+            raw_from = raw_at.unwrap_or(to);
         }
     }
     Ok(QueryResult {

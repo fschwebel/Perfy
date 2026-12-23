@@ -1739,7 +1739,11 @@ impl StressMinutes<'_> {
 /// reads left unchecked gives no peaks at all (`None`, counted in [`MinutesRead::days_not_checked`]): the peaks of
 /// the other days would understate the need, and the reads left go to the cross scan. Item 557 (BC-977): so does a
 /// minute whose data could not be read ([`MinutesRead::not_read`]); before, such a day read as a day without memory data
-/// (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it.
+/// (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it. Item 610: one
+/// span not read on any day of the window gives no peaks for the whole window, the days without a span included; so
+/// one `mem.*` block moved to quarantine that reads as not read (item 584, [`crate::advice_reads::query_known`])
+/// withholds the need for as long as it lies in the window, its quarantine row staying until the history retention
+/// deletes it (advisor.md §12.2b).
 fn memory_need(
     view: &StoreView,
     entries: &[SeriesEntry],

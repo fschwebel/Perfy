@@ -2951,7 +2951,10 @@ request).
   memory data could not be read (item 557, BC-977: a stored rollup row or block of `mem.commit`, `mem.total` or
   `mem.available` that does not decode; before, a `mem.commit` day that did not decode read as a day without memory
   data), named in the line of samples not read ("daily memory peaks over the last 30 days: 86400 s, so the RAM need is
-  not sized (...)"). The kit is the smallest
+  not sized (...)"). That holds for the whole 30-day window: one span not read on any day, such as a `mem.*` block
+  moved to quarantine that reads as not read (item 584, §12.5a), withholds the need, and the peaks of the other days
+  are not used, for as long as the block lies in the window (its quarantine row stays until the history retention
+  deletes it, [storage.md](storage.md) §10; item 610). The kit is the smallest
   two-module kit of the installed type (`memory.N.type`; DDR5 modules up to 64 GB, DDR4 up to 32 GB) that holds the
   need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
   modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
@@ -3418,9 +3421,10 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   of queries (§3 D16); D11 takes each drive's own spans, so that two drives of one model are told apart (§3 D11); the
   doctor lists no sub-period piece of a gap beside a span ([sensors.md](sensors.md) §16). Item 584 (BC-977): a raw
   row moved to quarantine (item 529) gives these readers a span. Where the query read raw data (the raw tier, and on a
-  rollup tier the days from the daily job's rollup mark on, which the result names as `QueryResult::raw_from`,
-  [storage.md](storage.md) §11), such a row reads as a gap, so its block is not read, as the same row left
-  undecodable in place. A rolled-up day reads its stored rollup: one written while the row decoded holds the block's
+  rollup tier the days that start at or after the daily job's rollup mark, which the result names as
+  `QueryResult::raw_from`, the start of the first such day, [storage.md](storage.md) §11; item 610: not the mark itself,
+  which a damaged or edited store may hold off a midnight inside a day read from its rollup), such a row reads as a
+  gap, so its block is not read, as the same row left undecodable in place. A rolled-up day reads its stored rollup: one written while the row decoded holds the block's
   samples, as for the row left in place, and the block gives no span; one written once the row no longer decoded (the
   daily job's rollup step meets such a row, then the job moves it) or after the move holds none of them, and the block
   is not read where every bucket of the rollup over it holds no sample. There the moved row differs from the row left
@@ -3432,7 +3436,11 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   moved raw row read as time without data where the query read raw data, and H1-01 sized the need without its seconds
   (tests `advice_points_tests::the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read`,
   `h1_01_reads_a_*`). A rollup row moved to quarantine still reads as a gap on every tier, since it keeps no series
-  ([storage.md](storage.md) §4).
+  ([storage.md](storage.md) §4). Each reader leaves out what its spans cover, except H1-01: one span anywhere in its 30
+  days withholds the RAM need for the whole window (§12.2b), so one moved `mem.*` block that reads as not read
+  withholds it until the block leaves the window or the history retention deletes its quarantine row (item 610;
+  whether H1-01 should leave out only the days that hold a span, at the risk of a need understated by the other days'
+  peaks, is an open point).
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000

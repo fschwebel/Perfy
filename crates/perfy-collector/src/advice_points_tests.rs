@@ -2458,6 +2458,29 @@ fn h1_01_reads_a_chunk_moved_after_its_days_rollup_from_the_rollup() {
     assert_eq!(read_as_spoiled(&reads), (false, true), "{reads:#?}");
 }
 
+/// Item 610 (BC-977): with the daily job's rollup mark at the second day's 10:00 (a damaged or edited store; the job
+/// writes midnights), the minute tier still reads that whole day from its stored rollup, which starts before the mark:
+/// the second day's chunk moved to quarantine changes nothing, as the chunk spoiled in place changes nothing. Before,
+/// the envelope named the mark itself as the start of its raw data, and the moved chunk gave a span over the 14 h after
+/// it, which the query had read from the rollup: H1-01 sized no RAM need.
+#[test]
+fn h1_01_reads_a_moved_chunk_of_the_day_that_holds_a_rollup_mark_off_midnight_from_the_rollup() {
+    let store = Store::build("points-610-h1-mark");
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let marks = conn
+        .execute(
+            "UPDATE job_state SET done_until = ?1 WHERE name = ?2",
+            ((DAY1 + 10 * H) * 1_000_000, perfy_store::jobs::ROLLUP_KEY),
+        )
+        .expect("rollup mark");
+    assert_eq!(marks, 1, "the daily job's rollup mark");
+    drop(conn);
+    let reads = store.quarantined_reads(("mem.commit", &EntityKey::memory(), DAY1), |s| {
+        h1_01(s, END)
+    });
+    assert_eq!(read_as_spoiled(&reads), (false, true), "{reads:#?}");
+}
+
 /// Review 584-tests-1: the third day's 00:00 `mem.commit` chunk spoiled in place, then the next day's daily job, which
 /// rolls the day up without the chunk's 4 h and moves the chunk to quarantine; then the day's rollups spoiled too (one
 /// span of the whole day). The moved chunk lies in a gap of the result, but the day's span already covers it: the
