@@ -848,8 +848,21 @@ before it runs as a service (AGENTS.md §6).
   back to the start of their process's run: a lower level the process held before W lowered the online baseline,
   not the replay's, so a relabelled second can read less `s` or `shared_p` than the online one did (the 30 s start
   baseline before version 16 had the same limit for a process that started before W). Episodes and sessions belong to the block of their start; the tail gives their
-  end. The store records no collector restart: across a stop of the same build shorter than 15 s (episodes) or 60 s
-  (sessions), the replay continues an episode or session where the online classifier ended it. Tested: relabelling
+  end. The store records no collector restart, but its episodes and sessions show one (item 607's review, BC-3721,
+  `relabel::Restarts`): the online classifier merges two runs of one key (sessions: the workload; episodes: the
+  resource and the entity) separated by at most its merge gap (60 s, 15 s), except at its stop, which ends them, so
+  two stored rows of one key, the second starting after a gap of the stepped seconds and at most the merge gap after
+  the first ends, show a stop in that gap, and the replay ends its episodes and its session there, as at a version
+  change. A gap the online classifier continued (seconds it never got, a stall of the inputs) shows one row across it
+  and is continued by the replay too. A plan reads these rows once, with one search of each table over its end index
+  (each row that ends after W, as the rewrite's delete reads the rows that end after its first run's start), and
+  keeps at most 65,536 per table (`relabel::ROW_SPANS_MAX`, 2 MiB each), those that end first in `[W, tail limit +
+  61 s)`. Not seen, so the replay continues an episode or session where the online classifier ended it: a stop after
+  which the restarted classifier began no row of the same key within the merge gap, a crash restart (the crash wrote
+  no row: a relabel of the block before the boundary, its versions unknown, with the next block current then stores
+  the restart's part twice; read in the code, not run), and the rows past the bound. A gap followed, after a short
+  run of another workload, by a session of the workload that the switch ended reads as a stop too: the episodes the
+  replay holds open across the gap end there, where the online classifier continued them. Tested: relabelling
   an aged copy of a store gives the live store's labels, episodes, sessions and rollups exactly (§14). Further
   limits (N3R-F13):
   - The replay uses the `[analytics]` app map in effect when the block is relabelled, not the one of the recording
@@ -1051,7 +1064,7 @@ before it runs as a service (AGENTS.md §6).
   and the day's labels and rollups then differ for the relabelled seconds; the worker logs such a day once per pass
   and counts it in the pass totals. Inputs, process rows, events, inventory snapshots and annotations are untouched.
   A crash before the commit leaves the old block, after it the new one (failpoint `relabel.before_commit`).
-- **Rows of the current version** (item 607, BC-3700, BC-3720). A second whose `label.version` is unknown (its chunk
+- **Rows of the current version** (item 607, BC-3700, BC-3720, BC-3721). A second whose `label.version` is unknown (its chunk
   moved to quarantine, or missing while `label.state` is present) is relabelled although the live classifier may
   have written its rows at the current version. The delete took only the rows of a version below the current one,
   so the episode and the session of F10d's 00:00 block, its version chunk moved, were stored twice after the relabel,
@@ -1066,11 +1079,18 @@ before it runs as a service (AGENTS.md §6).
   moved, the live episode and session of the restart (about 23 min each) were deleted and nothing replaced them
   (test `a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`, also with an upgrade at the restart).
   A current row that no replay row of its key overlaps is now kept: its seconds are of the current version, and the
-  replay's rows were derived at that version. The alternative, ending the replay's episodes and session at the first
-  relabelled second after a gap as at a restart, was not taken: a gap is also a run of seconds the online queue
-  dropped (the online classifier continued through it), and a restart of the analytics thread after a caught panic
-  (`Online::restart`) ends the live episodes without a gap, so the plan cannot tell from the gap what the live
-  classifier did; the stored rows say it.
+  replay's rows were derived at that version. Ending the replay's episodes and session at every gap before a
+  relabelled second was not taken: a gap is also a run of seconds the online queue dropped (the online classifier
+  continued through it), and a restart of the analytics thread after a caught panic (`Online::restart`) ends the live
+  episodes without a gap, so the plan cannot tell from the gap alone what the live classifier did; the stored rows
+  say it. The second review of item 607 found that the replay's continuation across that stop did harm in three more
+  cases of the same store: aged to version 4 with nothing moved (a later upgrade), the 04:00 rewrite deleted the
+  restart's older live rows and wrote none, and the 00:00 replay then ended its rows at the stop (a version change),
+  so the restart's 23 minutes were lost; with the 00:00 block's version chunk moved, alone or with the 04:00 one, the
+  00:00 rewrite carried its episode and session through the stop to 04:23:26 beside the restart's live rows, which
+  start outside its runs, so those minutes were stored twice. The replay now ends its rows at a stop that the stored
+  rows show (Determinism, above), so each rewrite derives the rows the live classifier wrote; the same test covers
+  the six cases.
 - **Cursor, no schema change.** The stored data is the cursor: a block is pending while the minimum of its
   `label.version` chunk (`raw_chunk.min_value`) is below the version, or its version chunk counts fewer valid
   samples than its state chunk; plus the `relabel/kept/*` rows. A restart lists the pending blocks again and goes on;

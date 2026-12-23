@@ -846,6 +846,69 @@ fn row_search_sql(table: &str, key: &str) -> String {
     format!("SELECT id, start_ts, end_ts, version, {key} FROM {table} WHERE end_ts > ?1")
 }
 
+/// A stored episode or session as the relabel's restart rule reads it ([`row_spans`]): its table, a hash of its key
+/// (sessions: the workload; episodes: the resource and the entity, [`key_bytes`]), its start and its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowSpan {
+    /// A session (`workload_session`); an episode otherwise.
+    pub session: bool,
+    /// A hash of the key: equal keys have equal hashes.
+    pub key: u64,
+    pub start: Timestamp,
+    pub end: Timestamp,
+}
+
+/// The most rows of each table [`row_spans`] returns: 65,536 of 32 bytes, 2 MiB per table.
+pub const ROW_SPANS_MAX: usize = 1 << 16;
+
+/// The stored episodes and sessions that overlap `[from, to)` (end after `from`, start before `to`), at most
+/// [`ROW_SPANS_MAX`] of each table, those that end first; rows whose key is NULL are left out. One search of each
+/// table over its end index (`end_ts > from`, as [`row_search_sql`]): each row that ends after `from` is read once
+/// (BC-3723), whatever the number of gaps the caller tests afterwards. Only the key, start and end are read, never a
+/// blob, so a row whose summary or top images do not decode is read like any other.
+pub fn row_spans(
+    conn: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<Vec<RowSpan>> {
+    use std::hash::{Hash, Hasher};
+    let mut out = Vec::new();
+    for (table, key) in ROW_TABLES {
+        let key_count = key.split(',').count();
+        let mut st = conn.prepare(&row_spans_sql(table, key))?;
+        let cap = i64::try_from(ROW_SPANS_MAX).unwrap_or(i64::MAX);
+        let mut rows = st.query((from.micros(), to.micros(), cap))?;
+        while let Some(row) = rows.next()? {
+            let mut values = Vec::with_capacity(key_count);
+            for i in 0..key_count {
+                values.push(row.get_ref(2 + i)?);
+            }
+            let k = key_bytes(&values);
+            if k.is_empty() {
+                continue;
+            }
+            let mut h = std::hash::DefaultHasher::new();
+            k.hash(&mut h);
+            out.push(RowSpan {
+                session: table == "workload_session",
+                key: h.finish(),
+                start: Timestamp::from_micros(row.get(0)?),
+                end: Timestamp::from_micros(row.get(1)?),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The search of [`row_spans`] (`table` and `key`, from [`ROW_TABLES`]): the start, end and key of the rows that
+/// end after `?1` and start before `?2`, by end, at most `?3`; SQLite searches the end index
+/// (`the_row_spans_search_the_end_index`).
+fn row_spans_sql(table: &str, key: &str) -> String {
+    format!(
+        "SELECT start_ts, end_ts, {key} FROM {table} WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY end_ts LIMIT ?3"
+    )
+}
+
 /// Applies `rewrite` in one transaction (the writer thread's `Writer::relabel_block`); `spans` are the grown spans
 /// of the rewritten series, written with it. A rewrite that does not fit its block is refused before anything is
 /// written.

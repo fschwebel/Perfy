@@ -1584,3 +1584,121 @@ fn a_full_disk_is_told_through_every_wrapping() {
         assert!(!e.is_disk_full(), "{e:?}");
     }
 }
+
+/// Item 607's review (BC-3721): the relabel's restart rule reads the stored episodes and sessions that overlap its
+/// range, with a key that is equal exactly for rows of one workload (sessions) or of one resource and entity
+/// (episodes). A row that ends at or before the range's start, or starts at or after its end, is not read.
+#[test]
+fn the_row_spans_are_the_rows_that_overlap_the_range_with_their_keys() {
+    let dir = TestDir::new("relabel-row-spans");
+    let conn = row_store(&dir);
+    let gpu = |e: EpisodeRow| EpisodeRow {
+        entity: "gpu:0".to_owned(),
+        ..e
+    };
+    for e in [
+        episode(BASE, NEW),
+        episode(BASE + HOUR, OLD),
+        gpu(episode(BASE + HOUR, NEW)),
+        episode(BASE + 3 * HOUR, NEW),
+    ] {
+        labels::insert_episode(&conn, &e).expect("episode");
+    }
+    for s in [
+        session(BASE + HOUR, NEW),
+        SessionRow {
+            workload: 2,
+            ..session(BASE + HOUR, NEW)
+        },
+        session(BASE + 2 * HOUR, OLD),
+    ] {
+        labels::insert_session(&conn, &s).expect("session");
+    }
+    // The episode of BASE ends at BASE + 600 s, the range's start: not read; the one of BASE + 3 h starts at its end.
+    let spans = row_spans(&conn, ts(BASE + 600 * SECOND), ts(BASE + 3 * HOUR)).expect("spans");
+    let found: Vec<(bool, i64)> = spans
+        .iter()
+        .map(|r| (r.session, (r.start.micros() - BASE) / HOUR))
+        .collect();
+    let key = |session: bool, hour: i64| {
+        spans
+            .iter()
+            .filter(|r| r.session == session && (r.start.micros() - BASE) / HOUR == hour)
+            .map(|r| r.key)
+            .collect::<Vec<_>>()
+    };
+    let (episodes_1h, sessions_1h) = (key(false, 1), key(true, 1));
+    assert_eq!(
+        (
+            found,
+            episodes_1h.len() == 2 && episodes_1h.first() != episodes_1h.last(),
+            sessions_1h.len() == 2 && sessions_1h.first() != sessions_1h.last(),
+            key(true, 2)
+                .first()
+                .is_some_and(|k| sessions_1h.contains(k)),
+        ),
+        (
+            vec![(false, 1), (false, 1), (true, 1), (true, 1), (true, 2)],
+            true,
+            true,
+            true
+        )
+    );
+}
+
+/// Item 607's review (BC-3721, memory bound): the restart rule holds at most [`ROW_SPANS_MAX`] rows of each table,
+/// those that end first, whatever the store holds.
+#[test]
+fn the_row_spans_keep_at_most_their_bound_per_table() {
+    let dir = TestDir::new("relabel-row-spans-bound");
+    let conn = row_store(&dir);
+    let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
+        .expect("tx");
+    let n = i64::try_from(ROW_SPANS_MAX).expect("bound") + 1;
+    {
+        let mut insert = tx
+            .prepare(
+                "INSERT INTO workload_session (workload, start_ts, end_ts, seconds, version, summary) \
+                 VALUES (1, ?1, ?2, 60, 20, X'')",
+            )
+            .expect("prepare");
+        for i in (0..n).rev() {
+            insert
+                .execute((BASE, BASE + (i + 1) * SECOND))
+                .expect("session");
+        }
+    }
+    tx.commit().expect("commit");
+    let spans = row_spans(&conn, ts(BASE), ts(BASE + DAY)).expect("spans");
+    assert_eq!(
+        (spans.len(), spans.iter().map(|r| r.end).max()),
+        (ROW_SPANS_MAX, Some(ts(BASE + (n - 1) * SECOND)))
+    );
+}
+
+/// The search of [`row_spans`] uses each table's end index (N3R-F06): each row that ends after the range's start is
+/// read once, never the whole table, which is kept forever.
+#[test]
+fn the_row_spans_search_the_end_index() {
+    let dir = TestDir::new("relabel-row-spans-plan");
+    let conn = row_store(&dir);
+    for ((table, key), index) in ROW_TABLES
+        .into_iter()
+        .zip(["episode_end", "workload_session_end"])
+    {
+        let sql = format!("EXPLAIN QUERY PLAN {}", row_spans_sql(table, key));
+        let mut stmt = conn.prepare(&sql).expect("plan");
+        let plan: Vec<String> = stmt
+            .query_map((ts(BASE).micros(), ts(BASE + DAY).micros(), 10), |r| {
+                r.get::<_, String>(3)
+            })
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("detail");
+        assert_eq!(
+            plan,
+            [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+            "{sql}"
+        );
+    }
+}

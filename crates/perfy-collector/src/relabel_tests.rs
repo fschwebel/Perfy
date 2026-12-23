@@ -2736,16 +2736,19 @@ fn restarted_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
     sealed_live(h, &after, false, |_, _| {})
 }
 
-/// Item 607's review (finding relabel607-1, BC-3720): F10d across the 04:00 block boundary, the collector stopped at
-/// 03:59:55 and started again at 04:00:05 (an upgrade that keeps the classifier version, a restart of the service), so
-/// the live store holds the GAME episode and session of 00:00 ended at the stop and those the restarted classifier
-/// began at 04:00:05, all of the current version. The 04:00 block's `label.version` chunk is moved to quarantine: its
-/// seconds' versions are unknown and it is relabelled. The replay continues the 00:00 block's episode and session
-/// across the 10 s gap (no stored version changes there, and the gap is below both merge gaps), so it writes no row
-/// that starts in the 04:00 block. Before the fix the rewrite deleted every row that starts there and inserted none:
-/// the live episode and session of the restart were lost. Second case: the same with an upgrade at the restart (the
-/// 00:00 block of version 4), the 04:00 block planned first. After the relabel the store holds the live rows, each
-/// once.
+/// Item 607's review (findings relabel607-1, 607-correctness-1, 607-robustness-1 and 607-tests-1; BC-3720,
+/// BC-3721): F10d across the 04:00 block boundary, the collector stopped at 03:59:55 and started again at 04:00:05
+/// (an upgrade that keeps the classifier version, a restart of the service), so the live store holds the GAME episode
+/// and session of 00:00 ended at the stop and those the restarted classifier began at 04:00:05, all of the current
+/// version. The gap is below both merge gaps, so without a rule for it the replay continues the 00:00 block's episode
+/// and session across it, as it does across a gap of the inputs that the live classifier continued too. The cases:
+/// the 04:00 block's `label.version` chunk moved to quarantine (its seconds' versions unknown), with the same version
+/// and with an upgrade at the restart; every block and row aged to version 4 (a later upgrade), nothing moved; the
+/// 00:00 block's chunk moved only; both chunks moved, with the same version and with an upgrade. Before the fix of the
+/// key-and-overlap delete the first two lost the restart's rows; before the restart rule of `Replay::step` the aged
+/// store lost them too (the 04:00 rewrite owns no row of the continued episode and session and deletes the older live
+/// ones), and the last three stored the restart's 23 minutes twice (the 00:00 rewrite carries its rows to 04:23:26
+/// beside the live rows of 04:00). After the relabel the store holds the live rows, each once.
 #[test]
 fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
     let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
@@ -2774,40 +2777,135 @@ fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
             && starting(&live_rows.0, 4 * 3600) > 0
             && starting(&live_rows.1, 4 * 3600) > 0,
     )];
-    for (case, upgrade) in [("same version", false), ("upgrade at the restart", true)] {
-        let dir = TestDir::new(&format!("relabel-restart-boundary-{upgrade}"));
+    // How the blocks were aged: not at all, before the restart (an upgrade at it), or all (a later upgrade).
+    #[derive(Clone, Copy, Debug)]
+    enum Aged {
+        No,
+        BeforeRestart,
+        All,
+    }
+    let cases: [(&str, Aged, &[i64]); 6] = [
+        ("04:00 moved, same version", Aged::No, &[4 * 3600]),
+        (
+            "04:00 moved, upgrade at the restart",
+            Aged::BeforeRestart,
+            &[4 * 3600],
+        ),
+        ("aged, nothing moved", Aged::All, &[]),
+        ("00:00 moved, same version", Aged::No, &[0]),
+        ("both moved, same version", Aged::No, &[0, 4 * 3600]),
+        (
+            "both moved, upgrade at the restart",
+            Aged::BeforeRestart,
+            &[0, 4 * 3600],
+        ),
+    ];
+    for (i, (case, aged, moved)) in cases.into_iter().enumerate() {
+        let dir = TestDir::new(&format!("relabel-restart-boundary-{i}"));
         let db = copy(&live_db, &dir);
-        if upgrade {
-            age_until(&db, at(resumed));
+        match aged {
+            Aged::No => {}
+            Aged::BeforeRestart => age_until(&db, at(resumed)),
+            Aged::All => age(&db),
         }
-        assert_eq!(
-            spoil_chunks(&db, "label.version", at(4 * 3600)),
-            1,
-            "{case}"
-        );
-        assert_eq!(move_spoiled(&db, at(4 * 3600)), 1, "{case}");
+        for block in moved {
+            assert_eq!(spoil_chunks(&db, "label.version", at(*block)), 1, "{case}");
+            assert_eq!(move_spoiled(&db, at(*block)), 1, "{case}");
+        }
         let pending = pending_starts(&db);
         relabel_all(&db);
         let after = row_spans(&db);
-        found.push((
-            case,
-            pending.first() == Some(&at(4 * 3600)) && after == live_rows,
-        ));
+        found.push((case, !pending.is_empty() && after == live_rows));
         if after != live_rows {
-            eprintln!("{case}: live {live_rows:?}\nafter {after:?}");
+            eprintln!("{case} ({aged:?}): live {live_rows:?}\nafter {after:?}");
         }
     }
     assert_eq!(
         found,
         [
             ("live rows starting at 00:00 and 04:00", true),
-            ("same version", true),
-            ("upgrade at the restart", true)
+            ("04:00 moved, same version", true),
+            ("04:00 moved, upgrade at the restart", true),
+            ("aged, nothing moved", true),
+            ("00:00 moved, same version", true),
+            ("both moved, same version", true),
+            ("both moved, upgrade at the restart", true),
         ]
     );
 }
 
-/// L3 (BC-977, item 513): F10d across the 04:00 block boundary, the analysed group's stored process block of 04:00
+/// Item 607's review (BC-3721): the stored rows show a stop of the collector in a gap of the stepped seconds when a row
+/// of one key ends at most at the gap's first second and another of the same key starts after the gap, at most the
+/// table's merge gap later (sessions 60 s, episodes 15 s): the live classifier would have merged them otherwise. One
+/// row across the gap, rows of two keys, rows further apart than the merge gap, or a row that ends after the gap's
+/// first second show none.
+#[test]
+fn the_stored_rows_show_a_stop_where_one_key_is_split_within_its_merge_gap() {
+    let span = |session: bool, key: u64, start: i64, end: i64| store::RowSpan {
+        session,
+        key,
+        start: at(start),
+        end: at(end),
+    };
+    // Seconds stepped up to 1000 s, then from 1010 s: the gap's first second is 1001 s.
+    let between = |rows: &[store::RowSpan]| Restarts::new(rows).between(at(1000), at(1010));
+    let cases = [
+        (
+            "session split",
+            vec![span(true, 1, 0, 1001), span(true, 1, 1015, 2000)],
+        ),
+        (
+            "session 60 s apart",
+            vec![span(true, 1, 0, 1001), span(true, 1, 1061, 2000)],
+        ),
+        (
+            "session 61 s apart",
+            vec![span(true, 1, 0, 1001), span(true, 1, 1062, 2000)],
+        ),
+        (
+            "session ended earlier",
+            vec![span(true, 1, 0, 980), span(true, 1, 1030, 2000)],
+        ),
+        ("one session across", vec![span(true, 1, 0, 2000)]),
+        (
+            "two workloads",
+            vec![span(true, 1, 0, 1001), span(true, 2, 1015, 2000)],
+        ),
+        (
+            "a row past the gap",
+            vec![span(true, 1, 0, 1012), span(true, 1, 1015, 2000)],
+        ),
+        (
+            "episode 15 s apart",
+            vec![span(false, 7, 0, 1001), span(false, 7, 1016, 2000)],
+        ),
+        (
+            "episode 16 s apart",
+            vec![span(false, 7, 0, 1001), span(false, 7, 1017, 2000)],
+        ),
+        (
+            "episode and session",
+            vec![span(false, 7, 0, 1001), span(true, 7, 1015, 2000)],
+        ),
+    ];
+    let found: Vec<(&str, bool)> = cases.iter().map(|(c, rows)| (*c, between(rows))).collect();
+    assert_eq!(
+        found,
+        [
+            ("session split", true),
+            ("session 60 s apart", true),
+            ("session 61 s apart", false),
+            ("session ended earlier", true),
+            ("one session across", false),
+            ("two workloads", false),
+            ("a row past the gap", false),
+            ("episode 15 s apart", true),
+            ("episode 16 s apart", false),
+            ("episode and session", false),
+        ]
+    );
+}
+// L3 (BC-977, item 513): F10d across the 04:00 block boundary, the analysed group's stored process block of 04:00
 /// undecodable. The process rows of its seconds are unknown, not absent: the relabel keeps their labels of version 4
 /// (their block is recorded as kept) and relabels the seconds before 04:00. Before the fix the seconds of the block
 /// were relabelled from inputs without process rows (kept 0). The replay steps over the kept seconds as over a gap:

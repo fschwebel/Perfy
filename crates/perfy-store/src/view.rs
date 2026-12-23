@@ -779,6 +779,16 @@ impl StoreView {
         Ok(crate::relabel::block_end(&self.conn, group, start)?)
     }
 
+    /// The stored episodes and sessions that overlap `[from, to)`, as the relabel's restart rule reads them
+    /// ([`crate::relabel::row_spans`]).
+    pub fn row_spans(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<crate::relabel::RowSpan>, ViewError> {
+        Ok(crate::relabel::row_spans(&self.conn, from, to)?)
+    }
+
     /// A group's sealed-until mark: every tick before it is sealed.
     pub fn sealed_until(
         &self,
