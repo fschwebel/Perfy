@@ -426,7 +426,10 @@ fn hostile_case(
             .with_comparison(hostile::comparison(rng, docs::comparison()));
     }
     // Item 593 (BC-1056, BC-3644): a count of not-read spans left out, with spans and without, with a timeline
-    // answer and without one.
+    // answer and without one. The campaign checks that every page draws; the wording of a count at the top of a `u32`
+    // (the window's drops added, saturating) is checked by `ui_history_lanes`
+    // `a_count_near_the_top_of_a_u32_adds_the_windows_drops_and_stops_at_the_top` and `ui_timeline`
+    // `an_absurd_count_of_not_read_spans_left_out_is_worded_in_both_themes`.
     if rng.chance(0.5) {
         source = source.with_not_read_left_out(hostile::not_read_left_out(rng));
     }

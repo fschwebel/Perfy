@@ -1911,6 +1911,40 @@ fn an_absurd_count_of_not_read_spans_left_out_is_named_under_the_lanes_in_both_t
     }
 }
 
+/// Review 593-tests-1 (BC-1056, BC-3644): a service count near the top of a `u32` gets the window's own drops added
+/// (40 spans past the spans it keeps) and stops at the top: `u32::MAX - 100` is worded as `u32::MAX - 60`, and
+/// `u32::MAX - 10` as `u32::MAX`, not wrapped round to 29.
+#[test]
+fn a_count_near_the_top_of_a_u32_adds_the_windows_drops_and_stops_at_the_top() {
+    let worded = |sent: u32| {
+        let spans = (0..perfy_wire::timeline::MAX_NOT_READ as i64 + 40)
+            .map(|i| perfy_wire::timeline::NotReadSpan {
+                from: Timestamp::from_micros(at(900).micros() + i * 2_000),
+                to: Timestamp::from_micros(at(900).micros() + i * 2_000 + 1_000),
+                cause: perfy_wire::timeline::NotReadCause::Undecodable,
+            })
+            .collect();
+        let source = fixture_source()
+            .with_timeline(reply())
+            .with_not_read(spans)
+            .with_not_read_left_out(sent);
+        let mut h = source_harness(source, DARK);
+        open(&mut h, "Measurements");
+        tall(&mut h);
+        show_custom(&mut h, 600);
+        tall(&mut h);
+        h.get_by_label(&lanes_node("not read left out"))
+            .value()
+            .unwrap_or_default()
+    };
+    let text =
+        |count: u32| perfy::ui::pages::timeline::not_read_left_out_text(count).unwrap_or_default();
+    assert_eq!(
+        (worded(u32::MAX - 100), worded(u32::MAX - 10)),
+        (text(u32::MAX - 60), text(u32::MAX))
+    );
+}
+
 /// Review 531-window-2: Measurements' lanes item says when the service left out older not-read spans (their seconds
 /// read as gaps). In both themes.
 #[test]
