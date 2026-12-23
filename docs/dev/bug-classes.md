@@ -1862,7 +1862,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `analytics::tests::a_hold_with_nothing_waiting_is_harmless` (item 544) failed once under the gate's load with
     "flush: SinkError(the writer thread did not answer in time)" and passed alone three times; its helper `hold` flushes
     the collector's sink as the supervisor does at a hold, and that flush waits at most `SUSPEND_FLUSH_TIMEOUT` (1.2 s)
-    for the store's writer thread (read in the code, not run). Open (next step 588).
+    for the store's writer thread (read in the code, not run). Fixed by item 588 (5acd8609), 2026-12-22: not reproduced
+    by load alone; with the bound narrowed to 1 µs in a scratch edit, the hold tests failed with the same message; the
+    helper now asks the flush again while the writer has not answered, up to 30 s (`flush_until_answered`). Its class
+    search fixed two barriers on the writer's 2 s status wait, and its review (da7d202b) the sink test's flush, two
+    tests that read a status line and the console host's stop line (BC-3653, BC-3654).
 
 ### BC-91 Retry without backoff on a condition that can persist
 
@@ -2007,13 +2011,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `Starting` detail; `supervisor_tests.rs` `a_side_effect_before_a_stop_is_persisted` waited for the supervisor's
   `starting the helper`, replaced within milliseconds, and failed after 30 s.
 - **Search**: `rg -n "wait_for\(|wait_until\(" crates`, kept to test code (BC-3444; widened from a file-name glob on
-  2026-12-21, not run again since), for predicates on a detail text; for each, whether a later status can replace it
-  before the poll sees it (the five `settle` waits and the PawnIO supervisor tests are fine).
+  2026-12-21, run again 2026-12-23 by item 561: 241 hits in test code, one instance), for predicates on a detail text;
+  for each, whether a later status can replace it before the poll sees it (the five `settle` waits and the PawnIO
+  supervisor tests are fine).
 - **Prevention**: wait for the last status of the sequence under test (here the helper's own `Starting`), or for a
   state, not for an intermediate detail.
 - **Regression test**: `a_side_effect_before_a_stop_is_persisted`, waiting for the helper's `Starting` detail.
 - **Instances**:
   - M9.18 2026-10-05: `a_side_effect_before_a_stop_is_persisted`.
+  - item 561 (47e43d76), 2026-12-23: `advice_bg::tests::a_change_during_a_run_waits_the_minimum_gap_after_it` waited for
+    `running` of a 300 ms evaluation, which the 5 ms poll can miss under load (fixed: the evaluation sets a flag at its
+    start and the test waits for it). Checked, no instance: the `wait_for` of `host.rs` waits on log markers, the
+    `frametiming_child` ones on counters and `running`, and the console tests on stdout lines.
 
 ### BC-99 One logical read split over several database snapshots
 
@@ -2794,6 +2803,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   2026-10-05 (V5.1).
 - **Search**: `rg -n "\.drain\(\.\.|\.truncate\(|\.clear\(\)" crates --glob '!*tests*'` and check, for each buffer
   that outlives a request, whether its size can shrink after a peak.
+  A buffer shrunk to a kept size for its reuse is the same class when no path reuses it: check that the next use takes
+  the kept buffer rather than replacing it (`mem::replace`, an assignment).
 - **Prevention**: re-pack or `shrink_to_fit` after removing a large part (`PackedColumn::without_front`,
   `OpenProcs::remove_through`, the ticks of `OpenBlock::take_front`).
 - **Regression test**: `perfy-store`
@@ -2804,6 +2815,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - V5.2 2026-10-05: open-block process ticks.
   - 2026-12-06 (R476-B6, B7): a pipe's write buffer kept its largest reply, and the write-ahead log its peak
     (`journal_size_limit` documented, never set) (fixed).
+  - item 595 (71c479c0), 2026-12-23: since item 539, perfy-win `Pipe::write_owned` shrank a large handed-over frame to
+    `WRITE_KEPT` (64 KiB), which its next call replaced and freed unused (fixed: a buffer above `WRITE_KEPT` is freed
+    whole; found by the security review of batch 17's diff).
 
 ### BC-152 A decode error read as empty data on a path that re-encodes and deletes the source
 
@@ -7700,9 +7714,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: 2026-10-14, next step 45 (BOUND review, Info): the two 2 s asserts of the heavy-gamer Advice
   evaluation and of its GAME VRAM read (2.25 s during a gate run of track svc).
 - **Search**: `rg -n "took < |elapsed\(\) < " crates`, kept to test code (BC-3444; widened from a file-name glob and the
-  in-file test modules on 2026-12-21, not run again since). Standing: `advice_cmd.rs` 5 s is the query time-out; bounds
-  on a wait that must not happen (a push that never blocks, a skipped read, a stop flush) are large margins over
-  milliseconds.
+  in-file test modules on 2026-12-21, run again 2026-12-23 by item 561: 108 hits). Standing: `advice_cmd.rs` 5 s is the
+  query time-out; bounds on a wait that must not happen (a push that never blocks, a skipped read, a stop flush) are
+  large margins over milliseconds (item 561: `hwchip.rs` 2 s over a 0.2 s limit,
+  `os_reading_this_computer_gives_a_state` its limit plus 1 s, `ipc/server.rs` and `ipc/pool.rs` 2 s, perfy-agent `SOON`
+  20 s, the 5 s and 10 s construction bounds of `device_names.rs` and `model.rs`); perfy-win `systemlog.rs`
+  `os_a_spent_budget_reads_nothing` bounds 100 ms against the 126-130 ms scan it must not start, so the wall clock is
+  that test's subject.
 - **Prevention**: a default-tier bound on a computation is the limit the product needs (the 5 s query time-out), not
   the measured time, and it bounds the CPU time of the reading thread (`perfy_win::sched::thread_cpu_time_us`). The
   tight wall bound lives in a `slow_` twin that runs alone (`threads-required = "num-test-threads"` override of the
@@ -7714,6 +7732,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-14: the two BOUND asserts (fixed by N4 track svc).
   - 2026-10-16 (FLAKY-LOAD, step 78): slow twins ran beside other slow tests (median 2.14 s); default-tier bounds
     now use the reading thread's CPU time.
+  - item 561 (47e43d76), 2026-12-23: perfy `the_lane_of_a_month_with_many_not_read_spans_is_built_within_its_bound` (250
+    ms of wall clock; fixed: 250 ms of the thread's CPU time); perfy-broker
+    `a_held_read_of_the_switch_costs_at_most_its_wait` (a bound of 1 s over a 1.5 s read; fixed: 2.5 s over 3 s).
 
 ### BC-1051 A reader that knows only the new name of a renamed file
 
@@ -9282,8 +9303,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `broker::supervisor::tests::a_helper_that_keeps_flooding_is_ended` waited for "stopped: 241 samples over 24 a
   second dropped in this run".
 - **Search**: `rg -n "dropped in this run|faster than" crates`, kept to test code (BC-3444; widened from a file-name
-  glob on 2026-12-21, not run again since). Kept: `a_sustained_flood_ends_the_run` charges every record at one
-  `Instant`; the status flood and first-flood event tests match a prefix only.
+  glob on 2026-12-21, run again 2026-12-23 by item 561: no hit outside `supervisor_tests.rs` and
+  `supervisor_pawnio_tests.rs`, both in the earlier scope). Kept: `a_sustained_flood_ends_the_run` charges every record
+  at one `Instant`; the status flood and first-flood event tests match a prefix only.
 - **Prevention**: a real-time flood test checks the bound (more drops than `MAX_DROPPED`), not the count; exact counts
   belong to tests that charge the bucket with given instants.
 - **Regression test**: `perfy-broker` `broker::supervisor::tests::a_helper_that_keeps_flooding_is_ended`,
@@ -11326,9 +11348,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   test field) failed under load.
 - **Search**: `rg -n "get_waiting\(|pool.run\(Duration::from_millis|elapsed\(\) <
   Duration::from_millis|sleep\(Duration::from_(millis|secs)\(" crates`, kept to test code (BC-3444; widened on
-  2026-12-21 from a file-name glob and the `mod tests` of `crates/perfy-collector/src/ipc`, not run again since): does
-  the asserted result need another thread to have run within the wait, and what is each bound's margin over the work it
-  bounds?
+  2026-12-21 from a file-name glob and the `mod tests` of `crates/perfy-collector/src/ipc`, run again 2026-12-23 by item
+  561: 370 hits): does the asserted result need another thread to have run within the wait, and what is each bound's
+  margin over the work it bounds? Kept by item 561: `os_subscribe_continues_without_hole_or_duplicate` (its 3 s sleeps
+  are the test's subject, BC-2510), the negative waits that pass vacuously under load (`link.rs` 300 ms and 1,500 ms,
+  `advice_bg.rs` 100-300 ms, `frametiming_child.rs` 300 ms) and the poll loops that have a cap.
 - **Prevention**: wait for the event (the scan's end `StoredTotals::wait_idle`, a job's start signal, a count) with a
   long cap instead of a fixed window; keep a bound test's relation by seconds, not milliseconds.
 - **Regression test**: the fixed tests, run 5 times at `NEXTEST_TEST_THREADS=32`:
@@ -11346,6 +11370,27 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     the 3.3 s hold for the backlog and the helper's last status (now waits on a subscription for the Running after
     the third Unavailable, up to 30 s); `a_crashing_helper_is_restarted_until_crash_loop` slept three
     `crash_loop_retry` for the next start (now polls the start count, up to 30 s) (fixed).
+  - item 561 (47e43d76, 7f3373cd), 2026-12-23: perfy-collector `tests/ipc.rs` slept a fixed time after `Host::start` in
+    four tests: `os_the_cli_client_reads_status_catalog_history_and_live_frames` (2.5 s),
+    `os_a_rejected_configuration_shows_in_status_until_a_good_reload` (1.2 s, three times),
+    `os_query_series_equals_direct_store_reads` (9 s) and
+    `os_extreme_query_timestamps_are_refused_and_queries_keep_working` (2 s) (fixed: `cli_until`, a polling `series_id`,
+    and the range query repeated up to 60 s until both the range and the range after it hold data, since stage rows
+    commit in tick order; the first fix stopped at the first non-empty reply, which could cover only part of the range,
+    corrected in 7f3373cd); perfy-collect `frametiming_child.rs` `a_reused_pid_of_session_0_is_never_launched` gave the
+    supervisor an 800 ms window (fixed: 20 s with an asserted end).
+  - item 561, 2026-12-23, not fixed: perfy-broker `tests/console.rs`
+    `the_rmsdk_broker_starts_a_helper_that_refuses_an_unverified_folder` sleeps a fixed 10 s before it reads the
+    helper's refusal; it builds only with the `rmsdk` feature, which the gate never builds (proposed: read the child's
+    output on a thread and poll for the refusal text up to 60 s). Open (next step 599).
+  - item 561, 2026-12-23, not fixed: perfy-collect `frametiming_child.rs`
+    `a_reused_pid_while_running_stops_the_child_and_drops_its_rows` sleeps 200 ms after it changes the process table; a
+    poll would take the rows before the supervisor drops them, so the fix needs a hook on the supervisor. Open (next
+    step 600).
+  - review of item 588 (da7d202b), 2026-12-23: perfy-collector
+    `host::tests::the_host_samples_providers_into_the_store_and_stops_cleanly` required the status line of uptime
+    00:00:01 within the run (fixed: any status line of the run's first 10 s, or the line written when the writer did not
+    answer; BC-3654).
 
 ### BC-2900 A layout record measured once and kept while the width stays the same
 
@@ -19165,8 +19210,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   run build is an instance when its build takes a second or more (a cheaper one costs about what its copy and its
   one-thread group cost); the slowest tests of a gate log that share a setup. For a fixture kept as a template, how its
   build ends: a store copied as one file needs its log folded first (`rg -n "fs::copy\(" crates`, kept to test code: a
-  copy of `perfy.db` without its `-wal`). Both searches widened from a file-name glob on 2026-12-21 (BC-3444), not run
-  again since.
+  copy of `perfy.db` without its `-wal`). Both searches widened from a file-name glob on 2026-12-21 (BC-3444) and run
+  again 2026-12-23 by item 561: no instance outside the files already searched; the only fixture several tests share is
+  `advice_cmd.rs` `stress_store` (4 tests of the same arguments, 3 frames each, milliseconds of work), and the
+  `fs::copy` hits copy `perfy.db` with its `-wal` (`datadir.rs`) or copy executables.
 - **Prevention**: `perfy_testkit::template::copy_into` builds the fixture once per build of the test binary, in a
   `TestDir` under the system temporary folder (BC-3335), and copies it into each test's directory; a build that did not
   finish fails the run's other tests at once (BC-91); the tests of a template share a nextest test group of one thread
@@ -19288,11 +19335,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   target folder of 93 characters, 22 of 25 relabel tests failed, and a copied test binary failed from a database path of
   252 characters.
 - **Search**: where tests make SQLite files (`rg -n "db::open|StoreView::open|open_older|Connection::open" crates`, kept
-  to test code; BC-3444: widened on 2026-12-21 from a file-name glob and the test modules in `src`, not run again
-  since), then where each path comes from; `rg -n "current_exe\(\)|OUT_DIR|CARGO_TARGET_TMPDIR|built_artifact" crates`
-  for paths derived from the build folder; the console hosts' `--data-dir` in tests. Searched 2026-12-21: every other
-  test store lives in a `TestDir` or the perfy tests' `TempDir`, both under `%TEMP%`; the crash children
-  (`relabel_child`, the rmsdk repair children) open the path their parent gives, in its `TestDir`; xtask uses no SQLite.
+  to test code; BC-3444: widened on 2026-12-21 from a file-name glob and the test modules in `src`, run again 2026-12-23
+  by item 561: 442 SQLite opens in test code, none with a path derived from the build folder), then where each path
+  comes from; `rg -n "current_exe\(\)|OUT_DIR|CARGO_TARGET_TMPDIR|built_artifact" crates` for paths derived from the
+  build folder; the console hosts' `--data-dir` in tests. Searched 2026-12-21: every other test store lives in a
+  `TestDir` or the perfy tests' `TempDir`, both under `%TEMP%`; the crash children (`relabel_child`, the rmsdk repair
+  children) open the path their parent gives, in its `TestDir`; xtask uses no SQLite.
 - **Prevention**: `perfy_testkit::template` runs every build in a `TestDir` under the system temporary folder and copies
   its files beside the executable with std, which handles long paths; a test store is made in a `TestDir`.
 - **Regression test**: perfy-store `relabel::tests::a_template_under_a_long_folder_is_built_and_copied` (a 200-character
@@ -19974,9 +20022,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   day's `label.tags` chunk spoiled. Since item 514 that chunk is a read error of the GAME seconds, so the one pass and
   `game_seconds_alone` both returned the same `Err`, and nothing compared the GAME fold's use of the shared day buffers.
 - **Search**: the differential tests of the readers (`rg -n 'format!\("\{.*:\?\}"\) ==' crates`, kept to test code,
-  BC-3444: widened from a file-name glob on 2026-12-21, not run again since; and each `check(` property test that
-  compares two readers). Does each side hold the values the test is about (`Ok`, a non-empty list), asserted before the
-  comparison?
+  BC-3444: widened from a file-name glob on 2026-12-21, run again 2026-12-23 by item 561: two sites,
+  `advice_reads_tests.rs`, recorded, and `rmsdk_version_tests.rs`, in the earlier scope; and each `check(` property test
+  that compares two readers: in the other files none compares the `Result`s of two readers). Does each side hold the
+  values the test is about (`Ok`, a non-empty list), asserted before the comparison?
 - **Prevention**: assert the variant and some content of one side (`one.1.is_ok()`, `!one.0.1.is_empty()`) before
   comparing, and build the fixture so that the compared reads succeed. A change that turns a fixture input into an error
   then fails the test instead of emptying it.
@@ -20557,6 +20606,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   environment switch, the file restored and its SHA-256 checked): its default tier must fail. For each assertion that
   names a rule and checks only that a refusal happens (`assert!(<decode>(...).is_err(), "<rule>")`), print the
   refusal's reason (a temporary `eprintln!` before it) and compare it with the rule.
+  Item 540, 2026-12-23: a regex on `.is_err(),\s*"` misses the assertions whose expression holds a `;` in a string, so
+  count the occurrences of `.is_err(),` and not only whole `assert!` statements.
 - **Prevention**: a campaign builds, in a stated share of its cases, inputs that break each rule it checks alone (a
   text 1 to 16 bytes over its limit, a flipped bit of the first byte), asserts the exact refusal where the input holds
   the field (the refusal by size as soon as the payload holds the text's length), and guards that share, rule by
@@ -20577,7 +20628,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked, not instances (2026-12-21): the other decoder campaigns of the workspace check that nothing panics, their
     counts or the canonical form, not named rules; the other named refusal assertions of `event.rs` and the 17 of
     perfy-store `labels_tests.rs`, `label_rollup_tests.rs` and `inventory.rs` are each refused for the reason they name.
-  - Not searched: the other named `is_err()` refusal assertions of the workspace.
+  - item 540 (9af8176f, 70efe90d, eedb0e0c), 2026-12-23: the 209 `is_err(), "<msg>"` assertions of `crates` and `xtask`
+    outside the files item 520 checked, 202 checked by their printed refusal reason and 7 by reading the code: 208 are
+    refused for the rule they name, and the wire and store assertions that name a rule now assert the exact refusal
+    (perfy-wire messages, agent, broker, processes, sessions and timeline; perfy-store stage, procs, ticks, envelope and
+    relabel tests); 1 was refused for another reason and is fixed: perfy-broker
+    `setup::jobs::tests::broker_on_refuses_before_writing_anything`, whose empty text was refused as malformed before
+    any key was read (now `v=1;pawnio=`, which fails with the parser's missing-key check taken out).
 
 ### BC-3425 A blob copied in SQL is read whole inside SQLite
 
@@ -21166,23 +21223,43 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `crates`.
 - **Search**: `rg -n "glob ['\"]\*tests\*" docs/dev/bug-classes.md`, then whether the line also covers the `tests/`
   folders and the `#[cfg(test)]` modules of the other files.
+  Item 561, 2026-12-23: that pattern misses the glob `*test*` and the other spellings `rg` reads, which perfy
+  `tests/ui_shell.rs` `no_search_line_keeps_test_code_by_a_file_name_glob_alone` reads in the gate.
 - **Prevention**: a search over test code runs over all of `crates` and keeps the hits in test code: the `tests/`
   folders, `*tests*.rs`, perfy-store `testutil.rs` and the `#[cfg(test)]` modules of other files; its pattern names the
   item it looks for closely enough that items of the same name drop out (BC-3334: `\bWriter::(new|resume)\((?:[^)]|$)`
   for the store writer, not `FrameWriter`, `TraceWriter` or a byte writer).
-- **Regression test**: none yet. A check of docs/dev/bug-classes.md beside `ui_shell` `bug_class_ids_are_unique` could
-  refuse a Search line whose only scope for test code is such a glob (next step 561).
+- **Regression test**: perfy `tests/ui_shell.rs` `no_search_line_keeps_test_code_by_a_file_name_glob_alone` (default
+  tier). It refuses a Search field that passes `rg` a glob naming "test" that does not start with `!`, unless the field,
+  outside its globs, names both the `tests/` folders and the `#[cfg(test)]` modules. It reads `--glob`, `--iglob` and
+  `-g` with a space, a line break, `=` or nothing before the glob, quoted or not (`rg_glob_spans`). Its crafted text
+  holds one class per spelling and per scope; eight mutations of the check (no `-g`, no `--iglob`, no continuation join,
+  no `=` handling, quoted globs only, the first version's exemption, BC-3064 left out of the list, a stale entry) each
+  make it fail. It carries a list of six classes not widened yet, `SEARCHES_STILL_BY_FILE_NAME` (BC-2503, BC-2504,
+  BC-2510, BC-3064, BC-3413, BC-3463), and fails while a listed class is no longer flagged: take a class out of the list
+  when its line is widened.
 - **Instances**:
   - item 523's review (523-tests-2) of 9d141ad6, 2026-12-21 (fa78fa86): BC-3334's Search line, extended in its entry.
   - Found by the search, 2026-12-21: the Search lines of BC-98, BC-2502, BC-3333 (two searches) and BC-3405 (the glob as
     their only file scope for test code), BC-1050 and BC-3335 (the glob and the in-file test modules, no `tests/`
     folder), BC-2891 (the glob and the `mod tests` of `crates/perfy-collector/src/ipc`). Widened to all of `crates`,
-    kept to test code, with the integration of item 523; not run again with the wider scope, so the instances they
-    missed are unknown (next step 561).
+    kept to test code, with the integration of item 523, and run again with the wider scope by item 561 (its instance
+    below).
   - item 522's fix (d18132f0), 2026-12-21: the BC-3451 entry, drafted on a base without BC-3444, searched the waits with
     `--glob '*tests*.rs'`, and the BC-3333 text drafted there kept the two globs that main had widened; both integrated
     with the searches over all of `crates`, kept to test code. BC-3451's search run that way on d18132f0 finds one wait
     of 120 s or more, `ipc/tests.rs` `slow_while_marked`, as its entry says.
+  - item 561 (47e43d76, 7f3373cd), 2026-12-23: the seven widened searches were run over all of `crates`, kept to test
+    code (instances in BC-98, BC-1050 and BC-2891; none in BC-2502, BC-3333, BC-3335 and BC-3405), and the check above
+    was added; its first version read only a quoted glob after `--glob` or ` -g ` and passed a field that named `tests/`
+    or `cfg(test)` anywhere, negated globs included (fixed in 7f3373cd). It found the Search lines of BC-2503
+    (`MAX_CONNECTIONS|max_connections|QuotaExceeded`), BC-2504 (`session_of\(|running\(|Seen::Closed`), BC-2510
+    (`windows\(2\)`), BC-3413 (`kept|cache|memo`) and BC-3463 (the baseline-read search) with the glob `*test*` as their
+    only scope for test code; that glob selects none of the 410 files under the `tests/` folders of `crates` (at
+    47e43d76). BC-3064 (`nt::processes\(\)`) adds `crates/*/tests/` but misses the `#[cfg(test)]` modules of other
+    files: `crates/perfy/src/ui/local.rs` and `crates/perfy-collect/src/frametiming/check.rs` hold hits outside its
+    scope, neither an instance. These six searches are not run again yet: widen and run them, then take each class out
+    of the check's list. Open (next step 598).
 
 ### BC-3450 A nextest override that lists its tests by name, so a new or renamed test runs without its setting
 
@@ -22365,6 +22442,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: `with_store_wait(` and every `try_system_events` or other `try_*` call that takes a `Duration` in
   perfy-collector's tests; for each, whether the step it covers meets a real writer thread. The short waits left in
   `ipc/tests.rs` (`get_waiting`, `profile`) bound a deliberately blocked scan, not a writer.
+  Item 588, 2026-12-23: where the test cannot set the service's wait, see BC-3653 (the sink's 1.2 s flush) and BC-3654
+  (the writer's 2 s status read and the host's lines built from it).
 - **Prevention**: a short wait serves only the step that meets the stalled or full queue. Set the service's own wait
   (`system_log::STORE_WAIT`) before any step that must reach a real writer.
 - **Regression test**: default tier. The fixed test itself, checked under load: 0 of 20 runs failed with the fix, 9 of
@@ -22600,14 +22679,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: `rg -n "saturating_add\(1\)|LIMIT \?" crates/perfy-store/src --glob '!*tests*'` (most hits of the first
   pattern are counters). For each read with a LIMIT of one past its bound, check that every row returned counts toward
   the bound, the rows it skips included.
+  Item 583, 2026-12-22: the search covered every LIMIT read of perfy-store (perfy-collector runs no LIMIT query of its
+  own); `system_event::window` and `inventory::within_with` take max + 1 rows and count each skipped row before skipping
+  it, and `record::last_changes_read_within` takes `cap` rows, counts each skipped row and treats a read that reaches
+  `cap` as cut.
 - **Prevention**: count every row returned (`seen`), kept or skipped, and set `more` when `seen > max`.
 - **Regression test**: default tier. perfy-store
   `quarantine::tests::the_raw_rows_of_some_groups_are_read_up_to_their_bound`, with a damaged row placed first: with the
-  old count and `max` 2, the read returned 2 rows and `more` false.
+  old count and `max` 2, the read returned 2 rows and `more` false. Item 583, each with the skipped row placed first:
+  `system_event::tests::a_row_the_window_skips_counts_against_its_limit` (with the count after the skip: not cut,
+  100,000 counted) and `record::tests::a_row_the_change_scan_skips_counts_against_its_cap` (with the count after the
+  skip: no change found); also `inventory::tests::a_history_read_counts_its_limit_on_the_raw_rows`.
 - **Instances**:
   - item 528's review (fa1d8f75), 2026-12-22: `quarantine::raw_rows_of_groups` (fixed).
-  - Open (next step 583): the search ran in the quarantine module only; the other LIMIT reads of
-    perfy-store (20 `LIMIT ?` statements in 9 files on 2026-12-22) were not checked.
+  - item 583 (652482e9), 2026-12-22: the other LIMIT reads of perfy-store (20 `LIMIT ?` statements in 9 files) and the
+    store's loops bounded in code were checked: no other instance. `system_event::window` and
+    `record::last_changes_read_within`, which skip rows inside their loop, got non-regression tests; the other reads
+    take their total from a separate count, page by id until an empty batch or claim nothing past their LIMIT (row 583
+    lists them).
 
 ### BC-3571 A row moved to quarantine taken as unread after the store wrote its place again
 
@@ -22896,3 +22985,63 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     between two of them, and the as-of-now evaluations are spaced by `Schedule`. One that ends while the relabel waits
     also gives it the next turn now. The other Condvar waits in the workspace (advice_bg wake, handlers totals scan,
     layout `SuspendAck`, perfy-collect runtime and schedule, perfy-win power) do not wait for other requests to clear.
+
+### BC-3653 A test's helper reaches a real writer thread through the service's own short wait and expects the answer
+
+- **Class**: a test helper runs a service step whose wait for the writer thread is short on purpose, and `expect`s
+  success. Example: the suspend and hold flush, 1.2 s (`runtime::SUSPEND_FLUSH_TIMEOUT`), below the runtime's 1.5 s
+  acknowledgement window. The tests check what the step stores, not the bound. A loaded PC delays the real thread past
+  the bound. A narrower form of BC-87; the sibling of BC-3540 where the test cannot set the service's bound.
+- **Seen in**: item 539's first gate run (0898c461), 2026-12-22: perfy-collector
+  `analytics::tests::a_hold_with_nothing_waiting_is_harmless` failed once ("flush: SinkError(the writer thread did not
+  answer in time)"). Item 588 (5acd8609) did not reproduce it by load alone: 40 single-test runs (20 at 64 and 20 at 128
+  busy processes on 32 logical processors), 20 runs of the five hold tests at 64, and 3 whole-crate runs at 64. With the
+  bound narrowed to 1 µs in a scratch edit, the message came back.
+- **Search**: `rg -n "sink\.flush\(\)|\.flush\(\)\.expect|\.flush\(\)\.unwrap" crates/perfy-collector/src`. Also every
+  test call of a service function that passes a `Duration` constant to the writer handle (`flush`, `try_flush`,
+  `status`, `register_series`, `set_policy`): for each, whether the test tests the bound.
+- **Prevention**: `analytics::tests::flush_until_answered(within, flush)` (pub(crate)) asks the sink's flush again while
+  the error is the writer's missing answer, until `within` has passed (tests pass `FLUSH_DEADLINE`, 30 s). Any other
+  error ends it.
+- **Regression test**: default tier, perfy-collector:
+  - `analytics::tests::a_flush_the_writer_did_not_answer_in_time_is_asked_again_and_another_error_is_not`.
+  - `analytics::tests::a_flush_still_unanswered_at_the_deadline_returns_the_late_error` (fails with the deadline check
+    removed: `Ok` after 1,000 calls).
+  - With a 1 µs bound (scratch edit), the five hold tests of item 544 failed without the helper (at least 2 failures
+    seen; the output was cut) and none with it.
+- **Instances**:
+  - item 588 (5acd8609), 2026-12-22: `analytics_tests::hold`, used by the five hold tests of item 544 (fixed).
+  - review of item 588 (da7d202b), 2026-12-23: `runtime::tests::the_sink_stores_process_rows_and_lifecycle_events`
+    (fixed).
+  - Checked and left: `settings_control::stop_parts` (`try_flush(FLUSH_WAIT)` only logs a failure).
+
+### BC-3654 A test or an output line relies on the service's 2 s status wait on a real writer thread
+
+- **Class**: two forms, both a form of BC-87; a loaded PC delays the writer thread past 2 s.
+  - A test calls `store.status(STATUS_TIMEOUT)` (2 s, the service's bound for a stalled thread) and `expect`s it as a
+    barrier.
+  - A test reads a host output line built from such a status read: the in-loop status line, or the stop line, which
+    printed 0 frames when the read timed out.
+- **Seen in**: the class search of item 588 (5acd8609), 2026-12-22, and its review (da7d202b), 2026-12-23. Not seen
+  failing.
+- **Search**: `rg -n "STATUS_TIMEOUT" crates/perfy-collector/src` (each use in a test, and each production use whose
+  output a test reads); `rg -n "frames .* ok|frame\(s\) accepted| \| series " crates/perfy-collector`.
+- **Prevention**:
+  - A test waits with its own 30 s constant (`TEST_STATUS_WAIT`, `STORE_BARRIER_WAIT`).
+  - The host's stop line waits `STOP_STATUS_WAIT` (60 s); this does not lengthen the stop, because the shutdown queued
+    next waits without a bound. When the read still fails, the line says "frame counts unknown (<reason>)", never 0.
+  - Tests that read an in-loop status line also accept the line written when the writer did not answer.
+- **Regression test**: default tier, perfy-collector
+  `host::stop_line_tests::a_stop_without_the_writers_counters_says_they_are_unknown` (fails on the old "0 frame(s)
+  accepted" wording). The rest are widened waits; no failure was seen.
+- **Instances**:
+  - item 588 (5acd8609), 2026-12-22: `store_thread::tests::the_host_thread_runs_the_maintenance_at_start` and the
+    ring/store seam test of `ipc/tests.rs` (fixed).
+  - review of item 588 (da7d202b), 2026-12-23, all fixed: the stop line of `host.rs` (a 2 s read, 0 printed on a
+    timeout); `console::os_the_native_source_records_this_machine`;
+    `console::the_host_runs_for_the_given_duration_and_stops_cleanly`;
+    `host::tests::the_host_samples_providers_into_the_store_and_stops_cleanly`, which also required uptime 00:00:01
+    (BC-2891).
+  - Checked and left: the in-loop status line keeps the service's 2 s (the tests that read it accept the line written
+    when the writer did not answer); the store-check status read of `host.rs` (2 s) feeds only the store watch, and no
+    test reads its output.
