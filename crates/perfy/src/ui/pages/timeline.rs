@@ -5611,7 +5611,7 @@ mod tests {
     /// every 10 minutes, and 256 not-read spans) in 5 min strips is built within its bound. Before, each mostly
     /// unrecorded strip covered every gap with every span again: about 9.5 s on a release build, 15.4 s in the test
     /// profile. BOUND: one split of the gaps by the spans (bisection per gap) and one bisection per strip; asserted
-    /// under 250 ms in the test profile, where it took 0.05 s (2026-12-22, with other builds running).
+    /// under 250 ms of the thread's CPU time in the test profile, where it took 0.05 s (2026-12-22).
     #[test]
     fn the_lane_of_a_month_with_many_not_read_spans_is_built_within_its_bound() {
         const DAY_S: i64 = 86_400;
@@ -5625,9 +5625,12 @@ mod tests {
         r.reply.per = TimelinePer::Minute;
         let c = Colours::from_visuals(&egui::Visuals::dark());
         let s = strips(&r, 300, &zone(0));
-        let started = std::time::Instant::now();
+        // The bound is on the CPU time of this thread, not on the wall clock: the default tier runs one test per
+        // logical CPU next to other builds (BC-1050).
+        let cpu = || perfy_win::sched::thread_cpu_time_us().expect("thread CPU time");
+        let cpu0 = cpu();
         let lane = not_recorded_lane(&r, &c, &s);
-        let took = started.elapsed();
+        let took = std::time::Duration::from_micros(cpu().saturating_sub(cpu0));
         assert_eq!(
             (
                 s.len(),

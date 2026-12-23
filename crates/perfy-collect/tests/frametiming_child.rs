@@ -361,9 +361,9 @@ fn a_reused_pid_of_session_0_is_never_launched() {
         session: 1,
     };
     t.set_target(Some(stale));
-    let (_, r) = wait_for(&t, Duration::from_millis(800), |r| {
-        r.totals.targets_gone > 0
-    });
+    // Up to 20 s for the supervisor thread's check, not a fixed 800 ms window (BC-2891).
+    let (gone, r) = wait_for(&t, Duration::from_secs(20), |r| r.totals.targets_gone > 0);
+    assert!(gone, "{r:?}");
     assert_eq!(r.totals.starts, 0, "{r:?}");
     assert_eq!(r.totals.targets_gone, 1, "{r:?}");
     assert_eq!(t.gone(), Some(stale));

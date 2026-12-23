@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 
 pub const WAIT: Duration = Duration::from_secs(10);
 
+/// The cap of a wait for a state that depends on the host's ticks, under a loaded machine.
+pub const LOAD_WAIT: Duration = Duration::from_secs(60);
+
 pub fn exe() -> Command {
     Command::new(env!("CARGO_BIN_EXE_perfy-collector"))
 }
@@ -231,20 +234,44 @@ pub fn error_code(m: Option<ServerMessage>) -> ErrorCode {
     }
 }
 
-/// The catalogue's id of a synthetic metric.
+/// The catalogue's id of a synthetic metric, once the host has published it (the first tick registers it): asked
+/// again until it is there, up to `LOAD_WAIT`, instead of after a fixed sleep (BC-2891).
 pub fn series_id(c: &mut Client, metric: &str) -> SeriesId {
-    match c
-        .request(Request::Catalog { epoch: 0 }, WAIT)
-        .expect("catalog")
-    {
-        Reply::Catalog(CatalogReply::Full { series, .. }) => {
-            series
-                .iter()
-                .find(|e| e.desc.key.metric.as_str() == metric)
-                .expect("synthetic series")
-                .id
+    let deadline = Instant::now() + LOAD_WAIT;
+    loop {
+        match c
+            .request(Request::Catalog { epoch: 0 }, WAIT)
+            .expect("catalog")
+        {
+            Reply::Catalog(CatalogReply::Full { series, .. }) => {
+                if let Some(e) = series.iter().find(|e| e.desc.key.metric.as_str() == metric) {
+                    return e.id;
+                }
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
+        assert!(
+            Instant::now() < deadline,
+            "the catalogue did not list {metric}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The output of `client <request>` once it contains `needle`, asked again every 100 ms up to `LOAD_WAIT` (a state
+/// the host publishes within some ticks, not within a fixed time: BC-2891).
+pub fn cli_until(host: &Host, request: &[&str], needle: &str) -> String {
+    let deadline = Instant::now() + LOAD_WAIT;
+    loop {
+        let out = cli(host, request);
+        if out.contains(needle) {
+            return out;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no {needle:?} in the output of {request:?}: {out}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

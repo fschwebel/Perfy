@@ -1855,6 +1855,99 @@ fn bug_class_ids_are_unique() {
     assert_eq!(duplicate_bug_class_ids(&text), Vec::<String>::new());
 }
 
+/// The text of each `- **Search**:` field of `text` (its first line and the indented lines that continue it, joined
+/// with a space), with the ID of its entry.
+fn bug_class_search_fields(text: &str) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut id = String::new();
+    let mut open = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("### BC-") {
+            id = format!(
+                "BC-{}",
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            );
+            open = false;
+        } else if let Some(rest) = line.strip_prefix("- **Search**:") {
+            fields.push((id.clone(), rest.trim().to_owned()));
+            open = true;
+        } else if open && line.starts_with("  ") && !line.trim().is_empty() {
+            if let Some((_, field)) = fields.last_mut() {
+                field.push(' ');
+                field.push_str(line.trim());
+            }
+        } else {
+            open = false;
+        }
+    }
+    fields
+}
+
+/// Whether `field` passes a glob that keeps files by a name with "test" in it to `rg` (`--glob '*tests*.rs'`,
+/// `-g "*test*"`): a glob that starts with `!` leaves files out, and one without "test" is no scope for test code.
+fn field_keeps_files_by_a_test_name(field: &str) -> bool {
+    ["--glob", " -g "].iter().any(|flag| {
+        field.match_indices(flag).any(|(at, _)| {
+            let rest = field[at + flag.len()..].trim_start();
+            let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) else {
+                return false;
+            };
+            let glob = rest[1..].split(quote).next().unwrap_or("");
+            !glob.starts_with('!') && glob.contains("test")
+        })
+    })
+}
+
+/// The classes whose `Search` field keeps test code by a file-name glob alone (BC-3444): such a glob matches no file
+/// under a `tests/` folder (checked on 2026-12-21 for `*tests*.rs`, `*tests*` and `*test*`: none of the 404 files) and
+/// no `#[cfg(test)]` module of a file whose name lacks "test", so a rerun of the search misses those instances. A
+/// field that also names the `tests/` folders or the `#[cfg(test)]` modules covers them and passes.
+fn classes_searching_tests_by_file_name(text: &str) -> Vec<String> {
+    bug_class_search_fields(text)
+        .into_iter()
+        .filter(|(_, field)| {
+            field_keeps_files_by_a_test_name(field)
+                && !field.contains("tests/")
+                && !field.contains("cfg(test)")
+        })
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The classes whose `Search` line still keeps test code with `--glob "*test*"` when the check below was written
+/// (2026-12-23): found by it, not widened yet. A class leaves this list when its line runs over all of `crates`,
+/// kept to test code; a new line never joins it.
+const SEARCHES_STILL_BY_FILE_NAME: [&str; 5] =
+    ["BC-2503", "BC-2504", "BC-2510", "BC-3413", "BC-3463"];
+
+/// BC-3444: BC-3334's search kept test code with `--glob '*tests*.rs'` and missed 15 files with store writers, and
+/// seven other classes' searches had the same scope. A `Search` line that keeps test code by a file-name glob alone
+/// is refused: it runs over all of `crates` and keeps the hits in test code (the `tests/` folders and the
+/// `#[cfg(test)]` modules included), or names those scopes.
+#[test]
+fn no_search_line_keeps_test_code_by_a_file_name_glob_alone() {
+    let crafted = "### BC-7 A\n\n- **Search**: `rg -n \"x\" crates --glob '*tests*.rs'`.\n- **Seen in**: `--glob \
+                   '*tests*.rs'`.\n\n### BC-8 B\n\n- **Search**: `rg -n \"x\" crates -g \"*test*\"`,\n  then \
+                   `rg -n \"y\" crates --glob\n  '*tests*'`.\n- **Prevention**: z.\n\n### BC-9 C\n\n- **Search**: \
+                   `rg -n \"x\" crates --glob '!*tests*'`, `--glob '*.rs'`.\n\n### BC-10 D\n\n- **Search**: `rg -n \
+                   \"x\" crates --glob '*tests*.rs'` and the `tests/` folders.\n\n### BC-11 E\n\n- **Search**: `rg \
+                   -n \"x\" crates`, kept to test code.\n";
+    assert_eq!(
+        classes_searching_tests_by_file_name(crafted),
+        ["BC-7", "BC-8"],
+        "the check itself"
+    );
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
+    let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
+    let new: Vec<String> = classes_searching_tests_by_file_name(&text)
+        .into_iter()
+        .filter(|id| !SEARCHES_STILL_BY_FILE_NAME.contains(&id.as_str()))
+        .collect();
+    assert_eq!(new, Vec::<String>::new());
+}
+
 /// The `### BC-nn` headings that `text` holds inside a line rather than at its start, outside a code span, in file
 /// order (a code span may run over a line break, not over a blank line).
 fn bug_class_headings_inside_a_line(text: &str) -> Vec<String> {

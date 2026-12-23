@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Host, WAIT, cli, code, series_id};
+use common::{Host, WAIT, cli, cli_until, code, series_id};
 use perfy_ipc::client::ClientError;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -21,15 +21,14 @@ use std::time::{Duration, Instant};
 #[test]
 fn os_the_cli_client_reads_status_catalog_history_and_live_frames() {
     let mut host = Host::start("ipc-cli");
-    std::thread::sleep(Duration::from_millis(2500));
-    let status = cli(&host, &["status"]);
+    let status = cli_until(&host, &["status"], "source synthetic: ok");
     assert!(
         status.contains(&format!("server PID {}", host.pid())),
         "{status}"
     );
     assert!(status.contains("state running"), "{status}");
     assert!(status.contains("source synthetic: ok"), "{status}");
-    let catalog = cli(&host, &["catalog"]);
+    let catalog = cli_until(&host, &["catalog"], "2 series (epoch 2)");
     assert!(catalog.starts_with("2 series (epoch 2)"), "{catalog}");
     assert!(
         catalog.contains("test.tick  sys  synthetic  count"),
@@ -62,8 +61,7 @@ fn os_the_cli_client_reads_status_catalog_history_and_live_frames() {
 fn os_a_rejected_configuration_shows_in_status_until_a_good_reload() {
     let mut host = Host::start_with_config("ipc-config", "config_version = 2\n");
     let config = host.dir.join("data").join("config.toml");
-    std::thread::sleep(Duration::from_millis(1200));
-    let status = cli(&host, &["status"]);
+    let status = cli_until(&host, &["status"], "configuration error yes");
     assert!(status.contains("configuration error yes"), "{status}");
     std::fs::write(&config, "config_version = 1\n[log]\nlevel = \"debug\"\n").expect("config");
     host.command("reload");
@@ -72,8 +70,7 @@ fn os_a_rejected_configuration_shows_in_status_until_a_good_reload() {
         line.contains("changed;") && line.contains("log level debug"),
         "{line}"
     );
-    std::thread::sleep(Duration::from_millis(1200));
-    let status = cli(&host, &["status"]);
+    let status = cli_until(&host, &["status"], "configuration error no");
     assert!(status.contains("configuration error no"), "{status}");
     std::fs::write(&config, "config_version = 1\n[log]\nlevel = 3\n").expect("config");
     host.command("reload");
@@ -83,8 +80,7 @@ fn os_a_rejected_configuration_shows_in_status_until_a_good_reload() {
             && line.contains("line 3, column 1: `level` must be a string, not a integer"),
         "{line}"
     );
-    std::thread::sleep(Duration::from_millis(1200));
-    let status = cli(&host, &["status"]);
+    let status = cli_until(&host, &["status"], "configuration error yes");
     assert!(status.contains("configuration error yes"), "{status}");
     host.stop();
 }
@@ -184,26 +180,36 @@ fn os_handshake_and_requests_then_a_clean_stop() {
 #[test]
 fn os_query_series_equals_direct_store_reads() {
     let mut host = Host::start("ipc-query");
-    std::thread::sleep(Duration::from_secs(9));
     let mut c = host.client();
     let id = series_id(&mut c, "test.tick");
-    // Stage rows commit every 5 s of ticks: a range ending 6 s ago is committed.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_secs() as i64;
-    let (from, to) = (
-        Timestamp::from_secs(now - 10),
-        Timestamp::from_secs(now - 6),
-    );
-    let q = SeriesQuery {
-        ids: vec![id],
-        from,
-        to,
-        px: 4,
-    };
-    let Reply::SeriesData(data) = c.request(Request::QuerySeries(q), WAIT).expect("query") else {
-        panic!("not series data");
+    // Stage rows commit every 5 s of ticks: a range ending 6 s ago is committed. The range is asked again, a
+    // little later each time, until it holds data: a fixed sleep before the first ask did not hold when the
+    // host's ticks ran late (BC-2891).
+    let deadline = Instant::now() + common::LOAD_WAIT;
+    let (data, from, to) = loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        let (from, to) = (
+            Timestamp::from_secs(now - 10),
+            Timestamp::from_secs(now - 6),
+        );
+        let q = SeriesQuery {
+            ids: vec![id],
+            from,
+            to,
+            px: 4,
+        };
+        let Reply::SeriesData(data) = c.request(Request::QuerySeries(q), WAIT).expect("query")
+        else {
+            panic!("not series data");
+        };
+        if data.series.first().is_some_and(|s| !s.columns.is_empty()) {
+            break (data, from, to);
+        }
+        assert!(Instant::now() < deadline, "the range never held data");
+        std::thread::sleep(Duration::from_millis(500));
     };
     host.stop();
     let direct = StoreView::open(&host.db())
@@ -275,7 +281,6 @@ fn os_query_series_equals_direct_store_reads() {
 #[test]
 fn os_extreme_query_timestamps_are_refused_and_queries_keep_working() {
     let mut host = Host::start("ipc-query-extremes");
-    std::thread::sleep(Duration::from_secs(2));
     let mut c = host.client();
     let id = series_id(&mut c, "test.tick");
     let ts = Timestamp::from_micros;

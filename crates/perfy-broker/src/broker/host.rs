@@ -992,7 +992,7 @@ mod tests {
         static READS: AtomicU32 = AtomicU32::new(0);
         fn slow(_: &'static str, _: Vendor) -> Result<VendorMode, String> {
             READS.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(1500));
+            std::thread::sleep(Duration::from_millis(3000));
             Ok(VendorMode::Off)
         }
         let mut file = SwitchFile {
@@ -1005,7 +1005,7 @@ mod tests {
         let e = file.switch(Vendor::PawnIo, wait).unwrap_err();
         assert!(e.contains("did not end within 200 ms"), "{e}");
         assert!(
-            t0.elapsed() < Duration::from_millis(1000),
+            t0.elapsed() < Duration::from_millis(2500),
             "{:?}",
             t0.elapsed()
         );

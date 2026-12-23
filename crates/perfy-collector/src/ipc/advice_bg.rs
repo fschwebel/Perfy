@@ -1998,8 +1998,13 @@ mod tests {
     fn a_change_during_a_run_waits_the_minimum_gap_after_it() {
         let times: Arc<Mutex<Vec<(Instant, Instant)>>> = Arc::default();
         let seen = Arc::clone(&times);
+        // The first run's start is signalled by the evaluation itself: its "running" status lasts 300 ms, which a
+        // poll of the status can miss on a loaded machine (BC-98).
+        let began = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = Arc::clone(&began);
         let evaluate: Evaluate = Arc::new(move |job: &Job| {
             let start = Instant::now();
+            signal.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(Duration::from_millis(300));
             seen.lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2015,8 +2020,14 @@ mod tests {
             evaluate,
         );
         assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
-        let running = wait_for(&record, |s| s.running);
-        assert!(running.running, "the evaluation did not start");
+        let waiting = Instant::now();
+        while !began.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                waiting.elapsed() < Duration::from_secs(10),
+                "the evaluation did not start"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         w.trigger().changed("settings change");
         let s = wait_for(&record, |s| s.evaluations >= 2);
         assert_eq!(s.evaluations, 2, "the change was not evaluated");
