@@ -2119,6 +2119,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     (`every_test_writer_commits_without_a_flush_or_says_why_not`, perfy-store and perfy-collector), met four writers
     that the advice track had added on another branch (items 584 and 581, recorded in batch 21): the gate of the next
     pick failed on both scans; fixed by the integration commit 18808b25, gated before the pick was made again.
+  - 2026-12-23 (batch 23): the picks of item 609 (d3b43cb8, b4f425ad), whose branch predates item 560's scan of test
+    store writers, added three writers without `no_flush` (two in perfy-collector `moved_runs_tests.rs`, one in
+    perfy-store `quarantine.rs`); each pick's gate failed on the scan, and the calls were added in the picks'
+    resolutions, gated before each commit.
 
 ### BC-120 Hardware left selected on an error path
 
@@ -7282,6 +7286,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - item 558 (57e5f662, review fixes 930ca074), 2026-12-22: an optional read that failed whole passed the rules its
     default input (an empty list, `None`), which D11, D12, D14, D15, D16, D17 and D18 took for a store without data.
     Fixed: `advice_cmd::read_errors` passes a `NotRead::read_error` entry for each failed read (BC-3549).
+  - item 610 (7f2211d8, review fix e0168d8a), 2026-12-23: perfy-store `query::tier_in` named `raw_from` and
+    `rolled_from` at the daily job's rollup mark and the retention mark, while its day loop reads each UTC day whole by
+    its start. With a mark off a midnight (a damaged or edited store), a raw row moved to quarantine on the day that
+    holds the rollup mark got a span over data read from the stored rollup, so H1-01 sized no RAM need. Fixed: both are
+    recorded in the loop where it switches (BC-3713). Tests: perfy-store
+    `query::tests::a_query_names_its_parts_on_the_day_boundaries_it_read_by`, perfy-collector
+    `advice_points_tests::h1_01_reads_a_moved_chunk_of_the_day_that_holds_a_rollup_mark_off_midnight_from_the_rollup`.
+    The review fix (610-tests-1) makes H1-01's statements (advisor.md sections 12.2b and 12.5a, the doc comments of
+    `memory_need` and `query_known`) name the series whose moved block withholds the need (BC-3494).
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -22106,7 +22119,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the cause; `stress_hours` still fails its own 4 h unit).
   - Checked and left (each is one unit already): `stress_hours` (4 h block), the cross scan (per hour), the cool-start
     clock (per run), D6 and D16 (per disk), `nvme_temp_peaks` and `nvme_throttle` (per episode), the iGPU use (per
-    second), `memory_need` (per minute).
+    second). Checked and left, not one unit (item 610, 7f2211d8 and e0168d8a): H1-01's `memory_need`. One span not read
+    on any day of its 30 days gives no peaks for the whole window (`(None, ..)`). So one moved block of a series it
+    reads (a `mem.commit` block, or a `mem.total` or `mem.available` block of a day with `mem.commit` minutes) that
+    reads as not read withholds the RAM need while it lies in the window; its quarantine row stays until the history
+    retention deletes it. A moved block of another `mem.*` series (`mem.commit.limit`, `mem.pagefile.usage`) is not read
+    and withholds nothing. Leaving out only the days with a span could understate the need from the other days' peaks;
+    that choice is open (advisor.md sections 12.2b and 12.5a; next step 611).
 
 ### BC-3496 A read that holds every row of its range before it decodes them
 
@@ -22811,6 +22830,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `record::last_changes_read_within`, which skip rows inside their loop, got non-regression tests; the other reads
     take their total from a separate count, page by id until an empty batch or claim nothing past their LIMIT (row 583
     lists them).
+  - item 609 (d3b43cb8), 2026-12-23, checked, not an instance: the new LIMIT of perfy-store `quarantine::raw_blocks_of`
+    (max + 1 rows, grouped by block start, stored end and origin) counts every row returned against `max`, the rows that
+    its dedupe of cut ends merges included, so `more` can be set with `max` distinct blocks or fewer (review
+    609-tests-1, stated in b4f425ad).
+  - item 609 (b4f425ad), 2026-12-23: the cut branches of `advice_reads::quarantined_at` (`!more`) and
+    `timeline::ticks_row_moved` (`if listed.more { continue; }`) now have tests,
+    `moved_runs_tests::a_tick_held_by_more_moved_chunks_than_the_bound_reads_as_moved` and
+    `a_label_block_whose_moved_ticks_row_lies_past_the_bound_reads_its_ticks_as_unknown` (review 609-tests-2).
 
 ### BC-3571 A row moved to quarantine taken as unread after the store wrote its place again
 
@@ -23428,3 +23455,118 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked, not instances: `relabel_worker::planned_block` and `keep` (token and ticks row read in one view before the
     plan: earlier than the data, so safe); `each_old_chunk`'s ticks-row check (per view); `rmsdk_repair` (plans and
     applies inside writer transactions); `sealed_label_days` (an entry is compared with the rows of the same snapshot).
+
+### BC-3710 One stored row split into an unbounded number of spans, each checked against every span held
+
+- **Class**: a reader turns one stored row into one result per piece of its content, for example one span per stretch of
+  ticks without a sample. The number of pieces has no cap, and each new piece is checked for duplicates with a linear
+  scan of the results held, or each consumer checks every tick against every span. A damaged or tampered row then costs
+  S^2 comparisons with no interrupt check, plus one copy of the row's text per piece. A related case: when a read is cut
+  at a bound, the result that stands for the rest of the range (its `block` the whole range) must not be read over as if
+  it were one stored block.
+- **Seen in**: security review of the advice track (finding advice-1), 2026-12-23, in perfy-collector
+  `advice_reads::spans` and `moved_chunk_runs` (item 581, 31d2c053). The same review found `NotReadSeries::add`
+  (`contains`) and `timeline::stored_labels` (`unread.iter().any`). A block of 2^20 ticks alternating a value and none
+  gave about 524,288 spans and about 1.4e11 comparisons. Review 609-robustness-1, 2026-12-23: the whole-range span that
+  item 609 adds (d3b43cb8) was read over by `timeline::minute_unread` (`block_ticks`, up to 31 days) and
+  `workload_cmd::quarantined_label_hours` (the rollup window).
+- **Search**: `rg -n "\.iter\(\)\.any\(|\.contains\(" crates/perfy-collector/src --glob '!*tests*'` in loops over spans
+  or ticks, and `rg -n "for run in|runs\b" crates/perfy-collector/src`. For each split of a stored row, check that the
+  count is capped and that the duplicate check is a set or binary search. Also `rg -n "u\.block|\.block\)"
+  crates/perfy-collector/src --glob '!*tests*'`: each read over a span's block must skip `past_bound` spans.
+- **Prevention**: cap the pieces per row and per read, and past the cap give the row whole. Dedupe through a set, and
+  look ticks up in a merged union (`advice_reads::SpanUnion`). Mark a span that stands for rows past a bound
+  (`UnreadSpan::past_bound`), and take its ticks as unknown without reading over it.
+- **Regression test**: default tier, perfy-collector
+  `moved_runs_tests::a_moved_chunk_with_more_stretches_than_the_bound_is_unknown_over_its_cut_whole`,
+  `the_stretches_of_one_read_stop_at_their_bound_in_all_and_each_cause_is_short`,
+  `a_label_range_past_the_bound_is_left_out_without_a_read_over_it`,
+  `the_cross_scan_takes_every_hour_of_a_label_window_past_the_bound_as_left_out` and
+  `the_per_second_timeline_leaves_a_span_past_the_bound_out_whole_without_reading_its_ticks`;
+  `advice_reads::tests::a_moved_chunk_with_more_stretches_than_its_bound_gives_none` and
+  `the_union_of_spans_holds_a_tick_when_a_span_holds_it`.
+- **Instances**:
+  - item 609 (d3b43cb8), 2026-12-23, fixed: `advice_reads::spans`, `NotReadSeries::add`, `timeline::stored_labels`.
+  - item 609 (b4f425ad), 2026-12-23, fixed: `timeline::minute_unread`, `StoredRead::left_out_with` and
+    `workload_cmd::quarantined_label_hours` no longer read over the past-bound span.
+  - Checked and left: `StoredRead::left_out` (one piece per stretch of skipped ticks, the existing bound of item 531;
+    each piece now clones a cause of about 1 KB at most), the per-hour `meets` checks of `workload_cmd` (hours times
+    spans, both bounded), and `timeline::unread_text` (it counts the span as one block and reads nothing).
+  - Open (next step 615): the recompute's per-second checks against every unread block of its read
+    (`recompute::Labelled::steps`, `StoredReferences::at`, the version step of `relabel::plan_block_with`), up to 8,192
+    rows moved to quarantine per read, were not changed (item 609's report).
+
+### BC-3711 An uncapped stored TEXT copied into every result its row gives
+
+- **Class**: a reader reads a free-text column whole, such as a quarantine row's `reason`, and copies it into every
+  result the row produces (a cause per span, a reason per block). A damaged or tampered file can make the text as large
+  as SQLite allows, multiplied by the number of results.
+- **Seen in**: security review of the advice track (finding advice-1), 2026-12-23: the perfy-store
+  `quarantine::block_row` readers. A reason of 1 MiB times about 524,288 spans gives about 512 GiB of causes, an
+  allocation that fails and aborts the service (computed).
+- **Search**: `rg -n "reason|detail|message" crates/perfy-store/src --glob '!*tests*'` in SELECT lists. For each TEXT
+  read into Rust, check that it is cut in SQL (`substr`) or capped by its writer.
+- **Prevention**: read the text already cut (`substr(reason, 1, REASON_CHARS)`, 240 characters, the length the Inputs
+  entries keep).
+- **Regression test**: default tier, perfy-store
+  `quarantine::tests::the_moved_blocks_of_a_series_are_read_once_each_up_to_their_bound` (`raw_blocks_of` and `rows_in`
+  cut a 1 MiB reason to 240 characters); perfy-collector
+  `moved_runs_tests::the_stretches_of_one_read_stop_at_their_bound_in_all_and_each_cause_is_short` (causes of at most
+  400 bytes).
+- **Instances**:
+  - item 609 (d3b43cb8), 2026-12-23, fixed: `quarantine::rows_in`, `raw_blocks_of`, `raw_rows_of_groups` (the
+    recompute's and the relabel's up to 8,192 rows per read: about 8 GiB of reasons at 1 MiB each before, TM-93) and
+    `raw_rows_in`.
+
+### BC-3712 A read of a table without a unique key that repeats its work for each duplicate row
+
+- **Class**: a table allows identical rows (the quarantine has no unique key), and a reader computes, for every row
+  returned, work that depends only on the row's key: it walks all of a read's points, builds a map, or reads a block
+  again. It has no LIMIT, no DISTINCT and no interrupt check between rows, so N copies of one row cost N times the work.
+- **Seen in**: security review of the advice track (finding advice-2), 2026-12-23: `quarantine::raw_blocks_of` and
+  `advice_reads::spans`. 100,000 copies (about 5 MB) cost a TimelineNotRead request on the order of a minute of CPU.
+- **Search**: `rg -n "FROM quarantine" crates/perfy-store/src --glob '!*tests*'`, and the same for other tables without
+  a UNIQUE or PRIMARY KEY on their natural key. For each per-row computation, check that it is deduplicated by key and
+  bounded.
+- **Prevention**: GROUP BY the natural key in SQL and dedupe again after any normalisation (the cut block end). Add a
+  LIMIT of max + 1 with a `more` flag (BC-3570), and state that `more` counts the grouped rows, not the keys left after
+  the normalisation (review 609-tests-1). Check the interrupt per row.
+- **Regression test**: default tier, perfy-collector
+  `moved_runs_tests::duplicated_quarantine_rows_give_one_span_and_one_read`,
+  `a_range_with_more_moved_blocks_than_the_bound_is_unknown_whole` and
+  `an_interrupt_during_the_moved_blocks_stops_the_read`; perfy-store
+  `quarantine::tests::the_moved_blocks_of_a_series_are_read_once_each_up_to_their_bound`.
+- **Instances**:
+  - item 609 (d3b43cb8), 2026-12-23, fixed: `quarantine::raw_blocks_of` and `advice_reads::spans`; b4f425ad (review
+    609-tests-1) states that `QuarantinedBlocks::more` counts the grouped rows, not the blocks left once their ends are
+    cut.
+  - Checked and left: `raw_rows_of_groups` (LIMIT 8,192 with `more` already) and `raw_rows_in` (label rollups, one pass
+    per row with no recomputation per block).
+  - Open (next step 615), read in the code while drafting item 609's record (not run): perfy-collector
+    `recompute::corrupt_blocks` walks every point of its read (`moved_chunk_ticks`) for each moved chunk of the series
+    whose start and end it has not listed yet (from `recompute::quarantined_rows`, up to 8,192 rows per read), and keeps
+    the ticks found for each.
+
+### BC-3713 A read that reports a mark as the boundary of a part it reads in whole units
+
+- **Class**: a read goes by whole units (UTC days) and gives each unit to one part by where the unit starts relative to
+  a stored mark, but it reports the mark itself as where the part begins. A mark that is not on a unit boundary (a
+  damaged or edited store) then lies inside a unit read whole the other way, and a reader that cuts by the reported
+  boundary miscounts that unit.
+- **Seen in**: security review of the advice track (finding advice-3), 2026-12-23: perfy-store `query::tier_in` (item
+  584) set `QueryResult::raw_from` to the daily job's `rollup` mark and `rolled_from` to the tier's retention mark,
+  while its day loop gives each UTC day whole to one part by the day's start. With a rollup mark off a midnight, a raw
+  row moved to quarantine on the day that holds the mark got a span over data the query read from the stored rollup, so
+  H1-01 sized no RAM need.
+- **Search**: `rg -n "ROLLUP_KEY|RETENTION_.*_KEY|LABEL_ROLLUP_KEY|mark\(" crates --glob '!*tests*'`. For each mark that
+  is compared with a unit start, check whether the mark is also reported or used as a boundary.
+- **Prevention**: report the boundary the loop used, recorded where the loop switches, never the mark.
+- **Regression test**: default tier, perfy-store
+  `query::tests::a_query_names_its_parts_on_the_day_boundaries_it_read_by`; perfy-collector
+  `advice_points_tests::h1_01_reads_a_moved_chunk_of_the_day_that_holds_a_rollup_mark_off_midnight_from_the_rollup`.
+  Both fail with the former `tier_in`.
+- **Instances**:
+  - item 610 (7f2211d8), 2026-12-23: `query::tier_in` (fixed: `rolled_from` and `raw_from` are recorded at the first day
+    the loop reads each way, the range's end when it reads no such day).
+  - Checked and left: `label_rollup::load_in` and `SealedLabelDays::forget_before`, which compare each day's start with
+    the label rollup mark and report no boundary; `relabel` (compares only `day < mark`); `jobs` (writes midnights).
