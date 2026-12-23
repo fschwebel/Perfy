@@ -203,8 +203,7 @@ impl ReadTurns {
 
     /// [`ReadTurns::advice`] for a request with a deadline (item 602): the Advice evaluated on the query pool waits as
     /// long as `wait` allows but never past `deadline`. `None`, without the turn, whenever `deadline` has passed after
-    /// the wait: its caller has had the request's timeout, so the evaluation does not run, and the relabel plan's
-    /// parked blocks stay parked.
+    /// the wait: its caller has had the request's timeout, so the evaluation neither reads nor runs.
     pub fn advice_by(&self, wait: Duration, deadline: Instant) -> Option<AdviceTurn<'_>> {
         let asked = Instant::now();
         let until = asked

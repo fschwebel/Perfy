@@ -2094,8 +2094,10 @@ fn os_an_advice_on_the_pool_waits_while_an_explain_reads() {
     assert_eq!((waiting, during), (true, alone));
 }
 
-/// A server on `name`'s store with a query timeout of 300 ms, whose read turn a relabel step holds with 1 MiB of
-/// kept blocks parked, as while the relabel reads a slice (item 602).
+/// A server on `name`'s store with a query timeout of 300 ms, whose read turn a relabel step holds (item 602). The
+/// 1 MiB of blocks parked under that turn only stand in for "the turn was not taken", since taking it frees them: the
+/// relabel worker parks only as it gives its turn back (`Pacer::rest`), so in production nothing is parked while a
+/// step holds it.
 fn pool_advice_held_past_its_deadline(name: &str) -> (crate::analytics::tests::Harness, IpcServer) {
     let (h, _) = explain_store(name);
     let limits = Limits {
@@ -2134,8 +2136,9 @@ fn os_a_pool_advice_held_past_its_deadline_times_out_and_leaves_its_thread_and_s
 }
 
 /// Item 602 (BC-3625): the job of a pool `Advice` whose deadline passed while it waited never takes the turn nor
-/// evaluates: the relabel's parked blocks stay parked and `AdviceStatus` records no evaluation (before the item it
-/// took the turn late, freed them and recorded a failed evaluation 'past its deadline').
+/// evaluates: the blocks parked under the relabel's turn are still there (the helper's stand-in for the turn not
+/// taken) and `AdviceStatus` records no evaluation (before the item it took the turn late, which freed them, and
+/// recorded a failed evaluation 'past its deadline').
 #[test]
 fn os_a_pool_advice_past_its_deadline_neither_takes_the_turn_nor_records_an_evaluation() {
     let (_h, server) = pool_advice_held_past_its_deadline("ipc-pool-advice-no-turn");

@@ -718,8 +718,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   every `Explain` asked meanwhile does. An `Advice` evaluated on the pool, when the
   background worker did not start, takes the same turn, and since item 602 waits for it as an `Explain` does: at
   most until its request's deadline (the 5 s query timeout, counted from the request; the worker's evaluations wait
-  up to 10 s). A job still waiting at that deadline neither takes the turn (the relabel's parked blocks stay parked)
-  nor evaluates (`AdviceStatus` records no evaluation for it); its caller has the request's `Timeout`, and the job
+  up to 10 s). A job still waiting at that deadline neither takes the turn (it reads nothing) nor
+  evaluates (`AdviceStatus` records no evaluation for it); its caller has the request's `Timeout`, and the job
   leaves its query thread and its job slot at once, where before it waited up to 10 s, so that two reader accounts
   sending two such requests each held the 4 query threads and the other readers' queries timed out. The refusals
   that clear by themselves (the pool queue full, the job slots, a running `Explain`) end with `perfy_wire::ui::RETRY_LATER` ("retry later");

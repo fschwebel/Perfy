@@ -415,8 +415,9 @@ fn a_relabel_takes_its_turn_between_the_pool_evaluations_of_two_callers_that_ask
 }
 
 /// Item 602 (BC-3625): an Advice turn with a deadline that a relabel step holds past the deadline is not taken: the
-/// wait ends at the deadline, not after `ADVICE_WAIT`, the relabel's parked blocks stay parked, and the relabel may
-/// take its next turn at once.
+/// wait ends at the deadline, not after `ADVICE_WAIT`, and the relabel may take its next turn at once. The blocks
+/// parked under the relabel's turn only stand in for "the turn was not taken" (taking it frees them): the relabel
+/// worker parks only as it gives its turn back, so in production nothing is parked while a step holds it.
 #[test]
 fn an_advice_turn_held_past_its_deadline_is_not_taken_and_leaves_the_parked_blocks() {
     let turns = ReadTurns::default();
