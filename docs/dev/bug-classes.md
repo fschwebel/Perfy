@@ -7149,9 +7149,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     item 503's follow-up and `recompute::proc_seconds` (D4's peak holder) by item 513 (both below).
   - 2026-12-20 (item 503's follow-up, 49fc753e): `advice_cmd::foreground_is` (the X3D game list) read the seconds of an
     undecodable analysed-group process block as seconds without the game in the foreground (fixed by
-    `advice_cmd::undecodable_block`; `an_undecodable_process_block_leaves_the_game_list_unread`). Checked: D4's peak
-    holder (`holder_at` through `recompute::proc_seconds`) gives no holder either way. Fixed by item 513 (below):
-    `recompute::proc_seconds` through `InputStream` (the relabel, Explain).
+    `advice_cmd::undecodable_block`, the game list then a read error;
+    `an_undecodable_process_block_leaves_the_game_list_unread`, renamed
+    `an_undecodable_process_block_leaves_out_its_slice_of_the_game_list` by item 575, which leaves out only the block's
+    slice, BC-3494). Checked: D4's peak holder (`holder_at` through `recompute::proc_seconds`) gives no holder either
+    way. Fixed by item 513 (below): `recompute::proc_seconds` through `InputStream` (the relabel, Explain).
   - item 513 (3d570c06), 2026-12-20: `recompute::InputStream` (the relabel and Explain) recomputed the seconds of a
     process block of the analysed group that did not decode as seconds without process rows. The relabel rewrote their
     older labels from inputs it could not read (F10d's 04:00 block: 1397 s relabelled, none kept), and Explain explained
@@ -18764,7 +18766,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `advice_points_tests::d4_takes_a_label_block_that_does_not_decode_over_high_seconds_as_a_read_error` spoiled a label
     block of a day that D4's cause never reads (that day had no high-commit second); its assertion held whatever the
     reader did with the block, and a mutant that took any spoiled label block for a read error passed every test. Fixed:
-    the fixture has high-commit seconds on the third day, so the spoiled block of that day is read and holds none.
+    the fixture has high-commit seconds on the third day, so the spoiled block of that day is read and holds none. Item
+    575 renamed the test `d4_leaves_out_the_labels_of_the_day_of_a_label_block_that_does_not_decode`, which keeps this
+    check.
 
 ### BC-3320 A strict comparison with the smallest value used as "no lower bound"
 
@@ -19905,7 +19909,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Instances**:
   - item 513 (3d570c06), 2026-12-20: `recompute::InputStream` (the relabel, Explain), `advice_cmd::stress_hours` (D4,
     H1-01, the cross scan) and `advice_cmd::foreground_is` (the X3D game list), all through the shared filter (fixed).
-    `an_undecodable_process_block_leaves_the_game_list_unread` and
+    `an_undecodable_process_block_leaves_the_game_list_unread` (renamed
+    `an_undecodable_process_block_leaves_out_its_slice_of_the_game_list` by item 575) and
     `another_groups_undecodable_block_leaves_the_hours_readable` now cover the quarantine. Checked, not instances: D4's
     peak holder (no holder either way); `query top`, which counts the "tick(s) with process data" it read.
   - item 529 (059e92e7, 6c4403ce), 2026-12-22: a raw chunk or ticks row moved to quarantine (by the daily job's rollup,
@@ -22028,7 +22033,16 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `the_game_seconds_leave_out_the_day_of_a_quarantined_chunk`,
   `a_block_that_does_not_decode_leaves_its_day_out_of_the_game_seconds_and_its_seconds_out_of_the_headroom`,
   `a_power_block_that_does_not_decode_within_the_hold_before_a_game_second_leaves_the_day_out`; the Inputs-lines test
-  checks the new line.
+  checks the new line. Item 575: perfy-collector
+  `advice_points_tests::d4_leaves_out_the_labels_of_the_day_of_a_label_block_that_does_not_decode` (which replaces
+  `d4_takes_a_label_block_that_does_not_decode_over_high_seconds_as_a_read_error`),
+  `d4_leaves_out_the_labels_of_the_day_of_a_quarantined_label_block`,
+  `d4_names_the_labels_missing_when_every_day_of_high_seconds_is_left_out`,
+  `advice_cmd::tests::an_undecodable_process_block_leaves_out_its_slice_of_the_game_list` (which replaces
+  `an_undecodable_process_block_leaves_the_game_list_unread`),
+  `a_read_error_of_the_labels_wins_over_their_days_left_out`, and perfy-analyze
+  `rules::tests::d4_counts_the_high_seconds_whose_labels_were_left_out_in_the_label_shares`; the first four and the last
+  fail without their fix.
 - **Instances**:
   - review of item 529 (6c4403ce), 2026-12-22: the GAME seconds (`workload_cmd::GameFold::read_day`,
     `headroom_and_game_seconds`), fixed: the day of such a block, in place or quarantined, is left out and named. This
@@ -22037,9 +22051,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Fixed before, same pattern: the cool-start clock, which failed whole on one block around one run's start for as long
     as the run stayed among the runs it learns from (item 514's review, BC-2509); D6, whose verdict an undecodable block
     before its 30 days withheld for as long as the block was kept (item 530's review, BC-3404).
-  - Open, found by this entry's search (read in the code, not run): D4's labels of the high-commit seconds
-    (`advice_cmd::memory_with`, item 530) take a `label.workload` block that holds a high second as a read error of the
-    labels of the whole window; since item 529 a quarantined block does so for as long as it stays in D4's window.
+  - item 575 (6b172473, then bbff8137 after its review), 2026-12-23: D4's labels of the high-commit seconds
+    (`advice_cmd::memory_with`, item 530) took a `label.workload` block that holds a high second, in place or
+    quarantined, as a read error of the labels of the whole 7-day window. Fixed: such a block leaves out the labels of
+    its UTC day only (`MemoryRead::labels_days_left_out`, `labels_left_out_cause`), named in the Inputs line that a
+    labels read error takes (BC-820); a read error wins and clears the left-out days (`labels_line`). The left-out high
+    seconds count in the labels' shares as "labels not read" (`CommitDetail::labels_not_read`,
+    `Attribution::add_labels_not_read`; review 575-tests-1: otherwise 1000 s labelled AI beside a left-out day of 3000 s
+    read "Local AI 100 %" and gave the unload step). With every day of high seconds left out, `labels_unread` keeps D4's
+    missing input, worded for both causes (`rules::D4_LABELS_MISSING`, "(not read, named in the inputs)"; review
+    575-correctness-1).
+  - item 575 (6b172473), 2026-12-22, found by this entry's search: the Windows game list of the misplaced games
+    (`advice_cmd::game_listed_with`, `foreground_is`) failed whole on one process block of the analysed group that does
+    not decode, stored or quarantined, in the slices read, until the block was older than the 20 h read. Fixed: that
+    slice's seconds are left out and counted in `GameList::not_read` with the block's cause (`undecodable_block` returns
+    the cause; `stress_hours` still fails its own 4 h unit).
+  - Checked and left (each is one unit already): `stress_hours` (4 h block), the cross scan (per hour), the cool-start
+    clock (per run), D6 and D16 (per disk), `nvme_temp_peaks` and `nvme_throttle` (per episode), the iGPU use (per
+    second), `memory_need` (per minute).
 
 ### BC-3496 A read that holds every row of its range before it decodes them
 
@@ -22526,6 +22555,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: `rg -n "query_series|query_series_kept|tier_in\(" crates --glob '!*tests*'`. For each hit, check that
   `.corrupt` is read or that the read goes through `advice_reads::query_known`. For each consumer, check what the span
   can change (before or after the readings read) before withholding a verdict.
+  Since item 584: for each `quarantined_blocks` caller that reads envelopes, check that it splits the moved block at
+  `QueryResult::raw_from`, and that a moved part a held span already covers is not listed again.
 - **Prevention**: read envelopes through `advice_reads::query_known` and handle the spans as item 530's readers do
   (`NotReadSeries`, `Telemetry::not_read`, a not-read part on an existing Inputs line). Use `NotRead::oldest` for a span
   that precedes every reading read but has readings read after it. Drop cut gap pieces no longer than the gap limit.
@@ -22533,16 +22564,23 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `d11_takes_no_latest_level_*`) and `d17_takes_*`; `advice_points_tests::h1_01_sizes_no_ram_need_*`,
   `the_doctor_names_a_rollup_*` and `d16_says_nothing_unchanged_*`; `doctor_tests::gap_parts_leave_out_*`; perfy-analyze
   `health_tests::oldest_readings_not_read_leave_the_drive_judged_over_its_window`. Each collector test fails with
-  `query_known` returning no spans.
+  `query_known` returning no spans. Moved rows (item 584): perfy-collector
+  `advice_points_tests::the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read` and `h1_01_reads_a_*`, which
+  fail with the moved rows ignored but for the guard `h1_01_reads_a_chunk_moved_after_its_days_rollup_from_the_rollup`,
+  and `h1_01_counts_a_chunk_moved_from_a_day_whose_rollup_does_not_decode_once` (2 spans instead of 1 with the
+  containment check turned to equality); perfy-store `query_tests::a_query_names_where_it_read_rollups_and_raw_data`.
 - **Instances**:
   - item 557 (bf03d5de), 2026-12-22: D11, D17, D16's envelope before its window, H1-01 and the doctor's gap list
     (fixed).
   - review of item 557 (90ddc5db), 2026-12-22: D16's oldest kept day (now `NotRead::oldest`) and the doctor's one-period
     gap piece (fixed).
-  - Open (next step 584): on integration with item 529, `advice_reads::query_known` takes only `QueryResult::corrupt`,
-    so a row moved to quarantine gives an envelope no span. A rolled-up day reads its stored rollup, which a raw row
-    moved after the rollup was written left whole, as a row undecodable in place leaves it; where the query reads raw
-    data, a moved raw row reads as a gap.
+  - item 584 (d2397c0c, then 0f679f62 after its review), 2026-12-23: `advice_reads::query_known` took no span from a raw
+    row moved to quarantine, so where the query read raw data (the raw tier, or the days from the rollup mark on) its
+    seconds read as time without data. Fixed: perfy-store `QueryResult` names `rolled_from` and `raw_from`; moved rows
+    give spans over the raw part, and over rolled-up days where a gap of the result covers the block (a rollup written
+    once the row no longer decoded; there the moved row reads as not read, while the row left in place reads as a gap,
+    review 584-tests-2). A moved part that a held span covers (a day whose rollup does not decode) adds no second span
+    (review 584-tests-1). Left: a rollup row moved to quarantine keeps no series and still reads as a gap.
   - Open (next step 585): `ipc::handlers::query_envelopes` (the `QuerySeries`, `QuerySeriesMeans` and
     `QuerySeriesCoverage` replies): the window's charts draw such rows as gaps; the fix is a wire change, next to
     item 531.
@@ -22753,14 +22791,28 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Regression test**: default tier. perfy-collector
   `relabel::tests::a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read`: it moves F10d's 00:00
   `label.version` chunk, checks that the block is pending, runs the relabel and expects no "labels not read" line in
-  Explain of 04:00:10. It fails without the fix.
+  Explain of 04:00:10. It fails without the fix. Item 581: perfy-collector
+  `relabel::tests::a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain` (fails with the
+  old `advice_reads.rs`), `a_moved_label_chunk_keeps_the_ticks_the_relabel_wrote_without_a_value_as_not_read`,
+  `advice_reads::tests::a_moved_chunk_is_unknown_only_over_its_ticks_without_a_sample`,
+  `advice_reads_tests::a_moved_label_block_written_again_stays_not_read_for_the_rollup_readers` (fails with the two
+  readers on `unread_spans`) and `a_moved_label_block_written_again_is_read_by_the_game_seconds` (fails with that branch
+  giving the whole block); perfy-store `quarantine::tests::a_quarantined_raw_block_tells_a_chunk_from_a_ticks_row`.
 - **Instances**:
   - item 528's review (fa1d8f75), 2026-12-22: `recompute::corrupt_blocks` (the label versions, states, confidences and
     reference clocks of Explain and the relabel) and `slow_unread_ticks` (fixed).
-  - Open (next step 581): `advice_reads::unread_spans` and `quarantined_at` (item 529) still take a
-    moved label-group chunk's whole block as unknown after a relabel wrote it again, so the readers of items 514 and 530
-    read the rewritten labels as unknown, which loses them without reading a wrong one. Fixing it needs a tick-level
-    rule in perfy-collector `advice_reads`.
+  - item 581 (31d2c053, then 9e5671cd after its review), 2026-12-23: perfy-collector `advice_reads::unread_spans` and
+    `quarantined_at`, and through them the GAME seconds, the slice readers, Compare, `query timeline` per second, the
+    pipe's per-second `TimelineNotRead` and Explain's stored record (fixed: `advice_reads::moved_chunk_runs`, the tick
+    rule of `recompute::moved_chunk_ticks`; a moved ticks row, told apart by perfy-store `QuarantinedBlock::chunk`,
+    keeps its whole block). The readers of the label rollups (`timeline::minute_unread`,
+    `workload_cmd::quarantined_label_hours`) keep the whole block through `advice_reads::unread_blocks`, because the
+    rollups leave it out while the quarantine row stays (review 581-correctness-1: with the tick rule, the per-minute
+    timeline and the cross scan stopped naming a block that a relabel had written again, whose seconds no rollup holds).
+    Residual: ticks the relabel writes with no value or flag (an IDLE second's workload, every series of an unlabelled
+    second) stay not read, since no stored record tells them from ticks of a chunk no longer stored (next step
+    next step 606). Checked and left: the envelope readers of item 584 (`query_known`) read no label series,
+    which only the relabel writes again.
   - Checked and left: perfy-store `label_rollup::quarantined_spans`. The rollups of a day are written once, and
     `write_day_if_whole` refuses a day with a quarantined row, so no rollup is written after such a rewrite.
 
@@ -22776,10 +22828,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   "saturating_add\([^)]*- ?1\)\s*\n?\s*\.div_euclid" crates`.
 - **Prevention**: round up with `rem_euclid` and a checked add: with `offset = x.rem_euclid(n)`, the result is `x` when
   `offset` is 0, else `x.checked_add(n - offset)`, where `None` means that no multiple remains in range. In the window
-  crate, count columns with `ui::sane::columns` and round up with `ui::sane::round_up`.
+  crate, count columns with `ui::sane::columns` and round up with `ui::sane::round_up`; in perfy-collector, round up
+  with `advice_reads::round_up` (item 587).
 - **Regression test**: default tier. perfy-collector `recompute::tests::the_tick_grid_of_a_block_lies_within_its_range`
   (alignment, an empty or reversed range, a period of 0 or less, the last tick before the end, both ends of the time
-  scale). It fails with the old rounding. perfy `ui::sane::tests::a_round_up_is_at_or_after_its_input_or_none`,
+  scale). It fails with the old rounding. `advice_reads::tests::a_round_up_never_lies_below_its_input` (item 587) fails
+  with the old idiom in the helper. perfy `ui::sane::tests::a_round_up_is_at_or_after_its_input_or_none`,
   `the_columns_of_a_range_cover_it_on_its_grid_at_both_ends_of_the_time_scale` and
   `a_range_over_the_whole_time_scale_is_counted_in_every_column_it_needs` (a saturating `end - start` gave about half
   the count);
@@ -22795,10 +22849,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     of the window crate found no other instance.
   - Checked and left: the round-downs of the class search (`div_euclid(n).saturating_mul(n)`), which stay at or below
     their input.
-  - Open (next step 582), found by batch 17's search on 2026-12-22, read in the code, not run: `perfy` `ui/power.rs`
-    rounds a column's end up with `saturating_add(width_us - 1).div_euclid(width_us)`; item 557's `perfy-collector`
-    `advice_drive.rs` with `MINUTE_US` and `advice_cmd::health_span` with `DAY_US`, whose `first_at` lies before the
-    30-day window's start, far from the top of the range.
+  - item 587 (211b4064), 2026-12-23, found by batch 17's search: perfy-collector `advice_cmd::health_span` (the day
+    round-up of a time before the 30-day window) and `advice_drive.rs` `day_fills` (the minute count of a part day, at
+    most one day), fixed with `advice_reads::round_up` (`rem_euclid` and a checked add). Neither call site can reach the
+    top of the range, so the regression test is on the helper. `ui/power.rs`, found by the same search, is item 582's
+    instance above.
 
 ### BC-3577 An unknown block's extent taken as unknown seconds where it holds no tick
 
@@ -22967,6 +23022,29 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the same form (`winit-0.30.13\src\platform_impl\windows\window.rs:1234`).
   - Checked and left: a git-checkout dependency (`git\checkouts\...`) shows its file name alone; none links into
     perfy.exe.
+
+### BC-3619 A reading dated by the first day start of a column wider than a day
+
+- **Class**: an envelope column holds a reading read, and the reading is dated by the first UTC midnight at or after the
+  column's start (or after a span before it). A column one to two days wide can span two day starts, and the first of
+  those days may hold no data, so the date is a day early. Past a tier's bucket semantics, the first reading in the
+  column can lie anywhere in it.
+- **Seen in**: item 557's review, 2026-12-22 (next step 587): D16's "unchanged since the oldest reading Perfy could
+  read, on <date>" (`perfy-collector` `advice_cmd::health_span`, `first_at`) gave the day before the first day that held
+  a reading when that day stored no data.
+- **Search**: `rg -n "column|c\.index|start\(" crates/perfy-collector/src/advice*.rs crates/perfy/src/ui --glob
+  '!*tests*'`: every date or time derived from a column's bounds that the text presents as the time of a reading. Kept:
+  `query.rs` `column_start` and `client_cmd.rs`, which label columns as column starts; `advice_drive` `day_fills`, whose
+  columns are exact UTC days.
+- **Prevention**: date a reading from a query whose columns are the unit the text names (one column per UTC day,
+  starting at a midnight), or from the reading's own tick. Never from the bounds of a wider column.
+- **Regression test**: default tier. perfy-collector
+  `advice_points_tests::d16_dates_the_oldest_reading_it_could_read_by_the_first_day_holding_one` (fails before:
+  2026-09-02 instead of 2026-09-03), `d16_dates_the_oldest_reading_it_could_read_by_the_day_a_span_ends_in` (review
+  587-tests-1: fails when the part-day branch returns the next midnight).
+- **Instances**:
+  - item 587 (211b4064, then 233ae335 after its review), 2026-12-23: `advice_cmd::health_span` (fixed: one query in day
+    columns over the first column read, after one column for the part day before its first midnight).
 
 ### BC-3625 A costly per-request read bounded per caller but not per process, read outside the process's read turns
 
