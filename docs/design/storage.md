@@ -138,8 +138,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   row or of the chunk's series, the chunk's series, and `relabel::block_end` of the row's block (the next block's
   start, the end of its UTC day or the group's sealed-until mark), read while the row is still stored, since a later
   compaction merges the blocks around it into one day block. `quarantine::raw_blocks_of` lists the quarantined raw
-  rows of a series (its chunks and its group's ticks rows) whose block meets a range, for the readers that take them
-  as blocks that do not decode ([advisor.md](advisor.md) §12.5a), `quarantine::raw_rows_in` those of every
+  rows of a series (its chunks and its group's ticks rows, told apart by `QuarantinedBlock::chunk`, item 581) whose
+  block meets a range, for the readers that take them as blocks that do not decode ([advisor.md](advisor.md) §12.5a),
+  `quarantine::raw_rows_in` those of every
   series in one query (the label rollups), and `quarantine::raw_rows_of_groups` those of some groups, at most a
   given number, every row met counted against it (the recompute, item 528: the relabel's replay reads the analysed
   and label groups' rows twice per slice and Explain twice per second explained, and the slower groups' rows in a

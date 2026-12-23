@@ -3218,6 +3218,19 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   to quarantine (...)". A reader of a series' newest sample (`view.latest`: D16, D18, D19, `query now`) takes a
   quarantined block at the series' last tick as such a block too (`advice_reads::quarantined_at`); the doctor's
   self-cost reads a range, whose spans `unread_spans` gives.
+  - A moved chunk whose place the store wrote again (item 581, 2026-12-23, BC-3571): the quarantine row stays until
+    retention, while the relabel writes every label series of a block it relabels, and a moved `label.version` chunk
+    makes its block pending. A moved chunk's samples are therefore unknown only at the ticks where the read has
+    neither a value nor a flag, as in the recompute ([analytics.md](analytics.md) §11.3): `unread_spans` gives the
+    stretches of those ticks (the whole block when none holds a sample, nothing once the relabel wrote them all), and
+    `quarantined_at` counts a moved chunk only when the tick holds no sample. A moved ticks row leaves no tick known
+    and keeps its whole block. Before, every reader above (the cross scan, the GAME seconds, the slice readers,
+    Compare, `query timeline` per second, the pipe's `TimelineNotRead`, Explain's stored record) named the rewritten
+    seconds as not read until retention deleted the quarantine row (test
+    `relabel::tests::a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain`). A moved
+    `label.state` chunk is not written again: the relabel keeps the seconds whose stored state it cannot read, which
+    hold no sample and stay not read. The envelope readers (item 584) read no label series, which only the relabel
+    writes again.
   - Label rollups: the daily job's rollups leave out the seconds of a block of `label.state`, `label.workload`,
     `label.tags` or a `label.role.*` that does not decode or was moved to quarantine (`label_rollup::write_day`,
     `leaves_seconds_out`; BC-3491), where they wrote them as seconds without its series (a `label.tags` block: seconds

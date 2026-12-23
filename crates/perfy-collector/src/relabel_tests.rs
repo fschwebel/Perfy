@@ -2386,6 +2386,82 @@ fn a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read() {
     );
 }
 
+/// Whether each reader of stored labels over 03:00-04:00 of F10d's store (inside its 00:00 label block) names labels
+/// as not read: `query timeline` per second (its note), the pipe's per-second `TimelineNotRead` (its spans), the
+/// stored record line of Explain of 03:50, and the block of `label.tags` at 03:50 for a reader of the newest sample
+/// (`advice_reads::quarantined_at`); with the texts, for the failure message.
+fn names_labels_not_read(db: &Path) -> ((bool, bool, bool, bool), String) {
+    use perfy_wire::timeline::{TimelinePer, TimelineRequest};
+    let view = StoreView::open(db).expect("view");
+    let timeline = crate::timeline::render_timeline(
+        &view,
+        60,
+        at(4 * 3600),
+        Some(crate::timeline::Per::Second),
+    )
+    .unwrap_or_else(|e| e);
+    let pipe = crate::ipc::timeline_wire::timeline_not_read(
+        db,
+        &std::sync::Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
+        &TimelineRequest {
+            from: at(3 * 3600),
+            to: at(4 * 3600),
+            per: TimelinePer::Second,
+            workload: None,
+        },
+    )
+    .expect("timeline");
+    let explain =
+        crate::timeline::render_explain(&view, at(4 * 3600 - 600), &ClassifierConfig::default())
+            .unwrap_or_else(|e| e);
+    let record = explain
+        .lines()
+        .find(|l| l.starts_with("stored record: "))
+        .unwrap_or_default()
+        .to_owned();
+    let entries = view.series().expect("catalogue");
+    let tags = entries
+        .iter()
+        .find(|e| e.metric == "label.tags")
+        .expect("label.tags");
+    let newest = crate::advice_reads::quarantined_at(&view, tags, at(4 * 3600 - 600))
+        .expect("quarantined block");
+    (
+        (
+            timeline.lines().any(|l| l.contains("not read")),
+            !pipe.not_read.is_empty(),
+            record.starts_with("stored record: not read"),
+            newest.is_some(),
+        ),
+        format!("{record}\n{:?}\n{timeline}", pipe.not_read),
+    )
+}
+
+/// Item 581 (BC-3571, BC-977): F10d's 00:00 `label.version` and `label.tags` chunks moved to quarantine (the pipe
+/// reads the runs' fields, tags among them, and not the version). Before the relabel, `query timeline` per second,
+/// the pipe's `TimelineNotRead`, Explain's stored record and `quarantined_at` name the block's labels as not read; the
+/// moved version makes the block pending, and once the relabel wrote its label series again, none of them does,
+/// although the quarantine rows stay. Before the fix they kept naming the rewritten seconds as not read until
+/// retention deleted the quarantine rows. A moved `label.state` chunk is not written again: the relabel keeps the
+/// seconds whose stored state it cannot read, which hold no sample and stay not read.
+#[test]
+fn a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain() {
+    let dir = TestDir::new("relabel-tags-moved-rewritten");
+    let db = f10d_live(&dir, false);
+    for metric in ["label.version", "label.tags"] {
+        assert_eq!(spoil_chunks(&db, metric, at(0)), 1, "{metric}");
+    }
+    assert_eq!(move_spoiled(&db, at(0)), 2);
+    let (before, before_text) = names_labels_not_read(&db);
+    relabel_all(&db);
+    let (after, after_text) = names_labels_not_read(&db);
+    assert_eq!(
+        (before, after),
+        ((true, true, true, true), (false, false, false, false)),
+        "before:\n{before_text}\nafter:\n{after_text}"
+    );
+}
+
 /// The start, end and version of each stored episode and session.
 type RowSpans = (
     Vec<(Timestamp, Timestamp, u32)>,

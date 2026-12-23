@@ -139,6 +139,9 @@ pub struct QuarantinedBlock {
     pub end: Timestamp,
     /// Why it was moved.
     pub reason: String,
+    /// Item 581 (BC-3571): the row was a chunk of the series (`raw_chunk`), whose ticks the group's ticks row still
+    /// gives, rather than the group's ticks row (`raw_ticks`), which leaves the block without ticks.
+    pub chunk: bool,
 }
 
 /// The raw rows moved to quarantine since schema v3 (item 529) whose block meets `[from, to)` and held samples of
@@ -159,7 +162,7 @@ pub fn raw_blocks_of(
     }
     crate::interrupt::check()?;
     let mut st = conn.prepare(&format!(
-        "SELECT ts, block_end, reason FROM quarantine \
+        "SELECT ts, block_end, reason, origin FROM quarantine \
          WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
          AND {} ORDER BY ts, id",
         meets_sql("?3", "?4", "?5")
@@ -177,13 +180,15 @@ pub fn raw_blocks_of(
     rows.collect()
 }
 
-/// The block of a quarantine row read as `ts, block_end, reason` from column `first` on, its end cut by [`span_end`].
+/// The block of a quarantine row read as `ts, block_end, reason, origin` from column `first` on, its end cut by
+/// [`span_end`].
 fn block_row(r: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<QuarantinedBlock> {
     let ts: i64 = r.get(first)?;
     Ok(QuarantinedBlock {
         ts: Timestamp::from_micros(ts),
         end: Timestamp::from_micros(span_end(ts, r.get(first + 1)?)),
         reason: r.get(first + 2)?,
+        chunk: r.get::<_, String>(first + 3)? == Origin::RawChunk.table(),
     })
 }
 
@@ -240,7 +245,7 @@ pub fn raw_rows_of_groups(
         .collect::<Vec<_>>()
         .join(", ");
     let mut st = conn.prepare(&format!(
-        "SELECT sample_group, series, ts, block_end, reason FROM quarantine \
+        "SELECT sample_group, series, ts, block_end, reason, origin FROM quarantine \
          WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IN ({list}) AND {} \
          ORDER BY ts, id LIMIT ?4",
         meets_sql("?1", "?2", "?3")
@@ -287,7 +292,7 @@ pub(crate) fn raw_rows_in(
     }
     crate::interrupt::check()?;
     let mut st = conn.prepare(&format!(
-        "SELECT sample_group, series, ts, block_end, reason FROM quarantine \
+        "SELECT sample_group, series, ts, block_end, reason, origin FROM quarantine \
          WHERE origin IN ('raw_chunk', 'raw_ticks') AND sample_group IS NOT NULL AND {} ORDER BY ts, id",
         meets_sql("?1", "?2", "?3")
     ))?;
@@ -811,5 +816,59 @@ mod tests {
                 four_h
             )
         );
+    }
+
+    /// Item 581 (BC-3571): a series' quarantined raw blocks tell its chunk, whose ticks the group's ticks row still
+    /// gives, from its group's ticks row, which leaves the block without ticks.
+    #[test]
+    fn a_quarantined_raw_block_tells_a_chunk_from_a_ticks_row() {
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-raw-kind");
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        let s = series[&G1][0];
+        for t in (0..8 * 60)
+            .map(|i| BASE + i * 60 * SECOND)
+            .chain([BASE + DAY])
+        {
+            let samples: Vec<_> = series[&G1]
+                .iter()
+                .map(|id| (*id, Some(1.0), SampleFlags::NONE))
+                .collect();
+            w.accept(&frame(G1, t, &samples)).expect("accept");
+        }
+        w.stage().expect("stage");
+        let row_id = |sql: &str, key: i64, start: i64| -> i64 {
+            w.connection()
+                .query_row(sql, (key, start), |r| r.get(0))
+                .expect("row")
+        };
+        let chunk = row_id(
+            "SELECT id FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+            i64::from(s.0),
+            BASE,
+        );
+        let ticks_row = row_id(
+            "SELECT id FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+            i64::from(G1.0),
+            BASE + 4 * HOUR,
+        );
+        let corrupt = |origin, id, start| CorruptRow {
+            origin,
+            id,
+            ts: ts(start),
+            reason: "spoiled".to_owned(),
+        };
+        w.quarantine(&[
+            corrupt(Origin::RawChunk, chunk, BASE),
+            corrupt(Origin::RawTicks, ticks_row, BASE + 4 * HOUR),
+        ])
+        .expect("quarantine");
+        let kinds: Vec<(i64, bool)> =
+            raw_blocks_of(w.connection(), G1, s, ts(BASE), ts(BASE + DAY))
+                .expect("blocks")
+                .iter()
+                .map(|b| (b.ts.micros(), b.chunk))
+                .collect();
+        assert_eq!(kinds, vec![(BASE, true), (BASE + 4 * HOUR, false)]);
     }
 }

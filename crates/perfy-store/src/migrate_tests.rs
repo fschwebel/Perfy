@@ -407,6 +407,7 @@ fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
                 ts: Timestamp::from_micros(BASE + 4 * HOUR),
                 end: Timestamp::from_micros(BASE + 8 * HOUR),
                 reason: "a v3 move".to_owned(),
+                chunk: true,
             }],
             2
         )

@@ -61,6 +61,12 @@
 //! reads no raw row of a rolled-up day, so it meets no undecodable one): its seconds are unknown, not time without
 //! data, and the quarantine row names the block, so it is reported as not read (review 584-tests-2). The row left in
 //! place over such a rollup lasts only until the same daily job moves it ([`query_known`]).
+//!
+//! Item 581 (MOVED-LABEL-REWRITTEN, BC-3571): a quarantine row stays until retention, while the relabel writes every
+//! label series of a block it relabels again (a moved `label.version` chunk makes its block pending). A moved chunk's
+//! samples are therefore unknown only at the ticks where the read has neither a value nor a flag ([`unread_spans`],
+//! [`quarantined_at`]), as in the recompute (`recompute::moved_chunk_ticks`); a moved ticks row leaves no tick known and
+//! keeps its whole block. Before, the rewritten seconds read as not read until retention deleted the quarantine row.
 
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
@@ -111,20 +117,30 @@ const IN_PLACE: &str = "does not decode";
 /// gives no span. A block both stored and moved (a ticks row and a chunk of one block) gives one span. Item 557
 /// (BC-977): a stored rollup row that does not decode (an envelope read, [`query_known`]) holds the series' buckets of
 /// one UTC day at one level, so its span is that day. In time order.
+///
+/// Item 581 (BC-3571): a moved chunk's samples are unknown only at the ticks where a read of the series has neither a
+/// value nor a flag, the samples the reader gives for a chunk no longer stored ([`moved_chunk_runs`], the rule of
+/// `recompute::moved_chunk_ticks`). The relabel writes every label series of a block it relabels, and a moved
+/// `label.version` chunk makes its block pending, so the ticks it wrote again hold samples and are read; a block whose
+/// ticks are all unknown keeps its one span, and one with some ticks written again gives the stretches of the others.
+/// A moved ticks row leaves no tick known and keeps its whole span. This function reads the series over each moved
+/// chunk's block to tell them; [`SeriesReads::read_known`] gives its own read instead.
 pub(crate) fn unread_spans(
     view: &StoreView,
     e: &SeriesEntry,
     corrupt: &[CorruptRow],
     range: (Timestamp, Timestamp),
 ) -> Result<Vec<UnreadSpan>, ViewError> {
-    spans(view, e, corrupt, range, Moved::All)
+    spans(view, e, corrupt, range, Moved::Raw(None))
 }
 
 /// Which raw rows moved to quarantine [`spans`] gives a span.
 #[derive(Clone, Copy)]
 enum Moved<'a> {
-    /// Each one over the whole read's range (a raw read, [`unread_spans`]).
-    All,
+    /// Each one over the whole read's range (a raw read, [`unread_spans`]); a moved chunk over the stretches of its
+    /// ticks that hold no sample ([`moved_chunk_runs`]), in the points of the read of the whole range when given, else
+    /// in a read of the chunk's block.
+    Raw(Option<&'a [RawPoint]>),
     /// Item 584 (BC-977): those of an envelope ([`query_known`]), over the part of its range read from raw data, and
     /// over the part read from stored rollups where the rollups hold no sample of the row's block.
     Envelope(&'a QueryResult),
@@ -188,7 +204,28 @@ fn spans(
         let (start, end) = (q.ts.micros(), q.end.micros());
         let why = ("the block", MOVED, q.reason.as_str());
         match moved {
-            Moved::All => add(&mut out, (start, end), (q.ts, q.end), why),
+            Moved::Raw(_) if !q.chunk => add(&mut out, (start, end), (q.ts, q.end), why),
+            Moved::Raw(points) => {
+                // Item 581 (BC-3571): the ticks the store wrote again since the move hold samples and are read.
+                let cut = (start.max(from.micros()), end.min(to.micros()));
+                if cut.0 >= cut.1 {
+                    continue;
+                }
+                let runs = match points {
+                    Some(points) => moved_chunk_runs(points, cut),
+                    None => {
+                        let read = view.read_series(
+                            e.id,
+                            Timestamp::from_micros(cut.0),
+                            Timestamp::from_micros(cut.1),
+                        )?;
+                        moved_chunk_runs(&read.points, cut)
+                    }
+                };
+                for run in runs {
+                    add(&mut out, run, (q.ts, q.end), why);
+                }
+            }
             Moved::Envelope(r) => {
                 // Item 584 (BC-977): where the query read raw data, the moved row reads as a gap, as the row left in
                 // place reads as one that does not decode.
@@ -220,18 +257,66 @@ fn gap_over(r: &QueryResult, (a, b): (i64, i64)) -> bool {
         .any(|g| g.from.micros() <= a && b <= g.to.micros())
 }
 
+/// Item 581 (BC-3571): the stretches of `[a, b)` (µs), within the block of a chunk moved to quarantine, whose ticks
+/// hold neither a value nor a flag in `points` (a read of the series over at least `[a, b)`): the samples the reader
+/// gives for a chunk that is no longer stored. A tick that holds a sample is one the store wrote again after the move
+/// (the relabel), and is read. A stretch runs from its first such tick (from `a` when it is the first tick of `[a, b)`)
+/// to the next tick that holds a sample (to `b` after the last tick), so that a block whose ticks all hold none gives
+/// `[a, b)` whole, as before item 581, and one whose ticks all hold one gives nothing. A tick read twice (an open block
+/// over a sealed one) holds a sample when either read does. In time order.
+fn moved_chunk_runs(points: &[RawPoint], (a, b): (i64, i64)) -> Vec<(i64, i64)> {
+    let mut ticks: std::collections::BTreeMap<i64, bool> = std::collections::BTreeMap::new();
+    for p in points
+        .iter()
+        .filter(|p| a <= p.ts.micros() && p.ts.micros() < b)
+    {
+        *ticks.entry(p.ts.micros()).or_default() |= p.value.is_some() || !p.flags.is_empty();
+    }
+    let mut out = Vec::new();
+    let mut run: Option<i64> = None;
+    for (n, (t, held)) in ticks.into_iter().enumerate() {
+        match (held, run) {
+            (false, None) => run = Some(if n == 0 { a } else { t }),
+            (true, Some(s)) => {
+                out.push((s, t));
+                run = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run {
+        out.push((s, b));
+    }
+    out
+}
+
 /// Item 529 (BC-977): whether the block of the tick `t` of `e` was moved to quarantine (its chunk or its group's ticks
 /// row), for the readers of a series' newest sample (`view.latest`), which read such a block as holding no sample.
+/// Item 581 (BC-3571): a moved chunk counts only when a read of `t` has neither a value nor a flag there, as in
+/// [`moved_chunk_runs`]: a sample at `t` is one the store wrote again after the move. A moved ticks row counts first.
 pub(crate) fn quarantined_at(
     view: &StoreView,
     e: &SeriesEntry,
     t: Timestamp,
 ) -> Result<Option<perfy_store::quarantine::QuarantinedBlock>, ViewError> {
     let next = Timestamp::from_micros(t.micros().saturating_add(1));
-    Ok(view
-        .quarantined_blocks(e.group, e.id, t, next)?
-        .into_iter()
-        .next())
+    let mut moved = view.quarantined_blocks(e.group, e.id, t, next)?;
+    if let Some(i) = moved.iter().position(|q| !q.chunk) {
+        return Ok(Some(moved.swap_remove(i)));
+    }
+    if moved.is_empty() {
+        return Ok(None);
+    }
+    let read = view.read_series(e.id, t, next)?;
+    let held = read
+        .points
+        .iter()
+        .any(|p| p.ts == t && (p.value.is_some() || !p.flags.is_empty()));
+    Ok(if held {
+        None
+    } else {
+        Some(moved.swap_remove(0))
+    })
 }
 
 /// µs in a UTC day: the span of a stored rollup row.
@@ -602,7 +687,13 @@ impl SeriesReads {
         to: Timestamp,
     ) -> Result<KnownRead, ViewError> {
         let read = self.read(view, e.id, from, to)?;
-        let unread = unread_spans(view, e, &read.corrupt, (from, to))?;
+        let unread = spans(
+            view,
+            e,
+            &read.corrupt,
+            (from, to),
+            Moved::Raw(Some(&read.points)),
+        )?;
         Ok(KnownRead {
             points: read.points,
             unread,
@@ -632,5 +723,67 @@ impl SeriesReads {
     #[cfg(test)]
     pub(crate) fn peak_bytes(&self) -> usize {
         self.kept.as_ref().map_or(0, DecodedBlocks::peak_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moved_chunk_runs;
+    use perfy_model::frame::SampleFlags;
+    use perfy_model::time::Timestamp;
+    use perfy_store::reader::RawPoint;
+
+    /// A point at `t` µs.
+    fn point(t: i64, value: Option<f64>, flags: SampleFlags) -> RawPoint {
+        RawPoint {
+            ts: Timestamp::from_micros(t),
+            value,
+            flags,
+        }
+    }
+
+    /// Ticks 10, 20, 30, 40 and 50 of the block `[0, 100)`, `held` telling which hold a sample (a value).
+    fn block(held: [bool; 5]) -> Vec<RawPoint> {
+        held.iter()
+            .zip([10, 20, 30, 40, 50])
+            .map(|(h, t)| point(t, h.then_some(1.0), SampleFlags::NONE))
+            .collect()
+    }
+
+    /// Item 581 (BC-3571): a moved chunk whose ticks all hold no sample is unknown over its whole block cut to the
+    /// range, one whose ticks all hold one (the relabel wrote it again) over nothing, and one with some written again
+    /// over the stretches of the others, each up to the next tick that holds a sample (from the range's start when the
+    /// range's first tick holds none).
+    #[test]
+    fn a_moved_chunk_is_unknown_only_over_its_ticks_without_a_sample() {
+        assert_eq!(
+            (
+                moved_chunk_runs(&block([false; 5]), (0, 100)),
+                moved_chunk_runs(&block([true; 5]), (0, 100)),
+                moved_chunk_runs(&block([true, false, false, true, false]), (0, 100)),
+                moved_chunk_runs(&block([true, false, true, true, true]), (15, 100)),
+                moved_chunk_runs(&[], (0, 100)),
+            ),
+            (
+                vec![(0, 100)],
+                Vec::new(),
+                vec![(20, 40), (50, 100)],
+                vec![(15, 30)],
+                Vec::new(),
+            )
+        );
+    }
+
+    /// Item 581: a flagged sample without a value is a sample the store holds (an invalid reading), and a tick read
+    /// twice holds a sample when either read does.
+    #[test]
+    fn a_flag_or_a_second_read_of_a_tick_holds_a_sample() {
+        let points = vec![
+            point(10, None, SampleFlags::SOURCE_ERROR),
+            point(20, None, SampleFlags::NONE),
+            point(20, Some(2.0), SampleFlags::NONE),
+            point(30, None, SampleFlags::NONE),
+        ];
+        assert_eq!(moved_chunk_runs(&points, (0, 100)), vec![(30, 100)]);
     }
 }
