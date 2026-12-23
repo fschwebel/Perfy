@@ -1069,8 +1069,8 @@ before it runs as a service (AGENTS.md §6).
   evaluation reads when the Explain that reads ends (after the relabel's step when the relabel has the next turn,
   below), whichever thread the scheduler wakes first. Without it, Explains asked back to back (two callers, or one
   caller while the processors are saturated, a build for example, where the query threads above normal priority
-  win the turn over the worker's below-normal thread) took the turn in succession for the evaluation's whole 10 s,
-  after which it read beside one. The Explains pay with more waiting, still bounded by each one's deadline (more
+  win the turn over the worker's below-normal thread) took the turn in succession ahead of the woken evaluation,
+  and when they did so for its whole 10 s it read beside one. The Explains pay with more waiting, still bounded by each one's deadline (more
   `Timeout`s during a long evaluation, ipc.md §6.5); the worker's evaluations are spaced by its schedule, so Explains
   get turns between them, while callers that ask the query pool's Advice again at once can keep an evaluation
   waiting at every hand-off, and Explains then time out until those callers stop. Explains, and the Advice evaluated

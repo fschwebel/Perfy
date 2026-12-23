@@ -712,8 +712,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   next turn, so that two callers asking again at once cannot hold it off (analytics.md §11.3): an `Explain` that
   waits then also waits for that one step. Since item 603 an `Explain` that has not taken its turn also waits while
   an Advice evaluation waits for its own, so that the evaluation reads when the turn is next handed over (after the
-  relabel's step when the relabel has it) and not after a stream of `Explain`s that each took the turn first, after
-  which it read beside one (analytics.md §11.3, §12): during a long evaluation more `Explain`s get the `Timeout`
+  relabel's step when the relabel has it) and not after a stream of `Explain`s that each took the turn first (a
+  stream that lasted its whole 10 s had it read beside one; analytics.md §11.3, §12): during a long evaluation more `Explain`s get the `Timeout`
   above, and while callers ask the pool's `Advice` again at once (it is not spaced as the worker's evaluations are)
   every `Explain` asked meanwhile does. An `Advice` evaluated on the pool, when the
   background worker did not start, takes the same turn, and since item 602 waits for it as an `Explain` does: at

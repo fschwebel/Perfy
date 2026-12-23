@@ -502,9 +502,11 @@ fn evaluation_beside_two_callers_that_explain_again_at_once(pool: bool) -> (u32,
 }
 
 /// Item 603 (BC-3683): an Advice evaluation of the worker that asks while two callers' Explains follow each other
-/// takes its turn when the Explain that reads ends, before any further Explain, and so reads alone. Before the item
-/// the caller that ended its Explain took the turn again at once, and the evaluation waited its whole bound and then
-/// read beside an Explain.
+/// takes its turn when the Explain that reads ends, before any further Explain. Before the item the callers took the
+/// turn ahead of the waiting evaluation again and again (20 to 191 Explain turns in measured runs, a delay of tens to
+/// hundreds of milliseconds, within its 3 s bound), after which it read alone: it reads beside an Explain only when
+/// such a stream outlasts its bound, the case
+/// `a_waiting_evaluation_never_reads_beside_an_explain_asked_again_as_the_turn_is_handed_over` shows.
 #[test]
 fn a_waiting_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_that_ask_again_at_once()
  {
@@ -529,6 +531,54 @@ fn a_waiting_pool_evaluation_takes_the_next_turn_before_the_explains_of_two_call
     );
 }
 
+/// Rounds, of 3, in which an Advice evaluation (on the query pool when `pool`) asked with a 200 ms bound while an
+/// Explain reads read beside an Explain (`late_explain`): in each round the caller whose Explain reads ends it and at
+/// once asks another, which it holds 400 ms, longer than the evaluation's bound. Without the evaluation's precedence
+/// the caller, still running, takes the turn before the evaluation it woke, which then reads beside it when its bound
+/// ends.
+fn late_reads_beside_an_explain_asked_again_at_once(pool: bool) -> u32 {
+    let turns = Arc::new(ReadTurns::default());
+    let mut late = 0;
+    for _ in 0..3 {
+        let first = turns.explain(Instant::now() + Duration::from_secs(30));
+        let evaluation = {
+            let turns = Arc::clone(&turns);
+            std::thread::spawn(move || {
+                let wait = Duration::from_millis(200);
+                let turn = if pool {
+                    turns.advice_by(wait, Instant::now() + Duration::from_secs(30))
+                } else {
+                    Some(turns.advice(wait))
+                };
+                turn.is_none_or(|t| t.late_explain)
+            })
+        };
+        until_state(&turns, |s| s.evaluations == 2);
+        drop(first);
+        if let Some(again) = turns.explain(Instant::now() + Duration::from_secs(30)) {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(again);
+        }
+        late += u32::from(evaluation.join().expect("evaluation thread"));
+    }
+    late
+}
+
+/// Item 603 (BC-3683): an Advice evaluation, the worker's or the query pool's, that waits while an Explain reads never
+/// reads beside the Explain its caller asks again as the turn is handed over: it takes the turn first and the Explain
+/// waits for it. Before the item the caller took the turn again at once and the evaluation read beside its Explain
+/// once its bound ended, the path to the summed peaks of analytics.md §12.
+#[test]
+fn a_waiting_evaluation_never_reads_beside_an_explain_asked_again_as_the_turn_is_handed_over() {
+    assert_eq!(
+        (
+            late_reads_beside_an_explain_asked_again_at_once(false),
+            late_reads_beside_an_explain_asked_again_at_once(true)
+        ),
+        (0, 0)
+    );
+}
+
 /// Polls `ready` on the turns' state every millisecond, for at most 10 s.
 fn until_state(turns: &ReadTurns, ready: impl Fn(&State) -> bool) {
     let t = Instant::now();
@@ -537,10 +587,10 @@ fn until_state(turns: &ReadTurns, ready: impl Fn(&State) -> bool) {
     }
 }
 
-/// Item 603 (BC-3683): when an Explain ends while the relabel, an Advice evaluation and another Explain all wait, the
-/// relabel takes its next turn first (it was given it, BC-3626), then the evaluation, then the Explain.
-#[test]
-fn the_relabel_then_a_waiting_evaluation_then_an_explain_take_the_turns_handed_over() {
+/// The order in which the relabel, an Advice evaluation and two Explains take the turns handed over when an Explain
+/// ends while the relabel, the evaluation and one Explain wait (asked in that order); the other Explain is asked the
+/// moment the relabel's step ends, by a thread that runs then (the relabel's own here, as a query thread would).
+fn turns_handed_over_after_an_explain_and_a_relabel_step() -> Vec<&'static str> {
     let turns = Arc::new(ReadTurns::default());
     let order = Arc::new(Mutex::new(Vec::new()));
     let took = |name: &'static str, order: &Mutex<Vec<&'static str>>| {
@@ -557,6 +607,11 @@ fn the_relabel_then_a_waiting_evaluation_then_an_explain_take_the_turns_handed_o
             if turns.take_relabel(&AtomicBool::new(false)) {
                 took("relabel", &order);
                 turns.release_relabel();
+                // Asked at once, while the evaluation the release woke is not running yet.
+                if let Some(turn) = turns.explain(Instant::now() + Duration::from_secs(30)) {
+                    took("explain", &order);
+                    drop(turn);
+                }
             }
         })
     };
@@ -584,8 +639,22 @@ fn the_relabel_then_a_waiting_evaluation_then_an_explain_take_the_turns_handed_o
     for thread in [relabel, advice, explain] {
         thread.join().expect("thread");
     }
-    let order = order.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert_eq!(order, ["relabel", "advice", "explain"]);
+    let order = order.lock().unwrap_or_else(PoisonError::into_inner);
+    order.clone()
+}
+
+/// Item 603 (BC-3683): when an Explain ends while the relabel, an Advice evaluation and another Explain all wait, the
+/// relabel takes its next turn first (it was given it, BC-3626), then the evaluation, then the Explains, the one asked
+/// as the relabel's step ends included: before the item that one took the turn ahead of the evaluation the end of the
+/// step woke (in about 9 rounds of 10), so the evaluation's place after the relabel's step depended on which thread
+/// the scheduler ran first. Three rounds, so that a lost precedence fails the test even when one round's race goes
+/// the other way.
+#[test]
+fn the_relabel_then_a_waiting_evaluation_then_an_explain_take_the_turns_handed_over() {
+    let rounds: Vec<_> = (0..3)
+        .map(|_| turns_handed_over_after_an_explain_and_a_relabel_step())
+        .collect();
+    assert_eq!(rounds, [["relabel", "advice", "explain", "explain"]; 3]);
 }
 
 /// Item 603: an Advice evaluation that stops waiting without its turn (the pool's, past its deadline) or that reads

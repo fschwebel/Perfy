@@ -25,10 +25,10 @@
 //!   turn yet also waits while an evaluation (the worker's or the query pool's) waits, so the evaluation takes the
 //!   turn at the next hand-off (after the relabel's step when the relabel has the next turn), whichever thread the
 //!   scheduler wakes first. Without this, Explains asked back to back (two callers, or one caller while the
-//!   processors are saturated, which favours the above-normal query threads over the worker's below-normal one) held
-//!   the turn in succession for the evaluation's whole [`ADVICE_WAIT`], after which it read beside one. The Explains
-//!   pay with more waiting, bounded by each one's request deadline (a `Timeout` during a long evaluation). The
-//!   worker's evaluations are spaced by its schedule, so Explains get turns between them; the query pool's Advice is
+//!   processors are saturated, which favours the above-normal query threads over the worker's below-normal one) took
+//!   the turn in succession ahead of the woken evaluation, and when they did so for its whole [`ADVICE_WAIT`] it read
+//!   beside one. The Explains pay with more waiting, bounded by each one's request deadline (a `Timeout` during a
+//!   long evaluation). The worker's evaluations are spaced by its schedule, so Explains get turns between them; the query pool's Advice is
 //!   not spaced, and callers asking it again at once can keep an evaluation waiting at every hand-off, so that
 //!   Explains time out until those callers stop (an Explain still never waits past its deadline, and the relabel
 //!   still has its next turn).
