@@ -239,6 +239,9 @@ enum State {
     /// Full data, with the SATA hard disk busy writing and its SMART wear not read yet (the first reading is due
     /// within 10 minutes), and removable and virtual drives the service lists but reads nothing from (item 369).
     Drives,
+    /// Full data, with the last hour's Bottlenecks answer holding spans whose stored labels were not read, next to a
+    /// plain gap, and a count of older spans left out (item 531, item 594).
+    NotRead,
 }
 
 /// A user action, located on the kittest twin.
@@ -554,6 +557,57 @@ fn scenes() -> Vec<Scene> {
                 Full,
                 "full-details",
                 "Bottlenecks with Details on: the resource, score, tag and events lanes; the second in the middle explained",
+            )
+        },
+        // Item 594: the look of item 531, a Not read span told apart from a gap, and the count left out.
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::Click("Bottlenecks lanes")],
+            scroll: false,
+            ..scene(
+                Timeline,
+                "timeline",
+                NotRead,
+                "not-read",
+                "Bottlenecks, last hour: a gap at the start, three spans whose stored labels were not read (one of 5 min), and a count of older spans left out",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::Click("5 min"), Action::Click("Bottlenecks lanes")],
+            scroll: false,
+            ..scene(
+                Timeline,
+                "timeline",
+                NotRead,
+                "not-read-5min",
+                "Bottlenecks over the answer with not-read spans, in 5 min strips: a strip whose seconds without a run are mostly not read is drawn Not read",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[
+                Action::Click("Details: off"),
+                Action::Click("Bottlenecks lanes"),
+            ],
+            scroll: false,
+            ..scene(
+                Timeline,
+                "timeline",
+                NotRead,
+                "not-read-details",
+                "Bottlenecks with Details on, over the answer with not-read spans: the Not read parts in the lanes and the note under them",
+            )
+        },
+        Scene {
+            range: Some(RangePreset::Hour1),
+            actions: &[Action::Click("What limited my machine?")],
+            ..scene(
+                History,
+                "history",
+                NotRead,
+                "limited-not-read",
+                "Measurements, range 1 h, the view 'What limited my machine?' over the answer with not-read spans: the Not recorded lane's Not read parts, its legend entry and the count left out",
             )
         },
         scene(
@@ -1010,6 +1064,8 @@ struct Served {
     pipe_v1: bool,
     /// The metric of each label series answered from the hour (item 282, `labels::extend`).
     labels: std::collections::BTreeMap<perfy_model::identity::SeriesId, String>,
+    /// The Bottlenecks answer with not-read spans of [`State::NotRead`]; without it, [`timeline_hour`].
+    not_read: Option<NotReadAnswer>,
 }
 
 impl Served {
@@ -1020,6 +1076,7 @@ impl Served {
             dropped: false,
             pipe_v1: false,
             labels: std::collections::BTreeMap::new(),
+            not_read: None,
         }
     }
 }
@@ -1130,7 +1187,25 @@ impl DataSource for Served {
         &mut self,
         _: &perfy_wire::timeline::TimelineRequest,
     ) -> Result<perfy_wire::timeline::TimelineReply, SourceError> {
-        Ok(timeline_hour())
+        Ok(self
+            .not_read
+            .as_ref()
+            .map_or_else(timeline_hour, |a| a.reply.clone()))
+    }
+    fn timeline_not_read(
+        &mut self,
+        request: &perfy_wire::timeline::TimelineRequest,
+    ) -> Result<perfy_wire::timeline::TimelineNotRead, SourceError> {
+        let reply = self.timeline(request)?;
+        let (not_read, not_read_left_out) = self
+            .not_read
+            .as_ref()
+            .map_or((Vec::new(), 0), |a| (a.spans.clone(), a.left_out));
+        Ok(perfy_wire::timeline::TimelineNotRead {
+            reply,
+            not_read,
+            not_read_left_out,
+        })
     }
     fn explain(
         &mut self,
@@ -1434,6 +1509,72 @@ fn timeline_hour() -> perfy_wire::timeline::TimelineReply {
             text: Line::cut("mark build-start"),
         }],
         notes: Vec::new(),
+    }
+}
+
+/// The Bottlenecks answer of [`State::NotRead`] (item 594).
+struct NotReadAnswer {
+    reply: perfy_wire::timeline::TimelineReply,
+    spans: Vec<perfy_wire::timeline::NotReadSpan>,
+    left_out: u32,
+}
+
+/// Older not-read spans the service left out in [`State::NotRead`]. A service counts them only past its cap of 256
+/// spans, and the window does not check that, so a short list shows the count's note.
+const NOT_READ_LEFT_OUT: u32 = 12;
+
+/// [`timeline_hour`] with the stored labels of three spans not read, and a plain gap: the idle run of the first
+/// 5 minutes is not stored (a gap); the spans 1500 to 1800 s (5 min, a block that does not decode), 2460 to 2580 s
+/// (2 min, a block in quarantine, the whole run of the VRAM limit) and 3300 to 3390 s (90 s) have no run although
+/// labels were stored.
+fn timeline_not_read_hour() -> NotReadAnswer {
+    use perfy_wire::timeline::{NotReadCause, NotReadSpan, TimelineRun};
+    let t = |s: i64| Timestamp::from_secs(machine::END_S - i64::from(machine::LIVE_S) + s);
+    let secs = |a: Timestamp, b: Timestamp| {
+        u32::try_from(b.micros_since(a) / 1_000_000).expect("short run")
+    };
+    let spans = [
+        (1500, 1800, NotReadCause::Undecodable),
+        (2460, 2580, NotReadCause::Quarantined),
+        (3300, 3390, NotReadCause::Undecodable),
+    ]
+    .map(|(a, b, cause)| NotReadSpan {
+        from: t(a),
+        to: t(b),
+        cause,
+    });
+    let mut reply = timeline_hour();
+    // The gap: the first run is not there.
+    reply.runs.remove(0);
+    let cut = |runs: Vec<TimelineRun>, span: &NotReadSpan| -> Vec<TimelineRun> {
+        let mut out = Vec::new();
+        for run in runs {
+            if run.to <= span.from || run.from >= span.to {
+                out.push(run);
+                continue;
+            }
+            if run.from < span.from {
+                let mut head = run.clone();
+                head.to = span.from;
+                head.seconds = secs(head.from, head.to);
+                out.push(head);
+            }
+            if run.to > span.to {
+                let mut tail = run;
+                tail.from = span.to;
+                tail.seconds = secs(tail.from, tail.to);
+                out.push(tail);
+            }
+        }
+        out
+    };
+    for span in &spans {
+        reply.runs = cut(std::mem::take(&mut reply.runs), span);
+    }
+    NotReadAnswer {
+        reply,
+        spans: spans.to_vec(),
+        left_out: NOT_READ_LEFT_OUT,
     }
 }
 
@@ -1986,6 +2127,10 @@ fn feed(state: State, data: &Data) -> Box<dyn Feed> {
         State::Drives => Box::new(InlineFeed::new(Served::new(full_source(drives(
             data.live.clone(),
         ))))),
+        State::NotRead => Box::new(InlineFeed::new(Served {
+            not_read: Some(timeline_not_read_hour()),
+            ..Served::new(full_source(data.live.clone()))
+        })),
         State::Week => {
             let mut source = TraceSource::new(data.week.clone())
                 .with_inventory(machine::inventory())
@@ -3711,5 +3856,36 @@ mod tests {
         assert!(release_focus(&h.ctx));
         h.run_steps(FOCUS_RELEASE_FRAMES as usize);
         assert!(!outlined(&h, lanes), "after the release");
+    }
+
+    /// Item 594: the review scenes of not-read spans hold what item 531's look is checked on: Bottlenecks words the
+    /// plain gap, the spans' total and the count of older spans left out, and Measurements' lanes word the count.
+    #[test]
+    fn the_not_read_scenes_show_spans_and_the_count_left_out() {
+        let data = data();
+        let note = perfy::ui::pages::timeline::not_read_left_out_text(NOT_READ_LEFT_OUT)
+            .expect("a count above 0 has a note");
+        let mut h = twin_of("timeline", "not-read", &data);
+        h.run_steps(5);
+        assert!(
+            !texts_with(&h, "Not recorded: 1 gap").is_empty(),
+            "the plain gap: {:?}",
+            texts_with(&h, "Not recorded")
+        );
+        assert!(
+            !texts_with(&h, "Not read: 8\u{a0}min").is_empty(),
+            "the spans' total: {:?}",
+            texts_with(&h, "Not read")
+        );
+        assert!(
+            !texts_with(&h, &note).is_empty(),
+            "the note under Bottlenecks"
+        );
+        let mut h = twin_of("history", "limited-not-read", &data);
+        h.run_steps(5);
+        assert!(
+            !texts_with(&h, &note).is_empty(),
+            "the note under Measurements' lanes"
+        );
     }
 }
