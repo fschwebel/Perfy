@@ -1867,6 +1867,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     helper now asks the flush again while the writer has not answered, up to 30 s (`flush_until_answered`). Its class
     search fixed two barriers on the writer's 2 s status wait, and its review (da7d202b) the sink test's flush, two
     tests that read a status line and the console host's stop line (BC-3653, BC-3654).
+  - item 560 (066b192a), 2026-12-23: the two oracle tests that SG3a-LS1 gave 300 s commit without a flush (medians 84 s
+    and 69 s before, 3.5 s and 1.8 s after) and left the override; the crash matrix keeps it (BC-3334, BC-3665).
+  - item 596 (50746645), 2026-12-23: the tests of perfy-collector `ipc::advice_bg` capped their waits on the
+    below-normal-priority evaluation thread at 10 or 20 s, paced the two-readers test by 30 ms evaluations and a request
+    at 100 ms, and `live_answer` let its time leave the live window; under 64 busy processes on 32 logical processors
+    the two-readers test failed 20 of 20 runs and the module 15 of 20 before, none of 20 after. Its review (a862db42)
+    brought the new cap from 120 s, the hang limit, to 60 s (BC-3668, BC-3669).
 
 ### BC-91 Retry without backoff on a condition that can persist
 
@@ -2107,6 +2114,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     bisect skips them (`git bisect skip`). They stay as made, since a commit is never rewritten. Prevention for a
     replay: after a pick that adapts code to a type changed on main, check each later clean pick with `cargo check
     --workspace --all-targets` before the next pick.
+  - 2026-12-23 (batch 22): the clean pick of item 560's review fix (5bb12658), which adds a scan that fails a test store
+    writer not followed by `no_flush` or a `// keeps FULL` mark
+    (`every_test_writer_commits_without_a_flush_or_says_why_not`, perfy-store and perfy-collector), met four writers
+    that the advice track had added on another branch (items 584 and 581, recorded in batch 21): the gate of the next
+    pick failed on both scans; fixed by the integration commit 18808b25, gated before the pick was made again.
 
 ### BC-120 Hardware left selected on an error path
 
@@ -19310,13 +19322,18 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   "no_flush|\"synchronous\", \"OFF\"" crates`). Extended by review 523-tests-2 (2026-12-21): the earlier `--glob
   '*tests*.rs'` missed 15 files with store writers in test code and listed 19 without one.
 - **Prevention**: a test that checks what its store holds commits without a flush: `no_flush` on its writer's connection
-  (perfy-store `retention_tests.rs` and `stats.rs`, perfy-collector `analytics::tests::no_flush`; docs/dev/testing.md
-  section 4, "Stores written by tests"). The daily job's crash matrix and the kill harness keep `synchronous=FULL`. A
-  writer without flushes is opt-in per test, not a default of a shared fixture: perfy-store `testutil::fixture` also
-  makes the crash matrix's template and the kill harness's child writer (`recovery_child`). An integration test under
-  `tests/` cannot import `analytics::tests::no_flush` and needs a helper of its own.
-- **Regression test**: none. The change makes tests faster, not different: a time limit on them would fail under load
-  (BC-87), and a scan of the test sources would need a mark for the tests that keep `FULL`.
+  (perfy-store `testutil::no_flush` and `no_flush_conn`, perfy-collector `analytics::tests::no_flush`;
+  docs/dev/testing.md section 4, "Stores written by tests"); a test writer that keeps `FULL` says why with
+  `// keeps FULL: <reason>` on its line or the 3 lines above, and one scan per crate enforces both (item 560). The daily
+  job's crash matrix and the kill harness keep `synchronous=FULL`. A writer without flushes is opt-in per test, not a
+  default of a shared fixture: perfy-store `testutil::fixture` also makes the crash matrix's template and the kill
+  harness's child writer (`recovery_child`). An integration test under `tests/` cannot import a crate-private helper and
+  needs one of its own. Bare `db::open` connections that write a few rows are not scanned.
+- **Regression test**: default tier: perfy-store `testutil::every_test_writer_commits_without_a_flush_or_says_why_not`,
+  perfy-collector `analytics::tests::every_test_writer_commits_without_a_flush_or_says_why_not` and perfy
+  `power_tiers::every_test_writer_commits_without_a_flush_or_says_why_not` (with one mark and one `no_flush` removed,
+  the perfy-store and perfy-collector scans failed and named the two calls), and the unit tests of
+  `perfy_testkit::sources`. No time limit: it would fail under load (BC-87).
 - **Instances**:
   - item 510 (e009c2d5), 2026-12-21: the Advice replay tests above, open. The direct writers of `advice_cmd::tests` can
     call `no_flush` on their connection. The console-host replays (`analytics::tests::replay`) open the store through
@@ -19330,18 +19347,39 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     other tracks running). `advice_cmd::tests` went from 53.0 s to 3.4 s, and the 40 `workload_cmd` tests without a
     replay from 30.2 s to 12.0 s. Open: the 26 `workload_cmd` tests that replay through the console host (275.4 s
     before, 281.0 s after), whose writer is the host's own (a collector setting, next step 523).
-  - review 523-tests-2 of 9d141ad6, 2026-12-21 (fa78fa86): found by the extended search, open, not measured (133 store
-    writers in the test code of 42 files, 29 of them without a flush): the Advice writers (next step 523) of
+  - review 523-tests-2 of 9d141ad6, 2026-12-21 (fa78fa86): found by the extended search (133 store
+    writers in the test code of 42 files, 29 of them without a flush), not measured, all fixed by item 560
+    (066b192a): the Advice writers of
     perfy-collector `advice_reads_tests` (1), `advice_memo_tests` (1), `advice_cpu_tests` (2), `advice_drive_tests` (2),
     `advice_points_tests` (2), the slow-tier `advice_measure_tests` (3), `advice_refresh::tests` (2),
     `ipc::advice_wire::tests` (1) and `tests/query_advice.rs` (6; the review measured its three slowest tests at 4.6 to
-    8.8 s with 4 test threads); the other writers (next step 560): 37 in 16 other perfy-collector files, 46
+    8.8 s with 4 test threads); the other writers: 37 in 16 other perfy-collector files, 46
     in 13 perfy-store files, among them `testutil::fixture` (198 calls in 28 files, 5 of them followed by `no_flush`),
     whose tests include the oracle tests `query::tests::raw_queries_equal_the_m4_oracle` and
     `jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing`, and 1 in perfy
     `tests/power_tiers.rs`. Review 523-tests-1 (fa78fa86): testing.md section 4 gave the rule as done and named the
     console-host replays among the tests that keep `FULL`; it now says where the rule holds, which writers still flush
     (the oracle tests not moved yet) and that a writer without flushes is opt-in per test.
+  - item 560 (066b192a), 2026-12-23, fixed: the other test writers. perfy-store: every `testutil::fixture` call outside
+    the durability tests (198 calls in 28 files) and every `Writer::new` or `Writer::resume` of a test in the catalogue,
+    quarantine, inventory, format_stats, capped, jobs, migrate, relabel, query, writer and rmsdk_repair tests, with
+    `testutil::no_flush` and `no_flush_conn` (new). perfy-collector: 37 writers in 16 files and the Advice test writers
+    that item 523 left open (`advice_reads`, `advice_memo`, `advice_cpu`, `advice_drive`, `advice_points`,
+    `advice_measure`, `advice_refresh`, `ipc::advice_wire`), with `analytics::tests::no_flush`. `tests/query.rs` (2
+    writers), `tests/query_advice.rs` (6) and perfy `tests/power_tiers.rs` (1) each got a `no_flush` of their own. Kept
+    at `FULL` on purpose: the daily job's crash matrix and its template `sealed_fixture`, the kill harness
+    (`recovery_tests.rs`), the child writers and the writers after the kill of the migrate, relabel and rmsdk crash and
+    kill tests, and the benchmarks (`bench_tests.rs`, `bench_replay.rs`). Measured (nextest archives, three interleaved
+    runs of each build, 8 test threads, other builds and tests running): the 1,906 tests of perfy-store, perfy-collector
+    and `power_tiers` 3,770 s to 2,045 s (sums of per-test medians); the two oracle tests 84 s and 69 s to 3.5 s and 1.8
+    s; `tests/query.rs` and `tests/query_advice.rs` 112 s to 4.3 s. Still open: the console-host replays of
+    `analytics::tests::replay` (next step 523).
+  - review of item 560 (5bb12658), 2026-12-23: the rule had no check, so a new test writer without `no_flush` passed,
+    only slower. perfy-testkit `sources::flushing_store_writers` and one scan per crate now fail on it, and the 12
+    perfy-store writers that keep `FULL` outside `bench_tests.rs` and `recovery_tests.rs` carry `// keeps FULL:
+    <reason>`. The connections that a test opens with `db::open` to write a few rows without a `Writer`
+    (`recompute_facts_tests.rs`, `ipc/last_names.rs`, `timeline_tests.rs`, `tests/diagnostics.rs`) keep `FULL` and are
+    not scanned (testing.md section 4).
 
 ### BC-3335 A SQLite database a test makes under the build folder, whose path grows with the checkout's
 
@@ -22092,9 +22130,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - `the_kept_label_rollup_hit_holds_one_row_at_a_time` (4f8dccbb: the hit path `rows_unchanged`)
   - The first four fail on the base with the earlier reads' holdings counted.
   - `the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound` (perfy-collector, item 574): capped chunks
-    are read while the capped version chunk is kept; peak 21 414 904 bytes, above `OLD_CHUNKS_READ` plus one cap and at
-    most `OLD_CHUNKS_HELD`. It failed with the batch limit removed (42 830 043 bytes held, on 9c363d30's layout) and
-    fails with the kept version chunk left out of the count (peak 10 708 990).
+    are read while the capped version chunk is kept; peak 21 414 904 bytes (21 415 962 since item 604, which counts the
+    version chunk the plan keeps from its first view), above `OLD_CHUNKS_READ` plus one cap and at most
+    `OLD_CHUNKS_HELD`. It failed with the batch limit removed (42 830 043 bytes held, on 9c363d30's layout) and fails
+    with the kept version chunk left out of the count (peak 10 708 990).
 - **Instances**:
   - item 543 (0b44f3a8), 2026-12-22, fixed: `reader::read_sealed`; `label_rollup::sealed_rows` (replaced by the reads
     inside `records` and `rows_unchanged`, the kept copy bounded at 8 MiB); the ticks rows of
@@ -23060,9 +23099,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: `rg -n "on_pool_capped|on_pool\(" crates/perfy-collector/src/ipc/session.rs`. For each request: is its
   peak documented or measured above a few MB, and does its job take `ctx.turns` and keep the turn bound until the read
   ends? Also check every evaluation path outside `advice_bg::taking_turns`.
+  For each job that waits before it reads (a read turn, a lock): does the wait end at its request's deadline, so that
+  the job neither reads nor holds its query thread after its caller got `Timeout` (item 602)?
 - **Prevention**:
-  - A large reader takes a read turn: `ReadTurns::explain` until its request's deadline (no read once the deadline has
-    passed), or `ReadTurns::advice` with its bound.
+  - A large reader takes a read turn: `ReadTurns::explain` or `ReadTurns::advice_by` until its request's deadline (no
+    read once the deadline has passed); `ReadTurns::advice` with its bound only for the background worker, which has no
+    request deadline.
   - The job is a function that runs the read inside the turn (`session::explain_in_turn`, `session::advice_on_pool`).
   - Each turn's doc comment says what the turn bounds. TM-93 lists which reads take turns.
 - **Regression test**: default tier, perfy-collector:
@@ -23077,6 +23119,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - `ipc::tests::the_explain_job_holds_its_turn_while_it_reads` (fails with the turn dropped before the read),
     `the_explain_job_never_reads_when_its_turn_is_not_free_at_its_deadline` (fails when the job reads after a refused
     turn), `os_an_advice_on_the_pool_waits_while_an_explain_reads` (fails without the pool Advice's turn).
+  - `ipc::tests::os_a_pool_advice_held_past_its_deadline_times_out_and_leaves_its_thread_and_slot` (fails with the old
+    10 s wait: a job slot still held 1 s after the `Timeout`),
+    `os_a_pool_advice_past_its_deadline_neither_takes_the_turn_nor_records_an_evaluation` (fails with it: one evaluation
+    recorded past its deadline),
+    `read_turns::tests::an_advice_turn_held_past_its_deadline_is_not_taken_and_leaves_the_parked_blocks`,
+    `an_advice_turn_with_a_deadline_is_taken_only_before_it` (item 602). In these tests the blocks parked under the
+    relabel's turn stand in for "the turn was not taken".
 - **Instances**:
   - item 572 (7276bc89), 2026-12-23: `Explain` (fixed: the job reads in its turn).
   - found by the class search (7276bc89), 2026-12-23: an `Advice` evaluated on the query pool when the background worker
@@ -23086,6 +23135,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the deadline has passed).
   - Checked and left: Timeline, Compare, Sessions, QuerySeries, QuerySeriesMeans, QueryRecords and HistorySpan still
     read beside a relabel step and beside each other (TM-93 lists them). Their peaks were not measured.
+  - item 602 (a68c2116, then 02d0d590 after its review), 2026-12-23, from the security review of batches 18 and 19
+    (finding turns-1): the Advice evaluated on the query pool waited up to `ADVICE_WAIT` (10 s) for its turn, twice its
+    5 s query timeout; after its caller had received `Timeout`, it took the turn and recorded a failed evaluation 'past
+    its deadline', and it held a query thread and one of its caller's job slots for up to 10 s (fixed:
+    `ReadTurns::advice_by` with the request's deadline).
+  - Checked and left (item 602): no other pool job waits before it reads; the `StoredTotals` waits run outside the pool,
+    and kept reads use `try_lock`.
 
 ### BC-3626 A background worker that yields to requests with no spacing waits without bound
 
@@ -23212,3 +23268,163 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: the in-loop status line keeps the service's 2 s (the tests that read it accept the line written
     when the writer did not answer); the store-check status read of `host.rs` (2 s) feeds only the store watch, and no
     test reads its output.
+
+### BC-3665 A hang-limit override that outlives the cause it was set for
+
+- **Class**: an override in `.config/nextest.toml` raises the hang limit of tests named one by one, because they wait on
+  something (here the disk's flushes at `synchronous=FULL`, BC-87). When a later change removes that wait, the override
+  and its comment remain. A real hang in those tests then goes unreported for 300 s instead of 120 s, and the comment is
+  wrong.
+- **Seen in**: item 560 (066b192a), 2026-12-23: once item 560 brought `query::tests::raw_queries_equal_the_m4_oracle`
+  and `jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing` from 84 s and 69 s to
+  3.5 s and 1.8 s (medians), the 300 s limit set for their flush wait and its comment ("They keep the production
+  durability") no longer held; the override and its comment changed in the same commit.
+- **Search**: the overrides in `.config/nextest.toml` whose `terminate-after` is above the profile's. For each test
+  named, compare its duration over several runs (JUnit) with the limit.
+- **Prevention**: change the override and its comment in the same commit as the change that removes its cause. Changing
+  that file widens the gate to the whole workspace.
+- **Regression test**: none: a duration check would fail under load (BC-87).
+- **Instances**:
+  - item 560 (066b192a), 2026-12-23: the two oracle tests left the override. The crash matrix
+    (`jobs::tests::a_crash_in_the_daily_job_resumes_exactly`) keeps it: it tests a crash at `FULL` (medians 110 s before
+    and 84 s after the change, 145 s in one earlier run).
+
+### BC-3668 A test waits on a below-normal-priority worker with a fixed short cap or a fixed pace
+
+- **Class**: a form of BC-87. A background worker's evaluation thread runs below normal priority: the Advice worker's
+  `perfy-advice` thread, the totals scan (`perfy-totals-scan`), the relabel worker. Under a CPU-bound load it gets the
+  CPU every few seconds, not every few milliseconds. Two forms:
+  - A test caps its wait for the worker's events at 5 to 20 s, paces its steps by the worker's speed (a 30 ms
+    evaluation, a request at 100 ms, a 5 s bound on an interrupt) or infers an order of events from that speed: it ends
+    before the events it waits for.
+  - A test caps its wait at or above the nextest hang limit (120 s in the default profile): a wait whose event never
+    comes is cut off by nextest as a TIMEOUT, without the test's message, and a test with two such waits never reaches
+    its assertion.
+- **Seen in**: item 596 (50746645), 2026-12-23: under 64 busy processes on 32 logical processors (3 evaluations in
+  10 s), perfy-collector
+  `ipc::advice_bg::tests::two_readers_alternating_two_times_are_both_answered_and_the_kept_result_is_refreshed` failed
+  20 of 20 runs and whole-module runs of `ipc::advice_bg` failed 15 of 20. Review of item 596 (a862db42): the `WAIT` of
+  120 s that replaced the short caps equalled the hang limit.
+- **Search**: `rg -n "from_secs\((5|10|20|120)\)|from_millis\(1?00\)" crates/perfy-collector/src/ipc/advice_bg.rs
+  crates/perfy-collector/src/relabel_worker_tests.rs crates/perfy-collector/src/ipc/tests.rs`. Also each use of
+  `below_normal_priority` in non-test code (`perfy-advice`, `perfy-totals-scan`, relabel `run`), and the tests that wait
+  for that thread. Compare each cap with `slow-timeout` in `.config/nextest.toml`.
+- **Prevention**: every wait on the worker sits well below the nextest hang limit (`WAIT`, 60 s, against 120 s) and far
+  above the expected time, so the test reaches it only when the event never comes. It then fails at once with what it
+  waited for (`assert_waiting`), or the test's assertion follows it directly, so waits never add up. An order that
+  depends on timing is forced by an event instead (a gate the evaluation waits on until the test has asked). A bound on
+  an interrupt tells an interrupted job from one that ran to its own end (15 s against a 20 s end); it does not measure
+  speed (a 5 s bound).
+- **Regression test**: default tier, perfy-collector
+  `ipc::advice_bg::tests::two_readers_alternating_two_times_are_both_answered_and_the_kept_result_is_refreshed` asserts
+  the kept result at position exactly 1; it fails when the rule that runs a due kept result after a timed evaluation is
+  switched off. Also: 20 runs of it and of the whole module under the load above, and the stuck-evaluation check of
+  a862db42 (with an evaluation that sleeps 200 s, the test fails at 60 s with its message).
+- **Instances**:
+  - item 596 (50746645), 2026-12-23, all fixed: the two-readers test,
+    `a_time_beyond_the_slots_waits_until_an_answer_is_read`, `wait_for`, `timed_answer`, the clock waits (`wait_reads`,
+    `quiet`), the waits of the facts, refresh, first-request, slot and starve tests, and the 5 s bounds of the stop and
+    deadline tests.
+  - review of item 596 (a862db42), 2026-12-23, fixed: `WAIT` went from 120 s to 60 s, and `assert_waiting` was added to
+    `wait_for`, `wait_reads`, `quiet`, `timed_answer`, `live_answer` and the facts loop after a resume.
+  - Open (next step 601): the short caps (`from_secs(2|5|10)`) of `relabel_worker_tests.rs` (6) and `ipc/tests.rs` (12)
+    were counted but not read for this class; `handlers.rs` has none.
+
+### BC-3669 A counter that grows into a request's argument leaves the window where the request means what the test wants
+
+- **Class**: a test's retry loop passes the loop counter into the request (a time, an id, a sequence number). The longer
+  the wait, the further the argument moves, until the product treats it as another kind of request. In `live_answer`,
+  each call asked for `T0 + first + k`. After 300 calls the time was outside `LIVE_WITHIN` (300 s), so the call became a
+  request for a given time that nothing answered.
+- **Seen in**: item 596 (50746645), 2026-12-23: once its 10 s cap was widened, perfy-collector
+  `ipc::advice_bg::tests::one_evaluation_serves_every_reader_asking_for_now_within_the_gap` hung until the 120 s nextest
+  timeout in 6 of 20 whole-module runs under 64 busy processes on 32 logical processors.
+- **Search**: `rg -n "T0 \+ .*\bk\b|from_secs\(.*\+ *[a-z]\b" crates/perfy-collector/src/ipc/advice_bg.rs`, then every
+  retry loop whose counter enters the request.
+- **Prevention**: keep the argument within its window whatever the number of calls (`k % 100`).
+  `evaluations_as_of_now_start_at_least_the_gap_apart` already does (`k % 250`).
+- **Regression test**: none in code: the 20 whole-module runs under load (the hang in 6 of 20 runs before, in none of 20
+  after).
+- **Instances**:
+  - item 596 (50746645), 2026-12-23: `live_answer` (fixed). Checked: the only other counter in a request of this module
+    is the one in `evaluations_as_of_now_start_at_least_the_gap_apart`, which is bounded.
+
+### BC-3683 A waiting reader with priority gets no precedence when a turn is handed over
+
+- **Class**: readers of different priority share a turn, and the turn is handed over by waking every waiter
+  (`notify_all`); the first thread to take the mutex reads. Nothing gives the turn to the waiter that should go first. A
+  low-priority requester keeps winning if it ends its turn and asks again at once, or if it runs on a thread the
+  scheduler favours. The priority waiter is delayed, and when that lasts its whole bound it reads anyway beside the
+  others, so their peaks add up. Sibling of BC-3626: there the worker waits without bound; here the priority waiter
+  waits up to its bound and then breaks the exclusion.
+- **Seen in**: item 603 (2e705421, then 84e34a1f after its review), 2026-12-23, from the security review of batches 18
+  and 19 (finding turns-2, confirmed Low). In perfy-collector `read_turns`, `State::turn_waits` was
+  `relabel || reading > 0 || relabel_next`. Waiting Advice evaluations were counted only in `evaluations`, which only
+  `take_relabel` read, and `end_turn` gave the next turn only to the relabel. Explains asked back to back took the turn
+  ahead of the woken evaluation: two callers, or one caller while the processors are saturated, where the query threads
+  run above normal priority and the worker's evaluation thread below normal. Measured before the fix (test profile): 20
+  to 191 Explain turns taken while the evaluation waited. When such a stream lasted the evaluation's whole 10 s
+  `ADVICE_WAIT`, the evaluation read beside an Explain (`late_explain`; an Explain beside a 7-day evaluation reached
+  110.7 MB in item 572's measurement, above DEC-81's 100 MB).
+- **Search**: `rg -n "Condvar|notify_all|wait_timeout" crates --type rust`. For each wait shared by requesters of
+  different priority, ask whether the hand-off gives the turn to the priority waiter (through a count or a flag the
+  others wait on) or to whoever takes the mutex first.
+- **Prevention**: `State::advice_waits` counts the Advice evaluations that wait (from `advice` and `advice_by`). An
+  Explain that has not taken its turn waits while that count is above zero (`State::explain_waits`). The count drops
+  when the evaluation takes its turn, on time or late, or gives up (`give_up`). The relabel's `relabel_next` stays
+  ahead. The rule is stated in the module doc of read_turns.rs, analytics.md sections 11.3 and 12, ipc.md section 6.5
+  and TM-91.
+- **Regression test**: default tier, perfy-collector:
+  - `read_turns::tests::a_waiting_evaluation_never_reads_beside_an_explain_asked_again_as_the_turn_is_handed_over`
+    (worker and pool forms, 3 rounds each). Its caller asks again at once as the turn is handed over and holds the new
+    Explain past the evaluation's 200 ms bound. Before the fix the evaluation read beside it in 29 of 30 rounds over 5
+    runs (failed 5 of 5 runs); with the fix the test does not depend on scheduling.
+  - `the_relabel_then_a_waiting_evaluation_then_an_explain_take_the_turns_handed_over`: 3 rounds, with an Explain also
+    asked the moment the relabel's step ends. Expected order: relabel, advice, explain, explain. It failed 5 of 5 runs
+    before the fix, and 8 of 8 against a mutant that clears `advice_waits` when the relabel takes its turn.
+  - `a_waiting_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_that_ask_again_at_once` and its pool
+    form: the count of Explain turns taken while the evaluation waits must be at most 1. Before the fix they failed only
+    on that count (20 to 191 turns).
+  - `an_evaluation_that_stopped_waiting_holds_no_explain_back`: the count is released.
+- **Instances**:
+  - item 603 (2e705421, then 84e34a1f after its review), 2026-12-23, from the security review of batches 18 and 19
+    (finding turns-2): the Advice evaluations, the worker's and the query pool's, against Explains in `read_turns`
+    (fixed: `State::advice_waits`).
+  - Checked and left: the relabel already has `relabel_next` (BC-3626). Advice against Advice and Explain against
+    Explain have equal priority. The other Condvar waits (perfy-collect fault, frametiming supervisor, runtime and
+    schedule; advice_bg wake; handlers totals scan; layout `SuspendAck`; perfy-win power) share no turn between
+    priorities.
+
+### BC-3690 A staleness token read in a later snapshot than the data the result was computed from
+
+- **Class**: a planner computes a result from one read snapshot but takes the token that the writer compares before
+  applying it (a row's bytes, a version, a count) from a later snapshot. A change committed between the two passes the
+  writer's check, because the token already shows it, and the result computed from the earlier state is applied over it.
+  This is a form of BC-99 in an optimistic check: the token must come from the snapshot of the data, or from an earlier
+  one.
+- **Seen in**: security review of batches 18 and 19, finding relabel-1, 2026-12-23 (Low, pre-existing, widened by item
+  574); fixed by item 604 (11db30b3, then d33585bc after its review). `relabel::plan_block_with` computed `older` in its
+  first view but took `labels_read` from the old-chunk read after the replay. A rewrite R0 of the same block applied
+  during the replay (a commit the worker stopped waiting for after `COMMIT_TIMEOUT`) passed `apply`'s Stale check, and
+  the block's episodes and sessions were inserted a second time beside R0's rows. With old chunks read in several views,
+  earlier batches could also be patched from the state before R0.
+- **Search**: every record that carries what its producer read for the writer to compare, and every reader-plan /
+  writer-apply pair: `rg -n "labels_read|ticks_blob|Applied::Stale|chunk_read" crates/perfy-collector/src
+  crates/perfy-store/src`. For each, find the view that read the token and the views the result was computed from. A
+  token moved to an earlier view stays held longer: count it in the memory the plan holds through its replay.
+- **Prevention**: the token is read in the view where the plan reads what its result depends on (the plan's first view).
+  Later views compare with it and give up when it changed (`each_old_chunk` returns `OldChunks::Changed`). A token read
+  earlier than the data is safe: a change after it makes the apply stale. What the plan holds from the first view
+  through the replay (the label block and the `label.version` chunk) is stated in TM-93 (N3R-F20) and asserted against
+  the store's caps in `relabel.rs` (39 108 660 bytes at the caps).
+- **Regression test**: perfy-collector
+  `relabel::tests::a_plan_whose_block_is_rewritten_during_its_replay_inserts_no_row_twice`, `..._with_a_view_per_chunk`
+  and `a_block_rewritten_between_two_views_of_its_old_chunks_is_changed` (default tier, group live-f10d). All three
+  failed before the fix with the rows inserted twice.
+- **Instances**:
+  - item 604, 2026-12-23: `relabel::plan_block_with` and `relabel::each_old_chunk` (fixed, 11db30b3); the memory the
+    plan now holds through the replay, documented in TM-93 and analytics.md section 11.3 and asserted in `relabel.rs`
+    (d33585bc, review finding 604-tests-1).
+  - Checked, not instances: `relabel_worker::planned_block` and `keep` (token and ticks row read in one view before the
+    plan: earlier than the data, so safe); `each_old_chunk`'s ticks-row check (per view); `rmsdk_repair` (plans and
+    applies inside writer transactions); `sealed_label_days` (an entry is compared with the rows of the same snapshot).
