@@ -1223,6 +1223,12 @@ fn left_out_note(left_out: Duration) -> String {
 mod tests {
     use super::*;
 
+    /// The longest a test waits for an event it caused (BC-87): far above the expected time, and it is reached
+    /// only when the event never comes. The evaluation thread runs below normal priority, and under 64 busy
+    /// processes on 32 logical processors one evaluation took several seconds (three in 10 s), so a cap of 10 s
+    /// ended tests that only needed more time.
+    const WAIT: Duration = Duration::from_secs(120);
+
     fn timings() -> Timings {
         Timings {
             parts: vec![
@@ -1333,12 +1339,12 @@ mod tests {
         })
     }
 
-    /// Waits up to 10 s for `f` on the status.
+    /// Waits up to [`WAIT`] for `f` on the status.
     fn wait_for(record: &Evaluations, f: impl Fn(&AdviceStatusReply) -> bool) -> AdviceStatusReply {
         let start = Instant::now();
         loop {
             let s = record.status();
-            if f(&s) || start.elapsed() > Duration::from_secs(10) {
+            if f(&s) || start.elapsed() > WAIT {
                 return s;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -1368,7 +1374,7 @@ mod tests {
         let last = s.last.expect("an evaluation ended");
         assert_eq!(last.outcome, EvaluationOutcome::DeadlinePassed);
         assert!(
-            last.total_us < 5_000_000,
+            last.total_us < 15_000_000,
             "ended after {} us",
             last.total_us
         );
@@ -1412,11 +1418,11 @@ mod tests {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        /// Waits until the clock was read `n` more times (at most 10 s).
+        /// Waits until the clock was read `n` more times (at most [`WAIT`]).
         fn wait_reads(&self, n: u64) {
             let until = self.reads() + n;
             let start = Instant::now();
-            while self.reads() < until && start.elapsed() < Duration::from_secs(10) {
+            while self.reads() < until && start.elapsed() < WAIT {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1430,13 +1436,11 @@ mod tests {
             self.wait_reads(3);
         }
 
-        /// Waits until the clock was not read for 200 ms (at most 10 s): the worker waits for its next event.
+        /// Waits until the clock was not read for 200 ms (at most [`WAIT`]): the worker waits for its next event.
         fn quiet(&self) {
             let start = Instant::now();
             let (mut reads, mut since) = (self.reads(), Instant::now());
-            while since.elapsed() < Duration::from_millis(200)
-                && start.elapsed() < Duration::from_secs(10)
-            {
+            while since.elapsed() < Duration::from_millis(200) && start.elapsed() < WAIT {
                 std::thread::sleep(Duration::from_millis(10));
                 if self.reads() != reads {
                     (reads, since) = (self.reads(), Instant::now());
@@ -1569,7 +1573,7 @@ mod tests {
         let start = Instant::now();
         let answer = loop {
             match w.kept().map(|r| r.at) {
-                Err(e) if e == preparing() && start.elapsed() < Duration::from_secs(10) => {
+                Err(e) if e == preparing() && start.elapsed() < WAIT => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 other => break other,
@@ -1630,9 +1634,7 @@ mod tests {
         clock.sleep(10 * HOUR);
         w.trigger().resumed();
         let start = Instant::now();
-        while readings.load(std::sync::atomic::Ordering::SeqCst) == 0
-            && start.elapsed() < Duration::from_secs(10)
-        {
+        while readings.load(std::sync::atomic::Ordering::SeqCst) == 0 && start.elapsed() < WAIT {
             std::thread::sleep(Duration::from_millis(5));
         }
         clock.quiet();
@@ -1702,11 +1704,11 @@ mod tests {
         assert!(running.running, "the evaluation did not start");
         let started = Instant::now();
         assert_eq!(
-            w.stop_within(Duration::from_secs(5)),
+            w.stop_within(Duration::from_secs(15)),
             0,
             "the worker still runs"
         );
-        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(started.elapsed() < Duration::from_secs(15));
         let last = record.status().last.expect("an evaluation ended");
         assert_eq!(last.outcome, EvaluationOutcome::Stopped);
     }
@@ -1855,7 +1857,7 @@ mod tests {
         let start = Instant::now();
         let answer = loop {
             match w.kept().map(|r| r.at) {
-                Err(e) if e == preparing() && start.elapsed() < Duration::from_secs(10) => {
+                Err(e) if e == preparing() && start.elapsed() < WAIT => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 other => break other,
@@ -1902,9 +1904,7 @@ mod tests {
         wait_for(&record, |s| s.computed_at.is_some());
         // The readings go on after the panic and without a client; the ninth one finds a change.
         let start = Instant::now();
-        while readings.load(std::sync::atomic::Ordering::SeqCst) < 10
-            && start.elapsed() < Duration::from_secs(20)
-        {
+        while readings.load(std::sync::atomic::Ordering::SeqCst) < 10 && start.elapsed() < WAIT {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
@@ -1967,7 +1967,7 @@ mod tests {
             loop {
                 match w.timed(at, Timestamp::from_secs(T0)) {
                     Ok(r) => return r,
-                    Err(_) if start.elapsed() < Duration::from_secs(10) => {
+                    Err(_) if start.elapsed() < WAIT => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
                     Err(e) => panic!("{e:?}"),
@@ -2022,10 +2022,7 @@ mod tests {
         assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
         let waiting = Instant::now();
         while !began.load(std::sync::atomic::Ordering::SeqCst) {
-            assert!(
-                waiting.elapsed() < Duration::from_secs(10),
-                "the evaluation did not start"
-            );
+            assert!(waiting.elapsed() < WAIT, "the evaluation did not start");
             std::thread::sleep(Duration::from_millis(1));
         }
         w.trigger().changed("settings change");
@@ -2078,13 +2075,13 @@ mod tests {
         assert_eq!(timed.outcome, EvaluationOutcome::Failed);
     }
 
-    /// Asks `w` for the advice as of `at` until the answer is not "being prepared" (at most 10 s).
+    /// Asks `w` for the advice as of `at` until the answer is not "being prepared" (at most [`WAIT`]).
     fn timed_answer(w: &Worker, at: Timestamp) -> Result<Arc<AdviceReply>, Refusal> {
         let start = Instant::now();
         loop {
             match w.timed(at, Timestamp::from_secs(T0)) {
                 Err((ErrorCode::Unavailable, e))
-                    if e == ADVICE_PREPARING && start.elapsed() < Duration::from_secs(10) =>
+                    if e == ADVICE_PREPARING && start.elapsed() < WAIT =>
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -2183,16 +2180,31 @@ mod tests {
     /// is answered and then for its next time, are all answered, each for its own time, and the kept result that
     /// falls due meanwhile is evaluated between theirs. With one slot they replaced each other without end, and the
     /// waiting time always ran before the kept result.
+    /// BC-87: the first evaluation holds until the test has asked for the kept result, so that it falls due while
+    /// the first evaluation runs and the readers' other times wait, whatever the speed of the evaluation thread
+    /// (a delay of 30 ms per evaluation and a request at 100 ms depended on it). The kept result then runs right
+    /// after that evaluation (position 1), before the waiting times.
     #[test]
     fn two_readers_alternating_two_times_are_both_answered_and_the_kept_result_is_refreshed() {
         let evaluations = Arc::default();
-        let slow: Evaluate = Arc::new(|job: &Job| {
-            std::thread::sleep(Duration::from_millis(30));
-            Ok(reply(job.at))
-        });
+        let began = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held_first: Evaluate = {
+            let (began, gate) = (Arc::clone(&began), Arc::clone(&gate));
+            Arc::new(move |job: &Job| {
+                if !began.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let start = Instant::now();
+                    while !gate.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < WAIT
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Ok(reply(job.at))
+            })
+        };
         let (w, _record) = start(
             schedule(Duration::from_secs(60)),
-            recording(slow, &evaluations),
+            recording(held_first, &evaluations),
         );
         let now = Timestamp::from_secs(T0);
         let readers = [
@@ -2201,9 +2213,10 @@ mod tests {
         ]
         .map(|times| times.map(Timestamp::from_secs));
         let mut answered: [Vec<Timestamp>; 2] = Default::default();
+        let mut kept_asked = false;
         let start = Instant::now();
         while (answered.iter().any(|a| a.len() < 3) || w.result().is_none())
-            && start.elapsed() < Duration::from_secs(10)
+            && start.elapsed() < WAIT
         {
             for (times, got) in readers.iter().zip(answered.iter_mut()) {
                 let Some(&at) = times.get(got.len()) else {
@@ -2214,9 +2227,13 @@ mod tests {
                     Err(e) => assert_eq!(e, preparing(), "{at:?}"),
                 }
             }
-            // Item 254: a client asks for the kept result from 100 ms on, so that its first evaluation falls due
-            // while the readers' times wait.
-            if start.elapsed() >= Duration::from_millis(100) {
+            // Item 254: a client asks for the kept result while the first evaluation runs (both readers have
+            // asked for their first time by then), then lets that evaluation end.
+            if !kept_asked && began.load(std::sync::atomic::Ordering::SeqCst) {
+                assert_eq!(w.kept().map(|r| r.at), Err(preparing()));
+                kept_asked = true;
+                gate.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if kept_asked {
                 let _ = w.kept();
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -2226,8 +2243,7 @@ mod tests {
             (answered, w.result().map(|r| r.at)),
             (readers.map(|t| t.to_vec()), Some(now))
         );
-        // Six evaluations of 30 ms for the readers; the kept one, asked for at 100 ms, ran before their last.
-        assert!(kept.is_some_and(|k| k < 6), "{:?}", seen(&evaluations));
+        assert_eq!(kept, Some(1), "{:?}", seen(&evaluations));
     }
 
     /// TIMED-SLOT: at most [`TIMED_SLOTS`] times wait or hold their answer; another time asked meanwhile is refused as
@@ -2240,9 +2256,7 @@ mod tests {
             let release = Arc::clone(&release);
             Arc::new(move |job: &Job| {
                 let start = Instant::now();
-                while !release.load(std::sync::atomic::Ordering::SeqCst)
-                    && start.elapsed() < Duration::from_secs(20)
-                {
+                while !release.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < WAIT {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Ok(reply(job.at))
@@ -2262,7 +2276,7 @@ mod tests {
         release.store(true, std::sync::atomic::Ordering::SeqCst);
         let (slotted, last) = times.split_at(TIMED_SLOTS);
         let start = Instant::now();
-        while seen(&evaluations).len() < TIMED_SLOTS && start.elapsed() < Duration::from_secs(10) {
+        while seen(&evaluations).len() < TIMED_SLOTS && start.elapsed() < WAIT {
             std::thread::sleep(Duration::from_millis(5));
         }
         // The time beyond the slots was not queued: the worker idles once the others ran.
@@ -2308,20 +2322,22 @@ mod tests {
         );
     }
 
-    /// Asks `w` for the advice as of now with a new time at each call (each click of Refresh, each reader) until it
-    /// is answered (at most 10 s).
+    /// Asks `w` for the advice as of now with another time at each call (each click of Refresh, each reader) until it
+    /// is answered (at most [`WAIT`]). BC-87: the times stay within [`LIVE_WITHIN`] of now however many calls it takes
+    /// (a time that grew by a second at each call left the window after 300 calls, 2.5 s of waiting for a slow
+    /// evaluation, and every later call asked for another given time that was never answered).
     fn live_answer(w: &Worker, first: i64) -> Result<Arc<AdviceReply>, Refusal> {
         let start = Instant::now();
         let mut k = 0;
         loop {
             let answer = w.timed(
-                Timestamp::from_secs(T0 + first + k),
+                Timestamp::from_secs(T0 + first + k % 100),
                 Timestamp::from_secs(T0),
             );
             k += 1;
             match answer {
                 Err((ErrorCode::Unavailable, e))
-                    if e == ADVICE_PREPARING && start.elapsed() < Duration::from_secs(10) =>
+                    if e == ADVICE_PREPARING && start.elapsed() < WAIT =>
                 {
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -2360,7 +2376,7 @@ mod tests {
         let (now, past) = (Timestamp::from_secs(T0), Timestamp::from_secs(T0 - 86_400));
         let (mut live, mut timed) = (None, None);
         let start = Instant::now();
-        while (live.is_none() || timed.is_none()) && start.elapsed() < Duration::from_secs(10) {
+        while (live.is_none() || timed.is_none()) && start.elapsed() < WAIT {
             if live.is_none() {
                 live = w.timed(now, now).ok().map(|r| r.at);
             }
