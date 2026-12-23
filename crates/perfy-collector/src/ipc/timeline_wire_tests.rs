@@ -492,6 +492,7 @@ fn unread(from: i64, to: i64, quarantined: bool) -> UnreadSpan {
             .to_owned(),
         quarantined,
         block: (at(from).micros(), at(to).micros()),
+        past_bound: false,
     }
 }
 

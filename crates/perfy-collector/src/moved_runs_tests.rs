@@ -2,11 +2,14 @@
 //! give a reader of a series (`advice_reads::unread_spans`, `SeriesReads::read_known`) are bounded whatever the store
 //! holds. Each test writes one 1 s series into its own store, then inserts quarantine rows that name its chunks (the
 //! chunks stay stored, as a relabel writes a moved chunk's place again), as a damaged or tampered file can hold them.
-//! The bounds are checked by counts (spans, cause bytes, moved blocks computed), never by timings.
+//! Reviews 609-robustness-1 and 609-tests-2: the label readers do not read a series over the span past the bound of
+//! moved blocks (a store of the label group), and the cut listings of `quarantined_at` and `timeline::ticks_row_moved`
+//! keep a moved block unknown. The bounds are checked by counts (spans, cause bytes, moved blocks computed), never by timings.
 
 use crate::advice_reads::{
     self, MAX_MOVED_BLOCKS, MAX_RUNS_PER_BLOCK, MAX_RUNS_PER_READ, SeriesReads, UnreadSpan,
 };
+use perfy_collect::groups::LABEL_GROUP;
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::identity::{EntityKey, SeriesKind};
 use perfy_model::metrics;
@@ -220,7 +223,7 @@ fn duplicated_quarantine_rows_give_one_span_and_one_read() {
     assert_eq!((spans.len(), moved_blocks_computed() - before), (50, 1));
 }
 
-/// A range that meets more than `MAX_MOVED_BLOCKS` distinct moved blocks is unknown whole: one span over the range,
+/// A range that meets more than `MAX_MOVED_BLOCKS` moved rows (distinct blocks here) is unknown whole: one span over the range,
 /// named as such. One that meets exactly the bound gives one span per block.
 #[test]
 fn a_range_with_more_moved_blocks_than_the_bound_is_unknown_whole() {
@@ -258,8 +261,8 @@ fn a_range_with_more_moved_blocks_than_the_bound_is_unknown_whole() {
                 T0 + 3 * DAY,
                 true,
                 format!(
-                    "mem.commit: more than {MAX_MOVED_BLOCKS} blocks of the range do not decode and were moved to \
-                     quarantine"
+                    "mem.commit: more than {MAX_MOVED_BLOCKS} stored rows of the range do not decode and were moved \
+                     to quarantine"
                 )
             )]
         )
@@ -287,4 +290,205 @@ fn an_interrupt_during_the_moved_blocks_stops_the_read() {
         ),
         (Some(true), 2)
     );
+}
+
+/// A store of the label group's `label.state`, written at the ticks `T0` to `T0 + 9` s and at `T0 + 1 d + 1 h`, every
+/// block of the first two days sealed (review 609-robustness-1 and 609-tests-2).
+struct LabelStore {
+    db: PathBuf,
+    entries: Vec<SeriesEntry>,
+    _dir: TestDir,
+}
+
+impl LabelStore {
+    fn build(name: &str) -> LabelStore {
+        let dir = TestDir::new(name);
+        let db = dir.join("perfy.db");
+        let mut w = Writer::new(
+            open(&db, Access::ReadWrite).expect("open"),
+            StagePolicy::default(),
+        );
+        crate::analytics::tests::no_flush(&w);
+        let gl = LABEL_GROUP.id;
+        w.register_group(gl, LABEL_GROUP.name, LABEL_GROUP.period_us)
+            .expect("label group");
+        let d = metrics::desc("label.state", EntityKey::system(), "analytics").expect("desc");
+        let state = w.register_series(&d, gl, ts(T0)).expect("series");
+        for t in (T0..T0 + 10).chain([T0 + DAY + H]) {
+            w.accept(&GroupFrame {
+                group: gl,
+                tick: ts(t),
+                samples: vec![(
+                    state,
+                    Sample {
+                        value: Some(1.0),
+                        flags: SampleFlags::NONE,
+                    },
+                )],
+            })
+            .expect("accept");
+        }
+        w.stage().expect("stage");
+        w.seal_due(ts(T0 + 2 * DAY)).expect("seal");
+        w.stage().expect("stage");
+        drop(w);
+        let entries = StoreView::open(&db)
+            .expect("view")
+            .series()
+            .expect("catalogue");
+        LabelStore {
+            db,
+            entries,
+            _dir: dir,
+        }
+    }
+
+    /// Inserts one `raw_ticks` quarantine row of the label group over each block `[start, end)` (s) of `blocks`.
+    fn ticks_moved(&self, blocks: &[(i64, i64)]) {
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        conn.execute_batch("BEGIN").expect("begin");
+        for (start, end) in blocks {
+            conn.execute(
+                "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                 VALUES (?1, 'raw_ticks', 0, 'spoiled', x'', ?2, NULL, ?3)",
+                (start * US, i64::from(LABEL_GROUP.id.0), end * US),
+            )
+            .expect("insert");
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+    }
+
+    fn view(&self) -> StoreView {
+        StoreView::open(&self.db).expect("view")
+    }
+
+    /// The label series, the state first (`timeline::block_ticks` reads them in this order).
+    fn series(&self) -> Vec<&SeriesEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.group == LABEL_GROUP.id)
+            .collect()
+    }
+}
+
+/// `count` blocks of the label group of 30 s, one a minute, from `T0 + day` days (s).
+fn label_blocks(day: i64, count: i64) -> Vec<(i64, i64)> {
+    (0..count)
+        .map(|k| (T0 + day * DAY + k * 60, T0 + day * DAY + k * 60 + 30))
+        .collect()
+}
+
+/// A per-minute range of 31 days that meets more moved ticks rows of the label group than `MAX_MOVED_BLOCKS` gives one
+/// span over the range, whose ticks are unknown: every minute without a second in the rollups is left out (one piece),
+/// and no label series is read over more than one UTC day. Before (review 609-robustness-1), `timeline::block_ticks`
+/// read `label.state` over the whole 31 days and the span kept only the minutes of its ticks.
+#[test]
+fn a_label_range_past_the_bound_is_left_out_without_a_read_over_it() {
+    let store = LabelStore::build("moved-runs-609-minutes");
+    let bound = i64::try_from(MAX_MOVED_BLOCKS).expect("bound");
+    store.ticks_moved(&label_blocks(2, bound + 1));
+    crate::timeline::seam::WIDEST_BLOCK_READ.with(|w| w.set(0));
+    let spans = crate::timeline::minute_unread(
+        &store.view(),
+        &perfy_store::label_rollup::LabelRead::default(),
+        (ts(T0), ts(T0 + 31 * DAY)),
+    )
+    .expect("spans");
+    let widest = crate::timeline::seam::WIDEST_BLOCK_READ.with(std::cell::Cell::get);
+    assert_eq!(
+        (extents(&spans), widest <= DAY * US),
+        (vec![(T0, T0 + 31 * DAY)], true)
+    );
+}
+
+/// The cross scan's left-out hours of a 31-day window that meets more moved ticks rows of the label group than
+/// `MAX_MOVED_BLOCKS` are every hour of the window without a second in the rollups (744), without a read of the window.
+/// Before (review 609-robustness-1), the window was read whole and only the hours of its two ticks counted.
+#[test]
+fn the_cross_scan_takes_every_hour_of_a_label_window_past_the_bound_as_left_out() {
+    let store = LabelStore::build("moved-runs-609-hours");
+    let bound = i64::try_from(MAX_MOVED_BLOCKS).expect("bound");
+    store.ticks_moved(&label_blocks(2, bound + 1));
+    let rollups: Vec<perfy_store::label_rollup::LabelRollup> = (0..31)
+        .map(|d| perfy_store::label_rollup::LabelRollup {
+            level: perfy_store::rollup::Level::L1,
+            day: ts(T0 + d * DAY),
+            resources: Vec::new(),
+            buckets: Vec::new(),
+            overlaps_counted: true,
+        })
+        .collect();
+    let left = crate::workload_cmd::quarantined_label_hours(
+        &store.view(),
+        &store.entries,
+        &rollups,
+        |_| true,
+    )
+    .expect("hours");
+    assert_eq!(left.len(), 31 * 24);
+}
+
+/// The per-second timeline leaves a span past the bound out whole, without asking for its block's ticks (its `block`
+/// is the read's range, not a stored block).
+#[test]
+fn the_per_second_timeline_leaves_a_span_past_the_bound_out_whole_without_reading_its_ticks() {
+    let span = UnreadSpan {
+        from: T0 * US,
+        to: (T0 + 6 * H) * US,
+        cause: "label.state: more than 1024 stored rows of the range do not decode".to_owned(),
+        quarantined: true,
+        block: (T0 * US, (T0 + 6 * H) * US),
+        past_bound: true,
+    };
+    let read = crate::timeline::StoredRead {
+        unread: vec![span],
+        ..crate::timeline::StoredRead::default()
+    };
+    let mut asked = 0usize;
+    let out = read
+        .left_out_with(|_| {
+            asked += 1;
+            Ok(crate::timeline::BlockTicks::None)
+        })
+        .expect("left out");
+    assert_eq!((extents(&out), asked), (vec![(T0, T0 + 6 * H)], 0));
+}
+
+/// The newest sample at a tick held by more moved chunks than `MAX_MOVED_BLOCKS` reads as moved though a read gives a
+/// value there: one of the rows not read may be the group's ticks row. With exactly the bound, the value is read
+/// (review 609-tests-2: the `!more` of `advice_reads::quarantined_at` had no test).
+#[test]
+fn a_tick_held_by_more_moved_chunks_than_the_bound_reads_as_moved() {
+    let store = Store::build("moved-runs-609-latest", &[4]);
+    let bound = i64::try_from(MAX_MOVED_BLOCKS).expect("bound");
+    // Chunks of one start whose stored ends differ: distinct rows of the table, each meeting `T0 + 1`.
+    let chunks: Vec<(i64, i64)> = (0..=bound).map(|k| (T0, T0 + H + k)).collect();
+    let (at_bound, past) = chunks.split_at(MAX_MOVED_BLOCKS);
+    let moved_at = || {
+        advice_reads::quarantined_at(&store.view(), &store.entry, ts(T0 + 1))
+            .expect("latest")
+            .is_some()
+    };
+    store.moved("raw_chunk", at_bound, 1, "spoiled");
+    let with_bound = moved_at();
+    store.moved("raw_chunk", past, 1, "spoiled");
+    assert_eq!((with_bound, moved_at()), (false, true));
+}
+
+/// A label block whose ticks row was moved reads its ticks as unknown when the label series' listing of moved blocks
+/// is cut at `MAX_MOVED_BLOCKS` before its start (more moved rows of earlier starts meet the block). Without the
+/// `more` check of `timeline::ticks_row_moved` the cut listing left its start out and the block read as holding no
+/// tick (review 609-tests-2).
+#[test]
+fn a_label_block_whose_moved_ticks_row_lies_past_the_bound_reads_its_ticks_as_unknown() {
+    let store = LabelStore::build("moved-runs-609-ticks-row");
+    let bound = i64::try_from(MAX_MOVED_BLOCKS).expect("bound");
+    let (from, to) = (T0 + DAY + 12 * H, T0 + DAY + 16 * H);
+    // `bound + 1` damaged rows that start before the block and end with it, then the block's own ticks row.
+    let mut rows: Vec<(i64, i64)> = (1..=bound + 1).map(|k| (from - k, to)).collect();
+    rows.push((from, to));
+    store.ticks_moved(&rows);
+    let ticks = crate::timeline::block_ticks(&store.view(), &store.series(), (from * US, to * US))
+        .expect("ticks");
+    assert_eq!(ticks, crate::timeline::BlockTicks::Unreadable);
 }

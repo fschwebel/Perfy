@@ -3259,9 +3259,15 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       `advice_reads_tests::a_moved_label_block_written_again_stays_not_read_for_the_rollup_readers`).
     - Bounds (item 609, 2026-12-23, BC-3710, BC-3711, BC-3712, BC-3570): the stretches of item 581 come from the
       store's rows, which a damaged or tampered file can make many, so each read is bounded whatever the store holds.
-      A read takes at most 1,024 distinct moved blocks of its series (`advice_reads::MAX_MOVED_BLOCKS`), each block
-      once however many quarantine rows name it (the table has no unique key), and takes a range that meets more as
-      not read whole ("more than 1024 blocks of the range do not decode and were moved to quarantine"). A moved chunk
+      A read takes at most 1,024 moved rows of its series, distinct by block start, stored end and origin
+      (`advice_reads::MAX_MOVED_BLOCKS`), each block once however many quarantine rows name it (the table has no
+      unique key), and takes a range that meets more as not read whole ("more than 1024 stored rows of the range do
+      not decode and were moved to quarantine"); two rows of one start whose damaged ends are cut to the same day end
+      count apart against the bound and give one block. That span stands for the whole range, not a block
+      (`UnreadSpan::past_bound`): the per-minute timeline, the per-second timeline's left-out seconds and the cross
+      scan's left-out hours take its ticks as unknown without reading a label series over it, so that each of their
+      reads stays within one block of at most one UTC day (review 609-robustness-1, test
+      `moved_runs_tests::a_label_range_past_the_bound_is_left_out_without_a_read_over_it`). A moved chunk
       gives at most 1,024 stretches (`MAX_RUNS_PER_BLOCK`) and the moved chunks of one read at most 4,096 together
       (`MAX_RUNS_PER_READ`); a chunk past either is not read over its whole block, as before item 581. A quarantine
       row's reason is read cut at 240 characters (`perfy_store::quarantine::REASON_CHARS`, the length the Inputs

@@ -69,8 +69,9 @@
 //! keeps its whole block. Before, the rewritten seconds read as not read until retention deleted the quarantine row.
 //!
 //! Item 609 (MOVED-RUNS-BOUND, BC-3710, BC-3711, BC-3712, BC-3570): the spans of the rows moved to quarantine are
-//! bounded whatever the store holds. A read takes at most [`MAX_MOVED_BLOCKS`] distinct moved blocks of its series
-//! (each block once, however many quarantine rows name it), and a range that meets more is unknown whole; a moved chunk
+//! bounded whatever the store holds. A read takes at most [`MAX_MOVED_BLOCKS`] moved rows of its series, distinct by
+//! block start, stored end and origin (each block once, however many quarantine rows name it), and a range that meets
+//! more is unknown whole, one span that no reader reads the series over ([`UnreadSpan::past_bound`]); a moved chunk
 //! gives at most [`MAX_RUNS_PER_BLOCK`] stretches, and the moved chunks of one read at most [`MAX_RUNS_PER_READ`]
 //! together, a chunk past either giving its block's part of the range whole, as before item 581; a quarantine row's
 //! reason is read cut at `perfy_store::quarantine::REASON_CHARS` characters. So one read gives at most its corrupt rows
@@ -106,6 +107,12 @@ pub(crate) struct UnreadSpan {
     /// Item 531 (BC-3577): the block's whole extent, µs, `[start, end)`, not cut to the read's range: a reader learns
     /// whether the block holds ticks from it (`timeline::block_ticks`), and a note counts blocks by it.
     pub block: (i64, i64),
+    /// Item 609 (review 609-robustness-1, BC-3710): the span stands for the moved blocks past
+    /// [`MAX_MOVED_BLOCKS`], which were not read: `block` is the read's whole range, not a stored block. A reader takes
+    /// its ticks as unknown without reading the series over it (`timeline::minute_unread`,
+    /// `StoredRead::left_out`, `workload_cmd::quarantined_label_hours`), as a read over the whole range broke their
+    /// bound of one read per block of at most one UTC day.
+    pub past_bound: bool,
 }
 
 impl UnreadSpan {
@@ -184,8 +191,10 @@ enum Moved<'a> {
 /// How [`spans`] words a block moved to quarantine.
 const MOVED: &str = "does not decode and was moved to quarantine";
 
-/// Item 609 (BC-3570, BC-3712): the distinct blocks of a series moved to quarantine that one read takes at most
-/// (`StoreView::quarantined_blocks`); a range that meets more is unknown whole, one span over the range. With both its
+/// Item 609 (BC-3570, BC-3712): the rows of a series moved to quarantine, distinct by block start, stored end and origin,
+/// that one read takes at most (`StoreView::quarantined_blocks`, `QuarantinedBlocks::more`); a range that meets more is
+/// unknown whole, one span over the range ([`UnreadSpan::past_bound`]). Rows whose damaged ends are cut to the same
+/// day end count apart against the bound and give one block (review 609-tests-1). With both its
 /// chunk and its group's ticks row moved, each block of 4 h counts twice, so 1,024 blocks are about 85 days of moved
 /// blocks: a store holds more of one series in one range only when damaged or tampered.
 pub(crate) const MAX_MOVED_BLOCKS: usize = 1_024;
@@ -204,7 +213,8 @@ pub(crate) const MAX_RUNS_PER_READ: usize = 4_096;
 ///
 /// Item 609: BOUND: the spans of `corrupt` (at most one per row), one span per moved block (two for an envelope) for
 /// at most [`MAX_MOVED_BLOCKS`] blocks, and at most [`MAX_RUNS_PER_READ`] stretches of moved chunks; or, for a range
-/// that meets more than [`MAX_MOVED_BLOCKS`] moved blocks, the spans of `corrupt` and one span over the range. Work:
+/// that meets more than [`MAX_MOVED_BLOCKS`] moved rows, the spans of `corrupt` and one span over the range
+/// ([`UnreadSpan::past_bound`]). Work:
 /// the ticks of `points` sorted once, one binary search per moved chunk, and one set lookup per span (an envelope's
 /// moved part is checked against the spans held, at most `corrupt` plus twice [`MAX_MOVED_BLOCKS`]). The job's
 /// interrupt is checked at each moved block.
@@ -245,6 +255,7 @@ fn spans(
                 cause: cause.to_owned(),
                 quarantined,
                 block: (start.micros(), end.micros()),
+                past_bound: false,
             });
         }
     };
@@ -278,17 +289,20 @@ fn spans(
     if rows.more {
         // Item 609 (BC-3570): the blocks past the bound were not read, so the whole range may hold their samples.
         let cause = format!(
-            "{}: more than {MAX_MOVED_BLOCKS} blocks of the range do not decode and were moved to quarantine",
+            "{}: more than {MAX_MOVED_BLOCKS} stored rows of the range do not decode and were moved to quarantine",
             e.metric
         );
-        add(
-            &mut out,
-            &mut held,
-            (from.micros(), to.micros()),
-            (from, to),
-            &cause,
-            true,
-        );
+        let (a, b) = (from.micros(), to.micros());
+        if a < b {
+            out.push(UnreadSpan {
+                from: a,
+                to: b,
+                cause,
+                quarantined: true,
+                block: (a, b),
+                past_bound: true,
+            });
+        }
         out.sort_by_key(|u| u.from);
         return Ok(out);
     }
@@ -465,7 +479,7 @@ fn moved_chunk_runs(
 /// row), for the readers of a series' newest sample (`view.latest`), which read such a block as holding no sample.
 /// Item 581 (BC-3571): a moved chunk counts only when a read of `t` has neither a value nor a flag there, as in
 /// [`moved_chunk_runs`]: a sample at `t` is one the store wrote again after the move. A moved ticks row counts first.
-/// Item 609 (BC-3570): when more than [`MAX_MOVED_BLOCKS`] moved blocks hold `t` (only a damaged or tampered file
+/// Item 609 (BC-3570): when more than [`MAX_MOVED_BLOCKS`] moved rows hold `t` (only a damaged or tampered file
 /// holds them), one of those not read may be a ticks row, so the first block counts.
 pub(crate) fn quarantined_at(
     view: &StoreView,
@@ -1107,6 +1121,7 @@ mod tests {
             cause: String::new(),
             quarantined: false,
             block: (from, to),
+            past_bound: false,
         }
     }
 

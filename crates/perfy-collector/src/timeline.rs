@@ -62,7 +62,8 @@ impl StoredRead {
     /// decode or was moved to quarantine). Each keeps its span's cause and block.
     ///
     /// BOUND: one span per stretch, at most one per tick; for each block whose span holds no skipped tick, one read of
-    /// a label series over the block (at most one UTC day), more only while a series gives no point there.
+    /// a label series over the block (at most one UTC day), more only while a series gives no point there. Item 609:
+    /// a span past the bound of moved blocks ([`UnreadSpan::past_bound`]) reads nothing and is left out whole.
     pub(crate) fn left_out(&self, view: &StoreView) -> Result<Vec<UnreadSpan>, String> {
         let mut ticks = BlockTickReads::new(view);
         self.left_out_with(|block| ticks.of(block))
@@ -77,7 +78,14 @@ impl StoredRead {
         for u in &self.unread {
             let skipped = ticks_in(&self.skipped, u.from, u.to);
             let pieces = if skipped.is_empty() {
-                match ticks_of(u.block)? {
+                // Item 609 (review 609-robustness-1): a span past the bound of moved blocks stands for the whole range,
+                // not a block: its ticks are unknown, without a read over it.
+                let known = if u.past_bound {
+                    BlockTicks::Unreadable
+                } else {
+                    ticks_of(u.block)?
+                };
+                match known {
                     BlockTicks::Known(t) => stretches(ticks_in(&t, u.from, u.to), u.to),
                     BlockTicks::Unreadable => vec![(u.from, u.to)],
                     BlockTicks::None => Vec::new(),
@@ -145,6 +153,8 @@ pub(crate) fn block_ticks(
     (from, to): (i64, i64),
 ) -> Result<BlockTicks, String> {
     let (a, b) = (Timestamp::from_micros(from), Timestamp::from_micros(to));
+    #[cfg(test)]
+    seam::WIDEST_BLOCK_READ.with(|w| w.set(w.get().max(to.saturating_sub(from))));
     for e in series {
         crate::advice_cmd::checkpoint()?;
         let read = view.read_series(e.id, a, b).map_err(ctx("labels"))?;
@@ -167,6 +177,17 @@ pub(crate) fn block_ticks(
     } else {
         BlockTicks::None
     })
+}
+
+/// Test seam of [`block_ticks`] (item 609, review 609-robustness-1): the widest extent it read over on this thread.
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The widest `[from, to)` (µs) [`super::block_ticks`] read the label series over on this thread.
+        pub(crate) static WIDEST_BLOCK_READ: Cell<i64> = const { Cell::new(0) };
+    }
 }
 
 /// Whether the label group's ticks row of a block that starts in `[from, to)` was moved to quarantine: a `raw_ticks`
@@ -425,6 +446,9 @@ const MINUTE_US: i64 = 60_000_000;
 ///
 /// BOUND: one quarantine query per label series; for each block, one read of a label series over its whole extent (at
 /// most one UTC day), more only while a series gives no point there; each minute of the range visited at most once.
+/// Item 609 (review 609-robustness-1): a range that meets more moved blocks of a series than
+/// [`crate::advice_reads::MAX_MOVED_BLOCKS`] gives one span over the range ([`UnreadSpan::past_bound`]), whose ticks
+/// are taken as unknown without a read: every minute of it that holds no second in the rollups is left out.
 pub(crate) fn minute_unread(
     view: &StoreView,
     read: &perfy_store::label_rollup::LabelRead,
@@ -460,6 +484,7 @@ pub(crate) fn minute_unread(
                 ),
                 quarantined: false,
                 block: (c.ts.micros(), end.micros()),
+                past_bound: false,
             });
         }
     }
@@ -487,18 +512,24 @@ pub(crate) fn minute_unread(
             continue;
         }
         done = done.max(u.to);
-        // The minutes of the block's ticks; `None`: its ticks are unknown, every minute may hold one.
-        let ticks: Option<std::collections::BTreeSet<i64>> =
-            match block_ticks(view, &series, u.block)? {
-                BlockTicks::Known(t) => Some(
-                    ticks_in(&t, start, u.to)
-                        .iter()
-                        .map(|p| p.div_euclid(MINUTE_US).saturating_mul(MINUTE_US))
-                        .collect(),
-                ),
-                BlockTicks::Unreadable => None,
-                BlockTicks::None => continue,
-            };
+        // The minutes of the block's ticks; `None`: its ticks are unknown, every minute may hold one. Item 609 (review
+        // 609-robustness-1): a span past the bound of moved blocks stands for the whole range, not a block, and is not
+        // read over.
+        let known = if u.past_bound {
+            BlockTicks::Unreadable
+        } else {
+            block_ticks(view, &series, u.block)?
+        };
+        let ticks: Option<std::collections::BTreeSet<i64>> = match known {
+            BlockTicks::Known(t) => Some(
+                ticks_in(&t, start, u.to)
+                    .iter()
+                    .map(|p| p.div_euclid(MINUTE_US).saturating_mul(MINUTE_US))
+                    .collect(),
+            ),
+            BlockTicks::Unreadable => None,
+            BlockTicks::None => continue,
+        };
         let mut piece: Option<(i64, i64)> = None;
         let flush = |piece: &mut Option<(i64, i64)>, out: &mut Vec<UnreadSpan>| {
             if let Some((a, b)) = piece.take() {

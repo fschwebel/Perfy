@@ -163,7 +163,8 @@ pub struct QuarantinedBlock {
 /// times, and each copy made the readers compute the block's spans again (100,000 copies of one row, about 5 MB, cost
 /// a TimelineNotRead request about a minute of CPU). Rows of the same block start, stored end and origin are listed
 /// once, with the reason of the first moved (`GROUP BY` with `min(id)`), and so are those whose ends, cut by
-/// [`span_end`], are the same. BOUND: `max` blocks, whatever the table holds.
+/// [`span_end`], are the same. BOUND: `max` blocks, whatever the table holds; the read stops at `max` + 1 rows of the
+/// `GROUP BY`, each counted, so `more` tells of more such rows, not of more distinct blocks once cut.
 pub fn raw_blocks_of(
     conn: &Connection,
     group: GroupId,
@@ -216,7 +217,11 @@ pub fn raw_blocks_of(
 pub struct QuarantinedBlocks {
     /// At most the `max` the read was given, each block once, in time order.
     pub blocks: Vec<QuarantinedBlock>,
-    /// More distinct blocks than `max` meet the range: those after `blocks` were not read.
+    /// More than `max` quarantine rows of the series, distinct by block start, stored end and origin, meet the range:
+    /// those after `blocks` were not read. The bound counts these rows, not the blocks once cut ([`span_end`]): two rows
+    /// of one start whose damaged ends are both cut at the end of the day count twice against `max` and give one
+    /// block, so `more` can be set with `max` distinct blocks or fewer (review 609-tests-1). Only a damaged file holds
+    /// such rows; a reader takes the range as unknown either way.
     pub more: bool,
 }
 

@@ -1208,6 +1208,7 @@ fn gap_parts_leave_out_only_the_unexplained_time_of_rows_that_do_not_decode() {
         cause: "self.cpu.time: the block of ... does not decode (bad checksum)".to_owned(),
         quarantined: false,
         block: (100_000_000, 200_000_000),
+        past_bound: false,
     };
     let parts = vec![
         part(50, 250, GapCause::Unknown),

@@ -1820,6 +1820,7 @@ fn the_rules_entries_keep_the_disk_model_whole() {
             .to_owned(),
         quarantined: false,
         block: (0, 3_600_000_000),
+        past_bound: false,
     };
     series.add("disk.crc_errors", model, std::slice::from_ref(&span));
     series.add("disk.critical_warning", "SSD\u{ad}MODEL", &[span]);

@@ -397,7 +397,10 @@ pub(crate) struct LeftOutHour {
 /// ([`crate::advice_reads::unread_blocks`], review 581-robustness-1).
 ///
 /// BOUND: one read of the ticks of each quarantined block of these series in the window (blocks of several series with
-/// the same span are read once), and the rollups' minutes of the window once.
+/// the same span are read once), and the rollups' minutes of the window once. Item 609 (review 609-robustness-1): a
+/// series with more moved blocks in the window than [`crate::advice_reads::MAX_MOVED_BLOCKS`] gives one span over the
+/// window ([`crate::advice_reads::UnreadSpan::past_bound`]), read over by no series: each hour of the window that
+/// holds no second in the rollups counts, one entry per hour.
 pub(crate) fn quarantined_label_hours(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -431,22 +434,30 @@ pub(crate) fn quarantined_label_hours(
     for e in labels {
         let scanned = reads(&e.metric);
         for u in crate::advice_reads::unread_blocks(view, e, &[], range).map_err(ctx("labels"))? {
-            let hours = match ticks.entry((e.group.0, u.from, u.to)) {
-                std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-                std::collections::btree_map::Entry::Vacant(v) => {
-                    let read = view
-                        .read_series(
-                            e.id,
-                            Timestamp::from_micros(u.from),
-                            Timestamp::from_micros(u.to),
+            // Item 609 (review 609-robustness-1): a span past the bound of moved blocks stands for the whole window,
+            // not a block; its ticks are unknown, so every hour of it may hold some, without a read over it.
+            let every_hour: BTreeSet<i64>;
+            let hours = if u.past_bound {
+                every_hour = hours_of(u.from, u.to);
+                &every_hour
+            } else {
+                match ticks.entry((e.group.0, u.from, u.to)) {
+                    std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(v) => {
+                        let read = view
+                            .read_series(
+                                e.id,
+                                Timestamp::from_micros(u.from),
+                                Timestamp::from_micros(u.to),
+                            )
+                            .map_err(ctx("labels"))?;
+                        v.insert(
+                            read.points
+                                .iter()
+                                .map(|p| p.ts.micros().div_euclid(HOUR_US).saturating_mul(HOUR_US))
+                                .collect(),
                         )
-                        .map_err(ctx("labels"))?;
-                    v.insert(
-                        read.points
-                            .iter()
-                            .map(|p| p.ts.micros().div_euclid(HOUR_US).saturating_mul(HOUR_US))
-                            .collect(),
-                    )
+                    }
                 }
             };
             for &hour in hours.iter() {
@@ -472,6 +483,21 @@ pub(crate) fn quarantined_label_hours(
         }
     }
     Ok(out)
+}
+
+/// The starts (µs) of the hours that meet `[from, to)`, for a span whose ticks are unknown.
+fn hours_of(from: i64, to: i64) -> BTreeSet<i64> {
+    let mut out = BTreeSet::new();
+    let mut h = from.div_euclid(HOUR_US).saturating_mul(HOUR_US);
+    while h < to {
+        out.insert(h);
+        let next = h.saturating_add(HOUR_US);
+        if next <= h {
+            break;
+        }
+        h = next;
+    }
+    out
 }
 
 /// Item 529 (BC-3492, review 529-correctness-2 and 529-robustness-2): which of the hours `left` the label rollups left
