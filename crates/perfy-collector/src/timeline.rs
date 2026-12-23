@@ -400,15 +400,16 @@ const MINUTE_US: i64 = 60_000_000;
 
 /// Item 531 (BC-977, BC-3492): the spans of `[from, to)` whose seconds the per-minute timeline leaves out for a label
 /// block whose samples are unknown, from the label rollups `read` of that range. The rollups leave out the seconds of a
-/// block of a series that places a second in them (`label_rollup::leaves_seconds_out`) moved to quarantine, and a day
-/// computed from raw data has no second where a block it read does not decode in place and the seconds hold no state
-/// (`read.corrupt`). A span is one of those blocks cut to the minutes of the rollups that hold no second (a block moved
-/// after its day's rollups were written left them whole, and its minutes are read) and that hold a tick of the block
-/// read over its whole extent ([`block_ticks`], BC-3577): all of them when the block's ticks row does not decode or was
-/// moved to quarantine, none when the block holds no known tick (the raw retention deleted its day's rows), so that the
-/// time without ticks inside a block (the service stopped) stays a gap whatever the range asked. The cause names the
-/// block (an in-place row by its group's labels, as `LabelRead::corrupt` does not name the series). In time order,
-/// without overlap.
+/// block of a series that places a second in them (`label_rollup::leaves_seconds_out`) moved to quarantine (the whole
+/// block, also once a relabel wrote it again: [`crate::advice_reads::unread_blocks`], review 581-correctness-1), and a
+/// day computed from raw data has no second where a block it read does not decode in place and the seconds hold no
+/// state (`read.corrupt`). A span is one of those blocks cut to the minutes of the rollups that hold no second (a
+/// block moved after its day's rollups were written left them whole, and its minutes are read) and that hold a tick of
+/// the block read over its whole extent ([`block_ticks`], BC-3577): all of them when the block's ticks row does not
+/// decode or was moved to quarantine, none when the block holds no known tick (the raw retention deleted its day's
+/// rows), so that the time without ticks inside a block (the service stopped) stays a gap whatever the range asked.
+/// The cause names the block (an in-place row by its group's labels, as `LabelRead::corrupt` does not name the
+/// series). In time order, without overlap.
 ///
 /// BOUND: one quarantine query per label series; for each block, one read of a label series over its whole extent (at
 /// most one UTC day), more only while a series gives no point there; each minute of the range visited at most once.
@@ -460,7 +461,7 @@ pub(crate) fn minute_unread(
     for e in &inputs {
         crate::advice_cmd::checkpoint()?;
         blocks.extend(
-            crate::advice_reads::unread_spans(view, e, &[], (from, to)).map_err(ctx("labels"))?,
+            crate::advice_reads::unread_blocks(view, e, &[], (from, to)).map_err(ctx("labels"))?,
         );
     }
     blocks.sort_by_key(|u| (u.from, u.to));

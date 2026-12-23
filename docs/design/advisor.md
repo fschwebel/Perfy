@@ -3226,15 +3226,31 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
     retention, while the relabel writes every label series of a block it relabels, and a moved `label.version` chunk
     makes its block pending. A moved chunk's samples are therefore unknown only at the ticks where the read has
     neither a value nor a flag, as in the recompute ([analytics.md](analytics.md) §11.3): `unread_spans` gives the
-    stretches of those ticks (the whole block when none holds a sample, nothing once the relabel wrote them all), and
-    `quarantined_at` counts a moved chunk only when the tick holds no sample. A moved ticks row leaves no tick known
-    and keeps its whole block. Before, every reader above (the cross scan, the GAME seconds, the slice readers,
-    Compare, `query timeline` per second, the pipe's `TimelineNotRead`, Explain's stored record) named the rewritten
-    seconds as not read until retention deleted the quarantine row (test
-    `relabel::tests::a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain`). A moved
-    `label.state` chunk is not written again: the relabel keeps the seconds whose stored state it cannot read, which
-    hold no sample and stay not read. The envelope readers (item 584) read no label series, which only the relabel
-    writes again.
+    stretches of those ticks (the whole block when none holds a sample, nothing once the relabel wrote a value or a
+    flag at every tick), and `quarantined_at` counts a moved chunk only when the tick holds no sample. A moved ticks
+    row leaves no tick known and keeps its whole block. Before, the raw readers above (the label reads of the cross
+    scan, the GAME seconds, the slice readers, Compare, `query timeline` per second, the pipe's `TimelineNotRead`,
+    Explain's stored record) named the rewritten seconds as not read until retention deleted the quarantine row (tests
+    `relabel::tests::a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain`,
+    `advice_reads_tests::a_moved_label_block_written_again_is_read_by_the_game_seconds`). A moved `label.state` chunk
+    is not written again: the relabel keeps the seconds whose stored state it cannot read, which hold no sample and
+    stay not read. The envelope readers (item 584) read no label series, which only the relabel writes again.
+    - Residual (review 581-correctness-2): the relabel writes a label series without a value at a second whose label
+      has none for it (the workload of an IDLE second, the reason of a label without one, every label series of an
+      unlabelled second), and the store keeps no record that tells such a tick from one of a chunk no longer stored
+      (a relabel that writes only such samples writes no chunk at all). Those ticks stay not read after the relabel:
+      an unknown second is never read as one without the series (BC-977). Telling them apart needs a stored record of
+      the rewrite (test
+      `relabel::tests::a_moved_label_chunk_keeps_the_ticks_the_relabel_wrote_without_a_value_as_not_read`).
+    - The readers of the label rollups keep the whole block (review 581-correctness-1): the per-minute timeline's
+      blocks (`timeline::minute_unread`: `query timeline` per minute, the pipe's per-minute `TimelineNotRead`) and the
+      cross scan's left-out hours (`workload_cmd::quarantined_label_hours`) set the spans against the stored rollups,
+      which leave out the whole block of a moved chunk of a series that places seconds for as long as its quarantine
+      row stays (perfy-store `label_rollup::quarantined_spans`), and a day with a row in quarantine keeps its stored
+      rollups (`label_rollup::write_day_if_whole`). They take `advice_reads::unread_blocks`, the whole block of every
+      moved row, so that the seconds a relabel wrote again, which no rollup holds, stay named as not read there
+      instead of reading as time without data (test
+      `advice_reads_tests::a_moved_label_block_written_again_stays_not_read_for_the_rollup_readers`).
   - Label rollups: the daily job's rollups leave out the seconds of a block of `label.state`, `label.workload`,
     `label.tags` or a `label.role.*` that does not decode or was moved to quarantine (`label_rollup::write_day`,
     `leaves_seconds_out`; BC-3491), where they wrote them as seconds without its series (a `label.tags` block: seconds

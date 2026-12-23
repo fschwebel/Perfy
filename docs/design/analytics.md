@@ -985,9 +985,12 @@ before it runs as a service (AGENTS.md §6).
     `explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound`). A tick of a moved chunk at which the
     store holds a sample again is read (528-correctness-1): a moved `label.version` chunk makes its block pending, and
     the relabel writes each label series of the block again, so the moved row no longer stands for those seconds; the
-    seconds the relabel kept hold no sample and stay unread. The readers of stored labels outside the recompute (the
-    timeline, the pipe's `TimelineNotRead`, Explain's stored record, Compare and Advice) take the same tick rule since
-    item 581 (BC-3571, `advice_reads::unread_spans`; [advisor.md](advisor.md) §12.5a). The daily job's
+    seconds the relabel kept hold no sample and stay unread. The raw readers of stored labels outside the recompute
+    (the per-second timeline, the pipe's per-second `TimelineNotRead`, Explain's stored record, Compare and Advice's
+    raw reads) take the same tick rule since item 581 (BC-3571, `advice_reads::unread_spans`), so a tick the relabel
+    wrote without a value (an IDLE second's workload, an unlabelled second) stays unread there as well; the readers of
+    the label rollups (the per-minute timeline, the cross scan's left-out hours) keep the moved chunk's whole block,
+    which the rollups leave out ([advisor.md](advisor.md) §12.5a). The daily job's
     rollup and compaction steps move such a chunk to quarantine, and its compaction makes the kept label block
     pending again; until item 528's second part the next pass rewrote the seconds the first one kept (measured on
     2026-12-21 on F10d's 04:00 block with its `frame.time.p50` chunk undecodable: the first pass kept the 1397 s;
@@ -1380,9 +1383,10 @@ before it runs as a service (AGENTS.md §6).
   service of protocol 9 it draws them as a gap, as before. Compare ([advisor.md](advisor.md) §12.4) leaves such
   seconds out of a unit's coverage, limiters, mix and versions. Since item 529 a chunk the daily job moved to
   quarantine reads as one that does not decode (advisor.md §12.5a, "Blocks that do not decode"), and since item 581
-  only at its ticks that hold no sample, so that the seconds a relabel wrote again are read (BC-3571). Goldens: `tests/golden/timeline-seconds.txt`,
-  `timeline-minutes.txt`, `explain-compile.txt`. Over the pipe, Timeline and Explain need wire messages that
-  wire v1 does not have (the frozen wire: listed for the M6b wire review).
+  per second only at its ticks that hold no sample, so that the seconds a relabel wrote again with a value are read
+  (BC-3571); per minute its whole block, which the label rollups leave out. Goldens:
+  `tests/golden/timeline-seconds.txt`, `timeline-minutes.txt`, `explain-compile.txt`. Over the pipe, Timeline and
+  Explain need wire messages that wire v1 does not have (the frozen wire: listed for the M6b wire review).
 
 ## 13. Fixtures F1-F21
 

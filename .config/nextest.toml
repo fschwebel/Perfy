@@ -104,6 +104,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read)
     | test(=relabel::tests::a_quarantined_label_chunk_that_the_relabel_wrote_again_is_read)
     | test(=relabel::tests::a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_explain)
+    | test(=relabel::tests::a_moved_label_chunk_keeps_the_ticks_the_relabel_wrote_without_a_value_as_not_read)
     | test(=relabel::tests::a_plan_whose_kept_blocks_are_freed_at_each_pause_equals_the_plan_that_keeps_them)
     | test(=relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job)
@@ -148,8 +149,8 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 52 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 52 times their limit: 60 s each (52 min) instead of the default 120 s (104 min). Their longest took 7.5 s in a gate
+# BC-3451: the 53 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 53 times their limit: 60 s each (53 min) instead of the default 120 s (106 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 

@@ -392,7 +392,9 @@ pub(crate) struct LeftOutHour {
 /// keeps its block's ticks, which the reader gives without a value; a quarantined ticks row keeps none, and neither do
 /// the rollups) and the rollups hold no second of the block's part of it: a block moved after its day's rollups were
 /// written (an upgrade's blob rewrite, a later night's compaction of an older day) left them whole, and the scan finds
-/// its hours there. `scanned` says whether a series the scan reads (`reads`) has such a block in the hour.
+/// its hours there. `scanned` says whether a series the scan reads (`reads`) has such a block in the hour. A block
+/// counts whole, also once a relabel wrote it again, as the rollups leave it out whole
+/// ([`crate::advice_reads::unread_blocks`], review 581-robustness-1).
 ///
 /// BOUND: one read of the ticks of each quarantined block of these series in the window (blocks of several series with
 /// the same span are read once), and the rollups' minutes of the window once.
@@ -428,7 +430,7 @@ pub(crate) fn quarantined_label_hours(
     });
     for e in labels {
         let scanned = reads(&e.metric);
-        for u in crate::advice_reads::unread_spans(view, e, &[], range).map_err(ctx("labels"))? {
+        for u in crate::advice_reads::unread_blocks(view, e, &[], range).map_err(ctx("labels"))? {
             let hours = match ticks.entry((e.group.0, u.from, u.to)) {
                 std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::btree_map::Entry::Vacant(v) => {

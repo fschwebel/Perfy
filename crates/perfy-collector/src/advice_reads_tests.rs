@@ -2822,3 +2822,117 @@ fn the_per_minute_view_names_a_label_block_that_does_not_decode_in_place() {
         state.reply.notes
     );
 }
+
+// Item 581, review 581-correctness-1 and 581-tests-2 (BC-3571): a label chunk moved to quarantine whose block a relabel
+// wrote again. The relabel writes the block's raw chunks; the label rollups keep leaving the whole block out while the
+// quarantine row stays (`label_rollup::quarantined_spans`, `write_day_if_whole`).
+
+/// Writes the second day's `label.tags` chunk of 00:00, moved to quarantine by [`Seeded::build_full`], again in
+/// `raw_chunk` with the bytes it held before it was spoiled, as a relabel of the block writes it, and keeps the
+/// quarantine row. Returns the quarantine row's id.
+fn write_moved_tags_again(store: &Seeded) -> i64 {
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let (id, series, start, mut data): (i64, i64, i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT id, series, ts, data FROM quarantine WHERE origin = 'raw_chunk'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .expect("quarantine row");
+    // `spoil_chunk` flipped the last byte (in the checksum).
+    if let Some(last) = data.last_mut() {
+        *last ^= 0xFF;
+    }
+    conn.execute(
+        "INSERT INTO raw_chunk (series, block_start, valid_count, min_value, max_value, data) \
+         VALUES (?1, ?2, 1, NULL, NULL, ?3)",
+        (series, start, data),
+    )
+    .expect("chunk written again");
+    id
+}
+
+/// What the readers of the label rollups give over the second day's night: the cross scan's left-out hours, the
+/// per-minute not-read spans (count, seconds), the rollups' seconds of the moved block, and the cross scan's read.
+fn rollup_readers(store: &Seeded) -> (usize, (usize, i64), u64, crate::workload_cmd::ScanRead) {
+    use perfy_wire::timeline::TimelinePer;
+    let view = store.view();
+    let entries = view.series().expect("catalogue");
+    let rollups = view
+        .label_rollups(Level::L1, ts(WINDOW.0), ts(WINDOW.1))
+        .expect("rollups");
+    let hours =
+        crate::workload_cmd::quarantined_label_hours(&view, &entries, &rollups.days, |_| true)
+            .expect("left-out hours")
+            .len();
+    drop(view);
+    let minute = not_read_of(&timeline_not_read(store, NIGHT, TimelinePer::Minute)).0;
+    (
+        hours,
+        (minute.len(), minute.iter().map(|(a, b, _)| b - a).sum()),
+        rollup_seconds(store, (DAY2, DAY2 + 4 * H)).0,
+        scan_parts(store, &StressHours::default()).1,
+    )
+}
+
+/// Review 581-correctness-1: once the relabel wrote a moved `label.tags` block again, the readers of the label
+/// rollups still name it as not read, as the rollups still leave it out: 2 left-out hours, the per-minute span of
+/// 00:00-02:00 (7200 s), no rollup second, and the cross scan's read unchanged. Before the review, the moved chunk's
+/// ticks read as known there: no left-out hour, no per-minute span, and the two hours dropped out of the cross scan
+/// without a note, as time without data.
+#[test]
+fn a_moved_label_block_written_again_stays_not_read_for_the_rollup_readers() {
+    let store = Seeded::build_full(
+        "advice-reads-581-rollups",
+        &mut Rng::new(5302),
+        &[],
+        Some("label.tags"),
+    );
+    let before = rollup_readers(&store);
+    write_moved_tags_again(&store);
+    let after = rollup_readers(&store);
+    assert_eq!(
+        (
+            (before.0, before.1, before.2),
+            before.3.unreadable,
+            after.clone()
+        ),
+        ((2, (1, 7200), 0), 2, before),
+    );
+}
+
+/// Review 581-tests-2: once the relabel wrote a moved `label.tags` block again, the raw readers read it
+/// (`unread_spans` without a read of the caller): `label.tags` has no unknown span over the block, and the GAME seconds
+/// are those of the store without the quarantine row, while before the rewrite the block is named and the second
+/// day's GAME seconds are left out.
+#[test]
+fn a_moved_label_block_written_again_is_read_by_the_game_seconds() {
+    let store = Seeded::build_full(
+        "advice-reads-581-game",
+        &mut Rng::new(5302),
+        &[],
+        Some("label.tags"),
+    );
+    let read = |store: &Seeded| {
+        let view = store.view();
+        let entries = view.series().expect("catalogue");
+        let tags = entries
+            .iter()
+            .find(|e| e.metric == "label.tags")
+            .expect("label.tags");
+        let spans = crate::advice_reads::unread_spans(&view, tags, &[], (ts(DAY2), ts(DAY2 + DAY)))
+            .expect("spans")
+            .len();
+        let game = game_seconds_alone(store, &view, &entries).expect("GAME seconds");
+        (spans, game)
+    };
+    let moved = read(&store);
+    let id = write_moved_tags_again(&store);
+    let written = read(&store);
+    open(&store.db, Access::ReadWrite)
+        .expect("open")
+        .execute("DELETE FROM quarantine WHERE id = ?1", [id])
+        .expect("quarantine row");
+    let unmoved = read(&store);
+    assert_eq!((moved.0, moved.1 != unmoved.1, written), (1, true, unmoved),);
+}

@@ -2462,6 +2462,63 @@ fn a_moved_label_block_that_the_relabel_wrote_again_is_read_by_the_timeline_and_
     );
 }
 
+/// Review 581-correctness-2 (BC-3571, BC-977): F10d's 00:00 `label.version` and `label.workload` chunks moved to
+/// quarantine, then the relabel. The relabel writes no workload at a second whose label has none (IDLE, and every label
+/// series of an unlabelled second), and the store keeps no record that tells such a tick from one of a chunk no longer
+/// stored, so the moved chunk's unknown ticks after the relabel are exactly those without a value: the seconds it wrote
+/// with a workload are read, the others stay not read (the side of BC-977: an unknown second is never read as one
+/// without the series). Before the relabel every tick of the block is unknown.
+#[test]
+fn a_moved_label_chunk_keeps_the_ticks_the_relabel_wrote_without_a_value_as_not_read() {
+    let dir = TestDir::new("relabel-workload-moved-rewritten");
+    let db = f10d_live(&dir, false);
+    for metric in ["label.version", "label.workload"] {
+        assert_eq!(spoil_chunks(&db, metric, at(0)), 1, "{metric}");
+    }
+    assert_eq!(move_spoiled(&db, at(0)), 2);
+    // The ticks of `label.workload` in the 00:00 block: all of them, those inside an unknown span, and those without a
+    // value.
+    let ticks = |db: &Path| {
+        let view = StoreView::open(db).expect("view");
+        let entries = view.series().expect("catalogue");
+        let e = entries
+            .iter()
+            .find(|e| e.metric == "label.workload")
+            .expect("label.workload");
+        let read =
+            crate::advice_reads::read_known(&view, e, at(0), at(4 * 3600)).expect("label.workload");
+        let all: Vec<i64> = read.points.iter().map(|p| p.ts.micros()).collect();
+        let unread: Vec<i64> = all
+            .iter()
+            .copied()
+            .filter(|t| read.unread.iter().any(|u| u.holds(*t)))
+            .collect();
+        let empty: Vec<i64> = read
+            .points
+            .iter()
+            .filter(|p| p.value.is_none() && p.flags.is_empty())
+            .map(|p| p.ts.micros())
+            .collect();
+        (all, unread, empty)
+    };
+    let (all, before, _) = ticks(&db);
+    relabel_all(&db);
+    let (rewritten, after, empty) = ticks(&db);
+    assert_eq!(
+        (
+            before == all && !all.is_empty(),
+            rewritten == all,
+            !empty.is_empty() && empty.len() < all.len(),
+            after == empty,
+        ),
+        (true, true, true, true),
+        "{} ticks, {} without a value after the relabel, {} unknown",
+        all.len(),
+        empty.len(),
+        after.len()
+    );
+}
+
 /// The start, end and version of each stored episode and session.
 type RowSpans = (
     Vec<(Timestamp, Timestamp, u32)>,

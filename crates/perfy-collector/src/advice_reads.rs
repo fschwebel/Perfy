@@ -124,7 +124,10 @@ const IN_PLACE: &str = "does not decode";
 /// `label.version` chunk makes its block pending, so the ticks it wrote again hold samples and are read; a block whose
 /// ticks are all unknown keeps its one span, and one with some ticks written again gives the stretches of the others.
 /// A moved ticks row leaves no tick known and keeps its whole span. This function reads the series over each moved
-/// chunk's block to tell them; [`SeriesReads::read_known`] gives its own read instead.
+/// chunk's block to tell them; [`SeriesReads::read_known`] gives its own read instead. Residual (review
+/// 581-correctness-2): a tick the relabel wrote without a value or a flag (the workload of an IDLE second, every label
+/// series of an unlabelled second) cannot be told from one of a chunk no longer stored, and stays unknown (BC-977). The
+/// readers of the label rollups take [`unread_blocks`] instead.
 pub(crate) fn unread_spans(
     view: &StoreView,
     e: &SeriesEntry,
@@ -134,6 +137,22 @@ pub(crate) fn unread_spans(
     spans(view, e, corrupt, range, Moved::Raw(None))
 }
 
+/// [`unread_spans`] for the readers that set its spans against the stored label rollups (the per-minute timeline's
+/// blocks, `timeline::minute_unread`, and the cross scan's left-out hours, `workload_cmd::quarantined_label_hours`):
+/// every raw row of `e` moved to quarantine gives its whole block, chunk or ticks row, as before item 581. The label
+/// rollups leave out the whole block of a moved chunk of a series that places seconds for as long as its quarantine
+/// row stays (perfy-store `label_rollup::quarantined_spans`, no tick rule), and a day with a row in quarantine keeps
+/// its stored rollups (`label_rollup::write_day_if_whole`), so the seconds a relabel wrote again over such a block are
+/// in no rollup: the block stays named as not read there (review 581-correctness-1, BC-3571).
+pub(crate) fn unread_blocks(
+    view: &StoreView,
+    e: &SeriesEntry,
+    corrupt: &[CorruptRow],
+    range: (Timestamp, Timestamp),
+) -> Result<Vec<UnreadSpan>, ViewError> {
+    spans(view, e, corrupt, range, Moved::Block)
+}
+
 /// Which raw rows moved to quarantine [`spans`] gives a span.
 #[derive(Clone, Copy)]
 enum Moved<'a> {
@@ -141,6 +160,8 @@ enum Moved<'a> {
     /// ticks that hold no sample ([`moved_chunk_runs`]), in the points of the read of the whole range when given, else
     /// in a read of the chunk's block.
     Raw(Option<&'a [RawPoint]>),
+    /// Each one over its whole block ([`unread_blocks`]): the readers of the label rollups.
+    Block,
     /// Item 584 (BC-977): those of an envelope ([`query_known`]), over the part of its range read from raw data, and
     /// over the part read from stored rollups where the rollups hold no sample of the row's block.
     Envelope(&'a QueryResult),
@@ -204,6 +225,7 @@ fn spans(
         let (start, end) = (q.ts.micros(), q.end.micros());
         let why = ("the block", MOVED, q.reason.as_str());
         match moved {
+            Moved::Block => add(&mut out, (start, end), (q.ts, q.end), why),
             Moved::Raw(_) if !q.chunk => add(&mut out, (start, end), (q.ts, q.end), why),
             Moved::Raw(points) => {
                 // Item 581 (BC-3571): the ticks the store wrote again since the move hold samples and are read.
@@ -260,10 +282,11 @@ fn gap_over(r: &QueryResult, (a, b): (i64, i64)) -> bool {
 /// Item 581 (BC-3571): the stretches of `[a, b)` (µs), within the block of a chunk moved to quarantine, whose ticks
 /// hold neither a value nor a flag in `points` (a read of the series over at least `[a, b)`): the samples the reader
 /// gives for a chunk that is no longer stored. A tick that holds a sample is one the store wrote again after the move
-/// (the relabel), and is read. A stretch runs from its first such tick (from `a` when it is the first tick of `[a, b)`)
-/// to the next tick that holds a sample (to `b` after the last tick), so that a block whose ticks all hold none gives
-/// `[a, b)` whole, as before item 581, and one whose ticks all hold one gives nothing. A tick read twice (an open block
-/// over a sealed one) holds a sample when either read does. In time order.
+/// (the relabel), and is read; one the relabel wrote without a value or a flag reads as one no longer stored, and stays
+/// unknown (review 581-correctness-2). A stretch runs from its first such tick (from `a` when it is the first tick of
+/// `[a, b)`) to the next tick that holds a sample (to `b` after the last tick), so that a block whose ticks all hold
+/// none gives `[a, b)` whole, as before item 581, and one whose ticks all hold one gives nothing. A tick read twice (an
+/// open block over a sealed one) holds a sample when either read does. In time order.
 fn moved_chunk_runs(points: &[RawPoint], (a, b): (i64, i64)) -> Vec<(i64, i64)> {
     let mut ticks: std::collections::BTreeMap<i64, bool> = std::collections::BTreeMap::new();
     for p in points
