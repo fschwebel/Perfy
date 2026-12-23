@@ -2472,6 +2472,7 @@ fn h1_01_counts_a_chunk_moved_from_a_day_whose_rollup_does_not_decode_once() {
     store.spoil("mem.commit", &mem, T0 + 2 * DAY);
     let conn = open(&store.db, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.run_daily(ts(now), &JobPolicy::default())
         .expect("daily job");
     drop(w);
@@ -2505,6 +2506,7 @@ fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
     let rolled = |store: &Store| {
         let conn = open(&store.db, Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        crate::analytics::tests::no_flush(&w);
         w.run_daily(ts(now), &JobPolicy::default())
             .expect("daily job");
         drop(w);
@@ -2676,6 +2678,7 @@ fn reallocated_gap_history(name: &str) -> Store {
         open(&db, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     );
+    crate::analytics::tests::no_flush(&w);
     w.register_group(FAST, "1s", 1_000_000).expect("group");
     let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
     let mut d = metrics::desc("disk.reallocated", hdd, "ata").expect("series");

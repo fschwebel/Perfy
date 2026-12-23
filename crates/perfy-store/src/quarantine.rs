@@ -831,6 +831,7 @@ mod tests {
         const G1: GroupId = GroupId(1);
         let dir = TestDir::new("quarantine-raw-kind");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         for t in (0..8 * 60)
             .map(|i| BASE + i * 60 * SECOND)
