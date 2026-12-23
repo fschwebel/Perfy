@@ -1226,8 +1226,17 @@ mod tests {
     /// The longest a test waits for an event it caused (BC-87): far above the expected time, and it is reached
     /// only when the event never comes. The evaluation thread runs below normal priority, and under 64 busy
     /// processes on 32 logical processors one evaluation took several seconds (three in 10 s), so a cap of 10 s
-    /// ended tests that only needed more time.
-    const WAIT: Duration = Duration::from_secs(120);
+    /// ended tests that only needed more time. It stays well below the hang limit of the default nextest profile
+    /// (120 s, `.config/nextest.toml`), and a wait that reaches it fails the test at once ([`assert_waiting`]) or is
+    /// followed by the test's assertion, so a test whose event never comes fails with its own message, not as a
+    /// nextest TIMEOUT without one, and two waits never add up to the hang limit.
+    const WAIT: Duration = Duration::from_secs(60);
+
+    /// Fails the test with `what` it waited for once `start` is [`WAIT`] ago.
+    #[track_caller]
+    fn assert_waiting(start: Instant, what: &str) {
+        assert!(start.elapsed() < WAIT, "waited {WAIT:?} for {what}");
+    }
 
     fn timings() -> Timings {
         Timings {
@@ -1339,14 +1348,16 @@ mod tests {
         })
     }
 
-    /// Waits up to [`WAIT`] for `f` on the status.
+    /// Waits for `f` on the status; fails the test with the last status after [`WAIT`].
+    #[track_caller]
     fn wait_for(record: &Evaluations, f: impl Fn(&AdviceStatusReply) -> bool) -> AdviceStatusReply {
         let start = Instant::now();
         loop {
             let s = record.status();
-            if f(&s) || start.elapsed() > WAIT {
+            if f(&s) {
                 return s;
             }
+            assert_waiting(start, &format!("the status, last {s:?}"));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1418,11 +1429,14 @@ mod tests {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        /// Waits until the clock was read `n` more times (at most [`WAIT`]).
+        /// Waits until the clock was read `n` more times; fails after [`WAIT`] (in an evaluation, the worker turns
+        /// the panic into a failed evaluation, and the panic's message is printed with the test's output).
+        #[track_caller]
         fn wait_reads(&self, n: u64) {
             let until = self.reads() + n;
             let start = Instant::now();
-            while self.reads() < until && start.elapsed() < WAIT {
+            while self.reads() < until {
+                assert_waiting(start, &format!("{n} readings of the clock"));
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
@@ -1436,11 +1450,14 @@ mod tests {
             self.wait_reads(3);
         }
 
-        /// Waits until the clock was not read for 200 ms (at most [`WAIT`]): the worker waits for its next event.
+        /// Waits until the clock was not read for 200 ms: the worker waits for its next event. Fails after
+        /// [`WAIT`].
+        #[track_caller]
         fn quiet(&self) {
             let start = Instant::now();
             let (mut reads, mut since) = (self.reads(), Instant::now());
-            while since.elapsed() < Duration::from_millis(200) && start.elapsed() < WAIT {
+            while since.elapsed() < Duration::from_millis(200) {
+                assert_waiting(start, "a pause of 200 ms in the readings of the clock");
                 std::thread::sleep(Duration::from_millis(10));
                 if self.reads() != reads {
                     (reads, since) = (self.reads(), Instant::now());
@@ -1634,7 +1651,8 @@ mod tests {
         clock.sleep(10 * HOUR);
         w.trigger().resumed();
         let start = Instant::now();
-        while readings.load(std::sync::atomic::Ordering::SeqCst) == 0 && start.elapsed() < WAIT {
+        while readings.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert_waiting(start, "a reading of the facts after the resume");
             std::thread::sleep(Duration::from_millis(5));
         }
         clock.quiet();
@@ -2075,14 +2093,14 @@ mod tests {
         assert_eq!(timed.outcome, EvaluationOutcome::Failed);
     }
 
-    /// Asks `w` for the advice as of `at` until the answer is not "being prepared" (at most [`WAIT`]).
+    /// Asks `w` for the advice as of `at` until the answer is not "being prepared"; fails after [`WAIT`].
+    #[track_caller]
     fn timed_answer(w: &Worker, at: Timestamp) -> Result<Arc<AdviceReply>, Refusal> {
         let start = Instant::now();
         loop {
             match w.timed(at, Timestamp::from_secs(T0)) {
-                Err((ErrorCode::Unavailable, e))
-                    if e == ADVICE_PREPARING && start.elapsed() < WAIT =>
-                {
+                Err((ErrorCode::Unavailable, e)) if e == ADVICE_PREPARING => {
+                    assert_waiting(start, &format!("the advice as of {at:?}"));
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 other => return other,
@@ -2323,9 +2341,10 @@ mod tests {
     }
 
     /// Asks `w` for the advice as of now with another time at each call (each click of Refresh, each reader) until it
-    /// is answered (at most [`WAIT`]). BC-87: the times stay within [`LIVE_WITHIN`] of now however many calls it takes
-    /// (a time that grew by a second at each call left the window after 300 calls, 2.5 s of waiting for a slow
+    /// is answered; fails after [`WAIT`]. BC-87: the times stay within [`LIVE_WITHIN`] of now however many calls it
+    /// takes (a time that grew by a second at each call left the window after 300 calls, 2.5 s of waiting for a slow
     /// evaluation, and every later call asked for another given time that was never answered).
+    #[track_caller]
     fn live_answer(w: &Worker, first: i64) -> Result<Arc<AdviceReply>, Refusal> {
         let start = Instant::now();
         let mut k = 0;
@@ -2336,9 +2355,8 @@ mod tests {
             );
             k += 1;
             match answer {
-                Err((ErrorCode::Unavailable, e))
-                    if e == ADVICE_PREPARING && start.elapsed() < WAIT =>
-                {
+                Err((ErrorCode::Unavailable, e)) if e == ADVICE_PREPARING => {
+                    assert_waiting(start, "the advice as of now");
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 other => return other,
