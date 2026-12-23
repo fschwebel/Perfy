@@ -2563,6 +2563,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `crates/*/src/**/fixture*.rs`, `examples/gallery/`, `tests/common/`) against the design rule it stands for
   (storage.md §11 for queries); every synthetic signal with jitter on a bounded quantity (`jitter(` without
   `clamp(`); values that two fixtures state about one fact (`bios.`, versions, sizes).
+  Gallery answers built in memory (`examples/gallery/` `Served`) for a wire type with a validity rule: encode them with
+  `perfy_wire::codec::to_bytes` in a test (item 594).
 - **Prevention**: the fixture uses the product's rule, ported with its constants and a unit test on the documented
   thresholds (`trace::tier_for_span`); bounded synthetic signals are clamped.
 - **Regression test**: `perfy` `ui::source::trace::tests::the_tier_follows_the_store_rule`,
@@ -2572,7 +2574,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_live_hour_holds_the_running_games_frame_rate_from_its_first_second`,
   `the_week_has_a_frame_rate_only_during_its_evening_games`,
   `the_empty_bottom_is_cropped_above_the_side_panels_bottom_border` and `dithered_empty_rows_are_cropped`; `perfy`
-  `ui::source::trace::tests::a_hole_the_added_gaps_cover_gives_no_gap_of_its_own`.
+  `ui::source::trace::tests::a_hole_the_added_gaps_cover_gives_no_gap_of_its_own`; the gallery example's
+  `the_not_read_answer_of_the_scenes_is_one_the_wire_carries` (item 594).
 - **Instances**:
   - UIR-20 2026-10-06: `TraceSource` tier, gallery BIOS version and gallery frame rate (fixed).
   - M5.102 2026-10-06: `after_load(60.0).jitter(0.2)` in `crates/perfy/src/ui/fixture.rs` clamped to 0-1 000 fps.
@@ -2599,6 +2602,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     read the cursor through that extra gap (fixed: a hole that the added gaps cover together gives no gap of its own).
     Checked: the gallery's week adds its sleeps and service stop over holes of its trace; the 8 README images are
     byte-identical.
+  - item 594's review (b6b6f582), 2026-12-23: the not-read scenes of f2b95ea3 sent 3 not-read spans with 12 left out, an
+    answer the wire refuses (`perfy_wire::timeline` `not_read_valid`: a count left out comes only with the full list of
+    `MAX_NOT_READ` spans), through an inline feed that bypasses the codec, so the review images never showed the dense
+    case (fixed: 256 spans; the gallery test `the_not_read_answer_of_the_scenes_is_one_the_wire_carries` encodes the
+    answer).
 
 ### BC-140 Deduplication of an unsorted sequence
 
@@ -7863,6 +7871,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     window's own drops, saturating), a "Not-read spans left out" row under Bottlenecks' lanes and a note under
     Measurements' lanes item. Tests: `ui_timeline` `not_read_spans_left_out_are_named_in_both_themes`,
     `ui_history_lanes` `not_read_spans_left_out_are_named_under_the_lanes_in_both_themes`.
+  - item 593 (7e1c48eb, then f5478560 after its review), 2026-12-23: the hostile campaign draws the count of not-read
+    spans left out at its extremes, with spans and without, and `ui_history_lanes`
+    `a_count_near_the_top_of_a_u32_adds_the_windows_drops_and_stops_at_the_top` checks the saturated wording just below
+    `u32::MAX` (BC-3644).
 
 ### BC-1057 A refusal shown under the protocol's code name, or a service failure sent as the caller's error
 
@@ -8963,6 +8975,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - HISTORY-GRID 2026-11-12 (item 238, class review): the Timeline's run merging past 4 096 runs binned from the
     request's start with a width from the run count (fixed: epoch bins, width from the range's length,
     `timeline_wire::coalesce`; test `a_live_range_keeps_its_merged_runs_from_round_to_round`).
+  - item 582's review (502f6fcc), 2026-12-23: the navigator's `on_grid` ended a query at `i64::MAX` in a last column cut
+    short where no multiple of the width fits (since 822ead8d), and the power grid's `to()` saturated there, so the
+    query's columns (`range / px`) were narrower than the width and off the grid (fixed: `ui::sane::columns`; tests
+    `the_navigator_query_of_a_range_at_the_top_of_the_time_scale_stays_on_its_grid` and
+    `a_range_at_the_top_of_the_time_scale_keeps_whole_columns_on_its_grid`).
 
 ### BC-1802 A text cut with an ellipsis that removes a value
 
@@ -22365,15 +22382,35 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   it. A reworded note then turns the window's notice off with no failing test.
 - **Seen in**: item 554 (79b22165), 2026-12-22, for the refused-event-rows note.
 - **Search**: `rg -n "starts_with\(.*NOTE|_NOTE: &str|_WORDS: &str" crates/perfy/src/ui/glossary.rs`.
-- **Prevention**: perfy-wire `advice` holds one builder and one reader (`refused_events_note`,
-  `refused_events_in_note`). The collector's test (`sessions_wire::tests::refused_event_rows_are_named_in_the_notes`)
-  reads the count back from the real note.
-- **Regression test**: default tier. perfy-wire `the_refused_events_note_is_read_back_to_its_count`; perfy-collector
-  `sessions_wire::tests::refused_event_rows_are_named_in_the_notes`.
+  The window's and the CLI's readers of reply notes and inputs: `rg -n
+  "\.(notes|inputs)\b.*(contains|starts_with|find)\(" crates/perfy/src` (item 577's hunt found perfy export's
+  `contains("merged")` with it).
+- **Prevention**: since item 577, perfy-wire holds one builder and one reader for each note the window or the CLI reads:
+  `advice::refused_events_note` and `refused_events_in_note`, `advice::capped_events_note` and `capped_events_in_note`,
+  `advice::relabel_share_line` and `relabel_share_in_line`, `timeline::merged_runs_note` and `is_merged_runs_note`. The
+  collector's tests read the count or the share back from the real note, or find the note in the real output
+  (`sessions_wire::tests::refused_event_rows_are_named_in_the_notes` and the item 577 tests below).
+- **Regression test**: default tier. perfy-wire `the_refused_events_note_is_read_back_to_its_count`,
+  `the_capped_events_note_is_read_back_to_its_count`, `the_relabel_share_is_read_back_while_the_relabel_runs` and
+  `timeline::tests::the_merged_runs_note_is_found_among_the_notes`; perfy-collector
+  `sessions_wire::tests::refused_event_rows_are_named_in_the_notes`,
+  `relabel::tests::the_window_reads_the_share_of_the_inputs_line_while_the_relabel_runs` (fails when the collector's
+  line alone is reworded), `ipc::timeline_wire::tests::runs_merged_over_the_cap_carry_the_note_perfy_export_finds`
+  (fails without the note's push in `capped_runs`) and
+  `ipc::advice_wire::tests::setting_changes_older_than_the_cap_of_minor_changes_are_still_sent` (reads the 46 events
+  left out back from the real note); perfy `cli::export::tests::the_tags_of_merged_runs_are_not_taken_as_exact`.
 - **Instances**:
   - item 554 (79b22165), 2026-12-22: the refused-rows note (fixed).
-  - Open (next step 577): `EVENTS_LEFT_OUT_NOTE` and `RELABEL_SHARE_WORDS` (glossary.rs) still follow the
-    two-copy pattern.
+  - item 577 (cb10dc82), 2026-12-22: `EVENTS_LEFT_OUT_NOTE` and `RELABEL_SHARE_WORDS` (glossary.rs) moved into
+    perfy-wire `advice`: the collector writes and the window reads both notes through the same functions (fixed).
+  - item 577 (cb10dc82, then 432b3938 after its review), 2026-12-23, found by the class hunt, a wording tie and not a
+    live defect: perfy export's `tag_names` found the collector's merged-runs note by the word "merged". No reply of the
+    collector could be misread this way: the export asks Timelines of 3600 s, which are never merged, and a merged reply
+    also has `runs_left_out > 0`, which `tag_names` refuses first. Both sides now use perfy-wire
+    `timeline::merged_runs_note` and `is_merged_runs_note`, and the collector's side is tested through
+    `timeline_wire::capped_runs` (tied).
+  - Checked and left: perfy report's Coverage line finds the inputs line by its start, "labels over the last". The
+    `report-replayed-week.md` golden is produced by a real collector, so it ties both sides.
 
 ### BC-3527 A note the window reads is cut at the line cap
 
@@ -22738,14 +22775,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   A round-up written with the divisor less one, `x.saturating_add(w - 1).div_euclid(w)`, is the same pattern: `rg -n -U
   "saturating_add\([^)]*- ?1\)\s*\n?\s*\.div_euclid" crates`.
 - **Prevention**: round up with `rem_euclid` and a checked add: with `offset = x.rem_euclid(n)`, the result is `x` when
-  `offset` is 0, else `x.checked_add(n - offset)`, where `None` means that no multiple remains in range.
+  `offset` is 0, else `x.checked_add(n - offset)`, where `None` means that no multiple remains in range. In the window
+  crate, count columns with `ui::sane::columns` and round up with `ui::sane::round_up`.
 - **Regression test**: default tier. perfy-collector `recompute::tests::the_tick_grid_of_a_block_lies_within_its_range`
   (alignment, an empty or reversed range, a period of 0 or less, the last tick before the end, both ends of the time
-  scale). It fails with the old rounding.
+  scale). It fails with the old rounding. perfy `ui::sane::tests::a_round_up_is_at_or_after_its_input_or_none`,
+  `the_columns_of_a_range_cover_it_on_its_grid_at_both_ends_of_the_time_scale` and
+  `a_range_over_the_whole_time_scale_is_counted_in_every_column_it_needs` (a saturating `end - start` gave about half
+  the count);
+  `ui::pages::history::navigator::tests::the_navigator_query_of_a_range_at_the_top_of_the_time_scale_stays_on_its_grid`
+  and `ui::power::tests::a_range_at_the_top_of_the_time_scale_keeps_whole_columns_on_its_grid` (both fail with the
+  rounding of 822ead8d; the power test's whole-`i64` part is a guard).
 - **Instances**:
   - item 571's review (cb5316ef), 2026-12-22: `recompute::grid_ticks` (fixed).
-  - Open (next step 582): perfy `ui/pages/history/navigator.rs` `on_grid` rounds the navigator's query end up
-    the same way, so for a `to` within one column width of `i64::MAX` the end lies before `to`.
+  - item 582 (822ead8d, then 502f6fcc after its review), 2026-12-23: perfy `ui/pages/history/navigator.rs` `on_grid`
+    and, found by batch 17's search, `ui/power.rs` `Grid::at_least` (fixed: `ui::sane::columns` gives the whole columns
+    of a width on the epoch's grid within the `i64` range, rounded up with `ui::sane::round_up`; where no multiple fits,
+    the columns stop at the last whole one, short of `to`, rather than in a last column cut short, BC-1801). The search
+    of the window crate found no other instance.
   - Checked and left: the round-downs of the class search (`div_euclid(n).saturating_mul(n)`), which stay at or below
     their input.
   - Open (next step 582), found by batch 17's search on 2026-12-22, read in the code, not run: `perfy` `ui/power.rs`
@@ -22841,6 +22888,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: `rg -n
   "NO_AGENT|no_agent_sentence|source_reason_sentence\(|reason_short\(|status\.to_string\(\)|describe\(\)"
   crates/perfy/src`, then every writer of a sentence that the window words by a state.
+  Since item 579, `source_names::own_words` and `gpu_reason_line` take the session as an argument, so a new caller
+  cannot leave it out.
 - **Prevention**: the state is an input field of the renderer (`ReportInput::agent_session`,
   `HardwareInput::agent_session`, `Answers::agent_session`), read once per command (`ui::local::agent_session_now`) and
   never inside the renderer. `AgentSession::status_text` words a status line for the session.
@@ -22848,14 +22897,19 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `the_report_in_another_session_says_which_agent_counts` (both fail with the renderers set back to the console words),
   `ui_support::copy_the_report_in_another_session_says_which_agent_counts`,
   `ui::agent_session::tests::the_status_line_of_a_report_is_worded_for_the_session`, and the console-session and
-  failed-query tests listed under BC-3513.
+  failed-query tests listed under BC-3513. Item 579, each failing with the session ignored:
+  `ui::source_names::tests::a_merged_part_without_an_agent_is_worded_for_the_window_s_session`, `report` and `hwreport`
+  `a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report`, and
+  `ui_sensors::a_merged_gpu_part_without_an_agent_is_worded_for_the_window_s_session` (AccessKit, both sessions and both
+  themes).
 - **Instances**:
   - item 576 (f321fc1a), 2026-12-22: both reports' Sources line and sources' status cells, and the hardware report's
     support lines (fixed).
-  - Open (next step 579): a part of the agent's merged GPU status whose reason is `NoAgentInSession` keeps
-    the console words in both reports (`source_names::own_words`, through `ReasonCode::describe`) and on About and
-    Components (`source_names::gpu_reason_line`, through `part_sentence`, which calls `source_reason_sentence` without
-    the session). No part of the current agent carries that reason.
+  - item 579 (b97ee459), 2026-12-23: `source_names::own_words` (both reports' status cells, through
+    `ReasonCode::describe`) and `gpu_reason_line` with `part_sentence` (About's Sources rows and Components) gave a part
+    of the agent's merged GPU status whose reason is `NoAgentInSession` the console words (fixed: both take the session;
+    `part_sentence` calls `source_reason_sentence_in`, and `own_words` uses `AgentSession::no_agent_short`). No part of
+    the current agent carries that reason, so only a status from another agent build shows it.
   - Checked and left: `generic_sentence`'s `NoAgentInSession` arm, which `source_reason_sentence_in` never reaches (its
     own arm for that reason comes first).
 
@@ -22985,6 +23039,41 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     between two of them, and the as-of-now evaluations are spaced by `Schedule`. One that ends while the relabel waits
     also gives it the next turn now. The other Condvar waits in the workspace (advice_bg wake, handlers totals scan,
     layout `SuspendAck`, perfy-collect runtime and schedule, perfy-win power) do not wait for other requests to clear.
+
+### BC-3644 A hostile generator that never varies a field of a reply the window computes with
+
+- **Class**: the window's hostile campaign (`crates/perfy/tests/ui_faults.rs` `hostile_case`, generators in
+  `crates/perfy/tests/common/hostile.rs`) sends a reply whose list field is hostile but leaves a sibling field (a count,
+  a flag, a range) at its default. The arithmetic and wording on that field (a saturating sum, a plural, a cast) then
+  meet only the fixed values of the wording tests. A generator that draws a field relative to another field (spans
+  against the reply's range) can also be clipped to nothing, for instance when clamped hostile times collapse the range
+  to a point. A campaign that checks only that pages draw catches a panic but not a wrapped value.
+- **Seen in**: item 593 (7e1c48eb, then f5478560 after its review), 2026-12-23, from item 531's review (2026-12-22):
+  `cache::Answered::not_read_left_out` (the service's count of not-read spans left out plus the window's own drops,
+  saturating) and `timeline::not_read_left_out_text` were drawn only with 1 and 3 by the wording tests, and at
+  `u32::MAX - 100` only by the cache's unit test. The review of item 593 found that the 8-case default campaign still
+  passed with the sum made `+` or `wrapping_add`, and that the wording tests sent `u32::MAX` exactly, so a sum that left
+  out the window's own drops gave the same text.
+- **Search**: list the fields of every reply type in `crates/perfy-wire/src/*.rs` that a page reads, with
+  `rg -n "pub .*: (u32|u64|u16|usize|bool)" crates/perfy-wire/src`, and check that `hostile.rs` varies each one. For
+  each hostile generator, check that the campaign reaches the code path the field feeds, for example by temporarily
+  replacing a `saturating_*` with `+`: the campaign must fail. For a saturating sum, check that a test sends a value
+  just below the type's maximum and asserts the saturated text.
+- **Prevention**: a new reply field comes with a generator draw in `hostile.rs` (zero, one, the type's maximum, its
+  neighbours, random values). The campaign must be shown to fail when the arithmetic it exists to check is made
+  unchecked. A deterministic wording test sends a value just below the maximum plus the window's own additions, so that
+  a sum that wraps or leaves the additions out fails it.
+- **Regression test**: default tier, perfy: `ui_timeline`
+  `an_absurd_count_of_not_read_spans_left_out_is_worded_in_both_themes`; `ui_history_lanes`
+  `an_absurd_count_of_not_read_spans_left_out_is_named_under_the_lanes_in_both_themes` and
+  `a_count_near_the_top_of_a_u32_adds_the_windows_drops_and_stops_at_the_top` (fails with `wrapping_add`); `ui_faults`
+  `every_page_draws_hostile_data` (drawing only). Slow tier: `ui_faults` `slow_every_page_draws_hostile_data_campaign`
+  (fails with `+`).
+- **Instances**:
+  - item 593 (7e1c48eb, then f5478560 after its review), 2026-12-23: the count of not-read spans left out
+    (`TimelineNotRead::not_read_left_out`), which `hostile_case` never set (fixed: `hostile::not_read_left_out`, and
+    `hostile::dense_not_read` over a three-day range so that the window's own drops reach the sum). BC-1056 names the
+    same instance.
 
 ### BC-3653 A test's helper reaches a real writer thread through the service's own short wait and expects the answer
 
