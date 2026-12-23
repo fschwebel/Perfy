@@ -9,7 +9,7 @@ use crate::db::{self, Access};
 use crate::jobs::JobPolicy;
 use crate::reader::read_series;
 use crate::rollup::Level;
-use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, no_flush, ts};
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::identity::EntityKey;
 use perfy_model::metrics::{desc, plausibility, plausible_range};
@@ -172,11 +172,20 @@ fn write(store: &mut Store, from: i64, to: i64, records: impl Fn(i64) -> Rec) {
 /// Day 0 rolled up (the daily job keeps its 4 h blocks: a day block of this data would not be smaller); day 1 sealed
 /// in 4 h blocks to 20:00, 20:00 to 21:00 in the open block (its records of zeros at 20:30 are not sealed yet).
 fn store_in(dir: &Path) -> Store {
+    store_in_with(dir, false)
+}
+
+/// [`store_in`] with `flush`: whether its commits wait for the disk (`synchronous=FULL`, as shipped), for the test
+/// that kills a child at a commit.
+fn store_in_with(dir: &Path, flush: bool) -> Store {
     let policy = StagePolicy {
         interval_us: HOUR,
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir, policy);
+    if !flush {
+        no_flush(&w);
+    }
     let (rmsdk, pawnio) = register(&mut w);
     let others = series.get(&GROUP).cloned().unwrap_or_default();
     let mut store = Store {
@@ -525,6 +534,7 @@ fn the_done_mark_records_the_counts_and_stops_the_repair() {
     drop(store);
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     assert!(!pending(w.connection()).expect("pending"));
     w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(w.repair_progress(), None);
@@ -658,6 +668,7 @@ fn a_second_run_changes_nothing() {
     drop(store);
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     let seen = passes(&mut w, 8);
     let Some(Progress::Done {
         plan, done: again, ..
@@ -794,6 +805,7 @@ fn the_records_after_the_cover_in_its_block_are_not_judged() {
 fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
     let dir = TestDir::new("rmsdk-repair-cover-day");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let (rmsdk, _) = register(&mut w);
     let cover = BASE + 10 * HOUR - STEP + 1;
     let records = |t: i64| {
@@ -839,6 +851,7 @@ fn a_day_compacted_before_the_repair_is_judged_up_to_the_cover() {
     drop(w);
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     w.run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
         .expect("daily");
     let seen = passes(&mut w, 8);
@@ -881,6 +894,7 @@ fn shaped(dir: &Path, days: &[i64], refused: fn(i64) -> Rec) -> Store {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir, policy);
+    no_flush(&w);
     let (rmsdk, pawnio) = register(&mut w);
     let others = series.get(&GROUP).cloned().unwrap_or_default();
     let mut store = Store {
@@ -946,6 +960,7 @@ fn a_store_whose_every_record_holds_a_soc_voltage_of_0_45_v_is_held() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&again);
     again.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(again.repair_progress(), None, "no repair at the next start");
 }
@@ -986,6 +1001,7 @@ fn a_dry_run_again_after_a_kill_during_the_apply_keeps_the_decision_to_apply() {
         .expect("retention");
     }
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     let seen = passes(&mut w, 8);
     let Some(Progress::Done { plan, done, .. }) = seen.last() else {
         panic!("{seen:?}");
@@ -1034,6 +1050,7 @@ fn a_store_shaped_like_the_development_pcs_is_applied() {
 fn a_store_without_rmsdk_samples_is_done_at_the_first_pass() {
     let dir = TestDir::new("rmsdk-repair-empty");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     register(&mut w);
     w.continue_repair(now(), Duration::MAX).expect("pass");
     assert_eq!(
@@ -1225,6 +1242,7 @@ fn a_full_disk_during_a_days_apply_leaves_the_day_for_a_later_pass() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let (rmsdk, pawnio) = register(&mut w);
     let others = series.get(&GROUP).cloned().unwrap_or_default();
     let mut store = Store {
@@ -1376,6 +1394,7 @@ fn absurd_and_absent_values_are_judged_without_a_panic() {
         ..StagePolicy::default()
     };
     let (mut w, _) = fixture(dir.path(), policy);
+    no_flush(&w);
     let (rmsdk, pawnio) = register(&mut w);
     let mut store = Store {
         w,
@@ -1567,14 +1586,14 @@ fn integrity(w: &Writer) -> String {
 #[test]
 fn a_kill_before_each_commit_leaves_the_day_as_it_was_and_the_next_start_ends_the_repair() {
     let reference = TestDir::new("rmsdk-repair-kill-ref");
-    let mut store = store_in(reference.path());
+    let mut store = store_in_with(reference.path(), true);
     start(&mut store);
     passes(&mut store.w, 8);
     let expected = (chunks(&store.w), rollups(&store.w));
     drop(store);
     for hit in [1, 2] {
         let dir = TestDir::new(&format!("rmsdk-repair-kill-{hit}"));
-        let mut store = store_in(dir.path());
+        let mut store = store_in_with(dir.path(), true);
         start(&mut store);
         let before = (chunks(&store.w), rollups(&store.w));
         drop(store);
@@ -1823,6 +1842,7 @@ fn slow_the_repair_of_30_days_of_raw_data() {
     const DAYS: i64 = 30;
     let dir = TestDir::new("rmsdk-repair-30-days");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let (rmsdk, pawnio) = register(&mut w);
     let started = Instant::now();
     let tctl_res = desc("cpu.tctl", EntityKey::cpu_package(0), "pawnio")
@@ -1871,6 +1891,7 @@ fn slow_the_repair_of_30_days_of_raw_data() {
     drop(w);
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     w.run_daily(ts(BASE + DAYS * DAY + HOUR), &JobPolicy::default())
         .expect("daily");
     println!(
@@ -2009,6 +2030,7 @@ fn empty_store(dir: &Path) -> Store {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir, policy);
+    no_flush(&w);
     let (rmsdk, pawnio) = register(&mut w);
     let others = series.get(&GROUP).cloned().unwrap_or_default();
     Store {
@@ -2170,6 +2192,7 @@ fn version_4_refuses_what_version_3_kept_on_a_store_it_repaired() {
     drop(store);
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     assert!(!pending(w.connection()).expect("pending"));
 }
 
@@ -2334,6 +2357,7 @@ fn a_dry_run_again_after_a_kill_judges_with_the_planned_fields() {
     )
     .expect("edc read as 0");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     let seen = passes(&mut w, 8);
     let Some(Progress::Done { plan, done, .. }) = seen.last() else {
         panic!("{seen:?}");
@@ -2408,6 +2432,7 @@ fn oversized_rows_are_refused_without_being_read() {
     // The writer that built the store kept 20:00 to 21:00 of day 1 unstaged: every stored record is sealed, so the
     // first pass sets the cover and runs the dry run.
     let mut w = Writer::resume(conn, policy).expect("resume");
+    crate::testutil::no_flush(&w);
     let counts = match passes(&mut w, 8).pop() {
         Some(Progress::Done { plan, done, .. }) => Ok((
             (plan.corrupt_days, plan.judged, plan.samples),

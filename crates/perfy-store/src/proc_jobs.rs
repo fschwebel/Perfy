@@ -236,7 +236,7 @@ mod tests {
     use super::*;
     use crate::jobs::JobPolicy;
     use crate::testutil::{
-        BASE, DAY, HOUR, SECOND, daily_rows, dump, fixture, frame, proc_section, ts,
+        BASE, DAY, HOUR, SECOND, daily_rows, dump, fixture, frame, no_flush, proc_section, ts,
     };
     use crate::writer::StagePolicy;
     use perfy_model::frame::{GroupId, SampleFlags};
@@ -308,6 +308,7 @@ mod tests {
     fn process_days_are_aggregated_once_and_retained_like_raw_data() {
         let dir = TestDir::new("proc-jobs");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let mut t = BASE;
         while t < BASE + 3 * DAY {

@@ -3,7 +3,7 @@
 use super::*;
 use crate::db::{Access, open};
 use crate::testutil::{
-    BASE, HOUR, Oracle, SECOND, Stored, fixture, frame, random_frame, stored, ts,
+    BASE, HOUR, Oracle, SECOND, Stored, fixture, frame, no_flush, random_frame, stored, ts,
 };
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::SampleFlags;
@@ -44,6 +44,7 @@ fn a_reader_rebuilds_the_writers_open_block() {
     check("reader-stage-replay", 16, |rng, case| {
         let dir = TestDir::new("reader-replay");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let mut oracle = Oracle::default();
         let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
         let start = BASE + 4 * HOUR - rng.range_i64(0, 300) * SECOND;
@@ -63,6 +64,7 @@ fn a_reader_rebuilds_the_writers_open_block() {
                 w.stage().map_err(|e| e.to_string())?;
                 drop(w);
                 w = fixture(dir.path(), StagePolicy::default()).0;
+                no_flush(&w);
             }
         }
         w.stage().map_err(|e| e.to_string())?;
@@ -86,6 +88,7 @@ fn a_reader_rebuilds_the_writers_open_block() {
 fn rows_that_cannot_be_replayed_are_skipped_and_counted() {
     let dir = TestDir::new("reader-replay-skip");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     for i in 0..3 {
         w.accept(&frame(
@@ -134,6 +137,7 @@ fn latest_of(
 fn latest_finds_the_last_valid_or_flagged_sample() {
     let dir = TestDir::new("reader-latest");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let [a, b, c] = [series[&G1][0], series[&G1][1], series[&G1][2]];
     let boundary = BASE + 4 * HOUR;
     for i in (1..=3).rev() {

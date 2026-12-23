@@ -387,7 +387,9 @@ fn sort_top(entries: &mut [TopEntry], by: TopBy) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, proc_section, ts};
+    use crate::testutil::{
+        BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, no_flush, proc_section, ts,
+    };
     use crate::writer::StagePolicy;
     use perfy_model::frame::SampleFlags;
     use perfy_testkit::{Rng, TestDir, check};
@@ -421,6 +423,7 @@ mod tests {
         for column in ["tick_count", "row_count"] {
             let dir = TestDir::new("proc-counts");
             let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            no_flush(&w);
             let s = series[&G1][0];
             let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
             // Ten ticks before the 4 h boundary (sealed when the next block starts), one after it.
@@ -456,6 +459,7 @@ mod tests {
     fn the_instance_of_a_pid_at_a_second_comes_from_its_stored_span() {
         let dir = TestDir::new("proc-instances-at");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         for i in 0..20 {
             let tick = BASE + i * SECOND;
@@ -496,6 +500,7 @@ mod tests {
         const G2: GroupId = GroupId(2);
         let dir = TestDir::new("proc-overlap");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
         // One tick per hour over two days and an hour: twelve sealed 4 h blocks of group 1, two daily blocks
         // of group 2.
@@ -532,6 +537,7 @@ mod tests {
         const G2: GroupId = GroupId(2);
         let dir = TestDir::new("proc-sealed-blocks");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
         // One tick per hour over three days and an hour: 4 h blocks of group 1, daily blocks of group 2.
         for h in 0..73 {
@@ -609,6 +615,7 @@ mod tests {
     fn a_group_without_its_row_is_read_with_the_widest_span() {
         let dir = TestDir::new("proc-no-group");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
         // One tick per hour from day 0 00:00 to day 1 12:00: sealed 4 h blocks of group 1 up to day 1 08:00.
         for h in 0..37 {
@@ -680,6 +687,7 @@ mod tests {
         check("proc-top-oracle", 8, |rng, _| {
             let dir = TestDir::new("proc-top");
             let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            no_flush(&w);
             let s = series[&G1][0];
             let start = BASE + 4 * HOUR - 50 * SECOND;
             let mut all: Vec<(i64, Vec<TestRow>)> = Vec::new();

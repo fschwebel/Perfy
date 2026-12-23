@@ -18,6 +18,14 @@ use perfy_testkit::TestDir;
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// Commits on `w`'s connection no longer wait for the disk (`synchronous=OFF` in place of the store's `FULL`): this
+/// test checks what the store holds, not its durability (BC-3334). The rows and what a reader sees stay the same.
+fn no_flush(w: &Writer) {
+    w.connection()
+        .pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+}
+
 /// 2026-10-04T07:50:00Z: the fixture crosses the 08:00 block boundary, so it holds a sealed block and
 /// staged samples.
 const START_S: i64 = 1_791_100_200;
@@ -108,6 +116,7 @@ fn desc(metric: &str, entity: EntityKey, source: &str, unit: Unit, lsb: f64) -> 
 fn fill(dir: &TestDir) -> &Path {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     let g = GroupId(1);
     w.register_group(g, "fast", 1_000_000).expect("group");
     let t0 = Timestamp::from_secs(START_S);
@@ -315,6 +324,7 @@ fn top_prints_hostile_image_names_escaped_on_one_line() {
     let dir = TestDir::new("collector-query-top-hostile");
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     let g = GroupId(1);
     w.register_group(g, "fast", 1_000_000).expect("group");
     let t0 = Timestamp::from_secs(START_S);

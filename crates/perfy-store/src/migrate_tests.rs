@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::labels::tests::{golden_session, session};
-use crate::testutil::{BASE, HOUR, SECOND, V3_COLUMNS_DROPPED, fixture, frame, make_older};
+use crate::testutil::{
+    BASE, HOUR, SECOND, V3_COLUMNS_DROPPED, fixture, frame, make_older, no_flush,
+};
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_testkit::TestDir;
@@ -140,6 +142,7 @@ fn raw(path: &Path) -> (i64, Vec<String>) {
 fn a_v0_database_moves_to_the_current_schema_once_with_the_same_values() {
     let dir = TestDir::new("migrate-v0");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     for i in 0..20 {
         let f = frame(
@@ -220,6 +223,7 @@ fn a_crash_in_the_schema_step_leaves_version_0() {
 fn a_v1_store_moves_to_v2_and_keeps_its_data() {
     let dir = TestDir::new("migrate-v1");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     for i in 0..20 {
         let f = frame(
@@ -300,6 +304,7 @@ fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
     use crate::quarantine::{self, CorruptRow, Origin, QuarantinedBlock};
     let dir = TestDir::new("migrate-v2");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     // One tick in each of three 4 h blocks, and one in a fourth that seals the third.
     for block in 0..4 {
@@ -382,6 +387,7 @@ fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
         StagePolicy::default(),
     )
     .expect("the writer resumes");
+    crate::testutil::no_flush(&w);
     let moved = w
         .quarantine(&[CorruptRow {
             origin: Origin::RawChunk,
@@ -436,6 +442,7 @@ fn a_foreign_file_is_refused_unchanged() {
 fn a_database_with_older_blobs_is_migrated_once() {
     let dir = TestDir::new("migrate-db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     for i in 0..20 {
         let f = frame(
@@ -563,6 +570,7 @@ fn a_crash_in_the_blob_rewrite_leaves_the_older_blob() {
 fn an_undecodable_blob_is_quarantined_and_the_migration_goes_on() {
     let dir = TestDir::new("migrate-corrupt");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert!(w.record_session(session(0, 600)));
     assert!(w.record_session(session(600, 1200)));
     w.stage().expect("stage");
@@ -643,6 +651,7 @@ fn an_undecodable_blob_is_quarantined_and_the_migration_goes_on() {
 fn a_newer_blob_stops_the_migration_and_is_not_quarantined() {
     let dir = TestDir::new("migrate-newer-blob");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let mut newer = golden("proc-block-v1.hex");
     if let Some(v) = newer.get_mut(3) {
         *v = procs::BLOCK_RENDER_VERSION + 1;
@@ -681,6 +690,7 @@ fn a_newer_blob_stops_the_migration_and_is_not_quarantined() {
 fn a_newer_blob_is_counted_apart_from_the_rows_to_rewrite() {
     let dir = TestDir::new("migrate-newer-plan");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let mut newer = golden("proc-block-v1.hex");
     if let Some(v) = newer.get_mut(3) {
         *v = procs::BLOCK_RENDER_VERSION + 1;
@@ -760,6 +770,7 @@ fn an_older_file_with_changed_objects_is_refused_unchanged() {
 /// The store of [`fixture`] with three process blocks of version 1 and its writer dropped.
 fn store_with_older_blocks(dir: &TestDir) -> std::path::PathBuf {
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     for start in 0..3 {
         w.connection()
             .execute(
@@ -785,6 +796,7 @@ fn the_writer_rewrites_older_blobs_within_its_budget_per_pass() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&w);
     assert!(w.rewrite_pending(), "no mark yet");
     let budgets = [
         Budget {
@@ -818,6 +830,7 @@ fn the_writer_rewrites_older_blobs_within_its_budget_per_pass() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&again);
     assert!(!again.rewrite_pending(), "the mark ends the rewrite");
 }
 
@@ -835,6 +848,7 @@ fn a_maintenance_pass_rewrites_older_blobs() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&w);
     let clock = std::sync::Arc::new(perfy_model::time::ManualClock::new(Timestamp::from_micros(
         BASE,
     )));
@@ -859,6 +873,7 @@ fn a_maintenance_pass_rewrites_older_blobs() {
 fn a_failed_commit_leaves_the_transaction_open_in_sqlite() {
     let dir = TestDir::new("commit-left-open");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let conn = w.connection();
     crate::testutil::fail_commits_writing(conn, &["job_state"]);
     conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
@@ -884,6 +899,7 @@ fn a_failed_commit_leaves_the_transaction_open_in_sqlite() {
 fn a_rewrite_pass_whose_position_commit_fails_leaves_no_transaction_open() {
     let dir = TestDir::new("rewrite-position-commit");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let conn = w.connection();
     crate::testutil::fail_commits_writing(conn, &["job_state"]);
     let mut cursor = Cursor::START;
@@ -934,6 +950,7 @@ fn the_repair_waits_until_the_blob_rewrite_is_done() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&w);
     let clock = std::sync::Arc::new(perfy_model::time::ManualClock::new(Timestamp::from_micros(
         BASE,
     )));
@@ -1005,11 +1022,13 @@ fn a_restarted_writer_continues_the_blob_rewrite_at_its_saved_position() {
     let dir = TestDir::new("migrate-rewrite-position");
     let path = store_with_older_blocks(&dir);
     let resume = || {
-        Writer::resume(
+        let w = Writer::resume(
             db::open(&path, Access::ReadWrite).expect("open"),
             StagePolicy::default(),
         )
-        .expect("resume")
+        .expect("resume");
+        crate::testutil::no_flush(&w);
+        w
     };
     let mut w = resume();
     let first = rewrite_until(&mut w, 1);
@@ -1042,11 +1061,13 @@ fn a_position_saved_for_other_blob_versions_is_not_used() {
     let dir = TestDir::new("migrate-rewrite-other-target");
     let path = store_with_older_blocks(&dir);
     let resume = || {
-        Writer::resume(
+        let w = Writer::resume(
             db::open(&path, Access::ReadWrite).expect("open"),
             StagePolicy::default(),
         )
-        .expect("resume")
+        .expect("resume");
+        crate::testutil::no_flush(&w);
+        w
     };
     let mut w = resume();
     assert_eq!(rewrite_until(&mut w, 1), 1);
@@ -1084,6 +1105,7 @@ fn a_version_4_process_block_is_current_and_left_as_it_is() {
     assert_eq!(reencode(Blob::Processes, &v4), Ok(None));
     let dir = TestDir::new("migrate-v4-current");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     w.connection()
         .execute(
             "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) VALUES (1, 0, ?1, ?2, ?3)",
@@ -1127,6 +1149,7 @@ fn a_version_4_stage_row_is_current_and_left_as_it_is() {
     assert_eq!(reencode(Blob::Stage, &v4), Ok(None));
     let dir = TestDir::new("migrate-v4-stage");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     for i in 0..20 {
         let f = frame(
@@ -1163,6 +1186,7 @@ fn a_version_4_stage_row_is_current_and_left_as_it_is() {
 /// writes), with no rewrite mark yet.
 fn store_with_numbered_older_blocks(dir: &TestDir, ids: &[i64]) -> std::path::PathBuf {
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     for (start, id) in ids.iter().enumerate() {
         w.connection()
             .execute(
@@ -1272,11 +1296,13 @@ fn a_restart_after_the_row_numbered_with_the_smallest_id_rewrites_it_once() {
     let dir = TestDir::new("migrate-smallest-id-restart");
     let path = store_with_numbered_older_blocks(&dir, &[i64::MIN, 7]);
     let resume = || {
-        Writer::resume(
+        let w = Writer::resume(
             db::open(&path, Access::ReadWrite).expect("open"),
             StagePolicy::default(),
         )
-        .expect("resume")
+        .expect("resume");
+        crate::testutil::no_flush(&w);
+        w
     };
     let mut w = resume();
     let first = rewrite_until(&mut w, 1);

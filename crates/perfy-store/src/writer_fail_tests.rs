@@ -2,7 +2,7 @@
 //! writer's connection: every write then fails with SQLITE_READONLY, as one fails on an I/O error, a damaged page
 //! or a file that became read-only.
 
-use crate::testutil::{BASE, HOUR, Oracle, SECOND, fixture, random_frame, stored};
+use crate::testutil::{BASE, HOUR, Oracle, SECOND, fixture, no_flush, random_frame, stored};
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesId;
@@ -72,6 +72,7 @@ fn a_failing_commit_is_retried_with_a_back_off_and_writing_resumes() {
     let dir = TestDir::new("fail-resume");
     let mut rng = Rng::new(21);
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     let mut clock = BASE + HOUR;
@@ -115,6 +116,7 @@ fn a_failing_commit_is_retried_with_a_back_off_and_writing_resumes() {
     w.stage().expect("flush");
     drop(w);
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert_eq!(
         stored(&w),
         oracle.data,
@@ -129,6 +131,7 @@ fn a_transaction_left_open_is_rolled_back_before_the_next_commit() {
     let dir = TestDir::new("fail-left-open");
     let mut rng = Rng::new(23);
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     let mut clock = BASE + HOUR;
@@ -160,6 +163,7 @@ fn a_seal_that_keeps_failing_while_stages_succeed_stays_bounded() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     let mut clock = BASE + 4 * HOUR - 100 * SECOND;
@@ -214,6 +218,7 @@ fn a_persisting_failure_stays_bounded_and_counts_what_it_drops() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     let mut clock = BASE + 3 * HOUR;

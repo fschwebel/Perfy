@@ -2,7 +2,9 @@
 //! runtime-reported steps and the DST change (UTC storage only).
 
 use crate::event::{self, Event};
-use crate::testutil::{BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, random_frame, stored, ts};
+use crate::testutil::{
+    BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, no_flush, random_frame, stored, ts,
+};
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_testkit::{TestDir, check};
@@ -27,6 +29,7 @@ fn tick(w: &mut Writer, group: GroupId, t: i64) -> bool {
 fn ticks_are_dropped_until_utc_passes_the_last_stored_tick() {
     let dir = TestDir::new("time-backward");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let t0 = BASE + HOUR;
     for i in 0..=10 {
         assert!(tick(&mut w, G1, t0 + i * SECOND));
@@ -69,12 +72,14 @@ fn a_step_back_into_a_sealed_block_is_dropped_after_a_restart() {
     let boundary = BASE + 4 * HOUR;
     {
         let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         assert!(tick(&mut w, G1, boundary - SECOND));
         assert!(tick(&mut w, G1, boundary));
         w.seal_due(ts(boundary + 4 * HOUR)).expect("seal");
         assert!(w.block().group_ids().is_empty());
     }
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     // The open block is empty; the sealed-until mark still refuses the old block.
     assert!(!tick(&mut w, G1, boundary + HOUR));
     assert!(tick(&mut w, G1, boundary + 4 * HOUR));
@@ -96,6 +101,7 @@ fn a_step_back_into_a_sealed_block_is_dropped_after_a_restart() {
 fn a_late_frame_after_the_seal_of_a_sleep_is_refused_without_a_clock_step() {
     let dir = TestDir::new("time-late");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let t0 = BASE + HOUR;
     for i in 0..=10 {
         assert!(tick(&mut w, G1, t0 + i * SECOND));
@@ -127,6 +133,7 @@ fn a_late_frame_after_the_seal_of_a_sleep_is_refused_without_a_clock_step() {
 fn each_group_reports_its_own_step_and_runtime_steps_are_recorded() {
     let dir = TestDir::new("time-groups");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert!(tick(&mut w, G1, BASE + 10 * SECOND));
     assert!(tick(&mut w, G3, BASE + 10 * SECOND));
     assert_eq!(w.stage().expect("flush the two ticks"), 2);
@@ -159,6 +166,7 @@ fn the_dst_change_leaves_utc_storage_unchanged() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let midnight = 20_751 * DAY;
     let s = series[&G1][0];
     for i in 0..=4 * 3600 {
@@ -194,6 +202,7 @@ fn random_clock_steps_keep_ticks_increasing_with_one_event_per_step() {
     check("writer-clock-steps", 32, |rng, case| {
         let dir = TestDir::new("time-random");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let mut oracle = Oracle::default();
         let mut stepping: BTreeMap<GroupId, bool> = BTreeMap::new();
         let mut expected_events = 0usize;

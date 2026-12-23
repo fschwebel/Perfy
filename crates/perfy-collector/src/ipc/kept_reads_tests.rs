@@ -45,6 +45,7 @@ fn writer(dir: &TestDir) -> (Writer, Vec<SeriesId>) {
     };
     let mut w =
         Writer::resume(open(&db, Access::ReadWrite).expect("open"), policy).expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", PERIOD * 1_000_000)
         .expect("group");
     let ids = (0..SERIES)

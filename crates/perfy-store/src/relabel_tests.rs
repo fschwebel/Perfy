@@ -7,7 +7,7 @@ use crate::db::{self, Access};
 use crate::jobs::JobPolicy;
 use crate::reader::read_series;
 use crate::rollup::Level;
-use crate::testutil::{BASE, DAY, HOUR, SECOND, desc, fixture, frame, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, desc, fixture, frame, no_flush, ts};
 use crate::writer::{StagePolicy, Writer};
 use perfy_testkit::TestDir;
 use std::path::Path;
@@ -117,6 +117,7 @@ fn policy() -> StagePolicy {
 /// Builds the store of [`store_with`] in `dir` and returns its writer, with every sample staged.
 fn build(dir: &Path, upgrade: i64, marker: f64) -> Writer {
     let (mut w, _) = fixture(dir, policy());
+    no_flush(&w);
     let series = register(&mut w);
     let switch = BASE + upgrade * HOUR;
     let value = |m: &str, t: i64| {
@@ -174,6 +175,7 @@ fn store_with(
 fn resumed(dir: &TestDir) -> (Writer, Vec<(String, SeriesId)>, LabelSeries) {
     let conn = db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let w = Writer::resume(conn, policy()).expect("resume");
+    crate::testutil::no_flush(&w);
     let series = label_metrics(&w);
     let labels = label_series(w.connection())
         .expect("labels")
@@ -1008,6 +1010,7 @@ fn a_second_application_of_a_rewrite_is_stale() {
 fn only_the_label_series_of_the_label_group_are_rewritten() {
     let dir = TestDir::new("relabel-pinned");
     let (mut w, groups) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     for m in [VERSION_METRIC, STATE_METRIC] {
         w.register_series(&desc(m, 1.0), GroupId(1), ts(BASE))
             .expect("series");

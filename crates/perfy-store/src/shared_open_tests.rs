@@ -6,7 +6,8 @@ use crate::db::{Access, open};
 use crate::procs::ProcTick;
 use crate::reader::open_block_from_stage;
 use crate::testutil::{
-    BASE, GROUPS, HOUR, SECOND, daily_rows, fixture, frame, proc_section, random_frame, ts,
+    BASE, GROUPS, HOUR, SECOND, daily_rows, fixture, frame, no_flush, proc_section, random_frame,
+    ts,
 };
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::SampleFlags;
@@ -167,6 +168,7 @@ fn shared_reads_equal_a_rebuild_of_the_same_snapshot() {
             ..StagePolicy::default()
         };
         let (mut w, mut series) = fixture(dir.path(), policy);
+        no_flush(&w);
         let mut periods: BTreeMap<GroupId, i64> =
             GROUPS.iter().map(|(g, p)| (GroupId(*g), *p)).collect();
         let shared = SharedOpenBlock::new();
@@ -207,6 +209,7 @@ fn shared_reads_equal_a_rebuild_of_the_same_snapshot() {
                     w.stage().map_err(|e| at(e.to_string()))?;
                     drop(w);
                     w = fixture(dir.path(), policy).0;
+                    no_flush(&w);
                     steps += 1;
                 }
                 82..=83 => {
@@ -254,6 +257,7 @@ fn a_commit_extends_the_version_and_a_seal_drops_what_it_covers() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let s = series[&G1][0];
     let boundary = BASE + 4 * HOUR;
     let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
@@ -324,6 +328,7 @@ fn a_row_numbered_like_a_deleted_one_after_a_kept_row_is_replayed() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let (fast, slow) = (series[&G1][0], series[&G2][0]);
     let boundary = BASE + 4 * HOUR;
     let one = |g: GroupId, s: SeriesId, t: i64| frame(g, t, &[(s, Some(3.0), SampleFlags::NONE)]);
@@ -374,6 +379,7 @@ fn an_older_snapshot_reads_its_own_block_and_keeps_the_newer_version() {
     let dir = TestDir::new("shared-open-older");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let one = |t: i64| frame(G1, t, &[(s, Some(2.0), SampleFlags::NONE)]);
     w.accept(&one(BASE)).expect("accept");
@@ -429,6 +435,7 @@ fn a_snapshot_from_before_a_group_was_registered_keeps_the_newer_version() {
     let dir = TestDir::new("shared-open-group-later");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     w.accept(&frame(G1, BASE, &[(s, Some(1.0), SampleFlags::NONE)]))
         .expect("accept");
@@ -444,6 +451,7 @@ fn a_snapshot_from_before_a_seal_keeps_the_newer_version() {
     let dir = TestDir::new("shared-open-seal-later");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let boundary = BASE + 4 * HOUR;
     let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
@@ -472,6 +480,7 @@ fn a_group_registered_between_two_requests_extends_the_version() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let s = series[&G1][0];
     let boundary = BASE + 4 * HOUR;
     w.accept(&frame(
@@ -522,6 +531,7 @@ fn a_rebuild_replays_the_row_numbered_with_the_smallest_id() {
     let dir = TestDir::new("shared-open-smallest-id");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     w.accept(&frame(G1, BASE, &[(s, Some(1.0), SampleFlags::NONE)]))
         .expect("accept");
@@ -560,6 +570,7 @@ fn a_row_that_does_not_replay_is_counted_and_not_kept() {
     let dir = TestDir::new("shared-open-skip");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     w.accept(&frame(G1, BASE, &[(s, Some(1.0), SampleFlags::NONE)]))
         .expect("accept");
@@ -591,6 +602,7 @@ fn a_row_committed_after_the_snapshots_reads_is_skipped_and_not_kept() {
     let dir = TestDir::new("shared-open-after-snapshot");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
     w.accept(&one(BASE)).expect("accept");
@@ -624,6 +636,7 @@ fn four_readers_and_the_writer_at_the_same_time() {
     let dir = TestDir::new("shared-open-threads");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let ids = series[&G1].clone();
     let boundary = BASE + 4 * HOUR;
     let shared = SharedOpenBlock::new();
@@ -678,6 +691,7 @@ fn stage_rows(conn: &Connection) -> Vec<(i64, i64, i64, Vec<u8>)> {
 /// A store of three stage rows of one tick each of group 1, the second with the value `second`.
 fn three_rows(dir: &TestDir, second: f64) -> Writer {
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     for (i, v) in [(0, 1.0), (1, second), (2, 1.0)] {
         w.accept(&frame(
@@ -721,6 +735,7 @@ fn stage_rows_changed_with_a_new_writer_epoch_are_rebuilt() {
     // A second writer starts on the database (a new epoch) and replaces row 2 under its id.
     drop(w);
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     w.connection()
         .execute(
             "UPDATE stage SET data = ?1 WHERE id = ?2",
@@ -772,6 +787,7 @@ fn a_change_by_another_program_is_seen_at_the_next_writer_start() {
     );
     drop(w);
     let _w = fixture(dir.path(), StagePolicy::default());
+    no_flush(&_w.0);
     agree(&shared, &snapshot(&db)).expect("after the next writer start");
     assert_eq!(
         (shared.stats().same, shared.stats().rebuilt),
@@ -795,6 +811,7 @@ fn a_seal_after_the_last_uncovered_row_was_deleted_gives_a_rebuild() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let (fast, slow) = (series[&G1][0], series[&G2][0]);
     let boundary = BASE + 4 * HOUR;
     let one = |g: GroupId, s: SeriesId, t: i64| frame(g, t, &[(s, Some(3.0), SampleFlags::NONE)]);
@@ -855,6 +872,7 @@ fn a_blob_rewrite_keeps_the_version_equal_to_a_replay() {
     {
         // A row written by an older build: the version 0 fixture (group 3, series 7 and 9, ticks 1 s to 4.5 s).
         let (w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/stage-v0.hex");
         let text = std::fs::read_to_string(golden).expect("the version 0 fixture");
         w.connection()
@@ -870,6 +888,7 @@ fn a_blob_rewrite_keeps_the_version_equal_to_a_replay() {
     }
     // This build's writer starts (a new epoch), replays the row and commits two of its own.
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G3][0];
     for t in [5, 6] {
         w.accept(&frame(G3, t * SECOND, &[(s, Some(1.0), SampleFlags::NONE)]))
@@ -911,6 +930,7 @@ fn a_blob_rewrite_keeps_the_version_equal_to_a_replay() {
 fn the_writer_epoch_moves_at_each_start_and_stage_quarantine() {
     let dir = TestDir::new("shared-open-epoch");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert_eq!(
         crate::writer::epoch(w.connection()).expect("epoch"),
         Some(1)
@@ -923,6 +943,7 @@ fn the_writer_epoch_moves_at_each_start_and_stage_quarantine() {
         .expect("insert a broken row");
     drop(w);
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert_eq!(
         crate::writer::epoch(w.connection()).expect("epoch"),
         Some(3),
@@ -943,6 +964,7 @@ fn a_kept_row_with_the_tick_at_a_raised_mark_keeps_that_tick() {
         let dir = TestDir::new("shared-open-boundary");
         let db = dir.join("perfy.db");
         let (w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let row = |from: i64, to: i64| -> (i64, i64, Vec<u8>) {
             let ticks: Vec<Timestamp> = (from..=to).step_by(SECOND as usize).map(ts).collect();

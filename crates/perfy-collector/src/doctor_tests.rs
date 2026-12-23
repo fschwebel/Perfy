@@ -64,6 +64,7 @@ fn fixture(dir: &TestDir, writable: bool) -> std::path::PathBuf {
         open(&path, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     );
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let t0 = NOW - 1800;

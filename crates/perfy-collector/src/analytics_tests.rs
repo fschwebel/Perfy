@@ -630,6 +630,7 @@ impl Harness {
         let dir = TestDir::new(name);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut writer = Writer::resume(conn, StagePolicy::default()).expect("writer");
+        crate::analytics::tests::no_flush(&writer);
         let now = Timestamp::from_secs(T0);
         writer.register_group(G1, "1s", 1_000_000).expect("group");
         if let Some(facts) = facts {

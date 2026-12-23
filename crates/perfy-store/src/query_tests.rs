@@ -5,7 +5,9 @@
 use super::*;
 use crate::m4::tests::naive;
 use crate::shared_open::SharedOpenBlock;
-use crate::testutil::{BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, random_frame, ts};
+use crate::testutil::{
+    BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, no_flush, random_frame, ts,
+};
 use crate::view::StoreView;
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
@@ -115,6 +117,7 @@ fn raw_queries_equal_the_m4_oracle() {
     check("query-raw-oracle", 8, |rng, case| {
         let dir = TestDir::new("query-raw");
         let (mut w, series) = fixture(dir.path(), policy());
+        no_flush(&w);
         let mut oracle = Oracle::default();
         let mut clock: BTreeMap<GroupId, (i64, bool)> = BTreeMap::new();
         let start = BASE + 4 * HOUR - rng.range_i64(0, 600) * SECOND;
@@ -136,6 +139,7 @@ fn raw_queries_equal_the_m4_oracle() {
                 w.stage().map_err(|e| e.to_string())?;
                 drop(w);
                 w = fixture(dir.path(), policy()).0;
+                no_flush(&w);
             }
         }
         let end = clock.values().map(|c| c.0).max().unwrap_or(start);
@@ -194,6 +198,7 @@ fn raw_queries_equal_the_m4_oracle() {
 /// daily job has run at 00:05 on day 2. Day 2 has ten minutes of data in the open block.
 fn two_days(dir: &TestDir) -> (Writer, SeriesId) {
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     let mut rng = Rng::new(17);
     let mut v = 0i64;
@@ -347,6 +352,7 @@ fn rollup_tiers_report_empty_buckets_as_gaps() {
 /// after `BASE`: a hole on each side of the lone tick, each longer than 1.5 periods and than two minute buckets.
 fn lone_tick(dir: &TestDir) -> (Writer, SeriesId) {
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     let seconds = (0..60).chain([200]).chain(400..460);
     for t in seconds {
@@ -563,6 +569,7 @@ fn block_and_day_starts_saturate_at_the_oldest_representable_time() {
 fn implausible_samples_are_kept_but_enter_no_tier_and_no_rollup() {
     let dir = TestDir::new("query-implausible");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     let mut t = BASE;
     let mut flagged = 0;
@@ -648,6 +655,7 @@ fn two_day_queries(view: &StoreView, series: [SeriesId; 2], end: i64) -> Vec<Que
 fn the_sealed_part_of_a_day_is_computed_once_for_the_views_of_a_database() {
     let dir = TestDir::new("query-sealed-days");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let pair = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
     let fill = |w: &mut Writer, from: i64, to: i64| {
         let mut t = from;
@@ -713,6 +721,7 @@ fn a_round_of_more_sealed_days_than_the_cache_holds_finds_what_it_kept() {
     let dir = TestDir::new("query-sealed-days-round");
     let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, policy());
+    crate::testutil::no_flush(&w);
     w.register_group(GroupId(1), "1 Hz", SECOND).expect("group");
     let ids: Vec<SeriesId> = (0..120)
         .map(|i| {
@@ -793,6 +802,7 @@ fn a_range_after_the_sealed_until_mark_reads_no_sealed_block() {
     use crate::sealed_days::SealedDayStats;
     let dir = TestDir::new("query-after-the-mark");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let pair = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
     let seal = BASE + 20 * HOUR;
     minutes_of(&mut w, pair, BASE, seal + 40 * MINUTE);
@@ -820,6 +830,7 @@ fn a_range_after_the_sealed_until_mark_reads_no_sealed_block() {
 fn ranges_from_and_across_the_sealed_until_mark_answer_like_the_stored_rollups() {
     let dir = TestDir::new("query-after-the-mark-rollups");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let pair = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
     let seal = BASE + 20 * HOUR;
     let live_end = seal + HOUR + 10 * MINUTE;
@@ -915,6 +926,7 @@ fn views_with_the_cache_of_sealed_days_answer_like_views_without_it() {
     check("query-sealed-days", 10, |rng, case| {
         let dir = TestDir::new("query-sealed-days-random");
         let (mut w, mut series) = fixture(dir.path(), policy());
+        no_flush(&w);
         w.register_group(LABEL_GROUP_ID, "labels", SECOND)
             .map_err(|e| e.to_string())?;
         let label = w
@@ -1109,6 +1121,7 @@ fn kept_queries_equal_queries_as_the_rows_change() {
     check("query-kept", 12, |rng, case| {
         let dir = TestDir::new("query-kept-random");
         let (mut w, series) = fixture(dir.path(), policy());
+        no_flush(&w);
         let path = dir.join("perfy.db");
         let shared = Arc::new(SharedOpenBlock::new());
         let groups: Vec<GroupId> = series.keys().copied().collect();
@@ -1341,6 +1354,7 @@ fn ask_every_series(
 fn kept_queries_interrupted_at_each_check_leave_blocks_that_answer_right() {
     let dir = TestDir::new("query-kept-interrupted");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let (g1, g2) = (&series[&GroupId(1)][..2], &series[&GroupId(2)][..2]);
     let end = BASE + DAY + 9 * HOUR;
     let mut t = BASE;

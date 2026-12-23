@@ -1462,6 +1462,7 @@ mod tests {
     fn writer(dir: &TestDir, policy: StagePolicy) -> (Writer, SeriesId) {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, policy);
+        crate::testutil::no_flush(&w);
         w.register_group(GroupId(1), "1 Hz", 1_000_000)
             .expect("group");
         let desc = SeriesDesc {
@@ -1560,6 +1561,7 @@ mod tests {
         };
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("reopen");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        crate::testutil::no_flush(&w);
         let (ticks, columns) = w.block().group(GroupId(1)).expect("group");
         assert_eq!((ticks.to_vec(), columns.clone()), expected);
         assert!(w.block().pending().is_empty());
@@ -1622,6 +1624,7 @@ mod tests {
         drop(w);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("reopen");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        crate::testutil::no_flush(&w);
         assert_eq!(span(&w, id), (Some(2), Some(6)));
         w.accept(&frame(id, 8, 0.5)).expect("accept");
         w.stage().expect("flush");

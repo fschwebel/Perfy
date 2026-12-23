@@ -135,6 +135,7 @@ mod tests {
     fn writer(dir: &TestDir) -> (Writer, SeriesId) {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+        crate::analytics::tests::no_flush(&w);
         w.register_group(GroupId(1), "g", 1_000_000).expect("group");
         let id = w
             .register_series(

@@ -66,6 +66,22 @@ pub fn fixture(dir: &Path, policy: StagePolicy) -> (Writer, BTreeMap<GroupId, Ve
     (w, series)
 }
 
+/// Commits on `conn` no longer wait for the disk: `synchronous=OFF` in place of the store's `FULL` (BC-3334). For
+/// the tests that write a store to check what it holds, whose time is otherwise mostly the wait for the flush of
+/// each commit. The commits, the rows and what a reader sees stay the same; a crashed or killed test process loses
+/// nothing it committed either way (the operating system keeps the written pages), only a power loss would. It is
+/// opt-in per test, called after the writer is made: [`fixture`] also makes the crash matrix's template and the
+/// kill harness's child writer, and the tests of durability (a crash, a kill, a restart after one) keep `FULL`.
+pub fn no_flush_conn(conn: &Connection) {
+    conn.pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+}
+
+/// [`no_flush_conn`] on the connection of `w`.
+pub fn no_flush(w: &Writer) {
+    no_flush_conn(w.connection());
+}
+
 /// Makes every COMMIT of a transaction that inserts into or updates one of `tables` on `conn` fail while the
 /// transaction stays open, as SQLite leaves it after a failed COMMIT: TEMP triggers (enabled on this connection
 /// only) add a row that breaks a deferred foreign key, which SQLite checks at COMMIT.

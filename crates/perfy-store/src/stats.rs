@@ -468,17 +468,10 @@ mod tests {
     use super::*;
     use crate::chunk::decode_chunk;
     use crate::jobs::JobPolicy;
-    use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
-    use crate::writer::{StagePolicy, Writer};
+    use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, no_flush, ts};
+    use crate::writer::StagePolicy;
     use perfy_model::frame::{GroupId, SampleFlags};
 
-    /// The writer's commits no longer wait for the disk: these tests count rows and bytes, not durability, and
-    /// commit thousands of times.
-    fn no_flush(w: &Writer) {
-        w.connection()
-            .pragma_update(None, "synchronous", "OFF")
-            .expect("synchronous");
-    }
     use perfy_testkit::{Rng, TestDir};
 
     #[test]
@@ -754,6 +747,7 @@ mod tests {
             ..StagePolicy::default()
         };
         let (mut w, series) = fixture(dir.path(), policy);
+        no_flush(&w);
         let (a, b) = (series[&GroupId(1)][0], series[&GroupId(1)][1]);
         let mut rng = Rng::new(9);
         let (mut x, mut y) = (0i64, 0i64);
@@ -927,6 +921,7 @@ mod tests {
     fn process_rows_are_counted_with_their_bytes() {
         let dir = TestDir::new("stats-procs");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let a = series[&GroupId(1)][0];
         let mut rng = Rng::new(17);
         let mut memory: Vec<u64> = (0..40).map(|k| (20 + 30 * k) << 20).collect();

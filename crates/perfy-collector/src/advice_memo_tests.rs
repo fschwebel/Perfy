@@ -128,6 +128,7 @@ impl Store {
             ..StagePolicy::default()
         };
         let mut w = Writer::new(conn, policy);
+        crate::analytics::tests::no_flush(&w);
         let snapshot = Snapshot::new(ts(T0), synth::reference_facts()).expect("snapshot");
         w.record_inventory(&snapshot).expect("inventory");
         let (g1, g2) = (crate::analytics::ANALYSED_GROUP, GroupId(2));

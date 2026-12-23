@@ -8,7 +8,8 @@ use crate::label_rollup_reference as reference;
 use crate::shared_open::SharedOpenBlock;
 use crate::testutil::{
     BASE, DAY, HOUR, LABEL_GROUP, LabelDef, LabelGen, SECOND, classifier_labels, desc, fixture,
-    frame, insert_label_block, label_entity, label_gen_frame, register_labels, seal_labels, ts,
+    frame, insert_label_block, label_entity, label_gen_frame, no_flush, register_labels,
+    seal_labels, ts,
 };
 use crate::view::StoreView;
 use crate::writer::{StagePolicy, Writer};
@@ -466,6 +467,7 @@ fn label_frame(series: &[(String, SeriesId)], t: i64) -> perfy_model::frame::Gro
 fn the_daily_job_stores_what_the_live_computation_gives() {
     let dir = TestDir::new("label-rollup-job");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = label_series(&mut w);
     let end = BASE + DAY + 2 * 3600 * SECOND;
     let mut t = BASE;
@@ -546,6 +548,7 @@ fn the_daily_job_stores_what_the_live_computation_gives() {
 fn raw_retention_waits_for_the_label_rollups() {
     let dir = TestDir::new("label-rollup-retention");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = label_series(&mut w);
     let mut t = BASE;
     while t < BASE + 2 * 3600 * SECOND {
@@ -690,6 +693,7 @@ fn rows_to_spoil(rng: &mut Rng) -> Option<&'static str> {
 fn random_store(rng: &mut Rng, name: &str) -> (TestDir, Writer) {
     let dir = TestDir::new(name);
     let (mut w, groups) = fixture(dir.path(), staged_on_demand());
+    no_flush(&w);
     let defs = classifier_labels();
     let ids = register_labels(&mut w, LABEL_GROUP, &defs);
     let extra: Vec<SeriesId> = if rng.chance(0.4) {
@@ -849,6 +853,7 @@ fn load_equals_the_earlier_implementation_on_random_stores() {
 fn confidences_at_the_largest_stored_value_saturate_the_sum() {
     let dir = TestDir::new("label-rollup-confidence-max");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = label_series(&mut w);
     for s in 0..60 {
         let samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = series
@@ -935,6 +940,7 @@ fn kept_days_answer_as_fresh_reads_through_the_changes_of_the_store() {
     let dir = TestDir::new("label-rollup-kept");
     let db = dir.join("perfy.db");
     let (mut w, _) = fixture(dir.path(), staged_on_demand());
+    no_flush(&w);
     let ids = register_labels(&mut w, LABEL_GROUP, &classifier_labels());
     let mut labels = LabelGen::new(507);
     let today = BASE + DAY;
@@ -1119,6 +1125,7 @@ enum Foreign {
 fn foreign_store(dir: &TestDir, foreign: Foreign) -> Writer {
     let db = dir.join("perfy.db");
     let (mut w, _) = fixture(dir.path(), staged_on_demand());
+    no_flush(&w);
     let defs = classifier_labels();
     let ids = register_labels(&mut w, LABEL_GROUP, &defs);
     if foreign == Foreign::OverTheOpenBlockTwoGroups {
@@ -1308,6 +1315,7 @@ fn shared_reads_from_several_threads_answer_as_fresh_reads() {
     let dir = TestDir::new("label-rollup-threads");
     let db = dir.join("perfy.db");
     let (mut w, _) = fixture(dir.path(), staged_on_demand());
+    no_flush(&w);
     let ids = register_labels(&mut w, LABEL_GROUP, &classifier_labels());
     let state = label_id(&ids, "label.state");
     let mut labels = LabelGen::new(4242);
@@ -1404,6 +1412,7 @@ fn shared_reads_from_several_threads_answer_as_fresh_reads() {
 fn day_with_a_moved_chunk(name: &str, metric: Option<&str>) -> (LabelRollup, LabelRollup) {
     let dir = TestDir::new(name);
     let (mut w, _) = fixture(dir.path(), staged_on_demand());
+    no_flush(&w);
     let series = label_series(&mut w);
     let mut t = BASE;
     while t < BASE + 8 * HOUR {

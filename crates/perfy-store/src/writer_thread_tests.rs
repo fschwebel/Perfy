@@ -2,7 +2,7 @@
 //! request, and a full disk seen through the status.
 
 use super::*;
-use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, no_flush, ts};
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
@@ -38,6 +38,7 @@ fn stage_rows(dir: &TestDir) -> i64 {
 fn flushes_are_acknowledged_and_the_shutdown_stages_what_is_pending() {
     let dir = TestDir::new("thread-flush");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
     for i in 0..3 {
@@ -61,6 +62,7 @@ fn flushes_are_acknowledged_and_the_shutdown_stages_what_is_pending() {
 fn the_status_gives_the_time_of_the_last_stage_commit() {
     let dir = TestDir::new("thread-last-stage");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let clock = clock_at(BASE);
     let handle = spawn(w, config(&clock, None)).expect("spawn");
@@ -87,6 +89,7 @@ fn the_status_gives_the_time_of_the_last_stage_commit() {
 fn a_sender_registers_new_series_and_flushes() {
     let dir = TestDir::new("thread-register");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let known = series[&G1][0];
     let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
     let sender = handle.sender();
@@ -121,6 +124,7 @@ fn a_sender_registers_new_series_and_flushes() {
 fn the_status_counts_frames_pending_samples_and_every_seal() {
     let dir = TestDir::new("thread-status");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let boundary = BASE + 4 * HOUR;
     let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
@@ -189,6 +193,7 @@ fn section(tick: i64, pids: &[u64]) -> perfy_model::process::ProcessSection {
 fn process_sections_are_stored_with_the_next_frame_of_their_tick() {
     let dir = TestDir::new("writer-thread-procs");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
     let sender = handle.sender();
@@ -220,6 +225,7 @@ fn process_sections_are_stored_with_the_next_frame_of_their_tick() {
     );
     handle.shutdown().expect("shutdown");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let read = crate::proc_query::read_procs(
         w.connection(),
         Some(w.block()),
@@ -241,6 +247,7 @@ fn process_sections_are_stored_with_the_next_frame_of_their_tick() {
 fn a_frame_of_another_group_between_a_section_and_its_frame_keeps_the_section() {
     let dir = TestDir::new("writer-thread-procs-interleaved");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s1 = series[&G1][0];
     let g2 = GroupId(2);
     let s2 = series[&g2][0];
@@ -271,6 +278,7 @@ fn a_frame_of_another_group_between_a_section_and_its_frame_keeps_the_section() 
 fn maintenance_at_start_seals_idle_groups_and_runs_the_daily_job() {
     let dir = TestDir::new("thread-start");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let day_before = BASE + DAY - 2 * HOUR;
     for i in 0..10 {
@@ -300,6 +308,7 @@ fn maintenance_at_start_seals_idle_groups_and_runs_the_daily_job() {
 fn maintenance_repeats_on_its_interval() {
     let dir = TestDir::new("thread-interval");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let block_end = BASE + 4 * HOUR;
     assert!(w.accept(&one(s, block_end - 120 * SECOND)).expect("accept"));
@@ -323,6 +332,7 @@ fn maintenance_repeats_on_its_interval() {
 fn maintenance_on_request_reports_what_it_did() {
     let dir = TestDir::new("thread-request");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     assert!(w.accept(&one(s, BASE + DAY - 60 * SECOND)).expect("accept"));
     let clock = clock_at(BASE + DAY + 60 * SECOND);
@@ -359,6 +369,7 @@ fn maintenance_on_request_reports_what_it_did() {
 fn a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write() {
     let dir = TestDir::new("thread-repair-failed");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     // The repair's marks cannot be written: a temporary trigger of the writer's connection.
     w.connection()
         .execute_batch(
@@ -390,6 +401,7 @@ fn a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write() {
 fn the_repair_takes_a_pass_without_the_daily_job() {
     let dir = TestDir::new("thread-repair-after-daily");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let handle = spawn(w, config(&clock_at(BASE + DAY + HOUR), None)).expect("spawn");
     let first = handle.maintain().expect("maintain");
     assert!(first.daily.is_some(), "the daily job is due");
@@ -416,6 +428,7 @@ fn the_repair_takes_a_pass_without_the_daily_job() {
 fn a_full_disk_shows_in_the_status_and_fails_flushes() {
     let dir = TestDir::new("thread-full");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let pages: i64 = w
         .connection()
@@ -458,6 +471,7 @@ fn a_full_disk_shows_in_the_status_and_fails_flushes() {
 fn a_failing_commit_shows_its_reason_in_the_status() {
     let dir = TestDir::new("thread-commit-fails");
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     w.connection()
         .pragma_update(None, "query_only", true)
@@ -491,6 +505,7 @@ fn inventory_snapshots_sent_to_the_thread_are_stored_when_they_change() {
     use perfy_model::inventory::{Item, Snapshot};
     let dir = TestDir::new("thread-inventory");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
     let snap = |t: i64, v: &str| {
         Snapshot::new(ts(t), vec![Item::new("pagefile.mode", v).expect("item")]).expect("snapshot")
@@ -593,6 +608,7 @@ fn system_batch() -> crate::system_event::Batch {
 fn a_system_log_batch_is_stored_and_answered() {
     let dir = TestDir::new("thread-system-events");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
     let sender = handle.sender();
     let first = sender
@@ -646,6 +662,7 @@ fn a_flush_or_policy_on_a_full_queue_is_refused_without_waiting() {
 fn a_timed_pass_gives_the_daily_job_its_budget_and_goes_on_at_once() {
     let dir = TestDir::new("thread-budget");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     for hour in 0..3 * 24 {
         assert!(w.accept(&one(s, BASE + hour * HOUR)).expect("accept"));
@@ -685,6 +702,7 @@ fn a_timed_pass_gives_the_daily_job_its_budget_and_goes_on_at_once() {
 fn the_drain_before_a_timed_pass_is_bounded_by_the_queue_capacity() {
     let dir = TestDir::new("thread-drain-bound");
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let clock = clock_at(BASE);
     let mut config = config(&clock, None);
     config.capacity = 8;

@@ -184,9 +184,10 @@ mod tests {
     /// statement was running when the interrupt came (SQLite drops such an interrupt).
     #[test]
     fn an_interrupted_series_read_ends_with_the_interrupt_error() {
-        use crate::testutil::{BASE, DAY, fixture, ts};
+        use crate::testutil::{BASE, DAY, fixture, no_flush, ts};
         let dir = perfy_testkit::TestDir::new("interrupt-series");
         let (w, series) = fixture(dir.path(), crate::writer::StagePolicy::default());
+        no_flush(&w);
         let s = series[&perfy_model::frame::GroupId(1)][0];
         let read = interrupted_job(|| {
             crate::reader::read_series(w.connection(), Some(w.block()), s, ts(BASE), ts(BASE + DAY))
@@ -200,9 +201,10 @@ mod tests {
     /// R2-F03 (BC-792): a 31-day label rollup read stops at the head of its next day.
     #[test]
     fn an_interrupted_label_rollup_read_ends_with_the_interrupt_error() {
-        use crate::testutil::{BASE, DAY, fixture, ts};
+        use crate::testutil::{BASE, DAY, fixture, no_flush, ts};
         let dir = perfy_testkit::TestDir::new("interrupt-labels");
         let (w, _) = fixture(dir.path(), crate::writer::StagePolicy::default());
+        no_flush(&w);
         let read = interrupted_job(|| {
             crate::label_rollup::load(
                 w.connection(),
@@ -221,9 +223,10 @@ mod tests {
     /// R2-F03 (BC-792): a process read stops before its next sealed block.
     #[test]
     fn an_interrupted_process_read_ends_with_the_interrupt_error() {
-        use crate::testutil::{BASE, DAY, fixture, ts};
+        use crate::testutil::{BASE, DAY, fixture, no_flush, ts};
         let dir = perfy_testkit::TestDir::new("interrupt-procs");
         let (w, _) = fixture(dir.path(), crate::writer::StagePolicy::default());
+        no_flush(&w);
         let read = interrupted_job(|| {
             crate::proc_query::read_procs(w.connection(), Some(w.block()), ts(BASE), ts(BASE + DAY))
         });

@@ -53,6 +53,7 @@ fn store(dir: &TestDir) -> (std::path::PathBuf, SeriesId, SeriesId) {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let disk = w

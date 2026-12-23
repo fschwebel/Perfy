@@ -4,7 +4,7 @@
 //!
 //! A 400-day run commits a few thousand transactions; with `synchronous=FULL` each waits for the disk (10 s and
 //! more per run). These tests check which rows the jobs keep, not durability, so their connections commit without
-//! a flush ([`no_flush`]); a crashed child process loses nothing it wrote either way (the operating system keeps
+//! a flush ([`no_flush_conn`]); a crashed child process loses nothing it wrote either way (the operating system keeps
 //! the written pages), only a power loss would.
 
 use super::*;
@@ -15,7 +15,7 @@ use crate::labels::{EpisodeRow, SessionRow, insert_episode, insert_session};
 use crate::query::{Gap, Tier, query_series};
 use crate::testutil::{
     BASE, DAY, HOUR, SECOND, TestRow, daily_rows, desc, dump, dump_history, fixture, frame,
-    proc_section, ts,
+    no_flush_conn, proc_section, ts,
 };
 use crate::writer::{StagePolicy, Writer};
 use crate::writer_thread::{ThreadConfig, spawn};
@@ -36,12 +36,6 @@ const DAYS: i64 = 400;
 const TODAY: i64 = BASE + DAYS * DAY;
 const SID: &str = "S-1-5-21-1-2-3-1001";
 const WAIT: Duration = Duration::from_secs(30);
-
-/// Commits on `conn` no longer wait for the disk (see the module documentation).
-fn no_flush(conn: &Connection) {
-    conn.pragma_update(None, "synchronous", "OFF")
-        .expect("synchronous");
-}
 
 /// A policy of the Settings choices: days of raw data, of minute rollups and of the rest (`None`: forever).
 fn policy(raw: i64, minute: i64, history: Option<i64>) -> JobPolicy {
@@ -115,7 +109,7 @@ fn session(d: i64) -> SessionRow {
 /// an inventory change and a quarantined row. Returns the writer and the numeric series.
 fn fill(dir: &Path) -> (Writer, SeriesId) {
     let (mut w, series) = fixture(dir, StagePolicy::default());
-    no_flush(w.connection());
+    no_flush_conn(w.connection());
     let s = series[&G1][0];
     let state = w
         .register_series(&desc("label.state", 1.0), G1, ts(BASE))
@@ -663,7 +657,7 @@ fn retention_child() {
         return; // Only the crash test runs this as its child.
     };
     let conn = open(&Path::new(&dir).join("perfy.db"), Access::ReadWrite).expect("open");
-    no_flush(&conn);
+    no_flush_conn(&conn);
     run_daily(&conn, ts(CRASH_NOW), &one_month()).expect("daily job");
 }
 
@@ -688,7 +682,7 @@ fn a_crash_in_the_history_retention_ends_like_an_uninterrupted_run() {
     copy_db(template.path(), reference.path());
     let expected = {
         let conn = open(&reference.join("perfy.db"), Access::ReadWrite).expect("open");
-        no_flush(&conn);
+        no_flush_conn(&conn);
         let report = run_daily(&conn, ts(CRASH_NOW), &one_month()).expect("run");
         assert_eq!(
             (
@@ -721,7 +715,7 @@ fn a_crash_in_the_history_retention_ends_like_an_uninterrupted_run() {
                 .code();
             assert_eq!(code, Some(failpoint::EXIT_CODE), "{point}@{at}");
             let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
-            no_flush(&conn);
+            no_flush_conn(&conn);
             run_daily(&conn, ts(CRASH_NOW), &one_month()).expect("resume");
             assert_eq!(
                 (dump(&conn), dump_history(&conn)),

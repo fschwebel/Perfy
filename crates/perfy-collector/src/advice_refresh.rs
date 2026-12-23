@@ -274,6 +274,7 @@ mod tests {
     fn view(dir: &TestDir) -> StoreView {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&w);
         let snapshot =
             Snapshot::new(Timestamp::from_secs(STORED), x3d("stopped")).expect("snapshot");
         w.record_inventory(&snapshot).expect("inventory");
@@ -447,8 +448,9 @@ mod tests {
             maintenance_every: None,
             ..perfy_store::writer_thread::ThreadConfig::new(clock())
         };
-        perfy_store::writer_thread::spawn(Writer::new(conn, StagePolicy::default()), config)
-            .expect("writer thread")
+        let w = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&w);
+        perfy_store::writer_thread::spawn(w, config).expect("writer thread")
     }
 
     /// `x3d(service)` with a memory speed.

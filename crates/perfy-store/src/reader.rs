@@ -671,7 +671,7 @@ mod tests {
     use super::*;
     use crate::kept_blocks::DecodedBlocks;
     use crate::testutil::{
-        BASE, DAY, HOUR, Oracle, SECOND, desc, fixture, frame, random_frame, ts,
+        BASE, DAY, HOUR, Oracle, SECOND, desc, fixture, frame, no_flush, random_frame, ts,
     };
     use crate::writer::{StagePolicy, Writer};
     use perfy_testkit::{TestDir, check};
@@ -692,6 +692,7 @@ mod tests {
     fn a_read_decodes_only_the_blocks_that_can_overlap_it() {
         let dir = TestDir::new("reader-overlap");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         // One tick per hour from 00:00 to 12:00: the 4 h blocks 00:00, 04:00 and 08:00 are sealed.
         for h in 0..13 {
@@ -730,6 +731,7 @@ mod tests {
     fn a_read_next_to_a_gap_or_on_a_block_end_keeps_every_tick_it_covers() {
         let dir = TestDir::new("reader-gap");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         for h in (0..8).chain([20]) {
             w.accept(&frame(
@@ -784,6 +786,7 @@ mod tests {
     fn a_read_inside_the_open_block_fetches_no_sealed_block() {
         let dir = TestDir::new("reader-open-only");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         for h in 0..11 {
             w.accept(&frame(
@@ -836,6 +839,7 @@ mod tests {
     fn a_tick_block_that_disagrees_with_its_count_is_reported_corrupt() {
         let dir = TestDir::new("reader-tick-count");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let boundary = BASE + 4 * HOUR;
         for i in -3..1 {
@@ -859,6 +863,7 @@ mod tests {
     fn a_read_across_a_seal_boundary_joins_sealed_and_open_samples() {
         let dir = TestDir::new("reader-boundary");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let boundary = BASE + 4 * HOUR;
         for i in -3..3 {
@@ -899,6 +904,7 @@ mod tests {
     fn values_are_dequantized_with_the_series_resolution() {
         let dir = TestDir::new("reader-scale");
         let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = w
             .register_series(&desc("temp.fine", 0.1), G1, ts(BASE))
             .expect("series");
@@ -923,6 +929,7 @@ mod tests {
     fn corrupt_sealed_rows_are_skipped_reported_and_quarantined() {
         let dir = TestDir::new("reader-corrupt");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let (s, other) = (series[&G1][0], series[&G1][1]);
         for block in 0..3 {
             let t = BASE + block * 4 * HOUR;
@@ -997,6 +1004,7 @@ mod tests {
             let dir = TestDir::new("reader-oracle");
             let policy = StagePolicy::default();
             let (mut w, series) = fixture(dir.path(), policy);
+            no_flush(&w);
             let mut oracle = Oracle::default();
             let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
             let start = BASE + 4 * HOUR - rng.range_i64(0, 300) * SECOND;
@@ -1016,6 +1024,7 @@ mod tests {
                     w.stage().map_err(|e| e.to_string())?;
                     drop(w);
                     w = fixture(dir.path(), policy).0;
+                    no_flush(&w);
                 }
             }
             let end = clock.values().copied().max().unwrap_or(start) + HOUR;
@@ -1073,6 +1082,7 @@ mod tests {
         check("reader-kept", 24, |rng, case| {
             let dir = TestDir::new("reader-kept");
             let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            no_flush(&w);
             let start = BASE;
             let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
             for _ in 0..600 {
@@ -1175,6 +1185,7 @@ mod tests {
     fn a_block_read_in_slices_is_decoded_once() {
         let dir = TestDir::new("reader-kept-once");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         for i in 0..(4 * 3600 + 1) {
             w.accept(&frame(
@@ -1218,6 +1229,7 @@ mod tests {
     fn a_column_that_cannot_fit_is_not_packed() {
         let dir = TestDir::new("reader-kept-full");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let ids = &series[&G1];
         for i in 0..(4 * 3600 + 1) {
             let samples: Vec<(SeriesId, Option<f64>, SampleFlags)> = ids

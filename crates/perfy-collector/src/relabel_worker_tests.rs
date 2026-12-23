@@ -344,6 +344,7 @@ fn the_worker_relabels_through_the_writer_thread_and_survives_a_panic() {
         perfy_store::writer::StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(T0 + 86_400)));
     let handle = writer_thread::spawn(
         w,
@@ -415,6 +416,7 @@ fn a_stop_ends_an_idle_worker_promptly() {
         perfy_store::writer::StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(T0)));
     let handle = writer_thread::spawn(
         w,
@@ -481,6 +483,7 @@ fn keep_records_only_the_block_that_was_planned() {
         perfy_store::writer::StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let clock: Arc<dyn Clock> =
         Arc::new(ManualClock::new(Timestamp::from_secs(T0 + 86_400 + 3600)));
     let handle = writer_thread::spawn(
@@ -584,6 +587,7 @@ impl Rig {
             perfy_store::writer::StagePolicy::default(),
         )
         .expect("writer");
+        crate::analytics::tests::no_flush(&w);
         let clock: Arc<dyn Clock> =
             Arc::new(ManualClock::new(Timestamp::from_secs(T0 + 86_400 + 3600)));
         let handle = writer_thread::spawn(
@@ -1446,6 +1450,7 @@ fn a_stop_ends_an_idle_worker_at_once() {
         perfy_store::writer::StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_secs(T0)));
     let handle = writer_thread::spawn(
         w,

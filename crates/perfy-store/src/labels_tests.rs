@@ -1,7 +1,7 @@
 //! Episodes and sessions: committed with the stage row, read back by range, blobs bounded and robust.
 
 use super::*;
-use crate::testutil::{BASE, SECOND, fixture, frame};
+use crate::testutil::{BASE, SECOND, fixture, frame, no_flush};
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_testkit::TestDir;
@@ -132,6 +132,7 @@ fn the_longest_label_blobs_take_the_caps() {
 fn episodes_and_sessions_are_committed_with_the_stage_row_and_read_by_range() {
     let dir = TestDir::new("labels-rows");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     assert!(w.record_episode(episode(0, 30)));
     assert!(w.record_episode(episode(100, 600)));
@@ -182,6 +183,7 @@ fn episodes_and_sessions_are_committed_with_the_stage_row_and_read_by_range() {
 fn rows_that_cannot_be_stored_are_refused_before_the_commit() {
     let dir = TestDir::new("labels-invalid");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let mut bad = episode(0, 10);
     bad.end = bad.start;
     assert!(!w.record_episode(bad));
@@ -498,6 +500,7 @@ fn shares_out_of_range_are_left_out_on_read() {
 fn an_episode_confidence_out_of_range_is_refused_by_the_table() {
     let dir = TestDir::new("labels-confidence");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     assert!(w.record_episode(episode(0, 30)));
     w.accept(&frame(

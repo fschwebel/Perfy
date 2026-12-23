@@ -408,7 +408,7 @@ pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<
 mod tests {
     use super::*;
     use crate::testutil::{
-        BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, loosened, proc_section, ts,
+        BASE, DAY, HOUR, SECOND, TestRow, fixture, frame, loosened, no_flush, proc_section, ts,
     };
     use crate::writer::StagePolicy;
     use perfy_model::frame::{GroupId, SampleFlags};
@@ -427,6 +427,7 @@ mod tests {
         const G1: GroupId = GroupId(1);
         let dir = TestDir::new("quarantine-no-blob");
         let (w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         // Five sealed 4 h blocks, one tick a minute.
         for block in 0..5 {
@@ -466,6 +467,7 @@ mod tests {
             StagePolicy::default(),
         )
         .expect("writer");
+        crate::testutil::no_flush(&w);
         // The points read, those with a value, and the rows reported.
         let read = |w: &crate::writer::Writer| {
             let read =
@@ -519,6 +521,7 @@ mod tests {
         const G1: GroupId = GroupId(1);
         let dir = TestDir::new("quarantine-rows-in");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let rows: Vec<TestRow> = vec![(100, 1, 4, "cargo.exe", 156_250, 1 << 20, 0)];
         // One tick in each of three 4 h blocks and one in the fourth, which seals the third.
@@ -571,6 +574,7 @@ mod tests {
         const G1: GroupId = GroupId(1);
         let dir = TestDir::new("quarantine-raw-rows-of-groups");
         let (w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         // (block start, group, series, block end), in hours from BASE: `None` for a row moved before v3.
         type Row = (i64, Option<i64>, Option<i64>, Option<i64>);
         let rows: [Row; 8] = [
@@ -654,6 +658,7 @@ mod tests {
         const G1: GroupId = GroupId(1);
         let dir = TestDir::new("quarantine-raw-rows-damaged-end");
         let (w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         // (block start, block end) in µs; the series and the group are those read.
         let rows = [
@@ -710,6 +715,7 @@ mod tests {
         const G3: GroupId = GroupId(3);
         let dir = TestDir::new("quarantine-raw-place");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let (s, sibling, s3) = (series[&G1][0], series[&G1][1], series[&G3][0]);
         // A tick a minute in the four 4 h blocks of the first 16 h, in both groups, and one the next day, which seals
         // them.

@@ -676,6 +676,7 @@ mod tests {
             open(&path, Access::ReadWrite).expect("open"),
             StagePolicy::default(),
         );
+        crate::analytics::tests::no_flush(&w);
         w.register_group(GroupId(1), "fast", 1_000_000)
             .expect("group");
         let desc = SeriesDesc {
@@ -945,6 +946,7 @@ mod tests {
             open(&dir.join("perfy.db"), Access::ReadWrite).expect("open"),
             StagePolicy::default(),
         );
+        crate::analytics::tests::no_flush(&w);
         w.register_group(GroupId(1), "fast", 1_000_000)
             .expect("group");
         let descs = provider.describe();

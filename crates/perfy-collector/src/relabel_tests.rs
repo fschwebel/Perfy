@@ -60,7 +60,9 @@ pub(crate) fn writer(path: &Path) -> Writer {
         interval_us: 3600 * SECOND_US,
         ..StagePolicy::default()
     };
-    Writer::resume(open(path, Access::ReadWrite).expect("open"), policy).expect("writer")
+    let w = Writer::resume(open(path, Access::ReadWrite).expect("open"), policy).expect("writer");
+    crate::analytics::tests::no_flush(&w);
+    w
 }
 
 /// The live store of `inputs`: the online classifier of this build through the writer thread, every block sealed;

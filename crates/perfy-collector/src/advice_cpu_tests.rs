@@ -69,6 +69,7 @@ impl Fixture {
     fn new(dir: &TestDir, intel: bool) -> Fixture {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&w);
         let items: Vec<InvItem> = inventory(intel)
             .iter()
             .map(|(k, v)| InvItem::new(k, v).expect("item"))
@@ -365,6 +366,7 @@ fn without_the_series_nothing_is_passed() {
     let dir = TestDir::new("advice-cpu-none");
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    crate::analytics::tests::no_flush(&w);
     w.register_group(FAST, "1s", 1_000_000).expect("group");
     w.stage().expect("stage");
     drop(w);

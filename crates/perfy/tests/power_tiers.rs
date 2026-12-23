@@ -25,6 +25,14 @@ use perfy_wire::ui::{
     Column, Gap, GapReason, SampleCounts, SeriesData, SeriesEnvelope, SeriesQuery, Tier,
 };
 
+/// Commits on `w`'s connection no longer wait for the disk (`synchronous=OFF` in place of the store's `FULL`): this
+/// test checks what the store holds, not its durability (BC-3334). The rows and what a reader sees stay the same.
+fn no_flush(w: &Writer) {
+    w.connection()
+        .pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+}
+
 const S: i64 = 1_000_000;
 
 /// 2026-09-15 09:00:00 UTC (11:00 in Berlin): bucket-aligned.
@@ -58,6 +66,7 @@ fn fixture(label: &str, t0: i64) -> Fixture {
         },
     )
     .expect("writer");
+    no_flush(&w);
     w.register_group(GroupId(1), "cpu", S).expect("group");
     w.register_group(GroupId(2), "gpu", S).expect("group");
     let gpu = EntityKey::gpu("PCI\\VEN_1002&DEV_7550&SUBSYS_0&REV_C0\\4&0&0&0008").expect("key");

@@ -811,7 +811,7 @@ impl StoreView {
 mod tests {
     use super::*;
     use crate::event::GapCause;
-    use crate::testutil::{BASE, HOUR, SECOND, desc, fixture, frame, ts};
+    use crate::testutil::{BASE, HOUR, SECOND, desc, fixture, frame, no_flush, ts};
     use crate::writer::StagePolicy;
     use perfy_model::frame::{GroupId, SampleFlags};
     use perfy_testkit::TestDir;
@@ -824,6 +824,7 @@ mod tests {
     fn the_view_answers_like_the_writer() {
         let dir = TestDir::new("view-answers");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let boundary = BASE + 4 * HOUR;
         for i in -30..30 {
@@ -900,6 +901,7 @@ mod tests {
         use crate::interrupt::{self, Interrupt};
         let dir = TestDir::new("view-interrupt");
         let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         w.stage().expect("flush");
         let db = dir.join("perfy.db");
         let job = Interrupt::new();
@@ -954,6 +956,7 @@ mod tests {
     fn the_open_block_is_rebuilt_on_first_use() {
         let dir = TestDir::new("view-lazy");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         w.accept(&frame(G1, BASE, &[(s, Some(1.0), SampleFlags::NONE)]))
             .expect("accept");
@@ -985,6 +988,7 @@ mod tests {
     fn gaps_are_labelled_from_the_lifecycle_events() {
         let dir = TestDir::new("view-gaps");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
         for i in 0..10 {
@@ -1038,6 +1042,7 @@ mod tests {
     fn a_lone_tick_after_a_resume_ends_the_sleep_and_starts_the_next_gap() {
         let dir = TestDir::new("view-lone-tick");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
         for i in 0..10 {
@@ -1085,6 +1090,7 @@ mod tests {
     fn a_hole_around_a_sleep_is_split_at_the_sleep_on_the_minute_and_raw_tiers() {
         let dir = TestDir::new("view-gap-parts");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let (holed, whole) = (series[&G1][0], series[&G1][1]);
         let minute = 60 * SECOND;
         // Asleep from 14:55 to 16:02: the last tick before at 14:50, the first after at 16:10. No sample of the
@@ -1179,6 +1185,7 @@ mod tests {
     fn a_hole_around_a_sleep_is_split_at_the_sleep_on_the_hour_tier() {
         let dir = TestDir::new("view-gap-parts-hour");
         let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let minute = 60 * SECOND;
         let slow = GroupId(4);
         w.register_group(slow, "g4", minute).expect("group");
@@ -1261,6 +1268,7 @@ mod tests {
     fn the_time_from_a_resume_to_the_first_tick_joins_the_sleep_up_to_a_minute() {
         let dir = TestDir::new("view-gap-join");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         // (Suspend, Resume, first tick after it), seconds.
         let sleeps = [(100, 200, 250), (400, 500, 570)];
@@ -1308,6 +1316,7 @@ mod tests {
     fn gap_causes_are_read_once_for_the_range_they_cover() {
         let dir = TestDir::new("view-gap-reads");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
         let sid = "S-1-5-21-1-2-3-1001".to_owned();
@@ -1390,6 +1399,7 @@ mod tests {
     fn gaps_while_recording_is_stopped_are_labelled_from_the_stop_before_them() {
         let dir = TestDir::new("view-recording");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let one = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
         let sid = "S-1-5-21-1-2-3-1001".to_owned();
@@ -1432,6 +1442,7 @@ mod tests {
     fn the_view_answers_process_queries_like_the_writer() {
         let dir = TestDir::new("view-procs");
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let s = series[&G1][0];
         let boundary = BASE + 4 * HOUR;
         for i in -30..30 {
@@ -1478,6 +1489,7 @@ mod tests {
         for replay_first in [true, false] {
             let dir = TestDir::new("view-one-snapshot");
             let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            no_flush(&w);
             let s = series[&G1][0];
             let boundary = BASE + 4 * HOUR;
             for i in -30..0 {
@@ -1538,6 +1550,7 @@ mod tests {
             let dir = TestDir::new("view-shared-snapshot");
             let db = dir.join("perfy.db");
             let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+            no_flush(&w);
             let s = series[&G1][0];
             let boundary = BASE + 4 * HOUR;
             for i in -30..0 {

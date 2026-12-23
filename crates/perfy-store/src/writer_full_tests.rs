@@ -4,7 +4,7 @@ use crate::chunk::ChunkSample;
 use crate::event::{self, Event};
 use crate::stage::{StageGroup, StageSeries, encode_stage};
 use crate::testutil::{
-    BASE, HOUR, Oracle, SECOND, fixture, random_frame, spans_of, stored, stored_spans, ts,
+    BASE, HOUR, Oracle, SECOND, fixture, no_flush, random_frame, spans_of, stored, stored_spans, ts,
 };
 use crate::writer::{StagePolicy, Writer, WriterError};
 use perfy_model::frame::{GroupId, SampleFlags};
@@ -81,6 +81,7 @@ fn a_full_disk_keeps_samples_in_memory_and_writing_resumes_when_space_returns() 
     let dir = TestDir::new("full-resume");
     let mut rng = Rng::new(11);
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     let mut clock = BASE + 4 * HOUR - 600 * SECOND;
@@ -136,6 +137,7 @@ fn a_full_disk_keeps_samples_in_memory_and_writing_resumes_when_space_returns() 
     w.stage().expect("flush");
     drop(w);
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert_eq!(
         stored(&w),
         oracle.data,
@@ -157,6 +159,7 @@ fn past_the_memory_bound_frames_are_dropped_and_counted() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     let mut clock = BASE + HOUR;
@@ -210,6 +213,7 @@ fn undecodable_stage_rows_are_quarantined_and_startup_continues() {
     let mut oracle = Oracle::default();
     let (bad_t0, bad_t1, bad_id) = {
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let mut clock = BASE + HOUR;
         feed(&mut w, &mut rng, &mut oracle, &series[&G1], &mut clock, 15);
         w.stage().expect("flush");
@@ -249,6 +253,7 @@ fn undecodable_stage_rows_are_quarantined_and_startup_continues() {
         (t0, t1, id)
     };
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let moved = quarantined(&w);
     assert_eq!(moved.len(), 3, "{moved:?}");
     assert_eq!((moved[0].0.as_str(), moved[0].1), ("stage", bad_id));
@@ -279,6 +284,7 @@ fn the_start_holds_one_stage_blob_at_a_time() {
     let mut oracle = Oracle::default();
     let (rows, damaged) = {
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let mut clock = BASE + HOUR;
         feed(&mut w, &mut rng, &mut oracle, &series[&G1], &mut clock, 36);
         w.stage().expect("flush");
@@ -297,6 +303,7 @@ fn the_start_holds_one_stage_blob_at_a_time() {
     };
     super::held::count::reset();
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let peak = super::held::count::peak();
     assert_eq!(
         peak, DAMAGED as usize,
@@ -326,6 +333,7 @@ fn a_stage_row_numbered_i64_min_is_replayed_first() {
     let mut oracle = Oracle::default();
     {
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         let mut clock = BASE + HOUR;
         feed(&mut w, &mut rng, &mut oracle, &series[&G1], &mut clock, 10);
         w.stage().expect("flush");
@@ -337,6 +345,7 @@ fn a_stage_row_numbered_i64_min_is_replayed_first() {
             .expect("insert");
     }
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let moved: Vec<(String, i64)> = quarantined(&w).into_iter().map(|q| (q.0, q.1)).collect();
     assert_eq!(moved, vec![("stage".to_owned(), i64::MIN)]);
     assert_eq!(stored(&w), oracle.data, "the other rows are replayed");
@@ -349,6 +358,7 @@ fn a_pending_vacuum_waits_while_the_disk_is_full() {
     let dir = TestDir::new("full-vacuum");
     let mut rng = Rng::new(12);
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let series = series[&G1].clone();
     let mut oracle = Oracle::default();
     w.connection()

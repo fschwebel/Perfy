@@ -352,6 +352,7 @@ mod tests {
         let dir = TestDir::new("format-stats");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        crate::testutil::no_flush(&w);
         w.register_group(GroupId(1), "1s", 1_000_000)
             .expect("group");
         let t0 = Timestamp::from_secs(1_791_158_400); // 2026-10-05T00:00:00Z
@@ -407,6 +408,7 @@ mod tests {
         let dir = TestDir::new("format-stats-counts");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        crate::testutil::no_flush(&w);
         w.register_group(GroupId(1), "1s", 1_000_000)
             .expect("group");
         let t0 = Timestamp::from_secs(1_791_158_400); // 2026-10-05T00:00:00Z

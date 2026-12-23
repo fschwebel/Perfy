@@ -126,6 +126,7 @@ fn stored(dir: &TestDir, snapshots: &[Snapshot]) -> (Snapshot, Vec<ChangeEvent>)
     {
         let conn = open(&db, Access::ReadWrite).unwrap();
         let mut w = Writer::resume(conn, StagePolicy::default()).unwrap();
+        crate::analytics::tests::no_flush(&w);
         for s in snapshots {
             w.record_inventory(s).unwrap();
         }

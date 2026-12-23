@@ -73,6 +73,7 @@ fn build(data: &Path, now: i64) -> StoreView {
         ..StagePolicy::default()
     };
     let mut w = Writer::new(conn, policy);
+    crate::analytics::tests::no_flush(&w);
     let first = now - DAYS * DAY;
     let snapshot =
         Snapshot::new(Timestamp::from_secs(first), synth::reference_facts()).expect("snapshot");
@@ -619,6 +620,7 @@ fn build_labels(data: &Path, now: i64) -> StoreView {
         ..StagePolicy::default()
     };
     let mut w = Writer::new(conn, policy);
+    crate::analytics::tests::no_flush(&w);
     let first = now - LABEL_DAYS * DAY;
     let since = Timestamp::from_secs(first);
     let g = crate::analytics::ANALYSED_GROUP;
@@ -755,6 +757,7 @@ fn build_pressure(data: &Path, now: i64) -> StoreView {
         ..StagePolicy::default()
     };
     let mut w = Writer::new(conn, policy);
+    crate::analytics::tests::no_flush(&w);
     let first = now - PRESSURE_DAYS * DAY;
     let since = Timestamp::from_secs(first);
     let g = crate::analytics::ANALYSED_GROUP;

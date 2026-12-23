@@ -152,6 +152,7 @@ fn store(name: &str) -> (TestDir, WriterHandle) {
     let dir = TestDir::new(name);
     let conn = db::open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let writer = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    crate::analytics::tests::no_flush(&writer);
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(Timestamp::from_micros(NOW)));
     let handle = writer_thread::spawn(
         writer,
@@ -517,6 +518,7 @@ fn a_hung_read_is_given_up_and_the_other_source_keeps_writing() {
     let path = dir.join("perfy.db");
     let conn = db::open(&path, Access::ReadWrite).expect("open");
     let mut writer = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    crate::analytics::tests::no_flush(&writer);
     let start = NOW - 600_000;
     let clock = Arc::new(ManualClock::new(Timestamp::from_micros(start)));
     let ticker = Arc::new(ManualTicker::new(Arc::clone(&clock)));

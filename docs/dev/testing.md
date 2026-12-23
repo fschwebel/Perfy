@@ -276,10 +276,10 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
 - `threads-required = "num-test-threads"` gives the two heavy-gamer Advice 2 s tests of the `slow` profile every
   thread, so nothing runs beside them (BC-1050).
 - Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
-  profile uses 600 s periods and terminates after 6 (1 h). Exceptions: three fsync-bound `perfy-store` tests (the
-  crash matrix of the daily job and two oracle tests) terminate after 5 periods (300 s), since their time is disk
-  wait that other writers multiply (BC-87); the tests of `relabel-template` and of the `live-f10d` groups terminate
-  after 60 s, since each group runs them one after another (BC-3451, above).
+  profile uses 600 s periods and terminates after 6 (1 h). Exceptions: the fsync-bound `perfy-store` crash matrix of
+  the daily job terminates after 5 periods (300 s), since its time is disk wait that other writers multiply (BC-87;
+  the two oracle tests that shared this limit commit without a flush since item 560); the tests of `relabel-template`
+  and of the `live-f10d` groups terminate after 60 s, since each group runs them one after another (BC-3451, above).
 
 Rules per tier:
 
@@ -352,25 +352,38 @@ Rules per tier:
   `std::time::Instant` and report the median and p95 (for example `crates/perfy-store/src/bench_tests.rs`); the
   harness is per test, not a `perfy-testkit` module. Results that gate a decision are recorded with the method,
   conditions and sample count ([report-style.md](report-style.md#4-evidence-dates-and-numbers)).
-- **Stores written by tests**: a test that writes a store to check what it holds, not its durability, should commit
+- **Stores written by tests**: a test that writes a store to check what it holds, not its durability, commits
   without a flush (BC-3334): `no_flush` sets `synchronous=OFF` on its writer's connection. With the flush of each
   commit that `db::open` sets (`synchronous=FULL`), such a test mostly waits for the disk, longer while other builds
-  and tests write to it (BC-87); the rows and what a reader sees are the same. On 2026-12-21, writers without a flush
-  are made in perfy-store `retention_tests.rs`, `stats.rs` and two benchmarks of `bench_tests.rs`, and in
-  perfy-collector `advice_cmd::tests`, `advice_cmd::checks_tests` and `workload_cmd::tests` (item 523, with
-  `analytics::tests::no_flush`); `rg -n "no_flush|\"synchronous\", \"OFF\"" crates` finds each of them. The other
-  test writers still flush (BC-3334, open; its entry lists them), among them:
-  - the perfy-store tests built on `testutil::fixture` without a `no_flush` call, the two oracle tests included
-    (`query::tests::raw_queries_equal_the_m4_oracle`,
-    `jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing`): they check
-    content, not durability, and are not moved yet, hence their 300 s hang limit (section 3);
-  - the console host's own connection, as in the replays of `analytics::tests::replay`: opening it without flushes
-    needs a collector setting (item 523, open).
+  and tests write to it (BC-87); the rows and what a reader sees are the same, and a killed or crashed test process
+  loses nothing it committed either way (the operating system keeps the written pages), only a power loss would. Since
+  2026-12-23 (items 523 and 560) every test writer of perfy-store, perfy-collector and perfy `tests/power_tiers.rs`
+  that checks content calls it: perfy-store `testutil::no_flush` and `no_flush_conn`, after each `testutil::fixture`
+  and each `Writer::new` or `Writer::resume` of a test; perfy-collector `analytics::tests::no_flush`; a helper of
+  its own in each integration test under `tests/` (`query.rs`, `query_advice.rs` and perfy's `power_tiers.rs`), since
+  those cannot import a crate-private one. `rg -n "no_flush|\"synchronous\", \"OFF\"" crates` finds each of them.
+  Measured for item 560 (nextest archives of the base and the change, three interleaved runs of each, 8 test threads,
+  other builds and tests running on the PC; per-test durations from JUnit reports): the 1 906 tests of perfy-store,
+  perfy-collector and `power_tiers` summed 3 770 s before and 2 045 s after (run sums 3 610-4 071 s and
+  1 287-2 236 s); perfy-store 1 090 s to 436 s, the perfy-collector unit tests 2 433 s to 1 481 s, `tests/query.rs`
+  and `tests/query_advice.rs` 112 s to 4.3 s; the two oracle tests 84 s and 69 s to 3.5 s and 1.8 s.
 
-  The daily job's crash matrix and the kill harness (section 6) keep `FULL`, as shipped. `testutil::fixture` also
-  makes the store of the crash matrix's template (`sealed_fixture`) and the writer of the kill harness's child
-  (`recovery_child`), so a writer without flushes is opt-in per test (`no_flush` after the writer is made), not a
-  default of `fixture`.
+  Writers that keep `FULL`, on purpose or not yet:
+  - the tests of durability, a crash or a kill, in the writers that run in or after the kill: the daily job's crash
+    matrix (`jobs::tests::a_crash_in_the_daily_job_resumes_exactly` and its template `sealed_fixture`, which also keep
+    their 300 s hang limit, section 3), the kill harness (`recovery_tests.rs`: `recovery_child`, `verify` and the
+    labels test of a writer dropped without a flush), the crash tests of the blob rewrite, of the relabel and of the
+    Ryzen Master repair (their child writers and the writers after the kill; `rmsdk_repair_tests.rs` builds the store
+    of its kill test with `store_in_with(dir, true)` and the kill harness's with `days_in`), and the benchmarks of
+    `bench_tests.rs` and `bench_replay.rs`, which measure the production commit. The relabel crash test's parent
+    takes its store from the relabel template, which is built without flushes: a kill ends the child process, not the
+    operating system's cache;
+  - the console host's own connection (`host::run_with`), as in the replays of `analytics::tests::replay`: opening it
+    without flushes needs a collector setting (item 523, open).
+
+  A new test writer calls `no_flush` after it is made, unless its test is one of the above. `testutil::fixture` also
+  makes the crash matrix's template and the kill harness's child writer, so a writer without flushes is opt-in per
+  test, not a default of `fixture`.
 - **Clock and locale**: a manual clock (`perfy_model::time::ManualClock`) and explicit `FormatProfile` values; tests
   never sleep to wait for time to pass.
 - **Runtime test providers**: scheduler and watchdog tests may use purpose-built providers that hang, panic or run

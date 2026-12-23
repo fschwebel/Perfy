@@ -2100,6 +2100,7 @@ mod retention_record_tests {
         let dir = perfy_testkit::TestDir::new(label);
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let writer = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&writer);
         for e in stored {
             event::insert(writer.connection(), e).expect("event");
         }
@@ -2360,6 +2361,7 @@ mod recording_record_tests {
         let dir = perfy_testkit::TestDir::new("host-recording-record");
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let writer = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&writer);
         for e in [change(0, false, READER), change(200, true, COLLECTOR_SID)] {
             event::insert(writer.connection(), &e).expect("event");
         }
@@ -2421,6 +2423,7 @@ mod recording_record_tests {
             let dir = perfy_testkit::TestDir::new(label);
             let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
             let writer = Writer::new(conn, StagePolicy::default());
+            crate::analytics::tests::no_flush(&writer);
             if stop {
                 event::insert(writer.connection(), &change(0, false, READER)).expect("stop");
             }

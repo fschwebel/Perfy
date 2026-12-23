@@ -5,7 +5,7 @@
 use super::*;
 use crate::event::{self, Event};
 use crate::rollup::{Rollup, RollupParams, RollupRow};
-use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, no_flush, ts};
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::inventory::{ADAPTER_FIELDS, DRIVE_FIELDS, PROCESSOR_GPU_FIELDS};
@@ -60,6 +60,7 @@ fn record(w: &Writer, ids: &[SeriesId], from: i64, to: i64) -> Option<MinuteReco
 fn a_one_second_burst_does_not_set_the_record() {
     let dir = TestDir::new("record-burst");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     let start = BASE + HOUR;
     // 20 minutes at 10, with one second at 10 000 in minute 7.
@@ -91,6 +92,7 @@ fn a_one_second_burst_does_not_set_the_record() {
 fn a_minute_needs_half_a_minute_of_samples() {
     let dir = TestDir::new("record-cover");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     feed(&mut w, &[s], BASE + HOUR, 29, |_, _| Some(500.0));
     feed(&mut w, &[s], BASE + 2 * HOUR, 30, |_, _| Some(100.0));
@@ -104,6 +106,7 @@ fn a_minute_needs_half_a_minute_of_samples() {
 fn a_group_is_summed_minute_by_minute() {
     let dir = TestDir::new("record-sum");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let ids = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
     feed(&mut w, &ids, BASE + HOUR, 10 * 60, |i, n| {
         let busy = if i == 0 { 3 } else { 8 };
@@ -123,6 +126,7 @@ fn a_group_is_summed_minute_by_minute() {
 fn only_the_minutes_that_start_within_the_range_count() {
     let dir = TestDir::new("record-range");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     feed(&mut w, &[s], BASE + HOUR, 3 * 60, |_, n| {
         Some(if n / 60 == 0 { 900.0 } else { 20.0 })
@@ -158,6 +162,7 @@ fn change(w: &Writer, at: i64, key: &str) {
 fn each_component_gets_its_newest_change() {
     let dir = TestDir::new("record-changes");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     change(&w, BASE + HOUR, "disk.0.model");
     change(&w, BASE + 2 * HOUR, "net.1.entity");
     change(&w, BASE + 3 * HOUR, "disk.0.volumes");
@@ -193,6 +198,7 @@ fn each_component_gets_its_newest_change() {
 fn the_record_starts_again_after_a_change_of_its_component() {
     let dir = TestDir::new("record-reset");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     // 1 000 for ten minutes, then 50 for ten minutes; the drive changed between them.
     feed(&mut w, &[s], BASE + HOUR, 20 * 60, |_, n| {
@@ -248,6 +254,7 @@ fn constant_day(value: i64) -> Rollup {
 fn a_long_history_is_read_for_its_last_366_days_only() {
     let dir = TestDir::new("record-long");
     let (w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let ids = [series[&GroupId(1)][0], series[&GroupId(1)][1]];
     let first = BASE - 800 * DAY;
     for d in 0..800 {
@@ -292,6 +299,7 @@ fn a_long_history_is_read_for_its_last_366_days_only() {
 fn bad_ranges_and_unknown_series_are_errors() {
     let dir = TestDir::new("record-bad");
     let (w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     let memo = SnapshotMemo::default();
     let read = |ids: &[SeriesId], from: Timestamp, to: Timestamp| {
@@ -333,6 +341,7 @@ const MARK: i64 = EventKind::Mark as i64;
 fn only_the_changes_of_the_last_366_days_are_read() {
     let dir = TestDir::new("record-span");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     let now = BASE + 800 * DAY;
     change(&w, now - 400 * DAY, "disk.0.model");
     change(&w, now - 300 * DAY, "net.0.entity");
@@ -349,6 +358,7 @@ fn only_the_changes_of_the_last_366_days_are_read() {
 fn a_scan_at_its_cap_dates_the_parts_it_did_not_find_at_the_oldest_row_read() {
     let dir = TestDir::new("record-cap");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     // A drive change, then ten marks one hour apart, then an adapter change among the newest rows.
     change(&w, BASE, "disk.0.model");
     rows(w.connection(), MARK, (BASE + HOUR, HOUR), 10, b"\x00");
@@ -383,6 +393,7 @@ fn a_scan_at_its_cap_dates_the_parts_it_did_not_find_at_the_oldest_row_read() {
 fn a_row_the_change_scan_skips_counts_against_its_cap() {
     let dir = TestDir::new("record-cap-skipped");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     change(&w, BASE, "disk.0.model");
     rows(w.connection(), MARK, (BASE + HOUR, HOUR), 2, b"\x00");
     rows(
@@ -402,6 +413,7 @@ fn a_row_the_change_scan_skips_counts_against_its_cap() {
 fn an_interrupted_change_scan_stops() {
     let dir = TestDir::new("record-scan-interrupt");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     rows(w.connection(), MARK, (BASE, SECOND), 5000, b"\x00");
     let job = crate::interrupt::Interrupt::new();
     job.interrupt();
@@ -419,6 +431,7 @@ fn an_interrupted_change_scan_stops() {
 fn the_change_scan_reads_the_time_index_newest_first() {
     let dir = TestDir::new("record-plan");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     let plan = crate::testutil::query_plan(w.connection(), CHANGES_SQL).join("\n");
     assert!(
         plan.contains("USING INDEX event_ts (ts>? AND ts<?)"),
@@ -442,6 +455,7 @@ fn median_p95(mut times: Vec<std::time::Duration>) -> (f64, f64) {
 fn slow_bench_last_changes_on_two_years_of_events() {
     let dir = TestDir::new("record-bench-changes");
     let (w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     let days = 731;
     let first = BASE;
     let per_day = 2_000;
@@ -547,6 +561,7 @@ fn varied_day(seed: i64) -> Rollup {
 fn slow_bench_records_at_the_cap() {
     let dir = TestDir::new("record-bench-cap");
     let (mut w, _) = fixture(dir.path(), policy());
+    no_flush(&w);
     let ids: Vec<SeriesId> = (0..32)
         .map(|i| {
             w.register_series(

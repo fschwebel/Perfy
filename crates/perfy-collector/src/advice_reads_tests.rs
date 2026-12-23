@@ -164,6 +164,7 @@ impl Seeded {
             ..StagePolicy::default()
         };
         let mut w = Writer::new(conn, policy);
+        crate::analytics::tests::no_flush(&w);
         let g = crate::analytics::ANALYSED_GROUP;
         w.register_group(g, "fast", 1_000_000).expect("group");
         let gl = LABEL_GROUP.id;

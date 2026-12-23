@@ -453,6 +453,7 @@ mod tests {
             open(&path, Access::ReadWrite).expect("open"),
             crate::writer::StagePolicy::default(),
         );
+        crate::testutil::no_flush(&w);
         w.register_group(GroupId(1), "1 Hz", 1_000_000)
             .expect("group");
         let revision = w.catalogue_revision();
@@ -472,6 +473,7 @@ mod tests {
             open(&path, Access::ReadWrite).expect("reopen"),
             crate::writer::StagePolicy::default(),
         );
+        crate::testutil::no_flush(&again);
         assert_eq!(
             (values, revision.is(&again.catalogue_revision())),
             (vec![0, 1, 1, 2, 3], false)

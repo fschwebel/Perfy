@@ -15,8 +15,8 @@ use crate::rollup::Level;
 use crate::seal::{BLOCK_4H_US, encode_block, insert_block};
 use crate::sealed_label_days::{MAX_BYTES, SealedLabelDays};
 use crate::testutil::{
-    BASE, DAY, LABEL_GROUP, LabelGen, SECOND, classifier_labels, fixture, register_labels,
-    seal_labels, ts,
+    BASE, DAY, LABEL_GROUP, LabelGen, SECOND, classifier_labels, fixture, no_flush,
+    register_labels, seal_labels, ts,
 };
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
@@ -48,6 +48,7 @@ fn longest_ticks(conn: &Connection) -> usize {
 /// returns the writer and the group's series.
 fn six_blocks(dir: &TestDir) -> (Writer, Vec<SeriesId>) {
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let g1 = GroupId(1);
     let ids = series[&g1].clone();
     for start in (0..6).map(|b| BASE + b * BLOCK_4H_US) {
@@ -111,6 +112,7 @@ fn the_compaction_holds_one_ticks_row_at_a_time() {
 /// damaged; returns the store's connection.
 fn damaged_label_day(dir: &TestDir) -> Connection {
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let defs = classifier_labels();
     let ids = register_labels(&mut w, LABEL_GROUP, &defs);
     seal_labels(
@@ -183,6 +185,7 @@ fn the_kept_label_rollup_read_holds_at_most_the_kept_bound_and_one_row() {
 /// A valid day of six sealed blocks of the classifier's labels (one second a minute); returns the store's connection.
 fn label_day(dir: &TestDir) -> Connection {
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let defs = classifier_labels();
     let ids = register_labels(&mut w, LABEL_GROUP, &defs);
     seal_labels(

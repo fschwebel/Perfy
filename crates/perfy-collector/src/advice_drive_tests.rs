@@ -79,6 +79,7 @@ impl Fixture {
     fn new(dir: &TestDir, class: &str, with_fill: bool) -> Fixture {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&w);
         let items: Vec<InvItem> = [
             ("disk.count", "1"),
             ("disk.0.model", MODEL),
@@ -498,6 +499,7 @@ fn two_disks_of_one_model_are_two_drives() {
     let dir = TestDir::new("advice-drive-two");
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    crate::analytics::tests::no_flush(&w);
     w.register_group(FAST, "1s", 1_000_000).expect("group");
     let t0 = Timestamp::from_secs(DAY0);
     for (metric, model, serial) in [

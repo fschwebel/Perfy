@@ -1269,6 +1269,7 @@ pub(crate) mod tests {
         let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
         let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
             .expect("writer");
+        crate::testutil::no_flush(&w);
         // 20 minutes apart: a key that changes more than 4 times an hour would flap (decision 491).
         for t in 0..200 {
             w.record_inventory(&snap(t * 1200, &[("wsl.config", &format!("v{t}"))]))
@@ -1303,6 +1304,7 @@ pub(crate) mod tests {
             let conn = open(&path, Access::ReadWrite).expect("open");
             let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
                 .expect("writer");
+            crate::testutil::no_flush(&w);
             // 20 minutes apart, so that the key does not flap (decision 491).
             for t in 0..200 {
                 w.record_inventory(&snap(t * 1200, &[("wsl.config", &format!("v{t}"))]))
@@ -1312,6 +1314,7 @@ pub(crate) mod tests {
         let conn = open(&path, Access::ReadWrite).expect("open");
         let mut w = crate::writer::Writer::resume(conn, crate::writer::StagePolicy::default())
             .expect("writer");
+        crate::testutil::no_flush(&w);
         DECODED.with(|d| d.set(0));
         let r = w
             .record_inventory(&snap(240_000, &[("wsl.config", "changed")]))

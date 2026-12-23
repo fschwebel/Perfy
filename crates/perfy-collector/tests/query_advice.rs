@@ -17,6 +17,14 @@ use perfy_testkit::TestDir;
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// Commits on `w`'s connection no longer wait for the disk (`synchronous=OFF` in place of the store's `FULL`): this
+/// test checks what the store holds, not its durability (BC-3334). The rows and what a reader sees stay the same.
+fn no_flush(w: &Writer) {
+    w.connection()
+        .pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+}
+
 /// 2026-10-04T12:00:00Z, the "as of" time given with --end.
 const NOW_S: i64 = 1_791_115_200;
 /// One hour of 1 Hz samples ending 100 s before NOW.
@@ -52,6 +60,7 @@ const BASE: &[(&str, &str)] = &[
 fn fill(dir: &TestDir) -> &Path {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     // Two snapshots: Resizable BAR turned on between them (one change event).
     let mut first: Vec<(&str, &str)> = BASE.to_vec();
     first.push(("gpu.0.resizable_bar", "off"));
@@ -148,6 +157,7 @@ fn advice_on_an_empty_data_directory_is_an_error() {
 fn fill_inventory<'a>(dir: &'a TestDir, cpu: &[(&str, &str)]) -> &'a Path {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     let mut pairs: Vec<(&str, &str)> = BASE.to_vec();
     pairs.extend_from_slice(cpu);
     w.record_inventory(&snapshot(NOW_S - 3_600, &pairs))
@@ -227,6 +237,7 @@ fn an_amd_inventory_keeps_the_soc_line_and_a_vcache_one_the_x3d_lines() {
 fn fill_inventory_with_parked<'a>(dir: &'a TestDir, cpu: &[(&str, &str)]) -> &'a Path {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     let mut pairs: Vec<(&str, &str)> = BASE.to_vec();
     pairs.extend_from_slice(cpu);
     w.record_inventory(&snapshot(NOW_S - 3_600, &pairs))
@@ -297,6 +308,7 @@ fn stored_parked_flags_do_not_bring_back_the_x3d_lines_of_a_part_without_vcache(
 fn fill_soc<'a>(dir: &'a TestDir, samples: &[(i64, f64, SampleFlags)]) -> &'a Path {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     w.record_inventory(&snapshot(NOW_S - 3_600, BASE))
         .expect("snapshot");
     let g = GroupId(1);
@@ -466,6 +478,7 @@ fn a_soc_voltage_peak_older_than_a_day_is_information_when_the_last_day_is_withi
 fn fill_crc<'a>(dir: &'a TestDir, readings: &[(i64, f64)]) -> &'a Path {
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     w.record_inventory(&snapshot(NOW_S - 3_600, BASE))
         .expect("snapshot");
     let g = GroupId(1);
@@ -625,6 +638,7 @@ fn fill_days<'a>(dir: &'a TestDir, days: &[Day], limit_gib: f64) -> &'a Path {
     use perfy_model::process::{Activity, OtherBucket, ProcessSection, ProcessTick};
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let mut w = Writer::new(conn, StagePolicy::default());
+    no_flush(&w);
     let inventory: Vec<(&str, &str)> = BASE
         .iter()
         .map(|(k, v)| match *k {

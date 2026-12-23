@@ -2,8 +2,8 @@
 //! slow groups, overdue seals, and a property test against the naive oracle across restarts.
 
 use crate::testutil::{
-    BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, random_frame, spans_of, stored, stored_spans,
-    ts,
+    BASE, DAY, HOUR, Oracle, SECOND, fixture, frame, no_flush, random_frame, spans_of, stored,
+    stored_spans, ts,
 };
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
@@ -31,6 +31,7 @@ fn open_ticks(w: &Writer, group: GroupId) -> Vec<Timestamp> {
 fn a_new_block_seals_the_previous_one_and_its_stage_rows() {
     let dir = TestDir::new("seal-boundary");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let boundary = BASE + 4 * HOUR;
     for i in -10..0 {
@@ -87,6 +88,7 @@ fn replay_after_a_seal_does_not_restore_sealed_samples() {
     let boundary = BASE + 4 * HOUR;
     let before = {
         let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
         for i in -20..10 {
             let t = boundary + i * SECOND;
             w.accept(&frame(
@@ -114,12 +116,14 @@ fn replay_after_a_seal_does_not_restore_sealed_samples() {
         stored(&w)
     };
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert_eq!(stored(&w), before, "every sample exactly once after replay");
     assert_eq!(open_ticks(&w, G1).first(), Some(&ts(boundary)));
     assert_eq!(open_ticks(&w, G2).len(), 15);
     assert_eq!(count(&w, "raw_ticks"), 1, "replay does not seal again");
     drop(w);
     let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     assert_eq!(stored(&w), before, "a second restart is idempotent");
 }
 
@@ -127,6 +131,7 @@ fn replay_after_a_seal_does_not_restore_sealed_samples() {
 fn groups_slower_than_1_4_s_seal_daily() {
     let dir = TestDir::new("seal-daily");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G2][0];
     for t in [BASE + 3 * HOUR, BASE + 5 * HOUR, BASE + 23 * HOUR] {
         w.accept(&frame(G2, t, &[(s, Some(1.0), SampleFlags::NONE)]))
@@ -152,6 +157,7 @@ fn groups_slower_than_1_4_s_seal_daily() {
 fn overdue_blocks_are_sealed_and_a_gap_seals_every_earlier_block() {
     let dir = TestDir::new("seal-due");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     w.accept(&frame(
         G1,
@@ -194,6 +200,7 @@ fn sealed_rows_and_the_open_block_hold_every_accepted_sample_once() {
             ..StagePolicy::default()
         };
         let (mut w, series) = fixture(dir.path(), policy);
+        no_flush(&w);
         let mut oracle = Oracle::default();
         let mut clock: BTreeMap<GroupId, i64> = BTreeMap::new();
         let start = BASE + 4 * HOUR - rng.range_i64(0, 600) * SECOND;
@@ -221,6 +228,7 @@ fn sealed_rows_and_the_open_block_hold_every_accepted_sample_once() {
                 w.stage().map_err(|e| e.to_string())?;
                 drop(w);
                 w = fixture(dir.path(), policy).0;
+                no_flush(&w);
             }
         }
         if stored(&w) != oracle.data {
@@ -229,6 +237,7 @@ fn sealed_rows_and_the_open_block_hold_every_accepted_sample_once() {
         w.stage().map_err(|e| e.to_string())?;
         drop(w);
         let (w, _) = fixture(dir.path(), policy);
+        no_flush(&w);
         if stored(&w) != oracle.data {
             return Err(format!(
                 "case {case}: store differs after the final restart"
@@ -251,6 +260,7 @@ fn a_seal_fills_the_spans_of_unstaged_samples() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let (a, b) = (series[&G1][0], series[&G1][1]);
     let boundary = BASE + 4 * HOUR;
     for i in (1..=3).rev() {
@@ -303,6 +313,7 @@ fn a_seal_stores_the_spans_of_the_samples_it_seals() {
         ..StagePolicy::default()
     };
     let (mut w, series) = fixture(dir.path(), policy);
+    no_flush(&w);
     let (a, b, c) = (series[&G1][0], series[&G1][1], series[&G1][2]);
     let set = |s| (s, Some(1.0), SampleFlags::NONE);
     for h in 0..4 {

@@ -965,6 +965,7 @@ fn store_with_old_days(data_dir: &std::path::Path, stored: perfy_model::retentio
     )
     .expect("open");
     let mut w = Writer::new(conn, perfy_store::writer::StagePolicy::default());
+    crate::analytics::tests::no_flush(&w);
     let now = format::utc_now().micros();
     let today = now - now.rem_euclid(86_400_000_000);
     let first = today - 400 * 86_400_000_000;

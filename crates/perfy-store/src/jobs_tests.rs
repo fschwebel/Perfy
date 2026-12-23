@@ -5,7 +5,9 @@ use super::*;
 use crate::db::{Access, open};
 use crate::reader::read_series;
 use crate::rollup::{Rollup, RollupParams};
-use crate::testutil::{BASE, DAY, HOUR, Oracle, SECOND, desc, dump, fixture, random_frame, ts};
+use crate::testutil::{
+    BASE, DAY, HOUR, Oracle, SECOND, desc, dump, fixture, no_flush, random_frame, ts,
+};
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
 use perfy_model::time::{Clock, ManualClock};
@@ -82,6 +84,7 @@ fn rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing()
             ..StagePolicy::default()
         };
         let (mut w, series) = fixture(dir.path(), stage);
+        no_flush(&w);
         let params = RollupParams {
             hot_threshold: Some(5.0),
             edges: vec![-10.0, 0.0, 10.0],
@@ -155,6 +158,7 @@ fn rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing()
 fn retention_keeps_raw_30_days_l1_365_days_and_l2_forever() {
     let dir = TestDir::new("jobs-retention");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     let days = 400;
     for d in 0..days {
@@ -264,6 +268,7 @@ fn simulate(label: &str, start: i64) -> (SimOutcome, TestDir) {
         ..StagePolicy::default()
     };
     let mut w = Writer::new(conn, policy);
+    crate::testutil::no_flush(&w);
     let (slow, fast) = (GroupId(1), GroupId(2));
     w.register_group(slow, "1 min", MINUTE).expect("group");
     w.register_group(fast, "1 Hz", SECOND).expect("group");
@@ -723,6 +728,7 @@ fn a_failed_vacuum_is_reported_and_retried_the_next_night() {
 fn the_writer_continues_a_vacuum_that_stopped_at_its_budget() {
     let dir = TestDir::new("jobs-vacuum-continue");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let policy = JobPolicy {
         vacuum_step_pages: 64,
         vacuum_budget_pages: 200,
@@ -761,6 +767,7 @@ fn the_writer_continues_a_vacuum_that_stopped_at_its_budget() {
 fn a_restarted_writer_continues_a_vacuum_that_stopped_at_its_budget() {
     let dir = TestDir::new("jobs-vacuum-restart");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let policy = JobPolicy {
         vacuum_step_pages: 64,
         vacuum_budget_pages: 200,
@@ -775,6 +782,7 @@ fn a_restarted_writer_continues_a_vacuum_that_stopped_at_its_budget() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&w);
     let pending_at_start = w.vacuum_pending();
     let mut released = 0;
     for _ in 0..10 {
@@ -795,6 +803,7 @@ fn a_restarted_writer_continues_a_vacuum_that_stopped_at_its_budget() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&w);
     assert!(
         !w.vacuum_pending(),
         "the vacuum mark is set: nothing to continue"
@@ -1044,6 +1053,7 @@ fn a_failed_daily_job_quarantines_the_corrupt_rows_its_steps_found() {
         StagePolicy::default(),
     )
     .expect("resume");
+    crate::testutil::no_flush(&w);
     w.connection()
         .execute(
             "UPDATE raw_chunk SET data = CAST(substr(data, 1, length(data) - 1) || x'00' AS BLOB) \

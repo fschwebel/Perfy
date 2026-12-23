@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::proc_query::read_procs;
-use crate::testutil::{BASE, SECOND, fixture, frame, proc_section, ts};
+use crate::testutil::{BASE, SECOND, fixture, frame, no_flush, proc_section, ts};
 use perfy_model::process::Activity;
 use perfy_testkit::TestDir;
 
@@ -23,6 +23,7 @@ fn stored_ticks(w: &Writer) -> Vec<i64> {
 fn idle_sections_are_thinned_to_the_10_s_grid() {
     let dir = TestDir::new("writer-procs-thin");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     for i in 0..40 {
         let tick = BASE + i * SECOND;
@@ -55,6 +56,7 @@ fn idle_sections_are_thinned_to_the_10_s_grid() {
 fn sections_that_do_not_match_their_frame_are_dropped() {
     let dir = TestDir::new("writer-procs-mismatch");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let rows = [(7, 1, 4, "svchost.exe", 0, 1 << 20, 0)];
     let f = |t: i64| frame(G1, t, &[(s, Some(1.0), SampleFlags::NONE)]);
@@ -86,6 +88,7 @@ fn sections_that_do_not_match_their_frame_are_dropped() {
 fn rows_are_quantized_and_out_of_range_pids_go_to_other() {
     let dir = TestDir::new("writer-procs-values");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let mut section = proc_section(
         G1,
@@ -130,6 +133,7 @@ fn rows_are_quantized_and_out_of_range_pids_go_to_other() {
 fn gpu_use_and_the_foreground_are_stored_staged_and_sealed() {
     let dir = TestDir::new("writer-procs-gpu");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let gpu = perfy_model::process::GpuUse {
         util_3d: 0.6254,
@@ -203,6 +207,7 @@ fn a_packed_segment_that_does_not_decode_fails_the_seal_and_keeps_the_stage_rows
     use crate::testutil::HOUR;
     let dir = TestDir::new("writer-procs-corrupt-segment");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let s = series[&G1][0];
     let boundary = BASE + 4 * HOUR;
     let rows = [(7, 1, 4, "svchost.exe", 0, 1 << 20, 0)];

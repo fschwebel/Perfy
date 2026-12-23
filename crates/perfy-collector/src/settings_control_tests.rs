@@ -71,6 +71,7 @@ fn harness_kept(
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&writer);
     let mut loaded = load(dir.path(), NOW);
     loaded.kept_after_rejection = kept;
     let mut config = ThreadConfig::new(Arc::clone(&clock));
@@ -716,6 +717,7 @@ fn changes_then_kept_after_a_second_rejection(h: &mut Harness) -> (Vec<Event>, O
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&writer);
     let kept = crate::host::kept_after_rejection(
         &writer,
         loaded.settings.retention,

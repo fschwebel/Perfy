@@ -297,6 +297,7 @@ fn the_ring_and_the_store_meet_without_hole_or_duplicate() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = SeriesDesc {
@@ -376,6 +377,7 @@ fn os_pipe_queries_share_one_open_block() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = SeriesDesc {
@@ -636,6 +638,7 @@ fn os_any_client_asks_the_records_over_the_pipe() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = SeriesDesc {
@@ -806,6 +809,7 @@ fn gaps_are_sent_with_their_stored_cause() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = SeriesDesc {
@@ -886,6 +890,7 @@ fn a_hole_around_a_sleep_is_sent_in_parts_with_their_causes() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = |metric: &str| SeriesDesc {
@@ -993,6 +998,7 @@ fn a_lone_tick_after_a_resume_is_sent_between_its_gaps() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "30s", 30_000_000)
         .expect("group");
     let desc = SeriesDesc {
@@ -1078,6 +1084,7 @@ fn the_series_reply_is_the_coverage_reply_less_its_means_and_counts() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = |metric: &str| SeriesDesc {
@@ -1351,6 +1358,7 @@ fn catalog_writer(db: &std::path::Path, n: usize) -> Writer {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     for i in 0..n {
@@ -2771,6 +2779,7 @@ fn a_series_with_more_gaps_than_the_wire_carries_is_answered_with_merged_gaps() 
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.register_group(GroupId(1), "1s", 1_000_000)
         .expect("group");
     let desc = |metric: &str| SeriesDesc {
@@ -3021,6 +3030,7 @@ fn os_the_facts_are_read_again_without_a_client_and_nothing_is_evaluated_until_o
         open(&db, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     );
+    crate::analytics::tests::no_flush(&w);
     let stored = Snapshot::new(
         Timestamp::from_secs(1_791_100_000),
         vec![Item::new("power.plan", "Balanced").expect("item")],
@@ -3104,6 +3114,7 @@ fn a_render_start_mark_opens_a_render_root_of_the_caller_only() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let clock = Arc::new(ManualClock::new(Timestamp::from_secs(1_791_100_000)));
     let store = store_thread::spawn(
         w,
@@ -3178,6 +3189,7 @@ fn notes_server(dir: &TestDir) -> (IpcServer, String, perfy_store::writer_thread
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let clock = Arc::new(ManualClock::new(Timestamp::from_secs(1_791_100_000)));
     let store = store_thread::spawn(
         w,

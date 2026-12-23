@@ -10,11 +10,12 @@ test-threads = "num-cpus"
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 2 }
 
-# The store's crash matrix and oracle tests run full daily jobs with synchronous=FULL (one fsync per commit): their
-# time is disk wait, measured from 25 s alone to over 120 s while other test binaries or builds write to the same
-# disk (BC-87). They keep the production durability and a hang limit, 5 periods (300 s), instead of 120 s.
+# The store's crash matrix runs full daily jobs with synchronous=FULL (one fsync per commit): its time is disk wait,
+# measured from 25 s alone to over 140 s while other test binaries or builds write to the same disk (BC-87). It keeps
+# the production durability, since it tests a crash, and a hang limit, 5 periods (300 s), instead of 120 s. The two
+# oracle tests that shared this limit commit without a flush now (BC-3334): 3.5 s and 1.8 s (medians, item 560).
 [[profile.default.overrides]]
-filter = "package(perfy-store) & (test(=jobs::tests::a_crash_in_the_daily_job_resumes_exactly) | test(=query::tests::raw_queries_equal_the_m4_oracle) | test(=jobs::tests::rollups_of_completed_days_equal_the_oracle_and_a_second_run_changes_nothing))"
+filter = "package(perfy-store) & test(=jobs::tests::a_crash_in_the_daily_job_resumes_exactly)"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 # Item 233: `cargo xtask check --full` (integration, end of a series, release): the default profile with the

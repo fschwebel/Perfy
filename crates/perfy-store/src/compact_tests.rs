@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::reader::read_series;
-use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, random_frame, stored, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, no_flush, random_frame, stored, ts};
 use crate::writer::{StagePolicy, Writer};
 use perfy_testkit::{Rng, TestDir, check};
 use std::collections::BTreeMap;
@@ -18,6 +18,7 @@ fn policy() -> StagePolicy {
 /// daily blocks) with gaps, then every completed block sealed.
 fn filled(rng: &mut Rng, dir: &TestDir, days: i64) -> (Writer, BTreeMap<GroupId, Vec<SeriesId>>) {
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let end = BASE + days * DAY;
     for (g, period) in crate::testutil::GROUPS {
         let group = GroupId(g);
@@ -99,6 +100,7 @@ fn compaction_keeps_every_sample_and_needs_fewer_bytes() {
 fn a_continuous_day_becomes_one_smaller_block() {
     let dir = TestDir::new("compact-continuous");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let mut rng = Rng::new(5);
     let ids = &series[&GroupId(1)];
     let mut v = [0i64; 3];
@@ -142,6 +144,7 @@ fn a_continuous_day_becomes_one_smaller_block() {
 fn a_day_whose_blobs_grow_slightly_is_still_compacted() {
     let dir = TestDir::new("compact-overhead");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let (a, b) = (series[&GroupId(1)][0], series[&GroupId(1)][1]);
     let mut rng = Rng::new(9);
     let (mut x, mut y) = (0i64, 0i64);
@@ -525,6 +528,7 @@ fn the_vacuum_stops_at_its_budget_and_the_next_pass_continues() {
 fn a_compacted_day_followed_by_4h_blocks_is_skipped_only_where_it_ends() {
     let dir = TestDir::new("compact-skip");
     let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
     let s = series[&GroupId(1)][0];
     // One tick per hour from day 0 00:00 to day 1 12:00.
     for h in 0..37 {
@@ -608,6 +612,7 @@ fn reads_over_compacted_days_equal_the_oracle() {
     check("compact-oracle", 8, |rng, case| {
         let dir = TestDir::new("compact-oracle");
         let (mut w, series) = fixture(dir.path(), policy());
+        no_flush(&w);
         let mut oracle = crate::testutil::Oracle::default();
         let end = BASE + 3 * DAY;
         for (g, period) in crate::testutil::GROUPS {

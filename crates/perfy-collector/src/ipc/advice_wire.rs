@@ -649,6 +649,7 @@ mod tests {
         let db = dir.join("perfy.db");
         let conn = open(&db, Access::ReadWrite).expect("open");
         let mut w = Writer::new(conn, StagePolicy::default());
+        crate::analytics::tests::no_flush(&w);
         let t0 = 1_790_000_000;
         let snap = |s: i64, bios: &str, speed: &str, game: &str| {
             let items = [

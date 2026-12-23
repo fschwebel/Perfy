@@ -3,7 +3,7 @@
 //! through staging, sealing, the daily job (rollups, compaction, retention) and the reads.
 
 use crate::jobs::JobPolicy;
-use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, frame, no_flush, ts};
 use crate::view::StoreView;
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
@@ -29,6 +29,7 @@ const ABSURD: [f64; 10] = [
 fn absurd_values_are_stored_clamped_or_invalid_through_the_daily_job_and_the_reads() {
     let dir = TestDir::new("store-absurd-values");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let g1 = GroupId(1);
     let ids = series.get(&g1).cloned().unwrap_or_default();
     let days = 3;
@@ -73,6 +74,7 @@ fn absurd_values_are_stored_clamped_or_invalid_through_the_daily_job_and_the_rea
 fn unknown_catalogue_codes_are_reported_by_the_reads_not_a_panic() {
     let dir = TestDir::new("store-unknown-codes");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let g1 = GroupId(1);
     let ids = series.get(&g1).cloned().unwrap_or_default();
     for s in 0..10 {

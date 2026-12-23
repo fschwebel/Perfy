@@ -61,6 +61,7 @@ fn record_marks(db: &std::path::Path, first: i64, count: i64) {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     for minute in first..first + count {
         w.record(Event::Mark {
             ts: Timestamp::from_secs(T0 + 60 * minute),
@@ -133,6 +134,7 @@ fn replayed_builds(dir: &TestDir) -> std::path::PathBuf {
     let db = replay(dir, &trace);
     let conn = open(&db, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    crate::analytics::tests::no_flush(&w);
     for (n, s) in starts().into_iter().enumerate() {
         let wall: u64 = if s < 2 * DAY {
             300 + n as u64
@@ -363,6 +365,7 @@ fn compare_means_ignore_implausible_samples() {
     let db = dir.join("perfy.db");
     let conn = open(&db, Access::ReadWrite).expect("open");
     let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    crate::analytics::tests::no_flush(&w);
     let group = GroupId(1);
     let now = Timestamp::from_secs(T0);
     w.register_group(group, "1s", 1_000_000).expect("group");
@@ -950,6 +953,7 @@ fn run_units_of_one_stop(
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     w.record(Event::Mark {
         ts: Timestamp::from_secs(T0 + stop),
         stop: true,
@@ -996,6 +1000,7 @@ fn the_event_rows_a_sides_read_of_its_marks_refused_are_named() {
         StagePolicy::default(),
     )
     .expect("writer");
+    crate::analytics::tests::no_flush(&w);
     for stop in [DAY + 3600, 3 * DAY + 3600] {
         w.record(Event::Mark {
             ts: Timestamp::from_secs(T0 + stop),

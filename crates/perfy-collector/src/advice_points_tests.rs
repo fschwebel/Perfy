@@ -223,6 +223,7 @@ impl Store {
             ..StagePolicy::default()
         };
         let mut w = Writer::new(open(&db, Access::ReadWrite).expect("open"), policy);
+        crate::analytics::tests::no_flush(&w);
         w.register_group(FAST, "1s", 1_000_000).expect("group");
         let gl = LABEL_GROUP.id;
         w.register_group(gl, LABEL_GROUP.name, LABEL_GROUP.period_us)
@@ -1843,6 +1844,7 @@ fn crc_history(name: &str, value: impl Fn(i64) -> f64) -> Store {
         open(&db, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     );
+    crate::analytics::tests::no_flush(&w);
     w.register_group(FAST, "1s", 1_000_000).expect("group");
     let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
     let mut d = metrics::desc("disk.crc_errors", hdd, "ata").expect("series");
@@ -2550,6 +2552,7 @@ fn reallocated_history_with(name: &str, five_until: i64, daily: bool) -> Store {
         open(&db, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     );
+    crate::analytics::tests::no_flush(&w);
     w.register_group(FAST, "1s", 1_000_000).expect("group");
     let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
     let mut d = metrics::desc("disk.reallocated", hdd, "ata").expect("series");

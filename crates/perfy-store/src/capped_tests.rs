@@ -17,7 +17,7 @@ use crate::quarantine::{CorruptRow, Origin};
 use crate::reader::read_series;
 use crate::rollup::{self, Level, RollupParams};
 use crate::seal::{encode_block, insert_block};
-use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, heap_limit, oversize, ts};
+use crate::testutil::{BASE, DAY, HOUR, SECOND, fixture, heap_limit, no_flush, oversize, ts};
 use crate::ticks;
 use crate::writer::StagePolicy;
 use perfy_model::frame::{GroupId, SampleFlags};
@@ -52,6 +52,7 @@ fn read(conn: &Connection, series: SeriesId) -> Read {
 /// first two series.
 fn oversized_store(dir: &TestDir) -> (SeriesId, SeriesId) {
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let ids = series[&G1].clone();
     for start in [BASE, BASE + 4 * HOUR, BASE + DAY, BASE + DAY + 4 * HOUR] {
         let ticks: Vec<_> = (0..240).map(|i| ts(start + i * 60 * SECOND)).collect();
@@ -181,6 +182,7 @@ fn oversized_raw_rows_are_refused_without_being_read() {
 fn oversized_label_store(dir: &TestDir) {
     use crate::testutil::{LABEL_GROUP, LabelGen, classifier_labels, register_labels, seal_labels};
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let defs = classifier_labels();
     let ids = register_labels(&mut w, LABEL_GROUP, &defs);
     let version = defs
@@ -286,6 +288,7 @@ fn oversized_label_rows_are_refused_without_being_read() {
     };
     let before = pending(&conn);
     let mut w = crate::writer::Writer::resume(conn, StagePolicy::default()).expect("resume");
+    crate::testutil::no_flush(&w);
     let stale = w
         .relabel_block(&Rewrite::new(labels.group, ts(BASE), Vec::new(), 99))
         .map_err(|e| e.to_string());
@@ -357,6 +360,7 @@ fn day_numbers(days: impl IntoIterator<Item = i64>) -> Vec<i64> {
 /// the second session's summary hold [`SMALL_OVERSIZED`] bytes. Returns the three series.
 fn oversized_small_store(dir: &TestDir) -> [SeriesId; 3] {
     let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
     let ids = series[&G1].clone();
     let conn = w.connection();
     let resolution = Resolution::new(1.0).expect("lsb");
