@@ -569,7 +569,7 @@ fn scenes() -> Vec<Scene> {
                 "timeline",
                 NotRead,
                 "not-read",
-                "Bottlenecks, last hour: a gap at the start, three spans whose stored labels were not read (one of 5 min), and a count of older spans left out",
+                "Bottlenecks, last hour: a gap at the start, the 256 spans whose stored labels were not read that a service sends at most (253 of 1 s, then three wide ones, one of 5 min), and a count of older spans left out",
             )
         },
         Scene {
@@ -607,7 +607,7 @@ fn scenes() -> Vec<Scene> {
                 "history",
                 NotRead,
                 "limited-not-read",
-                "Measurements, range 1 h, the view 'What limited my machine?' over the answer with not-read spans: the Not recorded lane's Not read parts, its legend entry and the count left out",
+                "Measurements, range 1 h, the view 'What limited my machine?' over the answer with the 256 not-read spans a service sends at most: the Not recorded lane's Not read parts, named in the lane, and the count left out",
             )
         },
         scene(
@@ -1519,30 +1519,38 @@ struct NotReadAnswer {
     left_out: u32,
 }
 
-/// Older not-read spans the service left out in [`State::NotRead`]. A service counts them only past its cap of 256
-/// spans, and the window does not check that, so a short list shows the count's note.
+/// Older not-read spans the service left out in [`State::NotRead`]. A service counts them only past its cap
+/// ([`perfy_wire::timeline::MAX_NOT_READ`] spans, the newest, sent), so the answer holds a full list.
 const NOT_READ_LEFT_OUT: u32 = 12;
 
-/// [`timeline_hour`] with the stored labels of three spans not read, and a plain gap: the idle run of the first
-/// 5 minutes is not stored (a gap); the spans 1500 to 1800 s (5 min, a block that does not decode), 2460 to 2580 s
-/// (2 min, a block in quarantine, the whole run of the VRAM limit) and 3300 to 3390 s (90 s) have no run although
-/// labels were stored.
+/// The short spans of [`State::NotRead`] before its three wide ones: 1 s each, every 4 s from 400 s, so that the
+/// answer holds the full list a service sends with a count left out.
+const NOT_READ_SHORT: i64 = perfy_wire::timeline::MAX_NOT_READ as i64 - 3;
+
+/// [`timeline_hour`] with the stored labels of [`perfy_wire::timeline::MAX_NOT_READ`] spans not read, the most a
+/// service sends, and a plain gap: the idle run of the first 5 minutes is not stored (a gap, where the older spans
+/// left out would lie); 253 spans of 1 s every 4 s from 400 s (a block that does not decode, cut into seconds by the
+/// runs between them), then 1500 to 1800 s (5 min, a block that does not decode), 2460 to 2580 s (2 min, a block in
+/// quarantine, the whole run of the VRAM limit) and 3300 to 3390 s (90 s) have no run although labels were stored.
 fn timeline_not_read_hour() -> NotReadAnswer {
     use perfy_wire::timeline::{NotReadCause, NotReadSpan, TimelineRun};
     let t = |s: i64| Timestamp::from_secs(machine::END_S - i64::from(machine::LIVE_S) + s);
     let secs = |a: Timestamp, b: Timestamp| {
         u32::try_from(b.micros_since(a) / 1_000_000).expect("short run")
     };
-    let spans = [
-        (1500, 1800, NotReadCause::Undecodable),
-        (2460, 2580, NotReadCause::Quarantined),
-        (3300, 3390, NotReadCause::Undecodable),
-    ]
-    .map(|(a, b, cause)| NotReadSpan {
-        from: t(a),
-        to: t(b),
-        cause,
-    });
+    let spans: Vec<NotReadSpan> = (0..NOT_READ_SHORT)
+        .map(|k| (400 + 4 * k, 401 + 4 * k, NotReadCause::Undecodable))
+        .chain([
+            (1500, 1800, NotReadCause::Undecodable),
+            (2460, 2580, NotReadCause::Quarantined),
+            (3300, 3390, NotReadCause::Undecodable),
+        ])
+        .map(|(a, b, cause)| NotReadSpan {
+            from: t(a),
+            to: t(b),
+            cause,
+        })
+        .collect();
     let mut reply = timeline_hour();
     // The gap: the first run is not there.
     reply.runs.remove(0);
@@ -1573,7 +1581,7 @@ fn timeline_not_read_hour() -> NotReadAnswer {
     }
     NotReadAnswer {
         reply,
-        spans: spans.to_vec(),
+        spans,
         left_out: NOT_READ_LEFT_OUT,
     }
 }
@@ -3873,7 +3881,7 @@ mod tests {
             texts_with(&h, "Not recorded")
         );
         assert!(
-            !texts_with(&h, "Not read: 8\u{a0}min").is_empty(),
+            !texts_with(&h, "Not read: 12\u{a0}min").is_empty(),
             "the spans' total: {:?}",
             texts_with(&h, "Not read")
         );
@@ -3887,5 +3895,20 @@ mod tests {
             !texts_with(&h, &note).is_empty(),
             "the note under Measurements' lanes"
         );
+    }
+
+    /// Review 594-correctness-1: the not-read answer of the review scenes is one a service can send, so that the
+    /// images show the look a user meets: the wire codec takes it (a count left out comes only with the full list of
+    /// the newest spans, `perfy_wire::timeline::MAX_NOT_READ`). With three spans and the count, it refused it.
+    #[test]
+    fn the_not_read_answer_of_the_scenes_is_one_the_wire_carries() {
+        let a = timeline_not_read_hour();
+        let answer = perfy_wire::timeline::TimelineNotRead {
+            reply: a.reply,
+            not_read: a.spans,
+            not_read_left_out: a.left_out,
+        };
+        let encoded = perfy_wire::codec::to_bytes(&answer);
+        assert!(encoded.is_ok(), "{:?}", encoded.err());
     }
 }
