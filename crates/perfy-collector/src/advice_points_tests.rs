@@ -2536,6 +2536,12 @@ fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
 /// A store with one SATA disk's `disk.reallocated` read every hour over 40 days (from [`HISTORY_T0`] to
 /// [`HISTORY_NOW`]): 5 on the first day, 8 from the second on; the daily job ran, so the days are rolled up.
 fn reallocated_history(name: &str) -> Store {
+    reallocated_history_with(name, HISTORY_T0 + DAY, true)
+}
+
+/// [`reallocated_history`] with 5 before `five_until` (s) and 8 from there on, rolled up by the daily job when `daily`
+/// (else in raw 4 h blocks).
+fn reallocated_history_with(name: &str, five_until: i64, daily: bool) -> Store {
     let dir = TestDir::new(name);
     let data = dir.join("data");
     std::fs::create_dir_all(&data).expect("data directory");
@@ -2561,7 +2567,7 @@ fn reallocated_history(name: &str) -> Store {
             samples: vec![(
                 id,
                 Sample {
-                    value: Some(if t < HISTORY_T0 + DAY { 5.0 } else { 8.0 }),
+                    value: Some(if t < five_until { 5.0 } else { 8.0 }),
                     flags: SampleFlags::NONE,
                 },
             )],
@@ -2570,8 +2576,10 @@ fn reallocated_history(name: &str) -> Store {
         t += H;
     }
     w.stage().expect("stage");
-    w.run_daily(ts(HISTORY_NOW), &JobPolicy::default())
-        .expect("daily job");
+    if daily {
+        w.run_daily(ts(HISTORY_NOW), &JobPolicy::default())
+            .expect("daily job");
+    }
     w.seal_due(ts(HISTORY_NOW)).expect("seal");
     w.stage().expect("stage");
     drop(w);
@@ -2717,6 +2725,29 @@ fn d16_dates_the_oldest_reading_it_could_read_by_the_first_day_holding_one() {
             "is 8, unchanged since the oldest reading Perfy could read, on {} (the older readings Perfy keeps could \
              not be read).",
             perfy_analyze::advice::date::Date::of(ts(HISTORY_T0 + 2 * DAY))
+        )),
+        "{}",
+        item.summary
+    );
+}
+
+/// Review 587-tests-1 (BC-3619): with the days before D16's window in raw 4 h blocks (no daily job) and the first block
+/// (00:00-04:00 of the first day, the readings of 5) spoiled, the oldest reading Perfy could read is the first day's
+/// 04:00 reading, read before the next midnight, so D16 dates it by the first day. Dated by the next midnight, the date
+/// would be a day late (the second day).
+#[test]
+fn d16_dates_the_oldest_reading_it_could_read_by_the_day_a_span_ends_in() {
+    let store = reallocated_history_with("raw-d16-oldest", HISTORY_T0 + 4 * H, false);
+    let hdd = EntityKey::disk(HDD.0, HDD.1).expect("disk");
+    let item = store.spoiled(("disk.reallocated", &hdd, HISTORY_T0), |s| {
+        let e = evaluate(&s.view(), ts(HISTORY_NOW)).expect("evaluate");
+        day0(&e, RuleId::D16).clone()
+    });
+    assert!(
+        item.summary.contains(&format!(
+            "is 8, unchanged since the oldest reading Perfy could read, on {} (the older readings Perfy keeps could \
+             not be read).",
+            perfy_analyze::advice::date::Date::of(ts(HISTORY_T0))
         )),
         "{}",
         item.summary

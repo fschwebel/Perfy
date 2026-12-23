@@ -1110,7 +1110,10 @@ date of the last one. Kept with the history tier (`lookback` D15, 30 days).
   is one to two days wide, so the first column read can span two day starts; the date comes from one more query over
   that column, one column per UTC day (at most three days), after one column for the part day before its first
   midnight. Before, it was the first day start in that column, a day early when that day held no data
-  (`d16_dates_the_oldest_reading_it_could_read_by_the_first_day_holding_one`). Review 557-robustness-1 (BOUND,
+  (`d16_dates_the_oldest_reading_it_could_read_by_the_first_day_holding_one`). A reading read in that part day dates
+  it by the day the spans end in (review 587-tests-1:
+  `d16_dates_the_oldest_reading_it_could_read_by_the_day_a_span_ends_in`, a raw block of 00:00-04:00 that does not
+  decode). Review 557-robustness-1 (BOUND,
   BC-975): the envelope before the 30 days is one query in one column per UTC day, and the side of each such span is
   decided from those columns, with one more one-column query only for a span that starts or ends inside the first or
   last column read (at most two days); before, each span made two queries over the kept history
