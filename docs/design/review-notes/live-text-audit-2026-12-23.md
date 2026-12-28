@@ -404,7 +404,9 @@ Ordered by severity, then by ID; sections 3 to 5 give each finding's page, text,
   test that ties it to the code (question Q2).
 - Status: fixed by item 619 (option B of Q2, decided 2026-12-28). The five texts give About, Installation, Change
   components, the setup's box and button, and what follows (the setup restarts Perfy's service; the readings then
-  appear on their own). No delay is stated: the time to the first reading includes the helpers' start, which no
+  appear on their own, or the line says why they cannot be read). A service not installed first asks for the
+  line's own prerequisite, PawnIO or the Ryzen Master SDK, since the setup shows its box when either is found. No
+  delay is stated: the time to the first reading includes the helpers' start, which no
   constant bounds. `REPAIR_PERFY` keeps Settings > Apps: a standard account repairs there without an administrator.
 
 ### R-B-06 One component under several names (Low)

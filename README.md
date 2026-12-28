@@ -227,7 +227,10 @@ the SDK, the page says what the SDK adds and links to AMD's download page; other
 account becomes Perfy's reader, and the page names it. Click Install and approve the Windows prompt. A double-click
 on a newer package upgrades Perfy and keeps its components, reader, settings and data.
 
-Settings > Apps > Perfy > Modify changes the components, repairs Perfy or removes it.
+In Perfy's window, About, Installation, **Change components** opens Perfy's setup, where you can change the
+components, repair Perfy or remove it; Windows asks for an administrator's approval (an administrator's name and
+password on a standard account). Settings > Apps > Perfy > Modify opens the same page, but a standard account can
+only repair there.
 [docs/install.md](docs/install.md) has the steps, and the staged commands for scripted installs (a short command
 pasted into a PowerShell window started with Run as administrator).
 
@@ -306,8 +309,10 @@ administrators can change.
 
 ## Uninstall
 
-Uninstall in Settings > Apps removes the services and everything else Perfy installed, and keeps your data in
-`C:\ProgramData\Perfy`, so that a later install continues with it. To delete the data too, use Modify, Remove Perfy
+Uninstall in Settings > Apps (from an administrator account; from a standard account, Perfy's window, About,
+Installation, **Change components**, then Remove Perfy) removes the services and everything else Perfy installed,
+and keeps your data in `C:\ProgramData\Perfy`, so that a later install continues with it. To delete the data too,
+use Modify, Remove Perfy
 with **Also delete Perfy's recorded data and settings** checked (or delete that folder as an administrator
 afterwards). Your own preferences and logs (`%APPDATA%\Perfy`, `%LOCALAPPDATA%\Perfy\logs`) stay in place. The
 staged uninstall commands do the same for scripted runs. See

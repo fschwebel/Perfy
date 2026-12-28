@@ -127,7 +127,9 @@ of the two components; it installs without the SDK (PawnIO alone, an Intel PC am
 
 - By double-click (DEC-194): install the component first, then run setup. A first install or an upgrade shows the
   **Hardware sensors service** box checked when the SDK (on an AMD CPU) or PawnIO is found; on an installed Perfy,
-  open Settings > Apps, Perfy, Modify, check the box and click **Change components** (section 6). On an AMD CPU the
+  open Perfy's window, About, Installation, **Change components** (Windows asks for an administrator's approval),
+  check the box and click **Change components** (section 6; Settings > Apps, Perfy, Modify opens the same page with
+  that button disabled for a standard account). On an AMD CPU the
   service is configured for the SDK's folder even before the SDK is installed: installing the SDK later is enough.
   PawnIO installed later needs Modify (uncheck, Change, check, Change) or the next upgrade.
 - Staged (scripted runs; a newer package is a major upgrade that adds the service):
@@ -234,7 +236,7 @@ Modify opens "Change, repair or remove Perfy"; each choice asks Windows for admi
 
 For an account that is not an administrator, Windows runs this page without asking for approval; Change
 components, Remove Perfy and the data box are then disabled (Remove since R475-F9), and the page says to use
-**Change components** in Perfy's window instead: Settings, Installation, **Change components** asks for an
+**Change components** in Perfy's window instead: About, Installation, **Change components** asks for an
 administrator's approval (an administrator's name and password on a standard account) and opens the same page with
 every choice. The package refuses a feature change, a removal, `PERFY_RECONFIGURE` or `PERFY_PURGE` from a command
 line of such an account too (211c, 214, MSI-T25); Uninstall in Settings runs the same `msiexec /x` and is refused

@@ -322,11 +322,13 @@ fn an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes() {
 #[test]
 fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes() {
     // Item 211: the setup's names; item 619 (R-B-05): the route of every account, About's Change components.
+    // Review of item 619 (BC-3835): PawnIO first, since the setup configures the service for PawnIO only when it is
+    // there; the readings or the line's reason then.
     const NOT_INSTALLED: &str = "Perfy's hardware sensors service is not installed; Perfy reads this through it \
-         and PawnIO. To add it, press Change components on About, under Installation; Windows will ask for an \
-         administrator's approval. In Perfy's setup, tick Hardware sensors service (shown once PawnIO is installed) \
-         and press Change components. The setup will restart Perfy's service, and these readings will then appear \
-         on their own.";
+         and PawnIO. Install PawnIO first if it is not installed. Then, to add the service, press Change components \
+         on About, under Installation; Windows will ask for an administrator's approval. In Perfy's setup, tick \
+         Hardware sensors service and press Change components. The setup will restart Perfy's service, and these \
+         readings will then appear on their own, or this line will say why they cannot be read.";
     for look in [DARK, LIGHT] {
         let h = on_components(cloud_t4(), look);
         let cpu = lines(&h, Component::Cpu);

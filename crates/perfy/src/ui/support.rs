@@ -516,6 +516,16 @@ macro_rules! open_setup {
 }
 pub const OPEN_SETUP: &str = open_setup!();
 
+/// What follows once the hardware sensors service runs: the readings, or the line's reason why not. The service can
+/// run and still read nothing for this line (a prerequisite installed after the service, an unsupported board or
+/// chip); the line then gives that reason (`classify`: `PAWNIO_MISSING`, `RMSDK_MISSING`, About's sentences).
+macro_rules! readings_follow {
+    () => {
+        "these readings will then appear on their own, or this line will say why they cannot be read."
+    };
+}
+pub const READINGS_FOLLOW: &str = readings_follow!();
+
 /// The sentence of an optional part that is not installed, with how to add it and what follows. The names are the
 /// setup's (item 211, DEC-194): the check boxes Hardware sensors service and Frame timing, and the button Change
 /// components of its maintenance page. What follows is read from the setup's custom actions: adding either
@@ -527,38 +537,45 @@ pub const OPEN_SETUP: &str = open_setup!();
 /// The two sentences of a broker source listed as not connected: the service lists the broker's sources only when
 /// the service manager says that the broker service is installed, so it is installed and not running (Repair starts
 /// it again), or, on a console host given `--broker-pipe`, absent. The setup shows the hardware sensors box
-/// whenever the service is installed.
+/// whenever the service is installed. The window cannot tell whether PawnIO or the SDK is there while the service
+/// does not run, so the sentence promises the readings or the line's reason ([`READINGS_FOLLOW`]).
 pub const BROKER_FOR_PAWNIO: &str = concat!(
     "Perfy's hardware sensors service is not installed or not running; Perfy reads this through it and PawnIO. To \
      add or start it, ",
     open_setup!(),
-    "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. These \
-     readings will then appear on their own."
+    "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. Once it \
+     runs, ",
+    readings_follow!()
 );
 pub const BROKER_FOR_RMSDK: &str = concat!(
     "Perfy's hardware sensors service is not installed or not running; Perfy reads this through it and the Ryzen \
      Master SDK. To add or start it, ",
     open_setup!(),
-    "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. These \
-     readings will then appear on their own."
+    "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. Once it \
+     runs, ",
+    readings_follow!()
 );
 /// The sentence of a broker source the status does not list: the service leaves them out only when the service
 /// manager says that the broker service is not installed, and a console host of this build lists them always
 /// (`source_names::BROKER_SOURCES`, item 619). The setup shows its hardware sensors box when PawnIO is installed,
-/// or AMD's SDK on an AMD CPU (`PERFY_SENSORS_FOUND`, installer/perfy.wxs); the Ryzen Master SDK's rows are those of
-/// an AMD CPU only.
+/// or AMD's SDK on an AMD CPU (`PERFY_SENSORS_FOUND`, installer/perfy.wxs), so the box can show while this line's
+/// own prerequisite is missing; and it configures the service for PawnIO only when PawnIO is there
+/// (`SetPerfyPawnioDefault`; PawnIO installed later needs the box unticked and ticked again, docs/install.md section
+/// 4). Each sentence therefore asks for its own prerequisite first. The Ryzen Master SDK's rows are those of an AMD
+/// CPU only.
 pub const BROKER_MISSING: &str = concat!(
-    "Perfy's hardware sensors service is not installed; Perfy reads this through it and PawnIO. To add it, ",
+    "Perfy's hardware sensors service is not installed; Perfy reads this through it and PawnIO. Install PawnIO \
+     first if it is not installed. Then, to add the service, ",
     open_setup!(),
-    "tick Hardware sensors service (shown once PawnIO is installed) and press Change components. The setup will \
-     restart Perfy's service, and these readings will then appear on their own."
+    "tick Hardware sensors service and press Change components. The setup will restart Perfy's service, and ",
+    readings_follow!()
 );
 pub const BROKER_MISSING_FOR_RMSDK: &str = concat!(
-    "Perfy's hardware sensors service is not installed; Perfy reads this through it and the Ryzen Master \
-     SDK. To add it, ",
+    "Perfy's hardware sensors service is not installed; Perfy reads this through it and the Ryzen Master SDK. \
+     Install the Ryzen Master SDK first if it is not installed. Then, to add the service, ",
     open_setup!(),
-    "tick Hardware sensors service (shown once the SDK or PawnIO is installed) and press Change components. The \
-     setup will restart Perfy's service, and these readings will then appear on their own."
+    "tick Hardware sensors service and press Change components. The setup will restart Perfy's service, and ",
+    readings_follow!()
 );
 pub const PAWNIO_MISSING: &str =
     "PawnIO is not installed or its driver is not running; installing PawnIO adds this.";
@@ -2688,6 +2705,70 @@ mod tests {
             ),
             (Some(Vec::new()), true)
         );
+    }
+
+    /// The lines of `s` that name the hardware sensors service and break a promise rule: a line read through PawnIO
+    /// that does not ask for PawnIO first, one read through the Ryzen Master SDK that does not ask for the SDK first
+    /// (when `first` is set), or one that does not end with [`READINGS_FOLLOW`]; with the count of lines checked.
+    fn broken_promises(s: &Support, first: bool) -> (usize, Vec<String>) {
+        let lines: Vec<&str> = s
+            .rows
+            .iter()
+            .flat_map(|r| &r.lines)
+            .map(|l| l.text.as_str())
+            .filter(|t| t.contains("hardware sensors service is not installed"))
+            .collect();
+        let broken = lines
+            .iter()
+            .filter(|t| {
+                let pawnio = t.contains("through it and PawnIO.");
+                let sdk = t.contains("through it and the Ryzen Master SDK.");
+                (first && pawnio && !t.contains("Install PawnIO first"))
+                    || (first && sdk && !t.contains("Install the Ryzen Master SDK first"))
+                    || !t.ends_with(READINGS_FOLLOW)
+            })
+            .map(|t| (*t).to_owned())
+            .collect();
+        (lines.len(), broken)
+    }
+
+    /// Review of item 619 (BC-3835): the setup shows its hardware sensors box when PawnIO or, on an AMD CPU, the
+    /// Ryzen Master SDK is found, and configures the service for PawnIO only when PawnIO is there. The lines of a
+    /// service not installed promised the readings once the box was ticked, which was false with the other
+    /// prerequisite only; each now asks for its own prerequisite first and promises the readings or the line's
+    /// reason.
+    #[test]
+    fn a_service_not_installed_asks_for_each_lines_own_prerequisite_first() {
+        let mut input = broker_sources_as(&SourceStatus::Ok);
+        let st = input.statuses.as_mut().expect("statuses");
+        for source in source_names::BROKER_SOURCES {
+            st.remove(source);
+        }
+        let (checked, broken) = broken_promises(&assess(&input), true);
+        assert_eq!((checked > 1, broken), (true, Vec::<String>::new()));
+    }
+
+    /// Review of item 619 (BC-3835): a service installed and not running may lack PawnIO or the SDK, which the
+    /// window cannot tell; the line promises the readings once the service runs, or the line's reason.
+    #[test]
+    fn a_service_not_running_promises_the_readings_or_the_reason() {
+        let s = assess(&broker_sources_as(&SourceStatus::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail: "the pipe is closed".to_owned(),
+        }));
+        let lines: Vec<&str> = s
+            .rows
+            .iter()
+            .flat_map(|r| &r.lines)
+            .map(|l| l.text.as_str())
+            .filter(|t| t.contains("not installed or not running"))
+            .collect();
+        let broken: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|t| !t.ends_with(READINGS_FOLLOW))
+            .collect();
+        assert_eq!((lines.is_empty(), broken), (false, Vec::<&str>::new()));
     }
 
     /// Item 619 (BC-3787): a console host started without `--broker-pipe` lists both broker sources as
