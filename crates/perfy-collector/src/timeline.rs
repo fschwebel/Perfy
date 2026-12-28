@@ -64,18 +64,23 @@ impl StoredRead {
     /// bound of moved blocks ([`UnreadSpan::past_bound`]) reads nothing and is left out whole, also where it holds
     /// skipped ticks (item 625).
     ///
-    /// Item 625 (BC-3710): the spans are taken in time order and each gives only its part after the spans before it
-    /// (spans of several series and blocks overlap), so the pieces are disjoint, in time order, and a second held by
-    /// several spans takes the cause and block of the first; a span inside the spans before it gives nothing, nor is
-    /// its block counted by [`unread_text`].
+    /// Item 625 (BC-3710): the output is the union of the spans' pieces, as disjoint pieces in time order. The spans
+    /// are taken in groups that share their ticks ([`TickGroup`]): the spans past the bound first, then the spans that
+    /// hold skipped ticks and the spans of each block, in the order of each group's first span. In a group, the spans
+    /// are taken in time order and each is cut only over its part after the spans of the group before it (their ticks
+    /// are the same there); each piece fills only the seconds no piece holds yet ([`Cover`]). So a second left out by
+    /// several spans keeps the cause and block of the first group that leaves it out (a span past the bound names the
+    /// whole range), and a span whose seconds the pieces before it hold gives nothing, nor is its block counted by
+    /// [`unread_text`].
     ///
-    /// BOUND: the pieces are disjoint stretches of the union of the spans, each starting at a skipped or block tick or
-    /// at the start of a span's part: at most one per tick of the union plus one per span (before item 625, one per
-    /// stretch of each span, cause included: spans times stretches with overlapping spans); a tick is visited by the
-    /// stretches once, as the spans' parts are disjoint; one interrupt check per span; for each block whose span gives
-    /// a part and holds no skipped tick, one read of a label series over the block (at most one UTC day), more only
-    /// while a series gives no point there, then at most one ticks row or two rollup rows per label series
-    /// ([`block_ticks`]), its ticks kept for the call (one entry per block).
+    /// BOUND: in each group a tick is visited once, as the parts are disjoint; once the pieces reach
+    /// [`MAX_LEFT_OUT_PIECES`], the rest of every part is taken whole (its ticks then count as unknown, as for a span
+    /// past the bound), so the pieces are at most `2 × MAX_LEFT_OUT_PIECES + 1` plus two per span ([`Cover::fill`])
+    /// (before item 625, one per stretch of each span, cause included: spans times stretches with overlapping spans);
+    /// one interrupt check per group, per span and per [`CONVERT_CHECK_EVERY`] stretches; for each block of a group,
+    /// one read of a label series over the block (at most one UTC day), more only while a series gives no point there,
+    /// then at most one ticks row or two rollup rows per label series ([`block_ticks`]), the ticks of one block held at
+    /// a time (review 625-robustness-1: before, every block's ticks were kept until the end of the call).
     pub(crate) fn left_out(&self, view: &StoreView) -> Result<Vec<UnreadSpan>, String> {
         let mut ticks = BlockTickReads::new(view);
         self.left_out_with(|block| ticks.of(block))
@@ -88,44 +93,170 @@ impl StoredRead {
     ) -> Result<Vec<UnreadSpan>, String> {
         let mut spans: Vec<&UnreadSpan> = self.unread.iter().collect();
         spans.sort_by_key(|u| (u.from, u.to));
-        let mut out = Vec::new();
-        // The ticks of each block read, asked once per block.
-        let mut known: BTreeMap<(i64, i64), BlockTicks> = BTreeMap::new();
-        // The end of the spans taken so far: a span gives only its part from there.
-        let mut done = i64::MIN;
-        for u in spans {
-            crate::advice_cmd::checkpoint()?;
-            let start = u.from.max(done);
-            if start >= u.to {
-                continue;
-            }
-            done = u.to;
-            let skipped = ticks_in(&self.skipped, u.from, u.to);
-            // Item 609 (review 609-robustness-1), item 625: a span past the bound of moved blocks stands for the whole
-            // range, not a block: its ticks are unknown, without a read over it, whatever ticks the read skipped.
-            let pieces = if u.past_bound {
-                vec![(start, u.to)]
-            } else if skipped.is_empty() {
-                let known = match known.entry(u.block) {
-                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(e) => e.insert(ticks_of(u.block)?),
-                };
-                match known {
-                    BlockTicks::Known(t) => stretches_from(ticks_in(t, u.from, u.to), start, u.to),
-                    BlockTicks::Buckets(b) => buckets_in(b, start, u.to),
-                    BlockTicks::Unreadable => vec![(start, u.to)],
-                    BlockTicks::None => Vec::new(),
-                }
+        let mut order: Vec<TickGroup> = Vec::new();
+        let mut members: BTreeMap<TickGroup, Vec<usize>> = BTreeMap::new();
+        for (i, u) in spans.iter().enumerate() {
+            let group = if u.past_bound {
+                TickGroup::PastBound
+            } else if ticks_in(&self.skipped, u.from, u.to).is_empty() {
+                TickGroup::Block(u.block)
             } else {
-                stretches_from(skipped, start, u.to)
+                TickGroup::Skipped
             };
-            out.extend(pieces.into_iter().map(|(a, b)| UnreadSpan {
-                from: a,
-                to: b,
-                ..u.clone()
-            }));
+            members
+                .entry(group)
+                .or_insert_with(|| {
+                    order.push(group);
+                    Vec::new()
+                })
+                .push(i);
         }
-        Ok(out)
+        // Review 625-correctness-1: the spans past the bound first, so that the range they stand for is named whole.
+        order.sort_by_key(|g| *g != TickGroup::PastBound);
+        let mut cover = Cover::default();
+        let mut cut = 0usize;
+        for group in order {
+            crate::advice_cmd::checkpoint()?;
+            let ticks = match group {
+                TickGroup::Block(block) => Some(ticks_of(block)?),
+                TickGroup::PastBound | TickGroup::Skipped => None,
+            };
+            // The end of the group's spans taken so far: a span is cut only over its part from there.
+            let mut done = i64::MIN;
+            for i in members.remove(&group).unwrap_or_default() {
+                crate::advice_cmd::checkpoint()?;
+                let Some(u) = spans.get(i) else { continue };
+                let start = u.from.max(done);
+                if start >= u.to {
+                    continue;
+                }
+                done = u.to;
+                let pieces = match (group, &ticks) {
+                    _ if cover.full() => vec![(start, u.to)],
+                    // Item 609 (review 609-robustness-1), item 625: a span past the bound of moved blocks stands for
+                    // the whole range, not a block: its ticks are unknown, without a read over it, whatever ticks the
+                    // read skipped.
+                    (TickGroup::PastBound, _) => vec![(start, u.to)],
+                    (TickGroup::Skipped, _) => {
+                        stretches_from(ticks_in(&self.skipped, u.from, u.to), start, u.to)
+                    }
+                    (TickGroup::Block(_), Some(BlockTicks::Known(t))) => {
+                        stretches_from(ticks_in(t, u.from, u.to), start, u.to)
+                    }
+                    (TickGroup::Block(_), Some(BlockTicks::Buckets(b))) => {
+                        buckets_in(b, start, u.to)
+                    }
+                    (TickGroup::Block(_), Some(BlockTicks::Unreadable) | None) => {
+                        vec![(start, u.to)]
+                    }
+                    (TickGroup::Block(_), Some(BlockTicks::None)) => Vec::new(),
+                };
+                for (a, b) in pieces {
+                    cut += 1;
+                    if cut.is_multiple_of(CONVERT_CHECK_EVERY) {
+                        crate::advice_cmd::checkpoint()?;
+                    }
+                    if cover.full() {
+                        // The rest of the part whole: its ticks count as unknown past the bound of pieces.
+                        cover.fill(a, u.to, i);
+                        break;
+                    }
+                    cover.fill(a, b, i);
+                }
+            }
+        }
+        Ok(cover
+            .into_pieces()
+            .into_iter()
+            .filter_map(|(a, b, i)| {
+                spans.get(i).map(|u| UnreadSpan {
+                    from: a,
+                    to: b,
+                    ..(*u).clone()
+                })
+            })
+            .collect())
+    }
+}
+
+/// Item 625: the spans of a per-second read whose pieces come from the same ticks ([`StoredRead::left_out_with`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TickGroup {
+    /// The spans past the bound of moved blocks ([`UnreadSpan::past_bound`]): left out whole.
+    PastBound,
+    /// The spans that hold skipped ticks ([`StoredRead::skipped`], one list for the read): cut to their stretches.
+    Skipped,
+    /// The spans of a block (its whole extent) that hold no skipped tick: cut to the block's ticks ([`block_ticks`]).
+    Block((i64, i64)),
+}
+
+/// Item 625: pieces left out of a per-second read, at most this many before the rest of each span's part is taken
+/// whole ([`StoredRead::left_out_with`]). A store's ticks one second apart make one stretch per run of ticks; ticks
+/// 2 s apart over the longest per-second range (six hours) make 10,800.
+pub(crate) const MAX_LEFT_OUT_PIECES: usize = 16_384;
+
+/// Item 625 (review 625-correctness-2): the seconds left out so far, as disjoint pieces each naming the span that gave
+/// it, and their union: a piece added fills only the seconds of the union's gaps, so that the pieces stay disjoint and
+/// a second keeps the span that left it out first.
+#[derive(Debug, Default)]
+struct Cover {
+    /// The union of the pieces: disjoint stretches `start → end` (µs), touching ones joined.
+    union: BTreeMap<i64, i64>,
+    /// The pieces: `[from, to)` (µs) and the index of their span.
+    pieces: Vec<(i64, i64, usize)>,
+}
+
+impl Cover {
+    /// Whether the pieces reached [`MAX_LEFT_OUT_PIECES`].
+    fn full(&self) -> bool {
+        self.pieces.len() >= MAX_LEFT_OUT_PIECES
+    }
+
+    /// Adds the seconds of `[a, b)` that no piece holds, as pieces of the span `who`. BOUND: the `k` stretches of the
+    /// union it meets are joined into one and it adds at most `k + 1` pieces, so each call raises the count of pieces
+    /// plus the count of the union's stretches by at most two, and each stretch of the union is met at most once (it is
+    /// then joined).
+    fn fill(&mut self, a: i64, b: i64, who: usize) {
+        if a >= b {
+            return;
+        }
+        let mut met: Vec<(i64, i64)> = Vec::new();
+        for (&s, &e) in self.union.range(..=b).rev() {
+            if e < a {
+                break;
+            }
+            met.push((s, e));
+        }
+        met.reverse();
+        let mut cur = a;
+        for &(s, e) in &met {
+            if s > cur {
+                self.pieces.push((cur, s, who));
+            }
+            cur = cur.max(e);
+        }
+        if cur < b {
+            self.pieces.push((cur, b, who));
+        }
+        let lo = met.first().map_or(a, |m| m.0.min(a));
+        let hi = met.last().map_or(b, |m| m.1.max(b));
+        for (s, _) in &met {
+            self.union.remove(s);
+        }
+        self.union.insert(lo, hi);
+    }
+
+    /// The pieces in time order, those of one span that touch joined.
+    fn into_pieces(mut self) -> Vec<(i64, i64, usize)> {
+        self.pieces.sort_unstable_by_key(|p| p.0);
+        let mut out: Vec<(i64, i64, usize)> = Vec::with_capacity(self.pieces.len());
+        for p in self.pieces {
+            match out.last_mut() {
+                Some(last) if last.2 == p.2 && last.1 == p.0 => last.1 = p.1,
+                _ => out.push(p),
+            }
+        }
+        out
     }
 }
 
@@ -435,8 +566,8 @@ fn label_series(
 }
 
 /// Item 531: the ticks of the blocks of a per-second read ([`block_ticks`]), the catalogue read once;
-/// [`StoredRead::left_out_with`] asks each block once (item 625: it keeps them, one entry per block of an unread span
-/// of the read, instead of a copy of a block's ticks per span).
+/// [`StoredRead::left_out_with`] asks each block once and holds one block's ticks at a time (item 625: before, a copy
+/// of a block's ticks per span).
 struct BlockTickReads<'v> {
     view: &'v StoreView,
     entries: Option<Vec<perfy_store::catalogue::SeriesEntry>>,
@@ -628,7 +759,11 @@ const MINUTE_US: i64 = 60_000_000;
 /// rollups are kept, an hour once only the hour rollups are), none when the block holds no known tick, so that the time
 /// without ticks inside a block (the service stopped) stays a gap whatever the range asked.
 /// The cause names the block (an in-place row by its group's labels, as `LabelRead::corrupt` does not name the
-/// series). In time order, without overlap.
+/// series). In time order, without overlap: each block gives only its part after the end of the blocks before it (in
+/// time order of their starts), so where blocks of different extents overlap, a minute of the overlap that the earlier
+/// block leaves in (it holds none of its ticks) and the later one would leave out (its ticks are unknown, or it holds
+/// one of them) is not named (review 625-tests-1, the cut that [`StoredRead::left_out`] no longer makes; such
+/// overlapping blocks come from a damaged store).
 ///
 /// BOUND: one quarantine query per label series; for each block, one read of a label series over its whole extent (at
 /// most one UTC day), more only while a series gives no point there, then at most one ticks row or two rollup rows per

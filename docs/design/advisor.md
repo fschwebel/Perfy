@@ -3277,10 +3277,13 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       a set of those held and checks the job's interrupt at each moved block; `NotReadSeries` and the per-second
       timeline's labels (`timeline::stored_labels`, through `advice_reads::SpanUnion`) find a span in a set or by
       binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. The
-      per-second timeline's left-out seconds (`timeline::StoredRead::left_out`, item 625, BC-3710) take the spans in
-      time order, each from the end of those before it, and check the job's interrupt at each span: at most one piece
-      per tick of the spans' union plus one per span, a second held by several spans named by the first; a past-bound
-      span is left out whole even where the read gave ticks in it. Before, each span was cut into its own stretches,
+      per-second timeline's left-out seconds (`timeline::StoredRead::left_out`, item 625, BC-3710) give the union of
+      the spans' pieces: the spans are taken in groups that share their ticks (past-bound spans first, then the spans
+      holding skipped ticks and the spans of each block), each group cut once over each second of its spans, each
+      piece filling only the seconds not left out yet; past 16,384 pieces the rest of each span is left out whole (at
+      most 32,769 pieces plus two per span), the job's interrupt is checked at each group and span, and one block's
+      ticks are held at a time; a past-bound span is left out whole even where the read gave ticks in it or a shorter
+      span starts with it. Before, each span was cut into its own stretches,
       cause copied into each: 1,024 overlapping spans over six hours of ticks 2 s apart gave about 11 million pieces
       per label series read, which aborted the service at the failed allocation (test
       `moved_runs_tests::overlapping_spans_leave_out_the_stretches_of_their_union_once`). Before item 609,

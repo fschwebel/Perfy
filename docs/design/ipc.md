@@ -486,12 +486,15 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
 - The spans are the seconds those reads leave out, each cut to the ticks of its block (BC-3577): per second, the
   blocks of the runs' label series that do not decode, in place or moved to quarantine (item 514, item 529), cut to
   their skipped ticks (`timeline::StoredRead::left_out`: each stretch of ticks less than 2 s apart, to the second
-  after its last tick; spans that overlap give each second once, with the cause of the first span that holds it, so
-  the pieces stay within the stretches of their union plus one per span, item 625; a span past the bound of moved
-  blocks is left out whole); per minute, the minutes the label rollups left out for a block of a series that places a
-  second in them (`timeline::minute_unread`: moved to quarantine, or not decoding in place on a day computed from raw
-  data), only those that hold a tick of the block and no second in the rollups, so that a block moved after its day's
-  rollups were written and the time without ticks inside a block stay as they were. The ticks of a block are read
+  after its last tick; spans that overlap give the union of their pieces, each second once, item 625: the spans past
+  the bound of moved blocks first, left out whole under their own cause, then the spans holding skipped ticks and the
+  spans of each block, each group cut over the parts of its spans not cut before and filling only the seconds not
+  left out yet, so that a second keeps the cause of the first group that leaves it out; past 16,384 pieces the rest
+  of each span is left out whole, so a read gives at most about 32,768 pieces plus two per span); per minute, the
+  minutes the label rollups left out for a block of a series that places a second in them (`timeline::minute_unread`:
+  moved to quarantine, or not decoding in place on a day computed from raw data), only those that hold a tick of the
+  block and no second in the rollups, so that a block moved after its day's rollups were written and the time without
+  ticks inside a block stay as they were. The ticks of a block are read
   over its whole extent, not the range asked (`timeline::block_ticks`, from the first label series that gives a point
   there), so a range that lies in a block's tail without a tick (the service stopped before the block's end) gives
   no span. When no series gives a point, the block is not read whole if its ticks row does not decode or was moved to

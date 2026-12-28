@@ -543,6 +543,146 @@ fn the_seconds_left_out_stop_at_the_jobs_interrupt() {
     assert!(out.is_err_and(|e| e.contains("interrupted")));
 }
 
+/// A span of the read that is not past the bound, `[from, to)` (s), of the block `block` (s).
+fn span_of(from: i64, to: i64, block: (i64, i64)) -> UnreadSpan {
+    UnreadSpan {
+        from: from * US,
+        to: to * US,
+        cause: format!("label.state: the block of {} does not decode", block.0),
+        quarantined: false,
+        block: (block.0 * US, block.1 * US),
+        past_bound: false,
+    }
+}
+
+/// The union (µs) of the extents of `spans`, touching ones joined.
+fn union_us(spans: &[UnreadSpan]) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    let mut sorted: Vec<(i64, i64)> = spans.iter().map(|u| (u.from, u.to)).collect();
+    sorted.sort_unstable();
+    for (a, b) in sorted {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Review 625-correctness-1: a span past the bound is left out whole, under its own cause, when another span starts
+/// at the range's start too and ends earlier (an in-place block that holds the range's start, cut to the range). Before,
+/// the shorter span came first and was cut to the read's skipped ticks, and the span past the bound gave only its part
+/// after it: the rest of the shorter span read as time without labels.
+#[test]
+fn a_span_past_the_bound_is_left_out_whole_past_a_shorter_span_at_its_start() {
+    let mut read = past_bound_read(vec![(T0 + 10) * US, (T0 + 11) * US]);
+    read.unread.push(span_of(T0, T0 + 100, (T0 - 50, T0 + 100)));
+    let out = read
+        .left_out_with(|_| Ok(crate::timeline::BlockTicks::None))
+        .expect("left out");
+    assert_eq!(
+        (extents(&out), out.iter().all(|u| u.past_bound)),
+        (vec![(T0, T0 + 6 * H)], true)
+    );
+}
+
+/// Review 625-correctness-2: two overlapping spans of different blocks give the union of their own pieces: the first
+/// its stretch of skipped ticks, the second (whose block's ticks row does not decode) its whole extent. Before, the
+/// second gave only its part after the first span's end, and `[T0 + 50, T0 + 100)` read as time without labels.
+#[test]
+fn overlapping_spans_of_different_ticks_leave_out_the_union_of_their_pieces() {
+    let read = crate::timeline::StoredRead {
+        unread: vec![
+            span_of(T0, T0 + 100, (T0, T0 + 100)),
+            span_of(T0 + 50, T0 + 150, (T0 + 50, T0 + 150)),
+        ],
+        skipped: vec![(T0 + 10) * US],
+        ..crate::timeline::StoredRead::default()
+    };
+    let out = read
+        .left_out_with(|_| Ok(crate::timeline::BlockTicks::Unreadable))
+        .expect("left out");
+    assert_eq!(extents(&out), vec![(T0 + 10, T0 + 11), (T0 + 50, T0 + 150)]);
+}
+
+/// Review 625-tests-1: a span cut to its block's ticks (ticks 2 s apart, none skipped in it) leaves out its ticks also
+/// inside an earlier span of the block cut to the skipped ticks: 2 s from the first span and 45 from the second. Before,
+/// the second span gave only its part after the first span's end (27 s in all).
+#[test]
+fn a_span_cut_to_its_block_ticks_leaves_out_its_ticks_inside_an_earlier_span() {
+    let block = (T0, T0 + 100);
+    let read = crate::timeline::StoredRead {
+        unread: vec![
+            span_of(T0, T0 + 50, block),
+            span_of(T0 + 10, T0 + 100, block),
+        ],
+        skipped: vec![(T0 + 1) * US, (T0 + 2) * US],
+        ..crate::timeline::StoredRead::default()
+    };
+    let ticks: Vec<i64> = (0..100).step_by(2).map(|s| (T0 + s) * US).collect();
+    let out = read
+        .left_out_with(|_| Ok(crate::timeline::BlockTicks::Known(ticks.clone())))
+        .expect("left out");
+    let seconds: i64 = out.iter().map(|u| (u.to - u.from) / US).sum();
+    assert_eq!(seconds, 47);
+}
+
+/// Review 625-correctness-2 (bound): 64 overlapping spans of distinct blocks over six hours, each block's ticks 2 s
+/// apart at its own offset, give at most `2 × MAX_LEFT_OUT_PIECES + 1` plus two per span pieces, and every second of
+/// each block's ticks is left out (past the bound of pieces, the rest of each part whole). Before, either each span
+/// was cut into its own stretches (691,200 pieces) or, from item 625's first fix, the spans after the first gave
+/// nothing and the ticks of 63 blocks read as time without labels.
+#[test]
+fn overlapping_spans_of_distinct_blocks_stay_within_the_bound_of_pieces() {
+    let blocks: Vec<(i64, i64)> = (0..64).map(|k| (T0 - k, T0 + 6 * H)).collect();
+    let read = crate::timeline::StoredRead {
+        unread: blocks.iter().map(|b| span_of(T0, T0 + 6 * H, *b)).collect(),
+        ..crate::timeline::StoredRead::default()
+    };
+    let ticks_of = |block: (i64, i64)| -> Vec<i64> {
+        let k = T0 - block.0 / US;
+        (0..6 * H)
+            .step_by(2)
+            .map(|s| (T0 + s) * US + k * 31_250)
+            .collect()
+    };
+    let out = read
+        .left_out_with(|block| Ok(crate::timeline::BlockTicks::Known(ticks_of(block))))
+        .expect("left out");
+    let union = union_us(&out);
+    let held = |t: i64| {
+        let end = (t + US).min((T0 + 6 * H) * US);
+        union.iter().any(|(a, b)| *a <= t && end <= *b)
+    };
+    let all_held = blocks
+        .iter()
+        .all(|b| ticks_of((b.0 * US, b.1 * US)).into_iter().all(held));
+    let bound = 2 * crate::timeline::MAX_LEFT_OUT_PIECES + 1 + 2 * blocks.len();
+    assert_eq!((out.len() <= bound, all_held), (true, true));
+}
+
+/// Review 625-robustness-1: the ticks of each block are asked once though its spans alternate with another block's.
+#[test]
+fn the_ticks_of_each_block_are_asked_once_per_read() {
+    let (a, b) = ((T0, T0 + 40), (T0 + 5, T0 + 45));
+    let read = crate::timeline::StoredRead {
+        unread: vec![
+            span_of(T0, T0 + 10, a),
+            span_of(T0 + 5, T0 + 15, b),
+            span_of(T0 + 20, T0 + 30, a),
+            span_of(T0 + 25, T0 + 35, b),
+        ],
+        ..crate::timeline::StoredRead::default()
+    };
+    let mut asked = Vec::new();
+    read.left_out_with(|block| {
+        asked.push(block);
+        Ok(crate::timeline::BlockTicks::Unreadable)
+    })
+    .expect("left out");
+    assert_eq!(asked, vec![(a.0 * US, a.1 * US), (b.0 * US, b.1 * US)]);
+}
+
 /// The newest sample at a tick held by more moved chunks than `MAX_MOVED_BLOCKS` reads as moved though a read gives a
 /// value there: one of the rows not read may be the group's ticks row. With exactly the bound, the value is read
 /// (review 609-tests-2: the `!more` of `advice_reads::quarantined_at` had no test).
