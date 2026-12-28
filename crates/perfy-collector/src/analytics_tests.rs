@@ -527,6 +527,8 @@ pub(crate) struct Harness {
     /// instead ([`Harness::mute_as`]).
     muted: Vec<String>,
     muted_as: SampleFlags,
+    /// Where the online classifier notes the rows it holds open, as on the service (item 626's second review).
+    live: Arc<crate::relabel_worker::LiveLoad>,
 }
 
 impl Harness {
@@ -654,6 +656,8 @@ impl Harness {
         if let Some(ended) = ended {
             prepared.set_ended_listener(ended);
         }
+        let live = Arc::new(crate::relabel_worker::LiveLoad::default());
+        prepared.set_live_load(Arc::clone(&live));
         let mapper = Mapper::new(prepared.layout.clone());
         let gate = prepared.layout.inventory(&prepared.facts);
         let clock: Arc<dyn perfy_model::time::Clock> = Arc::new(ManualClock::new(now));
@@ -691,7 +695,28 @@ impl Harness {
             late,
             muted: Vec::new(),
             muted_as: SampleFlags::SOURCE_ERROR,
+            live,
         }
+    }
+
+    /// The rows the online classifier notes as open once it has handled every second fed so far (or, after
+    /// [`Harness::stop`], at its stop).
+    pub fn open_rows(&mut self) -> crate::relabel::OpenRows {
+        if let Some(online) = self.sink.online() {
+            let (taken_tx, taken) = mpsc::sync_channel(1);
+            let (_go, until) = mpsc::sync_channel::<()>(1);
+            if online
+                .tx
+                .send(Msg::Wait {
+                    taken: taken_tx,
+                    until,
+                })
+                .is_ok()
+            {
+                let _ = taken.recv();
+            }
+        }
+        self.live.open_rows()
     }
 
     /// Registers the late series of `sources` through the collector's sink, as the runtime does when the agent

@@ -28,7 +28,9 @@
 //!   Nothing here stops the online classifier, the writer, the samplers or the pipes.
 
 use crate::read_turns::ReadTurns;
-use crate::relabel::{Host, PlanError, PlanStats, Planned, plan_block, sealed, sealed_end};
+use crate::relabel::{
+    Host, OpenRows, PlanError, PlanStats, Planned, plan_block, sealed, sealed_end,
+};
 use perfy_analyze::ClassifierConfig;
 use perfy_analyze::label::State;
 use perfy_analyze::pipeline::TickLabel;
@@ -44,7 +46,7 @@ use perfy_store::relabel::{Applied, ChunkRead, PendingBlock, Rewrite};
 use perfy_store::writer_thread::{FrameSender, RelabelRefusal};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -60,6 +62,9 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the full-disk check may wait for the writer's counters.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a plan waits for the writer to commit the rows the online classifier ended ([`Host::open_rows`]): as long
+/// as a registration.
+const FLUSH_TIMEOUT: Duration = REGISTER_TIMEOUT;
 /// A rewrite the store refuses this many times for a reason that may last records its block as failed (N3R-F05).
 pub const REFUSALS: u32 = 3;
 /// A block whose plans meet this many transient errors in a row is skipped until the process restarts (N3R-F19).
@@ -94,7 +99,14 @@ pub struct LiveLoad {
     limited: AtomicU64,
     /// The model of the disk that holds the store ([`store_disk_model`]; `None`: unknown, any disk counts).
     store_disk: Option<String>,
+    /// The rows the online classifier holds open (item 626's second review, BC-3850; [`OpenRows`]): the earliest start
+    /// of an open episode and the start of the open session, in µs ([`NONE_OPEN`]: none). Two atomics: the analytics
+    /// thread never waits for the relabel.
+    open: [AtomicI64; 2],
 }
+
+/// [`LiveLoad`]'s mark of a table without an open row.
+const NONE_OPEN: i64 = i64::MAX;
 
 impl Default for LiveLoad {
     fn default() -> LiveLoad {
@@ -110,7 +122,30 @@ impl LiveLoad {
             vr: AtomicU64::new(0),
             limited: AtomicU64::new(0),
             store_disk,
+            open: [AtomicI64::new(NONE_OPEN), AtomicI64::new(NONE_OPEN)],
         }
+    }
+
+    /// Notes the rows the online classifier holds open (the analytics thread, after each message, once the rows it
+    /// ended have been handed to the writer's queue: a plan that reads this note and then has the writer commit reads
+    /// each live row, as stored or as open; [`crate::relabel::Host::open_rows`]).
+    pub fn note_open(&self, open: OpenRows) {
+        for (slot, start) in self.open.iter().zip([open.episode, open.session]) {
+            slot.store(
+                start.map_or(NONE_OPEN, Timestamp::micros),
+                Ordering::Release,
+            );
+        }
+    }
+
+    /// The rows the online classifier held open at its latest note ([`LiveLoad::note_open`]; none before the first).
+    pub fn open_rows(&self) -> OpenRows {
+        let [episode, session] = self.open.each_ref().map(|slot| {
+            Some(slot.load(Ordering::Acquire))
+                .filter(|s| *s != NONE_OPEN)
+                .map(Timestamp::from_micros)
+        });
+        OpenRows { episode, session }
     }
 
     /// Why `label` pauses the relabel: [`RelabelPause::Game`], [`RelabelPause::Vr`] or [`RelabelPause::Limited`]
@@ -428,6 +463,8 @@ pub trait Committer: Send + Sync {
     fn disk_full(&self) -> bool;
     /// Registers a series in the label group.
     fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String>;
+    /// Commits everything queued before the call and waits for the commit ([`Host::open_rows`]).
+    fn flush(&self) -> Result<(), String>;
 }
 
 impl Committer for FrameSender {
@@ -447,6 +484,10 @@ impl Committer for FrameSender {
             REGISTER_TIMEOUT,
         )
     }
+
+    fn flush(&self) -> Result<(), String> {
+        FrameSender::flush(self, FLUSH_TIMEOUT).map(|_| ())
+    }
 }
 
 /// The planner's host on the worker thread: the pacer, registration through the writer thread, and the progress
@@ -457,6 +498,8 @@ struct WorkerHost<'a, 'b> {
     status: &'a Mutex<Status>,
     /// The block's tick count (the listing's).
     ticks: u64,
+    /// Where the online classifier notes the rows it holds open.
+    live: &'a LiveLoad,
 }
 
 impl Host for WorkerHost<'_, '_> {
@@ -479,6 +522,14 @@ impl Host for WorkerHost<'_, '_> {
                 p.in_block = ticks.min(p.pending);
             }
         });
+    }
+
+    /// The note first, then the commit: a row that the note no longer shows open was handed to the writer's queue
+    /// before the note ([`LiveLoad::note_open`]), so before this flush, which commits it.
+    fn open_rows(&mut self) -> Result<OpenRows, String> {
+        let open = self.live.open_rows();
+        self.sender.flush()?;
+        Ok(open)
     }
 }
 
@@ -883,6 +934,7 @@ fn plan(
                 sender: &*o.sender,
                 status,
                 ticks: block.tick_count,
+                live: &o.live,
             };
             plan_block(&o.db, block.start, o.version, &cfg, &mut host)
         };

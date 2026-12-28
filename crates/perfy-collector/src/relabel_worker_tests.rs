@@ -551,6 +551,9 @@ impl Committer for Refusing {
     fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
         Committer::register(&self.inner, desc)
     }
+    fn flush(&self) -> Result<(), String> {
+        Committer::flush(&self.inner)
+    }
 }
 
 /// An aged store behind a writer thread whose clock is an hour into the next day (its daily job compacts the day),
@@ -781,6 +784,9 @@ impl Committer for Discarding {
     fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
         Committer::register(&self.0, desc)
     }
+    fn flush(&self) -> Result<(), String> {
+        Committer::flush(&self.0)
+    }
 }
 
 /// RELABEL (after N3R-F08): a pass and an Advice evaluation never hold their read phases at the same time. The
@@ -910,6 +916,10 @@ impl Committer for NoRegistration {
     fn register(&self, _desc: &SeriesDesc) -> Result<SeriesId, String> {
         Err("injected fault: the registration is refused".to_owned())
     }
+
+    fn flush(&self) -> Result<(), String> {
+        Committer::flush(&self.0)
+    }
 }
 
 /// N3R-F19: a block whose plans keep meeting a transient error (here every plan needs a label series registered,
@@ -954,6 +964,62 @@ fn a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends() {
         ),
         (true, 2 * u64::from(TRANSIENTS), 2, true, Some((0, pending))),
         "{status:?}\n{line}"
+    );
+}
+
+/// The writer thread that does not commit on request (busy with a long daily job, or stopped).
+struct NoFlush(FrameSender);
+
+impl Committer for NoFlush {
+    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        Committer::relabel(&self.0, rewrite)
+    }
+
+    fn disk_full(&self) -> bool {
+        false
+    }
+
+    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
+        Committer::register(&self.0, desc)
+    }
+
+    fn flush(&self) -> Result<(), String> {
+        Err("injected fault: the writer thread did not answer in time".to_owned())
+    }
+}
+
+/// Item 626's second review (BC-3850), the fault battery: a plan first has the writer commit the rows the online
+/// classifier ended (`Host::open_rows`); a writer that does not commit in time makes the plan a transient error, so no
+/// block is rewritten without the live rows, each block is skipped after [`TRANSIENTS`] errors in a row, and the pass
+/// ends with the error stated.
+#[test]
+fn a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient() {
+    let mut rig = Rig::new("relabel-no-flush");
+    let blocks = listing(&rig.db).blocks.len();
+    let mut worker = rig.worker(Arc::new(NoFlush(rig.sender())));
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (
+            ended,
+            status.totals.blocks,
+            status.totals.transient,
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("the rows the online classifier holds open")),
+            listing(&rig.db).blocks.len(),
+        ),
+        (
+            true,
+            0,
+            u64::try_from(blocks).expect("count") * u64::from(TRANSIENTS),
+            true,
+            blocks
+        ),
+        "{status:?}"
     );
 }
 

@@ -1571,11 +1571,25 @@ impl Worker {
                 }
                 self.commit_end();
             }
+            self.note_open();
         }
         // The collector stops: the end of the input.
         let finished = catch_unwind(AssertUnwindSafe(|| self.end_input()));
         if let Err(payload) = finished {
             self.panicked("the stop", &*payload, &mut panics);
+        }
+        self.note_open();
+    }
+
+    /// Notes the rows the engine and the session tracker hold open for the relabel (item 626's second review,
+    /// BC-3850; [`crate::relabel_worker::LiveLoad::note_open`]): after a message is handled, so after every row it
+    /// ended was handed to the writer's queue (`send_episode`, `send_session`).
+    fn note_open(&self) {
+        if let Some(live) = &self.live {
+            live.note_open(crate::relabel::OpenRows {
+                episode: self.engine.open_starts().min(),
+                session: self.sessions.open_since(),
+            });
         }
     }
 

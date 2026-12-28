@@ -867,9 +867,23 @@ before it runs as a service (AGENTS.md §6).
   workload within 60 s, which the replay's session tracker does too; test
   `a_short_switch_of_workload_after_a_gap_is_not_a_stop`: before the fix the replay cut the live episode in two at
   the gap); a session across it, that the collector did not stop. A crash writes no row, so no split shows it: the
-  replay finds its tail instead (Look-ahead, below), and a gap right after a crash's tail shows a stop unless a stored
-  row is across it (an unlabelled run cut by its length inside a run of ticks is no crash's tail, below); the rewrite
-  then also stores the episodes and the session that the crash lost: the session ended at its last labelled second,
+  replay finds its tail instead (Look-ahead, below), and a gap right after a crash's tail shows a stop unless a row is
+  across it, stored or held open by the online classifier (an unlabelled run cut by its length inside a run of ticks
+  is no crash's tail, below). The online classifier writes an episode or a session only when it ends, so a row it
+  still holds open is in no stored row: after each message, its thread notes the start of its open session and the
+  earliest start of its open episodes in two atomics shared with the relabel worker (`relabel_worker::LiveLoad`,
+  `note_open`; it never waits for the relabel), and each plan reads that note, then has the writer commit what its
+  queue holds (a flush, at most 30 s; a writer that does not answer makes the plan a transient error), and only then
+  opens its first read view. A row that the note no longer shows open was queued before the note, so the flush commits
+  it and the plan reads it; a row open since a second at or before a gap's last one is across that gap (item 626's
+  second review, BC-3850; tests `a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait`: before the fix a
+  GAME session open across two dropped seconds and a stall of the ticks past the block was cut at the gap and the plan
+  completed, so the live row written when it ended was deleted by the rewrite or stored beside the cut row, where the
+  plan now waits for it; `a_row_held_open_since_the_gaps_last_second_is_across_it`;
+  `a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient`). A rule on the gap's length was not used
+  instead: the service's first restart after a failure waits 5 s, but a stall of the inputs can last longer, so such a
+  rule would still read a long stall as a crash. At a crash's stop, the rewrite also stores the episodes and the
+  session that the crash lost: the session ended at its last labelled second,
   the episodes at its last stored second, as the replay's engine settles the tail's two look-ahead seconds at the
   stop (the episodes count those seconds, which have no stored label; item 626's review) (test
   `a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice`, which asserts both ends: before the fix the
@@ -926,8 +940,14 @@ before it runs as a service (AGENTS.md §6).
     them): as a stop that no row shows, above (the replay's rows of the episodes and the session open at the crash
     join those the restarted classifier began, or end where their workload or resource did).
   - A drop in the last seconds of a run, followed by a gap of the ticks, reads as a crash's tail (Look-ahead, below):
-    with no row across the gap (no episode or session open there) the replay starts a cold engine there, where the
-    online classifier went on (labels of a cold classifier, for up to 300 s and longer for the VRAM baselines).
+    with no row across the gap, stored or held open (no episode or session open there), the replay starts a cold
+    engine there, where the online classifier went on (labels of a cold classifier, for up to 300 s and longer for
+    the VRAM baselines). A row across the gap that ended before the plan and lies past `ROW_SPANS_MAX` (more than
+    65,536 rows of its table ending earlier in the window) is not read, so the gap reads as a stop: the replay cuts
+    its rows there, and the rewrite deletes the live row that its cut row overlaps in the block, so the live row's
+    seconds after the gap are in no row (read in the code, not run). A plan whose
+    writer does not commit within 30 s (a long daily job) is a transient error, and a block that meets 3 in a row is
+    skipped until the service restarts, as at a registration that times out.
   - An unlabelled run longer than 76 s inside a run of ticks (the online queue dropped it, the collector went on) is
     stepped as a tail (Look-ahead, below) but is no crash's tail: the replay reads no stop after it and keeps its
     classifier warm across the gap, as the online one did (item 626's review, BC-3730; test

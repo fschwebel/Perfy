@@ -346,6 +346,8 @@ struct TestHost<'a> {
     /// The replay's end ([`Host::replay_ended`]): the bytes of the kept blocks handed over, the count of facts
     /// dropped, and the pacing calls made before it.
     replay_end: Option<(usize, usize, usize)>,
+    /// The rows an online classifier holds open ([`Host::open_rows`]; none by default).
+    open: OpenRows,
 }
 
 impl<'a> TestHost<'a> {
@@ -358,6 +360,7 @@ impl<'a> TestHost<'a> {
             progress: Vec::new(),
             free_kept: None,
             replay_end: None,
+            open: OpenRows::default(),
         }
     }
 }
@@ -391,6 +394,10 @@ impl Host for TestHost<'_> {
 
     fn progress(&mut self, ticks: u64) {
         self.progress.push(ticks);
+    }
+
+    fn open_rows(&mut self) -> Result<OpenRows, String> {
+        Ok(self.open)
     }
 }
 
@@ -3631,6 +3638,201 @@ fn a_long_drop_inside_a_run_of_ticks_is_not_a_stop() {
         (true, 900 - 100, true, true, true),
         "(the 00:00 block pending, the labelled seconds after the drop, their live labels kept, an episode ended at \
          the drop, the live rows kept with that episode 2 s longer)"
+    );
+}
+
+/// Item 626's second review (BC-3850): a row the online classifier holds open since a second at or before the gap's
+/// last one (1000 s) is across the gap, as a stored row is: after a crash's tail, an open session shows no stop, and an
+/// open episode no restart, whatever the stored rows split there show. A row open since a later second (begun after
+/// the gap) is not across it.
+#[test]
+fn a_row_held_open_since_the_gaps_last_second_is_across_it() {
+    let split_sessions = [
+        store::RowSpan {
+            session: true,
+            key: 1,
+            start: at(0),
+            end: at(1001),
+        },
+        store::RowSpan {
+            session: true,
+            key: 1,
+            start: at(1030),
+            end: at(2000),
+        },
+    ];
+    let between =
+        |crash: bool, rows: &[store::RowSpan], episode: Option<i64>, session: Option<i64>| {
+            Restarts::new(rows)
+                .with_open(OpenRows {
+                    episode: episode.map(at),
+                    session: session.map(at),
+                })
+                .between(None, at(1000), at(1010), crash)
+        };
+    let cases = [
+        ("crash tail, nothing open", between(true, &[], None, None)),
+        (
+            "crash tail, a session open since 1000 s",
+            between(true, &[], None, Some(1000)),
+        ),
+        (
+            "crash tail, a session open since 1001 s",
+            between(true, &[], None, Some(1001)),
+        ),
+        (
+            "crash tail, an episode open since 0 s",
+            between(true, &[], Some(0), None),
+        ),
+        (
+            "crash tail, an episode open since 1010 s",
+            between(true, &[], Some(1010), None),
+        ),
+        (
+            "sessions split, an episode open since 1000 s",
+            between(false, &split_sessions, Some(1000), None),
+        ),
+    ];
+    assert_eq!(
+        cases,
+        [
+            ("crash tail, nothing open", Restart::Stop),
+            ("crash tail, a session open since 1000 s", Restart::None),
+            ("crash tail, a session open since 1001 s", Restart::Stop),
+            ("crash tail, an episode open since 0 s", Restart::None),
+            ("crash tail, an episode open since 1010 s", Restart::Stop),
+            (
+                "sessions split, an episode open since 1000 s",
+                Restart::None
+            ),
+        ]
+    );
+}
+
+/// Item 626's second review (BC-3850): after each message it handles, the online classifier notes the rows it holds
+/// open for the relabel (`relabel_worker::LiveLoad::note_open`): the start of its open session and the earliest start
+/// of its open episodes, which are the starts of the rows its stop then stores; once stopped it notes none.
+#[test]
+fn the_online_classifier_notes_the_rows_it_holds_open_until_it_stores_them() {
+    let inputs: Vec<SecondInput> = f10d(0).into_iter().take(900).collect();
+    let mut h = Harness::new("relabel-open-rows", true);
+    for i in &inputs {
+        h.feed(i);
+    }
+    let noted = h.open_rows();
+    h.stop();
+    let stopped = h.open_rows();
+    let rows = keyed_rows(&h.dir.join("perfy.db"));
+    // The rows the stop stored: those that end last of their table (the episodes waiting for their merge gap end
+    // earlier, and count too: within the merge gap before the last end).
+    let last_end = |session: bool| rows.iter().filter(|r| r.0 == session).map(|r| r.3).max();
+    let stored_at_stop = |session: bool| {
+        let last = last_end(session)?;
+        let from = Timestamp::from_micros(
+            last.micros() - (perfy_analyze::pipeline::EPISODE_MERGE_GAP_SECONDS + 1) * SECOND_US,
+        );
+        rows.iter()
+            .filter(|r| r.0 == session && r.3 >= if session { last } else { from })
+            .map(|r| r.2)
+            .min()
+    };
+    if noted.episode.is_none() || noted.session.is_none() {
+        eprintln!("noted {noted:?}\nrows {rows:?}");
+    }
+    assert_eq!(
+        (
+            noted,
+            noted.session.is_some() && noted.episode.is_some(),
+            stopped
+        ),
+        (
+            OpenRows {
+                episode: stored_at_stop(false),
+                session: stored_at_stop(true),
+            },
+            true,
+            OpenRows::default()
+        ),
+        "(the open rows noted, a session and an episode open, the open rows noted after the stop)\nrows {rows:?}"
+    );
+}
+
+/// Item 626's second review (restarts-1, BC-3850): F10d across the 04:00 block boundary, the online queue dropping
+/// 04:05:00 and 04:05:01 and no tick stored for 04:05:02 to 04:05:04 (a stall of the inputs), under a GAME session
+/// and episodes that the online classifier continued across the gap and still holds open when the relabel plans the
+/// 00:00 block (its `label.version` chunk moved to quarantine, the 04:00 block current). They are in no stored row
+/// yet (the online classifier writes a row when it ends; here the collector crashes later and writes none), and the
+/// sealed data ends at 04:15 while they run on (the seal marks are set back to 04:15, as if the 04:00 block were not
+/// sealed yet). The two dropped seconds end their run of ticks, so the replay reads them as a crash's tail. Before the
+/// fix the gap after them showed a stop: the replay cut its session and episodes at 04:05:00 and the plan completed,
+/// so the live rows, written when they end, were deleted by the rewrite or stored beside the cut ones. With the rows
+/// the online classifier holds open, the gap shows no stop, the replay's session runs on to the end of the sealed
+/// data and the plan waits (NotReady); with none open (a real crash) it still reads the stop.
+#[test]
+fn a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait() {
+    let g = 4 * 3600 + 300;
+    let inputs = f10d_resumed(g + 1, g + 5);
+    let mut h = Harness::new("relabel-open-across-live", true);
+    for i in &inputs {
+        if i.t >= at(g) && i.t < at(g + 2) {
+            h.feed_unclassified(i);
+        } else {
+            h.feed(i);
+        }
+    }
+    let held = h.open_rows();
+    h.crash();
+    h.stop();
+    let live_db = h.dir.join("perfy.db");
+    let last = inputs.last().map_or(T0, |i| i.t.micros() / SECOND_US);
+    writer(&live_db)
+        .seal_due(Timestamp::from_secs((last / DAY_S + 1) * DAY_S + 3600))
+        .expect("seal");
+    let dir = TestDir::new("relabel-open-across");
+    let db = copy(&live_db, &dir);
+    assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+    assert_eq!(move_spoiled(&db, at(0)), 1);
+    let set_back = open(&db, Access::ReadWrite)
+        .expect("open")
+        .execute(
+            "UPDATE job_state SET done_until = ?1 WHERE name LIKE 'seal/%'",
+            [at(g + 600).micros()],
+        )
+        .expect("seal marks");
+    let plan = |rows: OpenRows| {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        host.open = rows;
+        match plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host) {
+            Ok(Planned::Rewrite(r, _)) => {
+                format!(
+                    "a rewrite, its sessions ending at {:?}",
+                    r.sessions.iter().map(|s| s.end).collect::<Vec<_>>()
+                )
+            }
+            other => format!("{other:?}"),
+        }
+    };
+    let crash_rows_across = keyed_rows(&live_db)
+        .iter()
+        .any(|r| r.2 <= at(g + 1) && r.3 > at(g + 5));
+    assert_eq!(
+        (
+            held.session.is_some_and(|s| s < at(4 * 3600)),
+            crash_rows_across,
+            set_back >= 2,
+            plan(held),
+            plan(OpenRows::default()),
+        ),
+        (
+            true,
+            false,
+            true,
+            "Ok(NotReady)".to_owned(),
+            format!("a rewrite, its sessions ending at {:?}", [at(g)]),
+        ),
+        "(a session open from the 00:00 block, a stored row across the gap, the seal marks set back, the plan with the \
+         open rows, the plan without)"
     );
 }
 
