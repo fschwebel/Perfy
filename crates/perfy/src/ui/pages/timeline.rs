@@ -1891,12 +1891,15 @@ pub fn uncovered_text(
 }
 
 /// Item 618: the words of a second in the end of a range that the classifier had not labelled, or the service not
-/// stored, when the answer came: the page asks for the range once more after it is labelled
-/// ([`cache::AGAIN_AFTER_US`]).
-pub const NOT_LABELLED_TEXT: &str = "Not labelled yet: Perfy labels each second a few seconds after it; this page \
-     will show these seconds once they are labelled";
+/// stored, when the answer came ("not stored yet" holds for both). Its promises are those of the cache: the range is
+/// asked once more when the latest live label is [`cache::AGAIN_AFTER_US`] past its end (or the label goes stale),
+/// and the answer of that ask has no pending end, so the seconds it still lacks read as "Not recorded" (review 618;
+/// `cache::tests::a_pending_end_is_asked_once_more_once_labelled`).
+pub const NOT_LABELLED_TEXT: &str = "Not stored yet: Perfy labels and stores each second a few seconds after it. \
+     This page will ask for these seconds again once Perfy has labelled the end of this range, and will show those \
+     still missing then as Not recorded";
 
-/// Item 618: the one line of a second in the pending end `(from, to)` of a range: "Not labelled yet: ... ·
+/// Item 618: the one line of a second in the pending end `(from, to)` of a range: "Not stored yet: ... ·
 /// 17:14:57–17:15:00 (3 s)".
 pub fn not_labelled_text(
     p: &FormatProfile,

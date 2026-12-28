@@ -1579,7 +1579,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `hostile_not_read_spans_keep_the_lanes_and_the_charts_drawing`; `timeline::tests`
   `the_not_recorded_lane_draws_mostly_not_read_bins_apart_from_gaps`,
   `the_lane_of_a_month_with_many_not_read_spans_is_built_within_its_bound`.
-- Not labelled yet (item 618, BC-3789): the classifier labels a second about 3 s after it and the service reads the
+- Not stored yet (item 618, BC-3789): the classifier labels a second about 3 s after it and the service reads the
   labels the writer has committed (every 5 s), so that a range asked at the live edge ends in seconds no run covers.
   When the answer arrives, the window takes that end from the classifier's live label (`label.state` on `sys`, whose
   15-minute ring it already receives; no wire change, `timeline::cache::pending_from`): while that label is no older
@@ -1587,11 +1587,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   that the live labels hold, at most 30 s before the latest one (under a workload filter, after the latest live label).
   Seconds after the last run that the live labels do not hold stay a gap, and with a stale label the whole end is a gap.
   That end is neither hatched nor counted in "Not recorded" (no strip of the aggregated sizes covers it); the cursor,
-  the hover and Explain read "Not labelled yet: Perfy labels each second a few seconds after it; this page will show
-  these seconds once they are labelled · span (length)", on Bottlenecks and in Measurements' lanes item. The Timeline
-  cache asks such an answer once more when the latest live label is 7 s past its range (the stage interval and 2 s), or
-  when the label goes stale; the answer of that ask is not asked again for its own end, and the score lanes are asked
-  again with it. Tests: `timeline::live_edge_tests`, `timeline::cache::tests`
+  the hover and Explain read "Not stored yet: Perfy labels and stores each second a few seconds after it. This page
+  will ask for these seconds again once Perfy has labelled the end of this range, and will show those still missing
+  then as Not recorded · span (length)", on Bottlenecks and in Measurements' lanes item. The Timeline cache asks such
+  an answer once more when the latest live label is 7 s past its range (the stage interval and 2 s), or when the label
+  goes stale; the answer of that ask has no pending end and is not asked again, so the seconds it still lacks are gaps
+  (review 618), and the score lanes are asked again with it. A failed ask once more keeps the answer it would have
+  replaced, without its pending end. Tests: `timeline::live_edge_tests`, `timeline::cache::tests`
   `a_pending_end_is_asked_once_more_once_labelled` and the `pending_from` cases, `timeline::score_lanes_tests`
   `the_answer_of_a_pending_end_asks_the_scores_again`.
 - Visible period (DEC-128): a block under the lanes, each line its own node: the heading "Visible period (<length>)",

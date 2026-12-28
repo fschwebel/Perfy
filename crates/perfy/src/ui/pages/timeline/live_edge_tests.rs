@@ -1,6 +1,6 @@
 //! Item 618 LIVE-EDGE-GAP (BC-3789): the end of a range asked at the live edge that the classifier had not labelled
 //! yet when the answer came is neither hatched nor counted as "Not recorded", on Bottlenecks and in Measurements'
-//! lanes, and reads "Not labelled yet"; once the classifier stops labelling live, the same end is a gap again.
+//! lanes, and reads "Not stored yet"; once the classifier stops labelling live, the same end is a gap again.
 
 use super::*;
 use crate::ui::prefs::Prefs;
@@ -102,7 +102,7 @@ fn the_unlabelled_end_of_a_range_at_the_live_edge_is_not_a_gap() {
     );
 }
 
-/// Item 618: a second of that end, selected, reads "Not labelled yet" on the lanes and in the Explain panel, not
+/// Item 618: a second of that end, selected, reads "Not stored yet" on the lanes and in the Explain panel, not
 /// "Not recorded".
 #[test]
 fn a_second_of_the_unlabelled_end_reads_not_labelled_yet() {

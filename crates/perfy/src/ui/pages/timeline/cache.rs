@@ -20,7 +20,9 @@
 //!   to draw when the answer is taken.
 //! - Item 618: an answer also holds the start of the end of its range that the classifier had not labelled, or the
 //!   service not stored, when it was taken ([`pending_from`], from the live labels the window receives); such an
-//!   answer is asked once more when the classifier's live labels have passed its range ([`AGAIN_AFTER_US`]).
+//!   answer is asked once more when the classifier's live labels have passed its range ([`AGAIN_AFTER_US`]). The
+//!   answer of that ask has no pending end (the seconds it still lacks are gaps), and if it fails, the answer it
+//!   would have replaced stays, without its pending end (review 618).
 //!
 //! The replies are shared (`Arc`), so that a page keeps the one it shows without copying its runs at every frame.
 //! Each answer taken has a revision of its own ([`TimelineCache::revised`]): Bottlenecks keeps what it builds from
@@ -480,12 +482,29 @@ impl TimelineCache {
         let Some(entry) = self.entries.iter_mut().find(|e| e.request == Some(request)) else {
             return false;
         };
+        // Review 618: the answer of the one more ask has no pending end: it is not asked again, so the seconds it
+        // still lacks read as gaps ("Not recorded") rather than as seconds this page will ask again.
+        let retried = entry.retried;
         let answer = result.map(|r| {
             let mut answered: Answered = r.into();
-            answered.pending = pending_from(&answered, live);
+            answered.pending = if retried {
+                None
+            } else {
+                pending_from(&answered, live)
+            };
             Arc::new(answered)
         });
-        entry.again = !entry.retried && matches!(&answer, Ok(a) if a.pending.is_some());
+        // Review 618: a failed one more ask, which the reader did not ask for, keeps the answer it would have
+        // replaced, without its pending end, rather than show an error until "Refresh".
+        let answer = match (answer, entry.answer.as_ref()) {
+            (Err(_), Some(Ok(previous))) if retried => {
+                let mut kept = Answered::clone(previous);
+                kept.pending = None;
+                Ok(Arc::new(kept))
+            }
+            (answer, _) => answer,
+        };
+        entry.again = !retried && matches!(&answer, Ok(a) if a.pending.is_some());
         entry.bytes = answer_bytes(&answer);
         entry.request = None;
         *entry.answer = Some(answer);
@@ -1004,7 +1023,8 @@ mod tests {
     }
 
     /// Item 618: an answer with a pending end is asked once more once the latest live label is `AGAIN_AFTER_US` past
-    /// its range, not before; the answer of that ask is not asked again for its own pending end; "Refresh" still
+    /// its range, not before; the answer of that ask is not asked again, and has no pending end (review 618: its
+    /// missing end reads as a gap, not as seconds this page will ask again, `NOT_LABELLED_TEXT`); "Refresh" still
     /// asks it.
     #[test]
     fn a_pending_end_is_asked_once_more_once_labelled() {
@@ -1025,7 +1045,7 @@ mod tests {
         assert!(before.iter().all(Option::is_none), "{before:?}");
         assert_eq!(asks(&mut c, after + 1), Some(true), "once labelled");
         c.sent(k, 2, on, true);
-        // The store lagged more: the answer of the ask once more is pending again.
+        // The store lagged more: the answer of the ask once more still lacks the end, which is now a gap.
         let r = ring(0, after + 1);
         assert!(c.accept(
             2,
@@ -1033,10 +1053,37 @@ mod tests {
             on,
             &live(&r, after + 4)
         ));
-        assert!(matches!(c.answer(&k), Some(Ok(a)) if a.pending.is_some()));
+        assert!(
+            matches!(c.answer(&k), Some(Ok(a)) if a.pending.is_none() && a.labelled_to() == t(900))
+        );
         assert_eq!(asks(&mut c, after + 600), None, "asked once more only");
         c.refresh();
         assert_eq!(asks(&mut c, after + 601), Some(false));
+    }
+
+    /// Review 618 (618-window-2): a one more ask that fails keeps the answer it would have replaced, its end now a
+    /// gap, rather than an error the reader did not cause and that stays until "Refresh".
+    #[test]
+    fn a_failed_ask_once_more_keeps_the_answer_without_its_pending_end() {
+        let mut c = TimelineCache::default();
+        let on = Some(t(-5));
+        let k = key(0);
+        ask_all(&mut c, &[k], on, 1);
+        let r = ring(0, 897);
+        assert!(c.accept(1, Ok(with_runs(vec![idle(0, 897)])), on, &live(&r, 900)));
+        c.sent(k, 2, on, true);
+        let r = ring(0, 910);
+        assert!(c.accept(
+            2,
+            Err::<TimelineReply, _>(SourceError::new(ErrorKind::Timeout, "timed out")),
+            on,
+            &live(&r, 912)
+        ));
+        assert!(
+            matches!(c.answer(&k), Some(Ok(a)) if a.pending.is_none() && a.runs == vec![idle(0, 897)]),
+            "{:?}",
+            c.answer(&k)
+        );
     }
 
     /// Item 618: a pending end is asked once more when the classifier stops labelling live (the next answer shows the
