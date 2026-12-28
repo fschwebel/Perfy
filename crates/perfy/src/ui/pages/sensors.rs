@@ -1161,9 +1161,10 @@ pub fn shown_sources(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<perfy_wire:
         .collect()
 }
 
-/// "13 of 16 sources Ok; 2 have no device on this computer; 3 need the agent", each source name counted once. A
-/// source whose device this computer does not have ([`crate::ui::support::no_device`], DEC-167) is counted apart,
-/// not in the "of 16".
+/// "13 of 15 sources Ok; 2 have no device on this computer; 1 is off; 3 need the agent", each source name counted
+/// once. A source whose device this computer does not have ([`crate::ui::support::no_device`], DEC-167) is counted
+/// apart, not in the "of 15"; a source that is switched off ([`crate::ui::tone::Standing::Off`], DEC-166) is named
+/// by its own clause, so that the parts add up (item 622).
 pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
     let sources = shown_sources(&status.sources);
     let absent = sources
@@ -1172,6 +1173,10 @@ pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
         .count();
     let total = sources.len().saturating_sub(absent);
     let ok = sources.iter().filter(|e| e.status.is_ok()).count();
+    let off = sources
+        .iter()
+        .filter(|e| crate::ui::tone::standing(&e.status) == crate::ui::tone::Standing::Off)
+        .count();
     let agent = sources
         .iter()
         .filter(|e| e.status.reason() == Some(ReasonCode::NoAgentInSession))
@@ -1180,6 +1185,10 @@ pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
     if absent > 0 {
         let verb = if absent == 1 { "has" } else { "have" };
         text.push_str(&format!("; {absent} {verb} no device on this computer"));
+    }
+    if off > 0 {
+        let verb = if off == 1 { "is" } else { "are" };
+        text.push_str(&format!("; {off} {verb} off"));
     }
     if agent > 0 {
         let verb = if agent == 1 { "needs" } else { "need" };

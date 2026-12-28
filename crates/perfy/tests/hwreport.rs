@@ -482,6 +482,21 @@ fn a_source_without_its_device_is_not_counted_as_not_ok() {
     );
 }
 
+/// Item 622 (BC-3783): a desktop without an ACPI thermal zone reports `pdh-tz` as not present; the report names it
+/// with the sources without a device, not as not ok.
+#[test]
+fn a_desktop_without_a_thermal_zone_has_no_device_for_it() {
+    let mut status = status();
+    set(&mut status, "nvml", SourceStatus::Ok);
+    set(&mut status, "pdh-tz", unavailable(ReasonCode::NotPresent));
+    let text = report_of(&status);
+    assert!(
+        summary_line(&text)
+            .contains("all ok except 3 with no device on this computer: nvml, battery, pdh-tz"),
+        "{text}"
+    );
+}
+
 /// DEC-167: the sources without a device are named together after the ones that are not ok.
 #[test]
 fn sources_without_a_device_follow_the_sources_that_are_not_ok() {

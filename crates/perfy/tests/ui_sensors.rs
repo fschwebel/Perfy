@@ -1410,6 +1410,39 @@ fn one_source_without_its_device_is_counted_in_the_singular() {
     );
 }
 
+/// Item 622 (BC-3783, BC-3784): a desktop without an ACPI thermal zone is counted with the sources without their
+/// device, and a source that is switched off has its own clause, so that the parts add up to the total: the
+/// summary read "14 of 21 sources Ok; 1 has no device; 5 need the agent" over 22 rows.
+#[test]
+fn the_parts_of_the_summary_add_up_to_the_sources() {
+    let mut s = status(true);
+    for (source, st) in [
+        (
+            "pdh-tz",
+            SourceStatus::Unavailable {
+                reason: ReasonCode::NotPresent,
+                detail: String::new(),
+            },
+        ),
+        (
+            "wlan",
+            SourceStatus::Disabled {
+                reason: ReasonCode::DisabledByConfig,
+            },
+        ),
+    ] {
+        s.sources.push(SourceEntry {
+            source: SourceName::new(source).expect("name"),
+            status: st,
+        });
+    }
+    let h = sensors(trace_source().with_status(s), DARK, FixedLocal::default());
+    assert_eq!(
+        value_of(&h, "Sources summary"),
+        "1 of 5 sources Ok; 1 has no device on this computer; 1 is off; 1 needs the agent",
+    );
+}
+
 /// PA-23 (BC-321, BC-322): the health card in a user's words: the collector's CPU share with the precision a
 /// small share needs (before: "0.0 %"), the database's free space in bytes (before: "Free pages 0 of 302") and no
 /// second database size.

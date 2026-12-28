@@ -429,8 +429,10 @@ const DEVICE_SOURCES: [&str; 5] = ["kraken", "nvme", "ata", "wlan", "battery"];
 /// may be ([`LIBRARY_FINDS_NO_GPU`]: no GPU of the library's vendor; [`NO_ENERGY_METER`]; the Ryzen Master SDK's
 /// folder, which setup configures on an AMD CPU only, item 211): counted as no device in the source summaries
 /// (DEC-167), but not [`Got::Absent`] for the Hardware support card, which asks the GPU libraries only for a GPU of
-/// their vendor, the Ryzen Master SDK only on an AMD CPU, and keeps the energy meter's line.
-const NO_HARDWARE_SOURCES: [&str; 5] = ["nvml", "adlx", "adl", "emi", "rmsdk"];
+/// their vendor, the Ryzen Master SDK only on an AMD CPU, and keeps the energy meter's line. `pdh-tz` (the ACPI
+/// thermal zones, item 241) is the same: most desktops have no zone, and the board row says nothing about them
+/// then (item 622).
+const NO_HARDWARE_SOURCES: [&str; 6] = ["nvml", "adlx", "adl", "emi", "rmsdk", "pdh-tz"];
 
 /// Whether `status` says that this computer has no such device: Unavailable with `NotPresent` from a device source
 /// or from a GPU library or the energy meter that finds no hardware (DEC-167). The source summaries of Sensors &
@@ -1815,6 +1817,7 @@ mod tests {
         };
         for source in [
             "kraken", "nvme", "ata", "wlan", "battery", "nvml", "adlx", "adl", "emi", "rmsdk",
+            "pdh-tz",
         ] {
             assert!(
                 no_device(source, &unavailable(ReasonCode::NotPresent)),
