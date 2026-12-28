@@ -2724,8 +2724,14 @@ fn rows_starting_at_0(rows: &RowSpans) -> (usize, usize) {
 
 /// The live store of `inputs` with the collector stopped after the second `stop` (seconds after T0) and started again
 /// at the next input: the stop ends the open episodes and the open session (`Online::end_input`, as the console host's
-/// stop does), and the classifier begins new ones after the restart. Every block sealed.
-fn restarted_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
+/// stop does), and the classifier begins new ones after the restart. The seconds of `dropped` (seconds after T0, a
+/// range after the restart) are stored without a label: the online queue dropped them. Every block sealed.
+fn restarted_live(
+    name: &str,
+    inputs: &[SecondInput],
+    stop: i64,
+    dropped: std::ops::Range<i64>,
+) -> Harness {
     let mut h = Harness::new(name, true);
     let (before, after): (Vec<SecondInput>, Vec<SecondInput>) =
         inputs.iter().cloned().partition(|i| i.t <= at(stop));
@@ -2733,7 +2739,121 @@ fn restarted_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
         h.feed(i);
     }
     crate::analytics::tests::end_input_after(&mut h, stop);
+    let (gap, after): (Vec<SecondInput>, Vec<SecondInput>) = after
+        .into_iter()
+        .partition(|i| i.t >= at(dropped.start) && i.t < at(dropped.end));
+    let resumed = after.partition_point(|i| i.t < at(dropped.end));
+    let (first, rest) = after.split_at(resumed);
+    for i in first {
+        h.feed(i);
+    }
+    for i in &gap {
+        h.feed_unclassified(i);
+    }
+    sealed_live(h, rest, false, |_, _| {})
+}
+
+/// The live store of `inputs` with the analytics engine restarted after the second `last` (seconds after T0) and,
+/// with `dropped`, the seconds before `resumed` stored without a label (the online queue dropped them; without,
+/// the classifier takes them): the restart after a caught panic (`Worker::restart`, as an inventory snapshot that
+/// changes the facts, the LE-02 rebind and a configuration reload do) ends the open episodes and keeps the open
+/// session. Every block sealed.
+fn engine_restarted_live(
+    name: &str,
+    inputs: &[SecondInput],
+    last: i64,
+    resumed: i64,
+    dropped: bool,
+) -> Harness {
+    let mut h = Harness::new(name, true);
+    let (before, after): (Vec<SecondInput>, Vec<SecondInput>) =
+        inputs.iter().cloned().partition(|i| i.t <= at(last));
+    for i in &before {
+        h.feed(i);
+    }
+    h.inject_panic();
+    let (gap, after): (Vec<SecondInput>, Vec<SecondInput>) = after
+        .into_iter()
+        .partition(|i| dropped && i.t < at(resumed));
+    for i in &gap {
+        h.feed_unclassified(i);
+    }
     sealed_live(h, &after, false, |_, _| {})
+}
+
+/// Item 627 (BC-3721, BC-3730): F10d across the 04:00 block boundary, the analytics engine restarted after 03:59:55
+/// (a caught panic; an inventory snapshot that changes the facts, the LE-02 rebind and a configuration reload restart
+/// it the same way) and the seconds up to 04:00:04 dropped by the online queue, so the stepped seconds have a gap
+/// there. The live engine ended its GAME episodes at the restart and began new ones at 04:00:05; the live session
+/// went on across the gap. The 00:00 block's `label.version` chunk moved to quarantine (every second of it relabelled)
+/// while the 04:00 block is current. Before the fix the episodes split within their merge gap read as a stop of the
+/// collector: the replay ended its session at the gap, and the rewrite deleted the live session (its key overlaps)
+/// and inserted it cut at 03:59:56, so its 23 minutes after the gap were lost. After the relabel the store holds the
+/// live rows, each once. Without dropped seconds the replay continues the episodes the live engine ended (it does not
+/// see the restart): the rewrite stores one episode of each key where the live store has two, over the same seconds,
+/// and the session as it was.
+#[test]
+fn an_engine_restart_at_a_gap_of_dropped_seconds_keeps_the_live_session() {
+    let (last, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
+    let inputs = f10d(ACROSS_04);
+    let mut found = Vec::new();
+    for dropped in [true, false] {
+        let live = engine_restarted_live(
+            &format!("relabel-engine-restart-live-{dropped}"),
+            &inputs,
+            last,
+            resumed,
+            dropped,
+        );
+        let live_db = live.dir.join("perfy.db");
+        let live_rows = row_spans(&live_db);
+        let dir = TestDir::new(&format!("relabel-engine-restart-{dropped}"));
+        let db = copy(&live_db, &dir);
+        assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+        assert_eq!(move_spoiled(&db, at(0)), 1);
+        let pending = pending_starts(&db);
+        relabel_all(&db);
+        let after = row_spans(&db);
+        if after != live_rows {
+            eprintln!("dropped {dropped}: live {live_rows:?}\nafter {after:?}");
+        }
+        // The episodes split at the restart (two rows of one key, the second starting at most 15 s after the first
+        // ends), the sessions after the relabel, and the seconds the episodes cover.
+        let split = |rows: &[(Timestamp, Timestamp, u32)]| {
+            rows.iter().any(|(_, end, _)| {
+                *end <= at(last + 1)
+                    && rows.iter().any(|(s, _, _)| {
+                        *s >= at(last + 1) && s.micros_since(*end) <= 15 * SECOND_US
+                    })
+            })
+        };
+        // Without dropped seconds: the two live episodes of the GAME key as one, from the first's start to the
+        // second's end.
+        let merged = match live_rows.0.as_slice() {
+            [(start, _, version), (_, end, _)] => vec![(*start, *end, *version)],
+            other => other.to_vec(),
+        };
+        found.push((
+            dropped,
+            pending == [at(0)],
+            split(&live_rows.0),
+            after.1 == live_rows.1,
+            if dropped {
+                after.0 == live_rows.0
+            } else {
+                live_rows.0.len() == 2 && after.0 == merged
+            },
+        ));
+    }
+    assert_eq!(
+        found,
+        [
+            (true, true, true, true, true),
+            (false, true, true, true, true)
+        ],
+        "(dropped seconds, the 00:00 block pending, the live episodes split at the restart, the sessions kept, the \
+         episodes)"
+    );
 }
 
 /// Item 607's review (findings relabel607-1, 607-correctness-1, 607-robustness-1 and 607-tests-1; BC-3720,
@@ -2751,6 +2871,42 @@ fn restarted_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
 /// beside the live rows of 04:00). After the relabel the store holds the live rows, each once.
 #[test]
 fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
+    assert_eq!(
+        restart_cases("relabel-restart-boundary", 0..0),
+        RESTART_CASES
+    );
+}
+
+/// Item 627 (BC-3730): the store of [`a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`] with the
+/// seconds 04:00:06 to 04:00:08 dropped by the online queue after the restart (the load of a start), a second gap of the
+/// stepped seconds within both merge gaps of the stop. The rows the restarted classifier began after that gap are split
+/// within their merge gap from the rows the stop ended, so before the fix both gaps read as stops: the replay ended
+/// its rows again at the second one. After the relabel the store holds the live rows, each once, in the six cases.
+#[test]
+fn a_relabel_after_a_restart_and_a_drop_within_the_merge_gap_keeps_the_live_rows() {
+    let resumed = 4 * 3600 + 5;
+    assert_eq!(
+        restart_cases("relabel-restart-drop", resumed + 1..resumed + 4),
+        RESTART_CASES
+    );
+}
+
+/// What [`restart_cases`] finds when every case keeps the live rows.
+const RESTART_CASES: [(&str, bool); 7] = [
+    ("live rows starting at 00:00 and 04:00", true),
+    ("04:00 moved, same version", true),
+    ("04:00 moved, upgrade at the restart", true),
+    ("aged, nothing moved", true),
+    ("00:00 moved, same version", true),
+    ("both moved, same version", true),
+    ("both moved, upgrade at the restart", true),
+];
+
+/// The six cases of [`a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`] over the live store of F10d
+/// stopped at 03:59:55 and started again at 04:00:05, with the seconds of `dropped` stored without a label: whether
+/// the live store has rows starting in both blocks, then for each case whether the relabel rewrote a block and left
+/// the live rows.
+fn restart_cases(name: &str, dropped: std::ops::Range<i64>) -> Vec<(&'static str, bool)> {
     let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
     let inputs: Vec<SecondInput> = f10d(ACROSS_04)
         .into_iter()
@@ -2761,7 +2917,7 @@ fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
             i
         })
         .collect();
-    let live = restarted_live("relabel-restart-boundary-live", &inputs, stop);
+    let live = restarted_live(&format!("{name}-live"), &inputs, stop, dropped);
     let live_db = live.dir.join("perfy.db");
     let live_rows = row_spans(&live_db);
     let starting = |spans: &[(Timestamp, Timestamp, u32)], from: i64| {
@@ -2801,7 +2957,7 @@ fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
         ),
     ];
     for (i, (case, aged, moved)) in cases.into_iter().enumerate() {
-        let dir = TestDir::new(&format!("relabel-restart-boundary-{i}"));
+        let dir = TestDir::new(&format!("{name}-{i}"));
         let db = copy(&live_db, &dir);
         match aged {
             Aged::No => {}
@@ -2817,21 +2973,10 @@ fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
         let after = row_spans(&db);
         found.push((case, !pending.is_empty() && after == live_rows));
         if after != live_rows {
-            eprintln!("{case} ({aged:?}): live {live_rows:?}\nafter {after:?}");
+            eprintln!("{name}, {case} ({aged:?}): live {live_rows:?}\nafter {after:?}");
         }
     }
-    assert_eq!(
-        found,
-        [
-            ("live rows starting at 00:00 and 04:00", true),
-            ("04:00 moved, same version", true),
-            ("04:00 moved, upgrade at the restart", true),
-            ("aged, nothing moved", true),
-            ("00:00 moved, same version", true),
-            ("both moved, same version", true),
-            ("both moved, upgrade at the restart", true),
-        ]
-    );
+    found
 }
 
 /// Item 607's review (BC-3721): the stored rows show a stop of the collector in a gap of the stepped seconds when a row
@@ -2848,7 +2993,9 @@ fn the_stored_rows_show_a_stop_where_one_key_is_split_within_its_merge_gap() {
         end: at(end),
     };
     // Seconds stepped up to 1000 s, then from 1010 s: the gap's first second is 1001 s.
-    let between = |rows: &[store::RowSpan]| Restarts::new(rows).between(at(1000), at(1010));
+    let between = |before: Option<i64>, rows: &[store::RowSpan]| {
+        Restarts::new(rows).between(before.map(at), at(1000), at(1010))
+    };
     let cases = [
         (
             "session split",
@@ -2888,20 +3035,96 @@ fn the_stored_rows_show_a_stop_where_one_key_is_split_within_its_merge_gap() {
             vec![span(false, 7, 0, 1001), span(true, 7, 1015, 2000)],
         ),
     ];
-    let found: Vec<(&str, bool)> = cases.iter().map(|(c, rows)| (*c, between(rows))).collect();
+    let found: Vec<(&str, Restart)> = cases
+        .iter()
+        .map(|(c, rows)| (*c, between(None, rows)))
+        .collect();
     assert_eq!(
         found,
         [
-            ("session split", true),
-            ("session 60 s apart", true),
-            ("session 61 s apart", false),
-            ("session ended earlier", true),
-            ("one session across", false),
-            ("two workloads", false),
-            ("a row past the gap", false),
-            ("episode 15 s apart", true),
-            ("episode 16 s apart", false),
-            ("episode and session", false),
+            ("session split", Restart::Stop),
+            ("session 60 s apart", Restart::Stop),
+            ("session 61 s apart", Restart::None),
+            ("session ended earlier", Restart::Stop),
+            ("one session across", Restart::None),
+            ("two workloads", Restart::None),
+            ("a row past the gap", Restart::None),
+            ("episode 15 s apart", Restart::Engine),
+            ("episode 16 s apart", Restart::None),
+            ("episode and session", Restart::None),
+        ]
+    );
+}
+
+/// Item 627 (BC-3730): split sessions show a stop of the collector, split episodes under one session across the gap a
+/// restart of the analytics engine (it ends the episodes and keeps the session), and a split shows one restart, at the
+/// first gap after the earlier row's end: with an earlier gap of the stepped seconds after 990 s (998 s), a row that
+/// ended at 991 s (999 s) or before shows its split there, not at the gap after 1000 s.
+#[test]
+fn the_stored_rows_tell_an_engine_restart_from_a_stop_and_show_each_at_one_gap() {
+    let span = |session: bool, key: u64, start: i64, end: i64| store::RowSpan {
+        session,
+        key,
+        start: at(start),
+        end: at(end),
+    };
+    let between = |before: Option<i64>, rows: &[store::RowSpan]| {
+        Restarts::new(rows).between(before.map(at), at(1000), at(1010))
+    };
+    let cases = [
+        (
+            "episodes and session split",
+            None,
+            vec![
+                span(false, 7, 0, 1001),
+                span(false, 7, 1012, 2000),
+                span(true, 1, 0, 1001),
+                span(true, 1, 1012, 2000),
+            ],
+        ),
+        (
+            "episodes split, one session across",
+            None,
+            vec![
+                span(false, 7, 0, 1001),
+                span(false, 7, 1012, 2000),
+                span(true, 1, 0, 2000),
+            ],
+        ),
+        (
+            "session split, a previous gap",
+            Some(990),
+            vec![span(true, 1, 0, 1001), span(true, 1, 1015, 2000)],
+        ),
+        (
+            "session ended after the previous gap",
+            Some(990),
+            vec![span(true, 1, 0, 992), span(true, 1, 1015, 2000)],
+        ),
+        (
+            "session ended at the previous gap",
+            Some(990),
+            vec![span(true, 1, 0, 991), span(true, 1, 1015, 2000)],
+        ),
+        (
+            "episode ended before the previous gap",
+            Some(998),
+            vec![span(false, 7, 0, 998), span(false, 7, 1010, 2000)],
+        ),
+    ];
+    let found: Vec<(&str, Restart)> = cases
+        .iter()
+        .map(|(c, before, rows)| (*c, between(*before, rows)))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("episodes and session split", Restart::Stop),
+            ("episodes split, one session across", Restart::Engine),
+            ("session split, a previous gap", Restart::Stop),
+            ("session ended after the previous gap", Restart::Stop),
+            ("session ended at the previous gap", Restart::None),
+            ("episode ended before the previous gap", Restart::None),
         ]
     );
 }

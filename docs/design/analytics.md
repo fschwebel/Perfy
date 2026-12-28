@@ -848,21 +848,42 @@ before it runs as a service (AGENTS.md §6).
   back to the start of their process's run: a lower level the process held before W lowered the online baseline,
   not the replay's, so a relabelled second can read less `s` or `shared_p` than the online one did (the 30 s start
   baseline before version 16 had the same limit for a process that started before W). Episodes and sessions belong to the block of their start; the tail gives their
-  end. The store records no collector restart, but its episodes and sessions show one (item 607's review, BC-3721,
-  `relabel::Restarts`): the online classifier merges two runs of one key (sessions: the workload; episodes: the
-  resource and the entity) separated by at most its merge gap (60 s, 15 s), except at its stop, which ends them, so
-  two stored rows of one key, the second starting after a gap of the stepped seconds and at most the merge gap after
-  the first ends, show a stop in that gap, and the replay ends its episodes and its session there, as at a version
-  change. A gap the online classifier continued (seconds it never got, a stall of the inputs) shows one row across it
-  and is continued by the replay too. A plan reads these rows once, with one search of each table over its end index
-  (each row that ends after W, as the rewrite's delete reads the rows that end after its first run's start), and
-  keeps at most 65,536 per table (`relabel::ROW_SPANS_MAX`, 2 MiB each), those that end first in `[W, tail limit +
-  61 s)`. Not seen, so the replay continues an episode or session where the online classifier ended it: a stop after
-  which the restarted classifier began no row of the same key within the merge gap, a crash restart (the crash wrote
-  no row: a relabel of the block before the boundary, its versions unknown, with the next block current then stores
-  the restart's part twice; read in the code, not run), and the rows past the bound. A gap followed, after a short
-  run of another workload, by a session of the workload that the switch ended reads as a stop too: the episodes the
-  replay holds open across the gap end there, where the online classifier continued them. Tested: relabelling
+  end. The store records neither a collector restart nor a restart of the analytics engine; the replay reads them
+  from its episodes and sessions, and only at a gap of the stepped seconds (item 607's review, BC-3721; item 627,
+  BC-3730; `relabel::Restarts`). The online classifier merges two runs of one key (sessions: the workload; episodes:
+  the resource and the entity) separated by at most its merge gap (60 s, 15 s), except where it ends them: its stop
+  ends the episodes and the session; a restart of its engine (an inventory snapshot that changes the facts, the LE-02
+  rebind, a configuration reload, the restart after a caught panic) ends the episodes and keeps the session. So two
+  stored rows of one key, the second starting after a gap of the stepped seconds and at most the merge gap after the
+  first ends, show an end in that gap. Split sessions show a stop: the replay ends its episodes and its session
+  there, as at a version change. Split episodes under a session that goes on show an engine restart (seconds the
+  online queue dropped at the restart make the gap): the replay ends its episodes there and continues its session.
+  A split shows one restart, at the first gap after the earlier row's end, so seconds dropped within the merge gap
+  after a stop (the load of a start) do not read as a second stop. A gap the online classifier continued (seconds it
+  never got, a stall of the inputs) shows one row across it and is continued by the replay too. A plan reads these
+  rows once, with one search of each table over its end index (each row that ends after W, as the rewrite's delete
+  reads the rows that end after its first run's start), and keeps at most 65,536 per table (`relabel::ROW_SPANS_MAX`,
+  2 MiB each), those that end first in `[W, tail limit + 61 s)`. The cases the rows do not show:
+  - An engine restart without a gap: the replay continues the episodes the online engine ended there, and the
+    rewrite replaces the online rows of each key that its row overlaps with that one row, over the same seconds;
+    nothing is lost or stored twice (tested). An inventory snapshot is replayed, so its restart also happens in the
+    replay.
+  - A stop whose sessions show no split (the restarted classifier began no session of the same workload within
+    60 s): the replay ends only the episodes there, if they show it, and its session tracker ends the session at its
+    last second of the workload when another workload or 60 s without it follows, the end the stop gave it (read in
+    the code).
+  - A stop after which the restarted classifier began no row of the same key within the merge gap, a crash restart
+    (the crash wrote no row: a relabel of the block before the boundary, its versions unknown, with the next block
+    current then stores the restart's part twice; read in the code, not run), and the rows past the bound: the replay
+    continues an episode or session where the online classifier ended it.
+  - A row that ended before an earlier gap within its merge gap of a stop (a key idle in the seconds before the
+    stop, with seconds dropped just before it) shows its split at that earlier gap: the replay ends its rows there,
+    and again at the stop that the other rows show.
+  - A gap followed, after a short run of another workload, by a session of the workload that the switch ended reads
+    as a stop: the episodes the replay holds open across the gap end there, where the online classifier continued
+    them.
+
+  Tested: relabelling
   an aged copy of a store gives the live store's labels, episodes, sessions and rollups exactly (§14). Further
   limits (N3R-F13):
   - The replay uses the `[analytics]` app map in effect when the block is relabelled, not the one of the recording
