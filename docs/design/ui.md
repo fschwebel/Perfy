@@ -467,9 +467,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   come and go every second around the lowest point). A missing or implausible
   input reads "No estimate" with why in one short line under it (item 620, A-03; `power::short_reason`, about 20
   characters, one row of the tile from a window 840 points wide at 100 % and 130 % text size, wrapped but never cut
-  at the minimum width): "Needs the Perfy agent" for a graphics card's board power while no Perfy agent serves the
-  session (Now's no-agent banner above the tiles offers Start Perfy agent), "GPU power not read" or "CPU power not
-  read" when nothing reads the input, "No GPU power reading" or "No CPU power reading" for an input with no value now,
+  at the minimum width): "Needs the Perfy agent" for the board power of an AMD or NVIDIA card (or of a card whose
+  vendor its key does not give) while no Perfy agent serves the session (Now's no-agent banner above the tiles says
+  so, and offers Start Perfy agent when the agent can be started from this window: it is installed, the window is
+  not elevated, and the session is the console's), "GPU power not read" or "CPU power not read" when nothing reads
+  the input (a card of another vendor, which the agent does not read, also without an agent), "No GPU power reading" or "No CPU power reading" for an input with no value now,
   "GPU power implausible" or "CPU power implausible". The hover text holds the full reason (`power::missing_reason`:
   the CPU power, or the board power of the named card and what it needs). With no power supply set (DEC-199, item
   220), the estimate assumes one: a 750 W 80 PLUS Gold supply on a desktop, a laptop power adapter with the laptop

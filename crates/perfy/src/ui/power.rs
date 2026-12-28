@@ -710,13 +710,20 @@ pub fn missing_reason(missing: Missing, s: &Sources) -> String {
 /// with the card's name, goes to the tile's hover text). Each form, about 20 characters, takes one row of the tile
 /// from a window 840 points wide at a text size of 100 % and 130 %, and wraps without being cut at the minimum window
 /// width (the tile has room for about 15 characters there). `no_agent`: the collector reports no Perfy agent in this
-/// session (the banner of Now, above the tiles, offers to start it): a graphics card's board power is read only by
-/// the agent (ADLX or NVML), so the agent is what a missing one needs, whether it was never read or has stopped.
+/// session (the banner of Now, above the tiles, says so, and offers Start Perfy agent when the agent can be started
+/// from this window). A graphics card's board power is read only by the agent, through ADLX for an AMD card and NVML
+/// for an NVIDIA card, so the agent is what a missing one needs, whether it was never read or has stopped; a card of
+/// another vendor (an Intel card: the agent has no source for it) reads "GPU power not read" instead, as starting the
+/// agent would not bring its board power (BC-3828).
 pub fn short_reason(missing: Missing, s: &Sources, no_agent: bool) -> &'static str {
     match missing {
         Missing::NoValue(Input::Cpu) if s.cpu.is_empty() => "CPU power not read",
         Missing::NoValue(Input::Cpu) => "No CPU power reading",
-        Missing::NoValue(Input::Gpu(_)) if no_agent => "Needs the Perfy agent",
+        Missing::NoValue(Input::Gpu(i))
+            if no_agent && s.cards.get(i).is_none_or(agent_may_read) =>
+        {
+            "Needs the Perfy agent"
+        }
         Missing::NoValue(Input::Gpu(i)) => match s.cards.get(i).and_then(|c| c.power) {
             None => "GPU power not read",
             Some(_) => "No GPU power reading",
@@ -724,6 +731,14 @@ pub fn short_reason(missing: Missing, s: &Sources, no_agent: bool) -> &'static s
         Missing::Implausible(Input::Cpu) => "CPU power implausible",
         Missing::Implausible(Input::Gpu(_)) => "GPU power implausible",
     }
+}
+
+/// Whether the Perfy agent may read `card`'s board power: an AMD (PCI vendor 1002) or NVIDIA (10DE) card, or one whose
+/// vendor its entity key does not give (no guess against the agent).
+fn agent_may_read(card: &Card) -> bool {
+    pci_id(&card.entity)
+        .and_then(|id| id.split_once(':').map(|(vendor, _)| vendor.to_owned()))
+        .is_none_or(|vendor| matches!(vendor.as_str(), "1002" | "10DE"))
 }
 
 /// "489 W".
@@ -2502,6 +2517,40 @@ mod tests {
                 "Needs the Perfy agent",
                 "GPU power not read",
                 "No GPU power reading",
+            ]
+        );
+    }
+
+    /// Item 620 (BC-3828): without an agent, a missing board power names the agent only for a card it can read (AMD,
+    /// NVIDIA, or a vendor the entity key does not give); an Intel card's reads "GPU power not read", as starting the
+    /// agent would not bring it.
+    #[test]
+    fn a_missing_board_power_names_the_agent_only_for_a_card_it_reads() {
+        let card = |pnp: &str| Sources {
+            cards: vec![Card {
+                entity: EntityKey::gpu(pnp).expect("key").as_str().to_owned(),
+                name: "GPU".to_owned(),
+                power: None,
+                load: None,
+            }],
+            ..Sources::default()
+        };
+        let lines: Vec<&str> = [
+            r"PCI\VEN_1002&DEV_7550&SUBSYS_0&REV_C0\4&0&0&0008",
+            r"PCI\VEN_10DE&DEV_2786&SUBSYS_0&REV_A1\4&1&0&0008",
+            r"PCI\VEN_8086&DEV_E20B&SUBSYS_0&REV_01\4&2&0&0008",
+            "no PCI id",
+        ]
+        .iter()
+        .map(|pnp| short_reason(Missing::NoValue(Input::Gpu(0)), &card(pnp), true))
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                "Needs the Perfy agent",
+                "Needs the Perfy agent",
+                "GPU power not read",
+                "Needs the Perfy agent",
             ]
         );
     }

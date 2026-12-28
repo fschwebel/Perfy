@@ -270,20 +270,41 @@ fn tile_line(name: &str) -> String {
 /// The name of the tile's line under "No estimate" (item 620).
 const REASON: &str = perfy::ui::pages::now::POWER_REASON;
 
-/// The hover text of the Power (estimated) tile as the harness's window builds it with `setting`.
-fn power_hover(
-    h: &egui_kittest::Harness<'static, perfy::ui::app::App>,
-    setting: &PowerSetting,
-) -> String {
-    let app = h.state();
-    perfy::ui::pages::now::power_summary(
-        &app.model,
-        app.profile(),
-        setting,
-        &perfy::ui::power::Asked::default(),
-    )
-    .hover
-    .unwrap_or_default()
+/// The hover text of the Power (estimated) tile as the window shows it: the tooltip of the tile's click target while
+/// the pointer is on it (a tooltip is a label, whose text AccessKit keeps as its value and label). Its first line is
+/// the click target's name, then come the trend when there is one and the tile's own text.
+fn shown_hover(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) -> String {
+    use egui_kittest::kittest::NodeT;
+    let target = [
+        perfy::ui::pages::now::POWER_OPEN_SETTINGS,
+        perfy::ui::pages::now::POWER_OPEN_HISTORY,
+    ]
+    .into_iter()
+    .find(|n| h.query_by_label(n).is_some())
+    .expect("the Power tile's click target");
+    let first = format!("{target}\n");
+    assert!(
+        h.query_all_by_label_contains(&first).next().is_none(),
+        "a tooltip before the hover"
+    );
+    h.get_by_label(target).hover();
+    h.run_steps(60);
+    let text = h
+        .query_all_by_label_contains(&first)
+        .map(|n| {
+            n.value()
+                .unwrap_or_else(|| n.accesskit_node().label().unwrap_or_default())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.hover_at(egui::pos2(0.0, 0.0));
+    h.run_steps(10);
+    text
+}
+
+/// The supply hint as the hover text ends with it while no power supply is chosen and there is no estimate.
+fn hint_line() -> String {
+    format!("{}.", perfy::ui::pages::now::POWER_NOT_SET_HINT)
 }
 
 /// Item 220: without a power supply chosen the tile still estimates, from an assumed 750 W 80 PLUS Gold supply
@@ -458,13 +479,16 @@ fn the_tile_shows_the_cost_of_the_day_when_a_price_is_set() {
 #[test]
 fn a_missing_graphics_card_power_gives_no_estimate_and_names_the_card() {
     for look in [DARK, LIGHT] {
-        let h = now_harness(trace(), look, titanium_1000());
+        let mut h = now_harness(trace(), look, titanium_1000());
         assert_eq!(value_of(&h, TILE), perfy::ui::pages::now::POWER_NO_ESTIMATE);
         assert_eq!(value_of(&h, &tile_line(REASON)), "GPU power not read");
-        assert_eq!(
-            power_hover(&h, &titanium_1000()),
-            "The board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or NVIDIA \
-             graphics driver; About, Sources shows their state)."
+        let hover = shown_hover(&mut h);
+        assert!(
+            hover.ends_with(
+                "\nThe board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or \
+                 NVIDIA graphics driver; About, Sources shows their state)."
+            ),
+            "{hover}"
         );
         assert!(!has_value(&h, &tile_line("CPU")));
         assert!(!has_value(&h, &tile_line("Energy today")));
@@ -1536,7 +1560,7 @@ fn a_missing_cpu_power_names_the_sdk_on_amd_only_in_both_themes() {
         ),
     ] {
         for look in [DARK, LIGHT] {
-            let h = now_harness_with(
+            let mut h = now_harness_with(
                 no_cpu_power.clone(),
                 look,
                 titanium_1000(),
@@ -1549,15 +1573,16 @@ fn a_missing_cpu_power_names_the_sdk_on_amd_only_in_both_themes() {
             );
             // Item 620: the tile's line is short; the hover text says what brings the reading.
             assert_eq!(
-                [
-                    value_of(&h, &tile_line(REASON)),
-                    power_hover(&h, &titanium_1000())
-                ],
-                [
-                    "CPU power not read".to_owned(),
-                    format!("Perfy has no CPU power reading on this PC {needs}.")
-                ],
+                value_of(&h, &tile_line(REASON)),
+                "CPU power not read",
                 "{vendor}"
+            );
+            let hover = shown_hover(&mut h);
+            assert!(
+                hover.ends_with(&format!(
+                    "\nPerfy has no CPU power reading on this PC {needs}."
+                )),
+                "{vendor}: {hover}"
             );
         }
     }
@@ -1751,10 +1776,13 @@ fn without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes() {
                 .is_some(),
             "the banner's Start button"
         );
-        assert_eq!(
-            power_hover(&h, &PowerSetting::default()),
-            "The board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or NVIDIA \
-             graphics driver; About, Sources shows their state).\nChoose your power supply in Settings."
+        let hover = shown_hover(&mut h);
+        assert!(
+            hover.ends_with(
+                "\nThe board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or \
+                 NVIDIA graphics driver; About, Sources shows their state).\nChoose your power supply in Settings."
+            ),
+            "{hover}"
         );
         h.get_by_label(perfy::ui::pages::now::POWER_OPEN_SETTINGS)
             .click();
@@ -1763,14 +1791,62 @@ fn without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes() {
     }
 }
 
+/// Item 620 (BC-3828): with no Perfy agent in the session, a discrete card of a vendor the agent has no source for
+/// (an Intel card, PCI vendor 8086) reads "GPU power not read", not "Needs the Perfy agent": starting the agent would
+/// not bring its board power. The hover text still holds the full reason, then the supply hint. Both themes.
+#[test]
+fn without_the_agent_a_card_it_cannot_read_is_not_said_to_need_it_in_both_themes() {
+    // The committed trace's discrete card, given an Intel PCI id (its series keep their values).
+    let mut intel = trace();
+    let mut renamed = 0;
+    for s in &mut intel.header.series {
+        let key = s.desc.key.entity.as_str();
+        if key.contains("VEN_1002&DEV_7550") {
+            let new = key.replace("VEN_1002&DEV_7550", "VEN_8086&DEV_E20B");
+            s.desc.key.entity = perfy_model::identity::EntityKey::parse(&new).expect("an entity");
+            renamed += 1;
+        }
+    }
+    assert!(renamed > 0, "the trace has the discrete card's series");
+    let inventory = inventory(&[
+        ("gpu.0.device", "1002:13c0"),
+        ("gpu.0.name", "AMD Radeon(TM) Graphics"),
+        ("gpu.0.kind", "integrated"),
+        ("gpu.1.device", "8086:e20b"),
+        ("gpu.1.name", "Intel discrete graphics"),
+        ("gpu.1.kind", "discrete"),
+    ]);
+    for look in [DARK, LIGHT] {
+        let source = perfy::ui::source::trace::TraceSource::new(intel.clone())
+            .with_inventory(inventory.clone())
+            .with_status(no_agent_status());
+        let mut h = source_harness(source, look);
+        h.state_mut().set_power_setting(PowerSetting::default());
+        for _ in 0..3 {
+            h.run();
+        }
+        assert_eq!(visible_lines(&h), ["No estimate", "GPU power not read"]);
+        let hover = shown_hover(&mut h);
+        assert!(
+            hover.ends_with(&format!(
+                "\nThe board power of Intel discrete graphics is not read (the Perfy agent reads it through the \
+                 AMD or NVIDIA graphics driver; About, Sources shows their state).\n{}",
+                hint_line()
+            )),
+            "{hover}"
+        );
+    }
+}
+
 /// Item 620 (BC-3828): each missing input gives its own short line under "No estimate", with a power supply chosen
-/// or not, and the hover text holds the full reason (`power::missing_reason`), in both themes.
+/// or not, and the hover text the window shows ends with the full reason (`power::missing_reason`), followed by the
+/// supply hint only while no supply is chosen, in both themes.
 #[test]
 fn each_missing_input_gives_its_short_line_and_the_full_reason_in_the_hover() {
     use perfy::ui::prefs::TextSize;
     for (what, trace, status, line) in missing_cases() {
         for (look, setting) in [(DARK, titanium_1000()), (LIGHT, PowerSetting::default())] {
-            let h = reason_harness(
+            let mut h = reason_harness(
                 (trace.clone(), status.clone()),
                 look,
                 setting.clone(),
@@ -1785,9 +1861,21 @@ fn each_missing_input_gives_its_short_line_and_the_full_reason_in_the_hover() {
                     perfy::ui::power::live(&app.model, &psu, &s).expect_err("no estimate");
                 perfy::ui::power::missing_reason(missing, &s)
             };
-            let hover = power_hover(&h, &setting);
-            let first = hover.lines().next().unwrap_or_default().to_lowercase();
-            assert_eq!(first, format!("{full}.").to_lowercase(), "{what}: {hover}");
+            // The tile's text: the reason as a sentence, then the hint only without a chosen supply.
+            let mut chars = full.chars();
+            let sentence = chars
+                .next()
+                .map(|c| c.to_uppercase().chain(chars).collect::<String>())
+                .unwrap_or_default();
+            let tail = match setting.psu {
+                PsuChoice::NotSet => format!("\n{sentence}.\n{}", hint_line()),
+                _ => format!("\n{sentence}."),
+            };
+            let hover = shown_hover(&mut h);
+            assert!(hover.ends_with(&tail), "{what}: {hover}");
+            if setting.psu != PsuChoice::NotSet {
+                assert!(!hover.contains(&hint_line()), "{what}: {hover}");
+            }
         }
     }
 }

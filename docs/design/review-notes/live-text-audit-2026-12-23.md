@@ -150,8 +150,9 @@ Ordered by severity, then by ID; sections 3 to 5 give each finding's page, text,
 - Status: fixed by item 620 (2026-12-28, option B of Q1 with a short line): without an estimate the tile shows
   "No estimate" and why in one short line ("Needs the Perfy agent" here; `ui/power.rs` `short_reason`), the full
   reason in the hover text, then the power-supply hint while no supply is chosen; beside an estimate the hint stays
-  as item 220 shows it. Tests: `crates/perfy/tests/ui_power.rs`
-  `without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes` and the two tests after it.
+  as item 220 shows it. A card of a vendor the agent does not read (an Intel card) reads "GPU power not read" also
+  without an agent. Tests: `crates/perfy/tests/ui_power.rs`
+  `without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes` and the three tests after it.
 
 ### R-B-01 A false warning on the Windows System log source (Minor)
 
