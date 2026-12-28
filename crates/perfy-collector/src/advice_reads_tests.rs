@@ -2775,9 +2775,10 @@ fn day2_per_minute(store: &Seeded) -> (Vec<(i64, i64, perfy_wire::timeline::NotR
 /// minute rollups of the label series: the per-minute view over the day names the block's minutes with a tick
 /// (00:00-02:00, not the hours to the block's end without a tick), "moved to quarantine", as before the deletion.
 /// Before (review 531-correctness-2), it gave no span, and the window worded those minutes "Not recorded" again. The
-/// per-second view over the night gives no span, as for every block whose raw rows are deleted: no second of the range
-/// is stored, and the moved chunk's span is the stretches of its ticks without a sample (item 581), of which none is
-/// read.
+/// per-second view over the night gives no span, as for every moved chunk whose raw rows are deleted: no second of the
+/// range is stored, and the moved chunk's span is the stretches of its ticks without a sample (item 581), of which none
+/// is read. A moved ticks row still gives its whole block
+/// (`a_moved_label_ticks_row_whose_raw_day_was_deleted_keeps_its_block_not_read_whole`).
 #[test]
 fn a_moved_label_block_whose_raw_day_was_deleted_is_named_from_the_minute_rollups() {
     use perfy_wire::timeline::{NotReadCause, TimelinePer};
@@ -2818,6 +2819,36 @@ fn a_moved_label_block_without_raw_rows_or_rollups_has_no_not_read_span() {
         delete_rollup_day(s, DAY2, &[60, 3600]);
     });
     assert_eq!(day2_per_minute(&store), (Vec::new(), 0));
+}
+
+/// Review 592-robustness-1 (BC-3766): a label block whose ticks row the daily job moved to quarantine keeps its whole
+/// extent unknown once the raw retention has deleted its day (the quarantine row stays with the history): the
+/// per-second view over the night names it whole, "moved to quarantine", and the per-minute view over the day names
+/// the same minutes as before the deletion (every minute of the block without a second in the label rollups). Its
+/// ticks were never known, so the raw rows' deletion does not change it, unlike a moved chunk, whose per-second span
+/// is the stretches of ticks no longer stored.
+#[test]
+fn a_moved_label_ticks_row_whose_raw_day_was_deleted_keeps_its_block_not_read_whole() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let store = Seeded::build_with("advice-reads-592-ticks-row", &mut Rng::new(5316), &[]);
+    let row = spoil_label_ticks(&store);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    perfy_store::quarantine::move_row(&conn, &row)
+        .expect("move")
+        .expect("moved");
+    drop(conn);
+    let minutes_before = day2_per_minute(&store);
+    delete_raw_day(&store, DAY2);
+    assert_eq!(
+        (
+            not_read_of(&timeline_not_read(&store, NIGHT, TimelinePer::Second)),
+            day2_per_minute(&store) == minutes_before && !minutes_before.0.is_empty(),
+        ),
+        (
+            (vec![(NIGHT.0, NIGHT.1, NotReadCause::Quarantined)], 0),
+            true
+        )
+    );
 }
 
 /// Item 592 (BC-3766): with the second day's raw rows deleted and the minute rollup of one label series of that day

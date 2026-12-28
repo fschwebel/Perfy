@@ -778,7 +778,8 @@ Resolution = max(sensor LSB, analysis step):
   left out of the rollups (item 531, `timeline::minute_unread`: the block's minutes that hold one of its ticks and no
   second in the rollups, the ticks read over the whole block, BC-3577; once the raw retention has deleted the block's
   day, the minutes, or after the minute retention the hours, in which the day's numeric rollups of a label series hold
-  a sample, item 592, BC-3766; none once those are deleted too) in a note, and `TimelineNotRead` carries them as
+  a sample, item 592, BC-3766; none once those are deleted too; every minute without a second in the rollups at
+  every age for a block whose ticks row was moved, its ticks being unknown) in a note, and `TimelineNotRead` carries them as
   not-read spans, which the window words "Not read" instead of a gap ([ipc.md](ipc.md) §6.3). Tested: L2 buckets are
   the sums of their L1 buckets, the blob round-trips and survives 10^5 arbitrary inputs, the stored rollup equals the
   live one, the overlaps equal a per-second count, the version 1 golden decodes without overlaps, the rollups equal
