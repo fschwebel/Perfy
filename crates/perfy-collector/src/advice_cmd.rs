@@ -2013,6 +2013,10 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         labels: fold.labels.into_iter().collect(),
         labels_not_read,
         labels_unread,
+        labels_days_left_out: labels_left_out
+            .iter()
+            .map(|d| Date::of(Timestamp::from_micros(d.saturating_mul(DAY_US))))
+            .collect(),
         fallback: Vec::new(),
         limit_growths: limit_growths(&seconds_in),
         limit_high_max_bytes: fold.limit_max as u64,
@@ -5206,6 +5210,7 @@ mod tests {
             labels: fold.labels.into_iter().collect(),
             labels_not_read: 0,
             labels_unread: labels_error.is_some(),
+            labels_days_left_out: Vec::new(),
             fallback: Vec::new(),
             limit_growths: limit_growths(&seconds_in),
             limit_high_max_bytes: fold.limit_max as u64,

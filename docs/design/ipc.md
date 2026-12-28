@@ -285,7 +285,9 @@ relabel's share, the note of merged runs: `perfy_wire::advice::is_read_back`), t
 platform facts line before it (item 559), and leave out the others from the last one back
 (`perfy_wire::advice::capped_keeping`, item 597): first the notes of the events read that are not read back, which follow
 the paragraph, then the optional lines (the samples not read, the stress hours and the like), which the evaluation writes
-just before the platform facts line (item 559); the lists of
+just before the platform facts line (item 559); a caveat that changes an item's conclusion is therefore stated in the
+item as well, never only in an optional line: the days left out of X.memory's daily memory peaks and of D4's workload
+labels are evidence lines of those items (items 611 and 575, BC-820, [advisor.md](advisor.md) §3 D4 and §12.2b); the lists of
 structured entries (items, workload sections, states, limiters, metrics) keep their first entries, and the events
 their most important (every setting and device change, then the newest 32 runs, then the annotations, the other runs and the newest minor changes; D11, DEC-134, H3-07, `perfy_model::change`), oldest
 first; the wire has no count field for them (SG3A-F18), so the count left out is an input line of `AdviceReply`

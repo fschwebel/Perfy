@@ -2441,6 +2441,29 @@ fn gib_of_mib(mib: u64) -> String {
 pub const D4_LABELS_MISSING: &str =
     "telemetry label.workload of the high-commit seconds (not read, named in the inputs)";
 
+/// D4's evidence line of the days whose workload labels were left out (items 575 and 559): "workload labels of the
+/// high-commit seconds: 1 day left out (2026-10-05) because a block of its labels could not be read, so the workload
+/// of that day's high-commit seconds is not known"; `None` without such a day.
+fn d4_labels_left_out(m: &MemorySummary) -> Option<Evidence> {
+    let days = &m.detail.labels_days_left_out;
+    if days.is_empty() {
+        return None;
+    }
+    let (whose, of) = if days.len() == 1 {
+        ("its", "that day's")
+    } else {
+        ("their", "those days'")
+    };
+    Some(Evidence::telemetry(
+        "label.workload",
+        format!(
+            "workload labels of the high-commit seconds: {} because a block of {whose} labels could not be read, so \
+             the workload of {of} high-commit seconds is not known",
+            super::words::days_left_out(days)
+        ),
+    ))
+}
+
 /// D4 commit pressure, its cause and its episodes first among the evidence (DEC-206), and Windows' own low virtual
 /// memory warnings of the System log (G-01).
 pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
@@ -2454,6 +2477,12 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             .is_some_and(|m| m.detail.labels_unread)
         {
             item.missing.push(D4_LABELS_MISSING.to_owned());
+        }
+        // Items 575 and 559 (BC-3494, BC-820): the days whose labels were left out, right after the cause they change,
+        // so that the reply's cap of Inputs lines, which may cut the Inputs line that names them, does not hide them.
+        if let Some(line) = telemetry.memory.as_ref().and_then(d4_labels_left_out) {
+            let at = item.evidence.len().min(2);
+            item.evidence.insert(at, line);
         }
     }
     // G-01 (REL-F10, item 409): what the System log says, as evidence and as a sentence of every concluded item that

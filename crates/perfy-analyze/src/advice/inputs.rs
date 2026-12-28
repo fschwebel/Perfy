@@ -107,6 +107,11 @@ pub struct CommitDetail {
     /// No label of the high seconds is known (I3): the label series did not read, or every day of high seconds was
     /// left out (item 575). The cause line has no labels, and D4 names the missing input.
     pub labels_unread: bool,
+    /// Items 575 and 559 (BC-3494, BC-820): the UTC days, oldest first, whose high seconds' labels were left out (their
+    /// `label.workload` block is unknown); empty after a read error of the labels, which the Inputs paragraph names.
+    /// D4 states them in its own item, since the reply's cap of Inputs lines may cut the line that names them. BOUND:
+    /// at most one per day of D4's window.
+    pub labels_days_left_out: Vec<Date>,
     /// The stored COMMIT episodes of the window with their top lists: the cause when no process row was read.
     pub fallback: Vec<EpisodeSummary>,
     /// Times the commit limit rose while commit was high (Windows enlarging the page file), and the highest limit of

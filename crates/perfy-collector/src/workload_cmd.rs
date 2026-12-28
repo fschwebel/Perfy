@@ -1794,14 +1794,15 @@ impl StressMinutes<'_> {
 /// out, the shorter days are still left out, and with only shorter days left there are no peaks, never the peak of a
 /// few minutes after a boot. Before, one span on any day gave no peaks for the whole window, so one block moved to
 /// quarantine (item 584, [`crate::advice_reads::query_known`]) withheld the need for as long as its quarantine row lay
-/// in the window. Cost (advisor.md §12.2b): the need may be understated when the peak fell on a day left out; the
-/// Inputs paragraph says so. Only the rows this function reads count: a `mem.commit` block, or a `mem.total` or
-/// `mem.available` block of a day that holds `mem.commit` minutes (the other two are read only on such days); a
-/// ticks row of the memory group, which every read of a series of the group lists (`quarantine::raw_blocks_of`),
-/// whichever series' data it held; a moved block of another `mem.*` series (`mem.commit.limit`,
-/// `mem.pagefile.usage`), or a ticks row of another sample group, leaves out nothing. A moved row counts only where
-/// its block reads as not read: from raw data, or where the rollup of its day holds no sample over it; a day rolled
-/// up while the row decoded reads its rollup, and the moved row changes nothing. Tests (items 617 and 611):
+/// in the window. Cost (advisor.md §12.2b): the need may be understated when the peak fell on a day left out; X.memory
+/// (`WorkloadTelemetry::memory_need_days_left_out`) and the Inputs paragraph say so. Only the rows this function
+/// reads count: a `mem.commit` block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit`
+/// minutes (the other two are read only on such days); a ticks row of the memory group, which every read of a series
+/// of the group lists (`quarantine::raw_blocks_of`), whichever series' data it held; a moved block of another `mem.*`
+/// series (`mem.commit.limit`, `mem.pagefile.usage`), or a ticks row of another sample group, leaves out nothing. A
+/// moved row counts only where its block reads as not read: from raw data, or where the rollup of its day holds no
+/// sample over it; a day rolled up while the row decoded reads its rollup, and the moved row changes nothing. Tests
+/// (items 617 and 611):
 /// `advice_points_tests::h1_01_leaves_out_the_day_of_a_moved_*` and `h1_01_sizes_the_need_with_a_moved_*`.
 fn memory_need(
     view: &StoreView,
@@ -3875,9 +3876,8 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
             String::new()
         } else {
             format!(
-                ", {} left out ({})",
-                perfy_analyze::advice::words::count(k, "day", "days"),
-                dates_list(&m.days_left_out)
+                ", {}",
+                perfy_analyze::advice::words::days_left_out(&m.days_left_out)
             )
         };
         out.push(format!(
@@ -3906,26 +3906,6 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
     }
     out
 }
-
-/// Item 611: the dates of an Inputs line, at most [`DATES_SHOWN`] of them and how many more: "2026-10-03, 2026-10-04,
-/// 2026-10-05 and 2 more".
-fn dates_list(dates: &[Date]) -> String {
-    let shown: Vec<String> = dates
-        .iter()
-        .take(DATES_SHOWN)
-        .map(Date::to_string)
-        .collect();
-    let more = dates.len().saturating_sub(DATES_SHOWN);
-    match shown.split_last() {
-        None => String::new(),
-        Some((last, [])) if more == 0 => last.clone(),
-        Some((last, rest)) if more == 0 => format!("{} and {last}", rest.join(", ")),
-        Some(_) => format!("{} and {more} more", shown.join(", ")),
-    }
-}
-
-/// The dates an Inputs line names before "and N more" (BC-820: the line shares the reply's caps).
-const DATES_SHOWN: usize = 3;
 
 /// The telemetry summary over `[now − WORKLOAD_DAYS, now]` (the tests' entry; the Advice reads [`telemetry_read`]).
 #[cfg(test)]
@@ -4028,6 +4008,12 @@ pub(crate) fn telemetry_read(
             Ok((peaks, read)) => (peaks, read, None),
             Err(e) => (None, MinutesRead::default(), Some(e)),
         };
+    // Items 611 and 559 (BC-3494, BC-820): the days left out, for X.memory's own item, where they decide the need
+    // (review 611-correctness-2: a need not sized for another reason does not name them as its cause).
+    let memory_need_days_left_out = match minutes.left_out_need {
+        LeftOutNeed::Sized | LeftOutNeed::NotSized => minutes.days_left_out.clone(),
+        LeftOutNeed::Other => Vec::new(),
+    };
     mark("telemetry: memory need");
     // DEC-152: the cool-start clock first, an optional input (a read error leaves the per-episode reference alone).
     let (learned, cool) = match crate::advice_cmd::optional(cool_start_clock(
@@ -4129,6 +4115,7 @@ pub(crate) fn telemetry_read(
         cross_days,
         stress_tools,
         memory_need,
+        memory_need_days_left_out,
         game_vram,
         game_vram_holders,
         cooling,

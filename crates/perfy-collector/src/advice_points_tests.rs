@@ -3365,3 +3365,39 @@ fn the_advice_reply_cuts_only_the_optional_inputs_lines() {
         "{body:#?}\n{kept:#?}"
     );
 }
+
+/// Items 575 and 559 (BC-3494, BC-820): D4 states the day whose workload labels were left out in its own evidence,
+/// right after its cause, so that a reply whose Inputs lines pass the cap of 16 still says that the workload of that
+/// day's high-commit seconds is not known. The first day's `label.workload` chunk moved to quarantine, and an
+/// evaluation without process-row reads, whose optional lines pass the cap (the labels line among them): the reply
+/// cuts the labels line, which names the day, and D4's evidence names it. Before, only that Inputs line named it.
+#[test]
+fn d4_states_the_day_its_labels_left_out_when_the_reply_cuts_its_inputs_line() {
+    let store = Store::build("points-559-d4-labels");
+    store.quarantine_chunk("label.workload", &EntityKey::system(), T0);
+    let e = crate::advice_cmd::evaluate_bounded(
+        &store.view(),
+        ts(END),
+        None,
+        &crate::advice_cmd::StressHours::with_budget(0),
+    )
+    .expect("advice");
+    let reply = crate::ipc::advice_wire::inputs_lines(&e.inputs, Vec::new());
+    let d4 = crate::ipc::advice_wire::day0_item(day0(&e, RuleId::D4));
+    let evidence: Vec<&str> = d4.evidence.iter().map(|l| l.value.as_str()).collect();
+    let named = format!(
+        "{D4_LABELS_LINE}: 1 day left out ({}) because a block of its labels could not be read, so the workload of \
+         that day's high-commit seconds is not known",
+        date_of(T0)
+    );
+    assert_eq!(
+        (
+            inputs_line(&e, D4_LABELS_LINE).contains("1 day left out"),
+            reply.iter().any(|l| l.as_str().starts_with(D4_LABELS_LINE)),
+            evidence.get(2).copied(),
+        ),
+        (true, false, Some(named.as_str())),
+        "{}\n{evidence:#?}",
+        e.inputs
+    );
+}

@@ -1356,6 +1356,133 @@ fn the_ram_purchase_follows_the_stored_peaks_and_the_installed_memory() {
     );
 }
 
+/// What a reply over the cap of Inputs lines says of the day H1-01 left out ([`reply_with_a_day_left_out`]).
+#[derive(Debug, PartialEq)]
+struct DayLeftOut {
+    /// Whether the evaluation's Inputs paragraph names the day, and whether the reply's Inputs lines still do.
+    in_paragraph: bool,
+    in_reply_inputs: bool,
+    /// X.memory's evidence line that names it, as the reply carries it.
+    in_item: Option<String>,
+}
+
+/// Items 611 and 559: `days` days of memory pressure (700 s a day from 10:00 UTC, commit 93 % of 88 GiB), each after
+/// `idle` minutes from 09:00 with one idle base second each, on 2 x 32 GiB of DDR5, with the third day's
+/// `mem.commit` chunk (08:00 to 12:00, or the day's once compacted) moved to quarantine, evaluated the day after the
+/// last; the reply's Inputs lines take the notes of an events read over both of its caps with refused rows (two of
+/// them read back, so kept), which passes their cap of 16. Returns what the reply says of the day, and the day.
+fn reply_with_a_day_left_out(name: &str, days: i64, idle: i64) -> (DayLeftOut, Date) {
+    let dir = TestDir::new(name);
+    let f5 = traces::f5();
+    let base = fixture_common::base(0);
+    // One second a minute is a minute of memory data for the day-length rule, at a sixtieth of the replay's frames.
+    let mut inputs: Vec<SecondInput> = (0..days)
+        .flat_map(|d| (0..idle).map(move |m| (d, m)))
+        .flat_map(|(d, m)| hold(&base, d * DAY + 9 * 3600 + m * 60, 1))
+        .collect();
+    inputs.extend(daily(&f5[0], days, 700, "blender.exe"));
+    inputs.sort_by_key(|i| i.t);
+    drop(replayed_with(&dir, &inputs, &TWO_32_DDR5));
+    let db = dir.join("data").join(crate::datadir::DB_FILE);
+    let day = T0 + 2 * DAY;
+    // The 4 h block of the day's data, or the day's block when the daily job compacted the day.
+    let block = [day + 8 * 3600, day]
+        .into_iter()
+        .map(Timestamp::from_secs)
+        .find(|b| crate::relabel::tests::spoil_chunks(&db, "mem.commit", *b) == 1)
+        .expect("the third day's mem.commit chunk");
+    {
+        let view = StoreView::open(&db).expect("view");
+        let entries = view.series().expect("catalogue");
+        let e = find(&entries, "mem.commit", "mem").expect("mem.commit");
+        let row = view
+            .read_series(e.id, block, Timestamp::from_secs(day + DAY))
+            .expect("read")
+            .corrupt
+            .into_iter()
+            .find(|c| c.ts == block)
+            .expect("the spoiled chunk");
+        let conn = open(&db, Access::ReadWrite).expect("open");
+        perfy_store::quarantine::move_row(&conn, &row)
+            .expect("move")
+            .expect("moved");
+    }
+    let view = StoreView::open(&db).expect("view");
+    let now = Timestamp::from_secs(T0 + days * DAY + 12 * 3600);
+    let e = crate::advice_cmd::evaluate(&view, now).expect("advice");
+    let x = e
+        .workload
+        .cross
+        .iter()
+        .find(|i| i.rule.id() == "X.memory")
+        .expect("X.memory");
+    let item = crate::ipc::advice_wire::telemetry_item(x);
+    let inputs = crate::ipc::advice_wire::inputs_lines(
+        &e.inputs,
+        vec![
+            crate::ipc::sessions_wire::events_note(5),
+            perfy_wire::advice::refused_events_note(2, None),
+            perfy_wire::advice::capped_events_note(12),
+        ],
+    );
+    let date = Date::of(Timestamp::from_secs(day));
+    let named = format!("1 day left out ({date})");
+    (
+        DayLeftOut {
+            in_paragraph: e.inputs.contains(&named),
+            in_reply_inputs: inputs.iter().any(|l| l.as_str().contains(&named)),
+            in_item: item
+                .evidence
+                .iter()
+                .map(|l| l.value.as_str())
+                .find(|l| l.contains(&named))
+                .map(str::to_owned),
+        },
+        date,
+    )
+}
+
+/// Items 611 and 559 (BC-3494, BC-820): X.memory states the day left out of its daily peaks in its own evidence, so
+/// that a reply whose Inputs lines pass the cap of 16 still says that the typical peak may be too low. Four days,
+/// each with 50 idle minutes before 700 s of memory pressure (over 60 minutes of memory data), the third day's
+/// `mem.commit` chunk moved to quarantine: the other three days size the peak; the reply cuts the Inputs line of
+/// samples not read, which names the day, and X.memory's evidence names it next to the peak. Before, only that
+/// Inputs line named it, and the reply showed the peak of the other days with no word of the day left out.
+#[test]
+fn x_memory_states_the_day_left_out_of_a_sized_peak_when_the_reply_cuts_its_inputs_line() {
+    let (read, date) = reply_with_a_day_left_out("workload-ram-left-out-sized", 4, 50);
+    assert_eq!(
+        read,
+        DayLeftOut {
+            in_paragraph: true,
+            in_reply_inputs: false,
+            in_item: Some(format!(
+                "daily peaks of memory use: 1 day left out ({date}) because its memory data could not be read, so the \
+                 typical daily peak may be too low"
+            )),
+        }
+    );
+}
+
+/// Items 611 and 559: with the only day long enough to give a peak left out (six days of 700 s of memory pressure,
+/// the third day's chunk moved: that day counts as a day of 60 minutes or more, review 611-correctness-1), no peak is
+/// known; the reply cuts the Inputs line that says so, and X.memory's evidence names the day with the missing peaks.
+#[test]
+fn x_memory_states_the_day_left_out_of_a_peak_not_known_when_the_reply_cuts_its_inputs_line() {
+    let (read, date) = reply_with_a_day_left_out("workload-ram-left-out-unsized", 6, 0);
+    assert_eq!(
+        read,
+        DayLeftOut {
+            in_paragraph: true,
+            in_reply_inputs: false,
+            in_item: Some(format!(
+                "daily peaks of memory use: 1 day left out ({date}) because its memory data could not be read, so the \
+                 typical daily peak is not known"
+            )),
+        }
+    );
+}
+
 /// H1-01 with H1-04: a day whose highest minute had a stress tool running takes its next minute without one.
 #[test]
 fn the_daily_memory_peak_skips_stress_tool_minutes() {
@@ -2359,26 +2486,6 @@ fn d4_and_the_memory_need_keep_their_reads_when_the_cross_scan_could_spend_the_b
             .contains("were not checked for a running stress test"),
         "{}",
         starved.1
-    );
-}
-
-/// Item 611 (BC-820): the days H1-01 left out are named up to three, then counted, so that the part stays short in
-/// the one line of samples not read.
-#[test]
-fn the_days_left_out_of_the_memory_need_are_named_up_to_three() {
-    let day = |n: i64| Date::of(Timestamp::from_secs(T0 + n * 86_400));
-    let text = |n: i64| dates_list(&(0..n).map(day).collect::<Vec<_>>());
-    let named = [text(0), text(1), text(2), text(3), text(5)];
-    let (d0, d1, d2) = (day(0), day(1), day(2));
-    assert_eq!(
-        named,
-        [
-            String::new(),
-            format!("{d0}"),
-            format!("{d0} and {d1}"),
-            format!("{d0}, {d1} and {d2}"),
-            format!("{d0}, {d1}, {d2} and 2 more"),
-        ]
     );
 }
 

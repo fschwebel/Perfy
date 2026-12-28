@@ -510,6 +510,13 @@ pub struct WorkloadTelemetry {
     /// Per UTC day, the highest minute of memory use (the larger of commit and in-use memory) without the minutes in
     /// which a stress tool ran (H1-01): X.memory sizes the RAM kit from it.
     pub memory_need: Option<Peaks>,
+    /// Items 611 and 559 (BC-3494, BC-820): the UTC days, oldest first, that H1-01 left out of
+    /// [`WorkloadTelemetry::memory_need`] because their memory data could not be read, when they decide it: the need
+    /// is sized from the other days (and may be too low), or not sized because every day that could give a peak was
+    /// left out. Empty when no day was left out or the need was not sized for another reason (a peak minute not
+    /// checked for a stress tool, which its own Inputs line names). X.memory states them in its own item, since the
+    /// reply's cap of Inputs lines may cut the line that names them. BOUND: at most one per day of the window.
+    pub memory_need_days_left_out: Vec<Date>,
     /// Per game (the game of its GAME sessions, [`SessionSummary::game_image`]), the session peaks of its own GPU memory, local +
     /// non-local (H1-02): GAME.vram sizes the GPU class from it.
     pub game_vram: Vec<GameVram>,
@@ -631,6 +638,7 @@ impl WorkloadTelemetry {
             cross_days: Vec::new(),
             stress_tools: Vec::new(),
             memory_need: None,
+            memory_need_days_left_out: Vec::new(),
             game_vram: Vec::new(),
             game_vram_holders: None,
             cooling: None,
@@ -5730,17 +5738,34 @@ pub const RAM_SIZE_NOT_GIVEN: &str = "No RAM size is given: the commit peak over
 /// decides whether the RAM step is given: below the installed RAM with the margin, the RAM was not full at the typical
 /// daily peak (an overstated peak that fits leaves the conclusion true), and the pressure comes from programs holding
 /// memory together. Nothing either when the memory is soldered (LPDDR).
+///
+/// Items 611 and 559 (BC-3494, BC-820): the days H1-01 left out of the need (`left_out`,
+/// [`WorkloadTelemetry::memory_need_days_left_out`]) are stated in the item, next to the peak they may understate or
+/// with the missing peaks, so that the reply's cap of 16 Inputs lines, which may cut the Inputs line that names them,
+/// never leaves a peak or a "No RAM purchase" without its caveat.
 fn memory_purchase(
     ctx: &Ctx<'_>,
     need: Option<Peaks>,
+    left_out: &[Date],
     board_max_gb: Option<u64>,
     item: &mut TelemetryItem,
 ) -> Option<String> {
+    let whose = if left_out.len() == 1 { "its" } else { "their" };
     let Some(peaks) = need else {
         item.missing.push(
             "daily peaks of mem.commit and mem.available (to compare with the installed RAM)"
                 .to_owned(),
         );
+        if !left_out.is_empty() {
+            item.evidence.push(ev(
+                "mem.commit",
+                format!(
+                    "daily peaks of memory use: {} because {whose} memory data could not be read, so the typical \
+                     daily peak is not known",
+                    words::days_left_out(left_out)
+                ),
+            ));
+        }
         return None;
     };
     let typical = peaks.typical();
@@ -5757,6 +5782,16 @@ fn memory_purchase(
             super::plural(peaks.n as usize, "day", "days"),
         ),
     ));
+    if !left_out.is_empty() {
+        item.evidence.push(ev(
+            "mem.commit",
+            format!(
+                "daily peaks of memory use: {} because {whose} memory data could not be read, so the typical daily \
+                 peak may be too low",
+                words::days_left_out(left_out)
+            ),
+        ));
+    }
     let Some(m) = installed_memory(ctx.inv()) else {
         item.missing
             .push("inventory memory.N.size (installed RAM)".to_owned());
@@ -6019,6 +6054,7 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         let kit = memory_purchase(
             ctx,
             t.memory_need,
+            &t.memory_need_days_left_out,
             max.map(|(_, m)| u64::from(m)),
             &mut item,
         );

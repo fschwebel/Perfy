@@ -456,7 +456,13 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   the cause's labels, and the Inputs paragraph names the days and the first block ("workload labels of the
   high-commit seconds: 1 day left out, a block of the labels did not read (label.workload: the block of ... does not
   decode (...))", in the line a read error of the labels takes, BC-820; a read error of the labels wins and the line
-  names it only). The high seconds of a day left out count in the labels' shares as "labels not read" (review
+  names it only). D4 states the days in its own evidence too, right after its cause and episodes lines
+  (`CommitDetail::labels_days_left_out`; items 575 and 559, BC-820): "workload labels of the high-commit seconds: 1 day
+  left out (2026-10-05) because a block of its labels could not be read, so the workload of that day's high-commit
+  seconds is not known" (at most three dates, then "and N more"), since the reply's cap of 16 Inputs lines cuts the
+  labels line before any other line of the paragraph ([ipc.md](ipc.md) §6.3; test
+  `advice_points_tests::d4_states_the_day_its_labels_left_out_when_the_reply_cuts_its_inputs_line`). The high seconds
+  of a day left out count in the labels' shares as "labels not read" (review
   575-tests-1): 1 000 s labelled Local AI next to a day of 3 000 s left out is 25 % of the seconds, not 100 %, so it
   gives no "unload the models" step. When every day of high seconds is left out, the labels are a missing input of
   D4, "telemetry label.workload of the high-commit seconds (not read, named in the inputs)", the words D4 uses after a
@@ -2954,17 +2960,25 @@ request).
   give the peaks, and the line of samples not read names the days ("daily memory peaks over the last 30 days: 14400 s,
   1 day left out (2026-10-05), so the RAM need is sized from the other days and may be too low if the peak fell on
   that day (...)"; at most three dates, then "and N more"). With every day that holds memory data left out, no need
-  is sized ("..., 3 days left out (...), so the RAM need is not sized (...)"). A day with fewer than 60 minutes of
+  is sized ("..., 3 days left out (...), so the RAM need is not sized (...)"). X.memory states the same days in its
+  own evidence, next to the peak or with the missing peaks (`WorkloadTelemetry::memory_need_days_left_out`; items 611
+  and 559, BC-820): "daily peaks of memory use: 1 day left out (2026-10-05) because its memory data could not be
+  read, so the typical daily peak may be too low", or "... so the typical daily peak is not known". The reply's cap
+  of 16 Inputs lines cuts the line of samples not read before any other line of the paragraph ([ipc.md](ipc.md) §6.3), so
+  without that evidence line a reply over the cap showed a peak, or a "No RAM purchase" note, sized without a day and
+  no word of it (security review of 2026-12-28, finding inputs-1; tests
+  `workload_cmd_tests::x_memory_states_the_day_left_out_of_a_*_when_the_reply_cuts_its_inputs_line`). A day with
+  fewer than 60 minutes of
   memory data gives no peak when another day has 60 or more; a day left out counts as such a day when its minutes
   read plus its minutes not read reach 60, so the shorter days are still left out, and with only shorter days left
   no need is sized, never one from a few minutes after a boot (review 611-correctness-1). When the need is not sized
   for another reason (a peak minute not checked for a stress tool), the part names the days left out without the
   consequence ("..., 1 day left out (2026-10-05) (...)"), and that reason's own line says why (review
-  611-correctness-2). The reason: one damaged or moved block would otherwise withhold the advice for up to a month
+  611-correctness-2); X.memory's evidence then names no day, its missing peaks being that reason's. The reason: one damaged or moved block would otherwise withhold the advice for up to a month
   (from items 557 and 610 to item 611, one span on any day of the 30 withheld the need for the whole window, and a
   block moved to quarantine keeps its row until the history retention deletes it, [storage.md](storage.md) §10).
   The cost: the need is understated when the highest or
-  second-highest peak fell on a day left out; the Inputs line says so. A span counts where it comes from a row H1-01
+  second-highest peak fell on a day left out; X.memory's evidence and the Inputs line say so. A span counts where it comes from a row H1-01
   reads: a `mem.commit` block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit` minutes, or
   a ticks row of the memory group (the sample group of those series; each read of one of its series lists the
   group's moved ticks rows, whichever series' data the row held), that does not decode or was moved to quarantine and

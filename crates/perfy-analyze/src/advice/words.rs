@@ -104,6 +104,41 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Item 611: dates as a list, at most [`DATES_SHOWN`] of them and how many more: "2026-10-03, 2026-10-04, 2026-10-05
+/// and 2 more"; empty without a date.
+pub fn dates(dates: &[super::date::Date]) -> String {
+    let shown: Vec<String> = dates
+        .iter()
+        .take(DATES_SHOWN)
+        .map(|d| d.to_string())
+        .collect();
+    let more = dates.len().saturating_sub(DATES_SHOWN);
+    match shown.split_last() {
+        None => String::new(),
+        Some((last, [])) if more == 0 => last.clone(),
+        Some((last, rest)) if more == 0 => format!("{} and {last}", rest.join(", ")),
+        Some(_) => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// The dates [`dates`] names before "and N more" (BC-820: its line shares the caps of the list it is in).
+pub const DATES_SHOWN: usize = 3;
+
+/// Items 611 and 575 (BC-3494, BC-820): the days a read left out of an item's input, for a line of the item itself:
+/// "1 day left out (2026-10-05)", "4 days left out (2026-10-03, 2026-10-04, 2026-10-05 and 1 more)"; empty without a
+/// day. The Inputs paragraph names the same days, but the reply's cap of 16 Inputs lines may cut that line, so the
+/// item that the days change says so itself.
+pub fn days_left_out(days: &[super::date::Date]) -> String {
+    if days.is_empty() {
+        return String::new();
+    }
+    format!(
+        "{} left out ({})",
+        count(days.len(), "day", "days"),
+        dates(days)
+    )
+}
+
 /// The denominator of a share: "9.8 h of gaming over 6 days".
 pub fn time_of(w: Workload, seconds: u64, days: usize) -> String {
     format!(
@@ -624,6 +659,31 @@ mod tests {
                 (6, "Media"),
                 (7, "General use"),
                 (8, "Rendering"),
+            ]
+        );
+    }
+
+    /// Item 611 (BC-820): the days a read left out are named up to three, then counted, so that the line that names
+    /// them stays short.
+    #[test]
+    fn the_days_left_out_are_named_up_to_three() {
+        use super::super::date::Date;
+        let day = |n: i64| {
+            Date::of(perfy_model::time::Timestamp::from_secs(
+                1_790_000_000 + n * 86_400,
+            ))
+        };
+        let text = |n: i64| days_left_out(&(0..n).map(day).collect::<Vec<_>>());
+        let named = [text(0), text(1), text(2), text(3), text(5)];
+        let (d0, d1, d2) = (day(0), day(1), day(2));
+        assert_eq!(
+            named,
+            [
+                String::new(),
+                format!("1 day left out ({d0})"),
+                format!("2 days left out ({d0} and {d1})"),
+                format!("3 days left out ({d0}, {d1} and {d2})"),
+                format!("5 days left out ({d0}, {d1}, {d2} and 2 more)"),
             ]
         );
     }
