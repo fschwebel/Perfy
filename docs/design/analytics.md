@@ -1694,11 +1694,19 @@ Verification:
   (49.5 ms/s). Since these runs the two take turns (§11.3, Pacing: `read_turns`): the relabel does not read while an
   evaluation runs, so a pass and an evaluation no longer read together, and the peaks of their reads cannot add up.
   What a block's plan holds between its reads stays allocated while an evaluation runs (N3R-F20, TM-93), except what
-  item 563 frees: the per-slice state, a few MiB (estimated); the machine facts of the replay's range (item 517), at
-  most those of 1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB) measured at the caps of
-  `MachineFacts::from_items` (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`,
-  test profile, six runs on 2026-12-21), held until the replay's end, where the facts of the snapshots it never
-  applied are dropped (item 563); the label block the plan decoded in its first view, with the `label.version` chunk
+  item 563 frees: the per-slice state (one slice of inputs), a few MiB (estimated); the label columns of the
+  block's relabelled seconds (item 613, BC-3739): one per label series the replay writes, at most 146 whatever
+  the catalogue holds (`relabel::LABEL_COLUMNS`; one per label series of the catalogue before the item, so a
+  crafted store of 100 000 label series made the plan of a 4 h block hold at least 1.44 GB), each one packed
+  sample of 1 to 12 bytes per relabelled second, held until the rewrite is built: 65 426 bytes for the 1 397
+  relabelled seconds of the F10d test store's 04:00 block (30 columns, measured), at most 25 228 800 bytes for a
+  4 h block of 14 400 relabelled seconds and 1 837 105 152 bytes at the tick cap of a damaged or tampered store
+  (computed from the caps and asserted in `relabel.rs` beside the label block's figure below); the machine facts
+  of the replay's range (item 517), at most those of 1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB)
+  measured at the caps of `MachineFacts::from_items`
+  (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`, test profile, six runs
+  on 2026-12-21), held until the replay's end, where the facts of the snapshots it never applied are dropped (item
+  563); the label block the plan decoded in its first view, with the `label.version` chunk
   read there (item 604): the ticks row, the decoded ticks and the per-tick versions, states, older and relabelled
   flags (19 bytes a tick), about 0.28 MB for a 4 h block of 14 400 ticks, at most 39 108 660 bytes at the caps of a
   damaged or tampered store (2^20 ticks, the ticks row and the chunk at their size caps; computed from the caps and
@@ -1735,7 +1743,7 @@ Verification:
   In the last run, the timing lines of 21 of the 22 evaluations showed the part "relabel blocks freed"; that build
   did not count the blocks the relabel freed as it ended a step for a waiting evaluation, so 21 is a lower bound.
   With evaluations every 30 s the peak stays above DEC-81's 95.4 MiB in both builds: what reaches it besides the
-  kept blocks is not identified (the per-slice state, the facts
+  kept blocks is not identified (the per-slice state, the label columns, the facts
   of an ordinary store and the rewrite waiting for its commit stay allocated; heap memory freed and allocated again
   at each evaluation may stay committed), open (TM-93, N3R-F20). With the facts of a store written to their caps
   (write access to `data\`, TM-91), their 51.7 MiB add to an evaluation during the replay (estimated, not measured).

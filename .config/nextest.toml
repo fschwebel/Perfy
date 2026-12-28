@@ -111,6 +111,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_relabel_of_a_block_with_its_version_chunk_moved_replaces_its_episodes_and_sessions)
     | test(=relabel::tests::a_moved_label_chunk_keeps_the_ticks_the_relabel_wrote_without_a_value_as_not_read)
     | test(=relabel::tests::a_plan_whose_kept_blocks_are_freed_at_each_pause_equals_the_plan_that_keeps_them)
+    | test(=relabel::tests::a_plan_with_a_column_per_written_series_equals_the_plan_with_a_column_per_catalogue_series)
     | test(=relabel::tests::a_quarantined_process_block_keeps_its_labels_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode)
@@ -125,6 +126,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::the_plan_reports_its_progress_through_the_block)
     | test(=relabel::tests::the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound)
     | test(=relabel::tests::the_kept_blocks_and_the_facts_past_the_replay_are_dropped_before_the_patching)
+    | test(=relabel::tests::the_label_columns_of_a_plan_are_those_of_the_series_it_writes)
     | test(=relabel::tests::the_seconds_of_the_previous_version_are_relabelled_to_this_one)
     | test(=relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted)
     | test(=relabel_worker::tests::a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends)
@@ -154,8 +156,8 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 57 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 57 times their limit: 60 s each (57 min) instead of the default 120 s (114 min). Their longest took 7.5 s in a gate
+# BC-3451: the 59 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 59 times their limit: 60 s each (59 min) instead of the default 120 s (118 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 

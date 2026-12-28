@@ -79,6 +79,33 @@ const _: () = assert!(
         + perfy_store::chunk::MAX_BLOB
         == 39_108_660
 );
+/// The most label columns a plan holds through its replay (item 613, BC-3739; `Replay::columns`): one per label
+/// series the replay writes, created at its first value, whatever the catalogue holds. `record::values` writes the 7
+/// system series, a score and a role for each resource the engine can bind (`score::resources`: 5 single ones and 16
+/// each of GPU, VRAM, disk and network, `score::MAX_INSTANCES`; each on one entity of the replay's fixed layout) and
+/// the reference clock: 146 series. Before the item a plan held a column for every label series of the catalogue,
+/// which nothing caps (`perfy_store::relabel::label_series`): a crafted store of 100 000 label series made the plan of a
+/// 4 h block hold at least 1.44 GB.
+pub(crate) const LABEL_COLUMNS: usize = 7 + 2 * (5 + 4 * perfy_analyze::score::MAX_INSTANCES) + 1;
+/// The most bytes of one packed sample of a label column (`perfy_store::open_column`): an unset sample or a value
+/// that repeats takes 1 byte; a value clamped at one end of the quantum range after one clamped at the other (a
+/// series whose stored scale is tampered with) takes the header, the escaped 10-byte delta and the flag byte
+/// (12 304 bytes for 1 024 such samples and the interval's reference counts, measured on 2026-12-28).
+pub(crate) const COLUMN_SAMPLE_MAX: usize = 12;
+// What the label columns hold beside the 39 108 660 bytes above, from the first relabelled second to the rewrite,
+// through the replay and while an Advice evaluation reads during it (item 613, BC-3739): at most `LABEL_COLUMNS`
+// columns of one sample per relabelled second each, and per column 40 bytes per 1 024 samples for its marks and the
+// spare capacity of its last interval of 1 024 samples. Measured on the F10d test store (heap bytes, test profile,
+// `relabel::tests::the_label_columns_of_a_plan_are_those_of_the_series_it_writes`): 30 columns and 65 426 bytes
+// for the 1 397 relabelled seconds of its 04:00 block, about 1.6 bytes a sample, so about 0.67 MB for a 4 h block
+// of 14 400 relabelled seconds at that rate. At most 25 228 800 bytes for such a block, and 1 837 105 152 bytes at
+// the tick cap of a damaged or tampered store (2^20 relabelled seconds), every sample at its largest size.
+const _: () = assert!(
+    LABEL_COLUMNS == 146
+        && LABEL_COLUMNS * 14_400 * COLUMN_SAMPLE_MAX == 25_228_800
+        && LABEL_COLUMNS * perfy_store::validity::MAX_CHUNK_SAMPLES * COLUMN_SAMPLE_MAX
+            == 1_837_105_152
+);
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;
 /// The period of the label group: a run of relabelled seconds ends where the next stored label comes later
@@ -508,7 +535,9 @@ struct Replay<'a> {
     engine: LabelEngine,
     sessions: SessionTracker,
     catalogue: HashMap<SeriesKey, (SeriesId, Resolution)>,
-    /// The new samples of the relabelled ticks, per label series, in tick order.
+    /// The new samples of the relabelled ticks, in tick order, per label series the replay wrote (item 613: at most
+    /// [`LABEL_COLUMNS`]; a label series of the catalogue that it never wrote has no column, and its chunk gets unset
+    /// samples at the relabelled ticks, as a column of unset samples gave it).
     columns: BTreeMap<SeriesId, PackedColumn>,
     relabelled: Vec<bool>,
     count: usize,
@@ -835,11 +864,16 @@ pub(crate) fn plan_block_with(
         engine,
         sessions: SessionTracker::new(),
         catalogue,
-        columns: labels
-            .series
-            .iter()
-            .map(|(id, _)| (*id, PackedColumn::new()))
-            .collect(),
+        // Item 613 (BC-3739): a column is created at the first value of its series (`record_label`).
+        columns: if columns::every_series() {
+            labels
+                .series
+                .iter()
+                .map(|(id, _)| (*id, PackedColumn::new()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
         relabelled: vec![false; n],
         count: 0,
         unlabelled: 0,
@@ -982,7 +1016,20 @@ pub(crate) fn plan_block_with(
     // The old chunks are read in batches of at most `old_read` bytes, each in its own view, and each view is dropped
     // before any pacing: a read snapshot held across a budget sleep or a pause would keep the WAL from being
     // checkpointed (N3R-F02).
-    let ids: Vec<SeriesId> = r.columns.keys().copied().collect();
+    // Every label series of the catalogue is patched, and those the replay registered: a series without a column
+    // gets unset samples at the relabelled ticks (`patch_chunk`'s missing samples; item 613).
+    columns::note(
+        r.columns.len(),
+        r.columns.values().map(PackedColumn::heap_bytes).sum(),
+    );
+    let mut ids: Vec<SeriesId> = labels
+        .series
+        .iter()
+        .map(|(id, _)| *id)
+        .chain(r.columns.keys().copied())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
     let mut chunks = Vec::new();
     let read = each_old_chunk(
         db,
@@ -995,10 +1042,9 @@ pub(crate) fn plan_block_with(
             if !host.pace() {
                 return Ok(false);
             }
-            let Some(column) = r.columns.get(&id) else {
-                return Ok(true);
-            };
-            match store::patch_chunk(id, old, &r.relabelled, column.iter())
+            let column = r.columns.get(&id);
+            let new = column.into_iter().flat_map(PackedColumn::iter);
+            match store::patch_chunk(id, old, &r.relabelled, new)
                 .map_err(|e| PlanError::Block(format!("label chunk: {e}")))?
             {
                 Patch::Unchanged => {}
@@ -1143,6 +1189,45 @@ pub(crate) mod held {
     #[cfg(test)]
     pub(crate) fn peak() -> usize {
         PEAK.with(std::cell::Cell::get)
+    }
+}
+
+/// The label columns a plan holds at its replay's end, when they are complete (item 613): counted on the thread in a
+/// test build, with their bytes; nothing in a shipped build. A test build can also give every label series of the
+/// catalogue a column from the start, as plans did before the item, to compare the two plans.
+pub(crate) mod columns {
+    #[cfg(test)]
+    thread_local! {
+        static HELD: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+        static EVERY_SERIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Records the columns of the last replay and their heap bytes.
+    pub(crate) fn note(count: usize, bytes: usize) {
+        #[cfg(test)]
+        HELD.with(|h| h.set((count, bytes)));
+        #[cfg(not(test))]
+        let _ = (count, bytes);
+    }
+
+    /// Whether the plan gives every label series of the catalogue a column from the start (false in a shipped build).
+    pub(crate) fn every_series() -> bool {
+        #[cfg(test)]
+        return EVERY_SERIES.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Sets [`every_series`] on this thread.
+    #[cfg(test)]
+    pub(crate) fn set_every_series(on: bool) {
+        EVERY_SERIES.with(|e| e.set(on));
+    }
+
+    /// The columns of the last replay on this thread and their heap bytes.
+    #[cfg(test)]
+    pub(crate) fn held() -> (usize, usize) {
+        HELD.with(std::cell::Cell::get)
     }
 }
 

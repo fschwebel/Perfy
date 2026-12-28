@@ -1173,6 +1173,132 @@ fn a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_
     }
 }
 
+/// Adds `n` label series to the label group of the store at `db`, as a damaged or tampered catalogue holds them: each a
+/// copy of `label.state`'s catalogue row under a source of its own (a key that this build never writes), with a copy
+/// of its chunks when `chunks` (values at the relabelled seconds that no column of the replay gives). Returns the
+/// series added.
+fn add_label_series(db: &Path, n: usize, chunks: bool) -> usize {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    let state: i64 = conn
+        .query_row(
+            "SELECT s.id FROM series s JOIN metric m ON m.id = s.metric \
+             WHERE m.name = 'label.state' AND s.sample_group = ?1",
+            [i64::from(LABEL_GROUP.id.0)],
+            |r| r.get(0),
+        )
+        .expect("label.state");
+    let mut added = 0;
+    for k in 0..n {
+        added += conn
+            .execute(
+                "INSERT INTO series (metric, entity, source, sample_group, scale) \
+                 SELECT metric, entity, ?1, sample_group, scale FROM series WHERE id = ?2",
+                (format!("crafted-{k}"), state),
+            )
+            .expect("series");
+        if chunks {
+            let id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO raw_chunk (series, block_start, valid_count, min_value, max_value, data) \
+                 SELECT ?1, block_start, valid_count, min_value, max_value, data FROM raw_chunk WHERE series = ?2",
+                (id, state),
+            )
+            .expect("chunks");
+        }
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    added
+}
+
+/// Item 613 (BC-3739): a plan that holds a column only for the label series its replay writes gives the rewrite and
+/// the counts of the plan that holds one for every label series of the catalogue, as before the item, over two 4 h
+/// blocks and over a day compacted into one block, with two label series that the replay never writes and whose
+/// chunks hold values at the relabelled seconds (their samples there become unset in both plans).
+#[test]
+fn a_plan_with_a_column_per_written_series_equals_the_plan_with_a_column_per_catalogue_series() {
+    for daily in [false, true] {
+        let dir = TestDir::new("relabel-columns-every");
+        let db = f10d_live(&dir, daily);
+        age(&db);
+        assert_eq!(add_label_series(&db, 2, true), 2);
+        let mut w = writer(&db);
+        let starts = pending_starts(&db);
+        assert_eq!(starts.len(), if daily { 1 } else { 2 }, "{starts:?}");
+        for start in starts {
+            let plans = [true, false].map(|every| {
+                columns::set_every_series(every);
+                let mut host = TestHost::new(&mut w);
+                let planned = plan_block(&db, start, NOW, &ClassifierConfig::default(), &mut host);
+                columns::set_every_series(false);
+                (format!("{:?}", planned.expect("plan")), columns::held())
+            });
+            let [(every, every_held), (written, written_held)] = plans;
+            assert!(every.starts_with("Rewrite"), "{every}");
+            assert_eq!(
+                (&written, written_held.0 < every_held.0),
+                (&every, true),
+                "daily {daily}, block {start:?}: columns {every_held:?} for every series, {written_held:?} written"
+            );
+        }
+    }
+}
+
+/// Item 613 (BC-3739): in a store whose catalogue holds 5 000 more label series than this build writes (a damaged or
+/// tampered store), the plan of a 4 h block holds the label columns of the plan before they were added, at most
+/// [`LABEL_COLUMNS`], and gives the same rewrite; before the item it held one column per label series of the
+/// catalogue.
+#[test]
+fn the_label_columns_of_a_plan_are_those_of_the_series_it_writes() {
+    let dir = TestDir::new("relabel-columns-crafted");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let start = *pending_starts(&db).first().expect("a block");
+    let plan = || {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        let planned = plan_block(&db, start, NOW, &ClassifierConfig::default(), &mut host);
+        (format!("{:?}", planned.expect("plan")), columns::held())
+    };
+    let (before, held_before) = plan();
+    assert_eq!(add_label_series(&db, 5_000, false), 5_000);
+    let catalogue = label_block_of(&db, start).0.series.len();
+    let (after, held_after) = plan();
+    assert!(before.starts_with("Rewrite"), "{before}");
+    assert_eq!(
+        (after == before, held_after, held_after.0 <= LABEL_COLUMNS),
+        (true, held_before, true),
+        "{catalogue} label series in the catalogue; columns and bytes {held_before:?} before, {held_after:?} after"
+    );
+}
+
+/// Item 613: the label series the replay can write, those of every resource the engine can bind (each on an entity
+/// of its own), are [`LABEL_COLUMNS`], the bound stated beside the plan's held bytes.
+#[test]
+fn the_label_series_a_replay_can_write_are_the_stated_column_bound() {
+    use perfy_analyze::score::{MAX_INSTANCES, ResourceId};
+    // The entities `record::entity_of` gives the single resources.
+    let mut bound: Vec<(ResourceId, EntityKey)> = vec![
+        (ResourceId::CPU_ALL, EntityKey::cpu_package(0)),
+        (ResourceId::CPU_1T, EntityKey::cpu_package(0)),
+        (ResourceId::MEM, EntityKey::memory()),
+        (ResourceId::COMMIT, EntityKey::memory()),
+        (ResourceId::MEM_BW, EntityKey::memory()),
+    ];
+    for i in 0..MAX_INSTANCES {
+        let gpu = EntityKey::gpu(&format!("PCI\\VEN_0000&DEV_{i:04}")).expect("gpu");
+        bound.push((ResourceId::gpu(i), gpu.clone()));
+        bound.push((ResourceId::vram(i), gpu));
+        let disk = EntityKey::disk("Model", &format!("SN-PLACEHOLDER-{i}")).expect("disk");
+        bound.push((ResourceId::disk(i), disk));
+        let net = EntityKey::net(&format!("{{00000000-0000-0000-0000-{i:012x}}}")).expect("net");
+        bound.push((ResourceId::net(i), net));
+    }
+    let keys: std::collections::BTreeSet<SeriesKey> =
+        record::series(&bound).into_iter().map(|d| d.key).collect();
+    assert_eq!(keys.len(), LABEL_COLUMNS, "{keys:?}");
+}
+
 /// The label series of the aged store at `db` and its label block at `start`, read before any of its rows is damaged.
 fn label_block_of(db: &Path, start: Timestamp) -> (LabelSeries, store::LabelBlock) {
     let view = sealed(db).expect("view");
