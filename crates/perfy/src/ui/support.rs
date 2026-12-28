@@ -500,28 +500,74 @@ const PASSING: [ReasonCode; 9] = [
     ReasonCode::PartRestarting,
 ];
 
-/// The sentence of an optional part that is not installed, with what installing it adds. The names are the setup's
-/// (item 211, DEC-194): the hardware sensors service and Frame timing, both check boxes of Modify for Perfy in
-/// Settings > Apps.
-pub const BROKER_FOR_PAWNIO: &str = "Perfy's hardware sensors service is not installed or not running; Perfy reads \
-                                     this through it and PawnIO. Modify for Perfy in Settings > Apps adds it.";
-pub const BROKER_FOR_RMSDK: &str = "Perfy's hardware sensors service is not installed or not running; Perfy reads \
-                                    this through it and AMD's Ryzen Master Monitoring SDK. Modify for Perfy in \
-                                    Settings > Apps adds it.";
+/// The steps that open Perfy's setup from the window (item 619, R-B-05, decided 2026-12-28): About's Installation
+/// card shows Change components to every account and starts the setup with Windows' "runas" verb, which asks an
+/// administrator to approve (an administrator's consent, or a standard account's administrator credentials); the
+/// setup's maintenance page then enables its check boxes. Settings > Apps is not named: for a standard account
+/// that page disables Change components and sends the reader back to Perfy's window (DEC-194 item 10).
+macro_rules! open_setup {
+    () => {
+        "press Change components on About, under Installation; Windows will ask for an administrator's approval. \
+         In Perfy's setup, "
+    };
+}
+pub const OPEN_SETUP: &str = open_setup!();
+
+/// The sentence of an optional part that is not installed, with how to add it and what follows. The names are the
+/// setup's (item 211, DEC-194): the check boxes Hardware sensors service and Frame timing, and the button Change
+/// components of its maintenance page. What follows is read from the setup's custom actions: adding either
+/// component restarts a running Perfy service (`perfy_setup` `jobs::broker_on` and `jobs::frametiming_on`), whose
+/// start queries the service manager for the hardware sensors service and opens its connection (`perfy-collector`
+/// `broker_client::service_providers`), and the window reconnects on its own. No delay is stated: the time to the
+/// first reading adds the helpers' start, which no constant bounds.
+///
+/// The two sentences of a broker source listed as not connected: the service lists the broker's sources only when
+/// the service manager says that the broker service is installed, so it is installed and not running (Repair starts
+/// it again), or, on a console host given `--broker-pipe`, absent. The setup shows the hardware sensors box
+/// whenever the service is installed.
+pub const BROKER_FOR_PAWNIO: &str = concat!(
+    "Perfy's hardware sensors service is not installed or not running; Perfy reads this through it and PawnIO. To \
+     add or start it, ",
+    open_setup!(),
+    "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. These \
+     readings will then appear on their own."
+);
+pub const BROKER_FOR_RMSDK: &str = concat!(
+    "Perfy's hardware sensors service is not installed or not running; Perfy reads this through it and AMD's Ryzen \
+     Master Monitoring SDK. To add or start it, ",
+    open_setup!(),
+    "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. These \
+     readings will then appear on their own."
+);
 /// The sentence of a broker source the status does not list: the service leaves them out only when the service
 /// manager says that the broker service is not installed, and a console host of this build lists them always
-/// (`source_names::BROKER_SOURCES`, item 619).
-pub const BROKER_MISSING: &str = "Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > \
-                                  Apps adds it.";
-pub const BROKER_MISSING_FOR_RMSDK: &str = "Perfy's hardware sensors service is not installed; Perfy reads this \
-                                            through it and AMD's Ryzen Master Monitoring SDK. Modify for Perfy in \
-                                            Settings > Apps adds it.";
+/// (`source_names::BROKER_SOURCES`, item 619). The setup shows its hardware sensors box when PawnIO is installed,
+/// or AMD's SDK on an AMD CPU (`PERFY_SENSORS_FOUND`, installer/perfy.wxs); the Ryzen Master SDK's rows are those of
+/// an AMD CPU only.
+pub const BROKER_MISSING: &str = concat!(
+    "Perfy's hardware sensors service is not installed; Perfy reads this through it and PawnIO. To add it, ",
+    open_setup!(),
+    "tick Hardware sensors service (shown once PawnIO is installed) and press Change components. The setup will \
+     restart Perfy's service, and these readings will then appear on their own."
+);
+pub const BROKER_MISSING_FOR_RMSDK: &str = concat!(
+    "Perfy's hardware sensors service is not installed; Perfy reads this through it and AMD's Ryzen Master \
+     Monitoring SDK. To add it, ",
+    open_setup!(),
+    "tick Hardware sensors service (shown once the SDK or PawnIO is installed) and press Change components. The \
+     setup will restart Perfy's service, and these readings will then appear on their own."
+);
 pub const PAWNIO_MISSING: &str =
     "PawnIO is not installed or its driver is not running; installing PawnIO adds this.";
 pub const RMSDK_MISSING: &str =
     "The AMD Ryzen Master Monitoring SDK is not installed; installing it adds this.";
-pub const PRESENTMON_MISSING: &str = "PresentMon, the Frame timing component of Perfy's setup, is not \
-                                      installed; Modify for Perfy in Settings > Apps adds it.";
+/// The Frame timing box shows in every maintenance run of the setup.
+pub const PRESENTMON_MISSING: &str = concat!(
+    "PresentMon, the Frame timing component of Perfy's setup, is not installed. To add it, ",
+    open_setup!(),
+    "tick Frame timing and press Change components. The setup will restart Perfy's service, and Perfy will then \
+     read the frame rates of games."
+);
 pub const NO_ENERGY_METER: &str = "Windows has no energy meter for this CPU.";
 pub const LIBRARY_FINDS_NO_GPU: &str = "Its library finds no GPU of this vendor.";
 /// Why `source` is not read for `reason`, and whether it is a passing state or no such device. The sentences are
@@ -2320,7 +2366,7 @@ mod tests {
         // and does not send the user to install the service.
         let msr = text_of(&s, "cpu.intel-msr");
         assert_eq!(msr, intel_msr_silent(false));
-        assert!(!msr.contains("Modify for Perfy"), "{msr}");
+        assert!(!msr.contains(OPEN_SETUP), "{msr}");
         // Item 211: nothing about AMD's SDK on an Intel CPU, whatever the rmsdk source says.
         assert!(
             s.rows
@@ -2563,6 +2609,71 @@ mod tests {
             .collect()
     }
 
+    /// The texts of the lines of `s` that say "not installed" without giving About's Change components, or that name
+    /// Settings > Apps, after at least one such line was found (`None` when no line says "not installed").
+    fn without_the_route(s: &Support) -> Option<Vec<String>> {
+        let lines = not_installed(s);
+        (!lines.is_empty()).then(|| {
+            lines
+                .into_iter()
+                .filter(|l| !l.contains(OPEN_SETUP) || l.contains("Settings > Apps"))
+                .collect()
+        })
+    }
+
+    /// Item 619 (R-B-05): the lines of the hardware sensors service not installed (the status lists neither broker
+    /// source) ended with "Modify for Perfy in Settings > Apps adds it.", a page that disables Change components for
+    /// a standard account (DEC-194 item 10); they now give About's Change components, which every account has.
+    #[test]
+    fn a_service_not_installed_sends_the_reader_to_change_components_on_about() {
+        let mut input = broker_sources_as(&SourceStatus::Ok);
+        let st = input.statuses.as_mut().expect("statuses");
+        for source in source_names::BROKER_SOURCES {
+            st.remove(source);
+        }
+        assert_eq!(without_the_route(&assess(&input)), Some(Vec::new()));
+    }
+
+    /// Item 619 (R-B-05): a listed broker source without its connection (the service is installed and not running)
+    /// gives the same route, with Repair for a service whose box is ticked already.
+    #[test]
+    fn a_service_not_running_sends_the_reader_to_repair_from_about() {
+        let s = assess(&broker_sources_as(&SourceStatus::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail: "the pipe is closed".to_owned(),
+        }));
+        assert_eq!(
+            (
+                without_the_route(&s),
+                text_of(&s, "cpu.rmsdk").contains("or press Repair if it is ticked already"),
+            ),
+            (Some(Vec::new()), true)
+        );
+    }
+
+    /// Item 619 (R-B-05): PresentMon not installed (Frame timing left out of the setup) gives the same route, with
+    /// the Frame timing box.
+    #[test]
+    fn frame_timing_not_installed_sends_the_reader_to_change_components_on_about() {
+        let mut input = this_machine();
+        input
+            .statuses
+            .as_mut()
+            .expect("statuses")
+            .insert("presentmon".to_owned(), unavailable(ReasonCode::NotPresent));
+        input.series.retain(|(_, source)| source != "presentmon");
+        let s = assess(&input);
+        assert_eq!(
+            (
+                without_the_route(&s),
+                not_installed(&s)
+                    .iter()
+                    .any(|l| l.contains("tick Frame timing")),
+            ),
+            (Some(Vec::new()), true)
+        );
+    }
+
     /// Item 619 (BC-3787): a console host started without `--broker-pipe` lists both broker sources as
     /// `DisabledByConfig` with its own detail. Components gave them the service's sentence for that reason (the
     /// settings file turns them off) before the console host listed them, "is not installed" for the missing
@@ -2595,7 +2706,7 @@ mod tests {
 
     /// Item 619 (BC-3787): a service whose query of the service manager failed lists both broker sources as
     /// `BrokerNotRunning` with the "could not be queried" detail; Components says so and what to do, never that the
-    /// hardware sensors service is not installed or that Settings > Apps adds it.
+    /// hardware sensors service is not installed or how to add it.
     #[test]
     fn a_failed_query_of_the_service_manager_is_not_called_a_service_not_installed() {
         let s = assess(&broker_sources_as(&SourceStatus::Unavailable {

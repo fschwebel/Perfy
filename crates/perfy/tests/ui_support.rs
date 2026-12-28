@@ -321,8 +321,12 @@ fn an_nvidia_gpu_without_an_agent_is_not_checked_and_says_why_in_both_themes() {
 /// line blames the service's version. In both themes.
 #[test]
 fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes() {
-    // Item 211: the setup's name and the route (Modify in Settings > Apps).
-    const NOT_INSTALLED: &str = "Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > Apps adds it.";
+    // Item 211: the setup's names; item 619 (R-B-05): the route of every account, About's Change components.
+    const NOT_INSTALLED: &str = "Perfy's hardware sensors service is not installed; Perfy reads this through it \
+         and PawnIO. To add it, press Change components on About, under Installation; Windows will ask for an \
+         administrator's approval. In Perfy's setup, tick Hardware sensors service (shown once PawnIO is installed) \
+         and press Change components. The setup will restart Perfy's service, and these readings will then appear \
+         on their own.";
     for look in [DARK, LIGHT] {
         let h = on_components(cloud_t4(), look);
         let cpu = lines(&h, Component::Cpu);
@@ -340,6 +344,36 @@ fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes()
         for c in Component::ALL {
             for line in lines(&h, c) {
                 assert!(!line.contains("version of the service"), "{c:?}: {line}");
+            }
+        }
+    }
+}
+
+/// Item 619 (R-B-05): the lines of an optional part that is not installed (the hardware sensors service on Board
+/// sensors, Frame timing's PresentMon) said "Modify for Perfy in Settings > Apps adds it.", a page that disables
+/// Change components for a standard account (DEC-194 item 10). They now give About's Change components, and each
+/// wraps within the window at its default and its smallest width. In both themes.
+#[test]
+fn the_lines_of_a_part_not_installed_send_the_reader_to_change_components_on_about() {
+    use perfy::ui::support::OPEN_SETUP;
+    for look in [DARK, LIGHT] {
+        for width in [SIZE[0], 640.0] {
+            let mut h = on_components(cloud_t4(), look);
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            for c in [Component::Board, Component::Frames] {
+                let lines = lines(&h, c);
+                let i = lines
+                    .iter()
+                    .position(|l| l.contains("is not installed"))
+                    .unwrap_or_else(|| panic!("{c:?}: {lines:?}"));
+                let line = &lines[i];
+                assert!(
+                    line.contains(OPEN_SETUP) && !line.contains("Settings > Apps"),
+                    "{c:?}: {line}"
+                );
+                let rect = h.get_by_label(&line_name(c, i)).rect();
+                assert!(rect.right() <= width, "{c:?} at {width}: {rect:?}");
             }
         }
     }

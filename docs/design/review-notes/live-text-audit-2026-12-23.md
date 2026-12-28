@@ -9,9 +9,9 @@ As of: 2026-12-23 (window and console host built from main at a53b9a14, about 20
 code and the other code files cited are unchanged at 2c6e8047)
 
 Status: open. Items 618 to 622 (2026-12-28) fixed the six Minor findings (A-01, A-02 with R-B-04, A-03, R-B-01 and
-R-B-02). Item 623 (2026-12-28) fixed the Low and Info findings that need no decision; A-06, A-08, A-10 with R-B-06,
-A-16, A-17 with R-B-21, A-19, R-B-09, R-B-15, R-B-18 and R-B-24 wait for question Q3, and R-B-05 waits for item
-619's remedy sentence (question Q2, decided 2026-12-28). Next steps in section 7, questions in section 8.
+R-B-02), and item 619 also R-B-05 (question Q2: option B, decided 2026-12-28). Item 623 (2026-12-28) fixed the Low and
+Info findings that need no decision; A-06, A-08, A-10 with R-B-06, A-16, A-17 with R-B-21, A-19, R-B-09, R-B-15, R-B-18
+and R-B-24 wait for question Q3. Next steps in section 7, questions in section 8.
 
 ## 1. Scope and method
 
@@ -401,6 +401,10 @@ Ordered by severity, then by ID; sections 3 to 5 give each finding's page, text,
 - Fix: for example "To add it, press Change components on About, under Installation, and tick the hardware sensors
   service; Windows will ask for administrator approval.", then what will happen and when, a delay stated only with a
   test that ties it to the code (question Q2).
+- Status: fixed by item 619 (option B of Q2, decided 2026-12-28). The five texts give About, Installation, Change
+  components, the setup's box and button, and what follows (the setup restarts Perfy's service; the readings then
+  appear on their own). No delay is stated: the time to the first reading includes the helpers' start, which no
+  constant bounds. `REPAIR_PERFY` keeps Settings > Apps: a standard account repairs there without an administrator.
 
 ### R-B-06 One component under several names (Low)
 
