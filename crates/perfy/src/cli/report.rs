@@ -507,7 +507,12 @@ pub fn render(input: &ReportInput<'_>) -> String {
             ) {
                 (Some(why), _) => format!("not used: {why}"),
                 (None, Some(own)) => own.text(&|text, _| w.md(text)),
-                (None, None) => w.md(&input.agent_session.status_text(&e.status)),
+                // Item 619 review (BC-3787): a console host's broker sources and a failed query of the service
+                // manager, whose reasons other states share.
+                (None, None) => match crate::ui::source_names::broker_link(id, &e.status) {
+                    Some(link) => w.md(&link.report_text(&crate::ui::off::detail(&e.status))),
+                    None => w.md(&input.agent_session.status_text(&e.status)),
+                },
             };
             let n = w.md(id);
             w.line(&format!("  - {n}: {st}"));

@@ -297,6 +297,64 @@ fn the_report_says_each_gpu_source_by_its_own_state() {
     }
 }
 
+/// Item 619 review (BC-3787): the report's Sources lines word a console host's broker sources and a failed query of
+/// the service manager as the window does, never by the reasons other states share: "disabled in the configuration"
+/// for a console host, or "the Perfy broker service is not running" for a service that may run.
+#[test]
+fn the_report_words_a_broker_not_connected_or_not_queried_as_the_window_does() {
+    use perfy_model::identity::SourceName;
+    use perfy_model::source_names::{BROKER_NOT_CONNECTED, BROKER_NOT_QUERIED};
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
+    let entry = |source: &str, reason, detail: String| SourceEntry {
+        source: SourceName::new(source).expect("source"),
+        status: SourceStatus::Unavailable { reason, detail },
+    };
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: vec![
+            entry(
+                "rmsdk",
+                ReasonCode::DisabledByConfig,
+                BROKER_NOT_CONNECTED.to_owned(),
+            ),
+            entry(
+                "pawnio",
+                ReasonCode::BrokerNotRunning,
+                format!("{BROKER_NOT_QUERIED}: Win32 error 1722"),
+            ),
+        ],
+    };
+    let text = render(&ReportInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
+        advice: &docs::advice(),
+        status: Some(&status),
+        inventory: None,
+        generated: Timestamp::from_secs(docs::AT + 60),
+        version: "0.1.0-test",
+        redactor: None,
+        declines: &Declines::new(),
+    });
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("  - rmsdk: ") || l.starts_with("  - pawnio: "))
+        .collect();
+    assert_eq!(
+        lines
+            .iter()
+            .map(|l| (
+                l.contains("This console collector was started without --broker-pipe")
+                    || l.contains("could not ask Windows whether Perfy's hardware sensors service is installed"),
+                l.contains("disabled in the configuration") || l.contains("is not running"),
+            ))
+            .collect::<Vec<_>>(),
+        vec![(true, false), (true, false)],
+        "{lines:#?}"
+    );
+}
+
 /// Item 302 (BC-2999, CR-R10-F01): Advice names a network limiter by its adapter's kind (`NET Wi-Fi`, `NET wired`),
 /// which the report, redacted or not, keeps ("Network Wi-Fi"; the first fix of BC-2999 read "Network"); a code with the GUID
 /// digits of the Timeline's codes (`NET {65616a6e...}`) reads "Network". Never the alias, the user's free text, nor

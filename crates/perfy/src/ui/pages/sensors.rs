@@ -1062,7 +1062,7 @@ pub fn reason_line(
     // Item 619: a broker source on a console host without --broker-pipe, or whose service could not query the
     // service manager; the service gives their reasons to other states too.
     if let Some(link) = source_names::broker_link(id, s) {
-        return Some(source_names::with_detail(link.sentence(), &detail));
+        return Some(link.sentence_with(&detail));
     }
     // LA-13: the runtime's detail for a hung source names an internal function; the wait is said in words.
     if reason == ReasonCode::Hung
@@ -2745,9 +2745,8 @@ mod tests {
     }
 
     /// Item 619 (BC-3787): About's Sources table words a broker source of a console host without `--broker-pipe`
-    /// with the console host's sentence and a failed query of the service manager with its own, each with the
-    /// collector's detail; before, the first read as turned off in `config.toml` and the second as a stopped service
-    /// to start in Services.
+    /// with the console host's sentence alone (its detail repeats it, as for PresentMon, R-B-23), and a failed query of the service manager with its own and Windows' error; before, the
+    /// first read as turned off in `config.toml` and the second as a stopped service to start in Services.
     #[test]
     fn the_sources_table_words_a_broker_not_connected_or_not_queried() {
         use perfy_model::source_names::{BROKER_NOT_CONNECTED, BROKER_NOT_QUERIED};
@@ -2769,10 +2768,7 @@ mod tests {
                 line(ReasonCode::BrokerNotRunning, &queried),
             ),
             (
-                Some(source_names::with_detail(
-                    source_names::CONSOLE_WITHOUT_BROKER,
-                    BROKER_NOT_CONNECTED
-                )),
+                Some(source_names::CONSOLE_WITHOUT_BROKER.to_owned()),
                 Some(source_names::with_detail(
                     source_names::BROKER_NOT_QUERIED,
                     &queried

@@ -1275,7 +1275,7 @@ before it runs as a service (AGENTS.md §6).
         sensors service was not installed, or Perfy was not connected to it; Components says its current state". The
         collector writes their series whenever the service is installed, running or not, so the cause is a service
         not installed (or, rarely, a connection thread that did not start or a service query that failed, or a
-        console host started without `--broker-pipe`), never a stopped one. About, Sources leaves the broker's
+        console host started without `--broker-pipe` or with another source than native), never a stopped one. About, Sources leaves the broker's
         sources out when the service manager says that the service is not installed, and Components then says that
         it is not and what installing it adds; a failed query and that console host list them with their own reason
         (item 619).

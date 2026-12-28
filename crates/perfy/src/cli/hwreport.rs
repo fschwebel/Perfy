@@ -682,6 +682,12 @@ fn status_cell(
     if let Some(own) = crate::ui::source_names::own_words(session, id, s) {
         return own.text(&|text, reason| format!("{} (code {})", md.text(text), reason.code()));
     }
+    // Item 619 review (BC-3787): a console host's broker sources and a failed query of the service manager share
+    // their reasons with other states ("disabled in the configuration", "the Perfy broker service is not running").
+    if let (Some(link), Some(reason)) = (crate::ui::source_names::broker_link(id, s), s.reason()) {
+        let text = link.report_text(&crate::ui::off::detail(s));
+        return format!("{} (code {})", md.text(&text), reason.code());
+    }
     match s {
         SourceStatus::Ok => "ok".to_owned(),
         SourceStatus::Unavailable { reason, .. } | SourceStatus::Disabled { reason }
@@ -1220,6 +1226,46 @@ mod tests {
         ] {
             assert_eq!(listed(key), Listed::NotHardware, "{key}");
         }
+    }
+
+    /// Item 619 review (BC-3787): the Sources table's Status cell words a console host's broker sources without
+    /// `--broker-pipe` and a failed query of the service manager as About does;
+    /// before, they read "off: disabled in the configuration (...)" and "unavailable: the Perfy broker service is not
+    /// running (...)", false for a console host and for a service that may run.
+    #[test]
+    fn the_status_cell_words_a_broker_not_connected_or_not_queried() {
+        use perfy_model::source_names::{BROKER_NOT_CONNECTED, BROKER_NOT_QUERIED};
+        let cell = |reason, detail: String| {
+            status_cell(
+                "pawnio",
+                &SourceStatus::Unavailable { reason, detail },
+                crate::ui::agent_session::AgentSession::Console,
+                Md { redactor: None },
+            )
+        };
+        let cells = [
+            cell(
+                ReasonCode::DisabledByConfig,
+                BROKER_NOT_CONNECTED.to_owned(),
+            ),
+            cell(
+                ReasonCode::BrokerNotRunning,
+                format!("{BROKER_NOT_QUERIED}: Win32 error 1722"),
+            ),
+        ];
+        assert_eq!(
+            cells
+                .iter()
+                .map(|c| (
+                    c.starts_with("off: This console collector was started without --broker-pipe")
+                        || (c.starts_with("unavailable: When Perfy's service started")
+                            && c.contains("Win32 error 1722")),
+                    c.contains("disabled in the configuration") || c.contains("is not running"),
+                ))
+                .collect::<Vec<_>>(),
+            vec![(true, false); 2],
+            "{cells:#?}"
+        );
     }
 
     #[test]

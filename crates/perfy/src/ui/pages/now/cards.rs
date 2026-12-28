@@ -164,7 +164,8 @@ pub const FRAME_TIMING_NOT_INSTALLED: &str = "Frame timing is not installed";
 
 /// What a line of a broker source says when the status does not list it: the service lists the broker's sources
 /// unless the service manager says that the broker service is not installed, and a console host of this build lists
-/// them always (`source_names::BROKER_SOURCES`, item 619).
+/// them always with the native source (`source_names::BROKER_SOURCES`, item 619; another source:
+/// `source_names::Unlisted::NotReadByConsoleHost`).
 pub const BROKER_NOT_INSTALLED: &str = "Hardware sensors service not installed";
 
 /// What the cooler line says while a listed Kraken has sent no status report (Perfy does not ask for one).
@@ -315,10 +316,16 @@ pub fn absence_reason(model: &Model, source: &str) -> String {
         None => {
             let name = crate::ui::source_names::display_name(source);
             let no_agent = model.status.as_ref().is_some_and(|s| s.no_agent_in_session);
-            match crate::ui::source_names::unlisted(source, no_agent) {
+            match crate::ui::source_names::unlisted(source, no_agent, model.agent_session) {
                 crate::ui::source_names::Unlisted::NoAgent => NEEDS_AGENT.to_owned(),
                 crate::ui::source_names::Unlisted::BrokerNotInstalled => {
                     format!("{name}: {BROKER_NOT_INSTALLED}")
+                }
+                crate::ui::source_names::Unlisted::NotReadByConsoleHost => {
+                    format!(
+                        "{name}: {}",
+                        crate::ui::source_names::CONSOLE_NOT_NATIVE_SHORT
+                    )
                 }
                 crate::ui::source_names::Unlisted::NotInThisService => {
                     format!("{name}: not reported by this service")

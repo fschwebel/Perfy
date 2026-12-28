@@ -574,7 +574,8 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
     };
     let Some(status) = statuses.get(source) else {
         // T4-UI: the cause of a missing entry from what is known; "this version of the service" only otherwise.
-        return match source_names::unlisted(source, input.no_agent_in_session) {
+        return match source_names::unlisted(source, input.no_agent_in_session, input.agent_session)
+        {
             source_names::Unlisted::NoAgent => {
                 Got::NotNow(input.agent_session.no_agent_sentence().to_owned())
             }
@@ -582,6 +583,9 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
                 Got::Missing(BROKER_MISSING_FOR_RMSDK.to_owned())
             }
             source_names::Unlisted::BrokerNotInstalled => Got::Missing(BROKER_MISSING.to_owned()),
+            source_names::Unlisted::NotReadByConsoleHost => {
+                Got::Missing(source_names::CONSOLE_NOT_NATIVE.to_owned())
+            }
             source_names::Unlisted::NotInThisService => Got::Unlisted,
         };
     };

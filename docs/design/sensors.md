@@ -417,7 +417,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `Unavailable{BrokerNotRunning}` with "the hardware sensors service could not be queried: <error>" when its query
   of the service manager fails (item 619); the console host starts it with `--broker-pipe`, and without it lists
   both as `Unavailable{DisabledByConfig}` with "this console host reads the hardware sensors service only when
-  started with --broker-pipe <name>" (item 619, as #181 for PresentMon).
+  started with --broker-pipe <name>" (item 619, as #181 for PresentMon). A console host started with a `--source`
+  other than `native` (synthetic, none, replay) runs no hardware provider and lists neither (a provider would join
+  a replay's runtime and add a sample group to its store); the window reads their absence on a console host's pipe
+  as "not read by this console collector", never as not installed.
   Batch 3 (capabilities.md §5): -1 for the second-CCD voltage, TDC and EDC values and every SoC and CCD TDC/EDC
   field; the VDD TDC/EDC, PPT, cHTC (95 °C), Fmax and FCLK values are reported.
 - Why a separate SYSTEM helper: the SDK needs admin rights, and Device.dll imports `CreateServiceW`, `StartServiceW`,

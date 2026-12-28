@@ -65,6 +65,16 @@ impl Host {
         host
     }
 
+    /// A console host with the synthetic source, which reads no hardware (item 619 review).
+    fn start_synthetic() -> Host {
+        let host = Host::spawn(
+            "console-host-synthetic",
+            &["--source", "synthetic", "--interval-s", "1"],
+        );
+        host.expect_line(": listening");
+        host
+    }
+
     /// The console host with `args` after its data folder and test pipe.
     fn spawn(folder: &str, args: &[&str]) -> Host {
         let dir = TempDir::new(folder);
@@ -290,6 +300,33 @@ fn os_a_console_host_without_a_broker_pipe_is_never_called_a_service_not_install
     run_until(&mut h, "the status, the inventory and a live tick", |app| {
         app.model.latest_tick.is_some()
             && matches!(app.model.inventory.as_ref(), Some(Some(_)))
+            && app
+                .model
+                .status
+                .as_ref()
+                .is_some_and(|s| !s.sources.is_empty())
+    });
+    tall(&mut h);
+    let mut found = service_not_installed(&h, "Now");
+    open_components(&mut h);
+    found.extend(service_not_installed(&h, "Components"));
+    open(&mut h, "About");
+    found.extend(service_not_installed(&h, "About"));
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// Item 619 review (BC-3786): a console host of another source than native (here synthetic) reads no hardware and
+/// lists neither the Ryzen Master SDK nor PawnIO; on a console host's window the window reads their absence as not
+/// read by this console collector. Before, with no inventory the CPU's lines read as AMD's, and Now said "Hardware
+/// sensors service not installed" 8 times whether or not the service was installed.
+#[test]
+fn os_a_console_host_of_another_source_is_never_called_a_service_not_installed() {
+    let host = Host::start_synthetic();
+    let endpoint = host.endpoint();
+    let feed = ThreadFeed::spawn(PipeSource::new(endpoint.clone()), |_| {}).expect("worker");
+    let mut h = harness(app(Box::new(feed), DARK, None, Some(endpoint)));
+    run_until(&mut h, "the status and a live tick", |app| {
+        app.model.latest_tick.is_some()
             && app
                 .model
                 .status

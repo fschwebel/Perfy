@@ -19,7 +19,8 @@ pub fn needs_agent(id: &str) -> bool {
 /// The broker's sources: the service leaves them out of its status only when the service manager says that the
 /// Perfy broker service (the hardware sensors service of the setup) is not installed (`perfy-collector`
 /// `broker_client::service_providers`, SIDE-01; a failed query lists them, item 619); a console host lists them
-/// always, without `--broker-pipe` as not connected ([`BrokerLink`]).
+/// always with the native source, without `--broker-pipe` as not connected ([`BrokerLink`]); a console host of another
+/// source lists no hardware source ([`Unlisted::NotReadByConsoleHost`]).
 pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
 
 /// Why the service's status has no entry for a source the window knows (T4-UI): the cause is said from what is
@@ -31,14 +32,28 @@ pub enum Unlisted {
     /// A broker source ([`BROKER_SOURCES`]): the service manager said that Perfy's hardware sensors service is not
     /// installed.
     BrokerNotInstalled,
+    /// A broker source on a console host's window (`AgentSession::ConsoleHost`, item 619): a console host of this
+    /// build lists both with the native source, so a missing entry means one started with another source
+    /// (synthetic, none, replay), which reads no hardware ([`CONSOLE_NOT_NATIVE`]). Listing them there would add a
+    /// provider to a replay's runtime and a sample group to its store.
+    NotReadByConsoleHost,
     /// Any other source: this service does not report it (an older build than the window).
     NotInThisService,
 }
 
-/// Why the status lists no entry for `id`, with `no_agent_in_session` from the same status.
-pub fn unlisted(id: &str, no_agent_in_session: bool) -> Unlisted {
+/// Why the status lists no entry for `id`, with `no_agent_in_session` from the same status, for a window in
+/// `session` (a console host's window: `AgentSession::ConsoleHost`).
+pub fn unlisted(
+    id: &str,
+    no_agent_in_session: bool,
+    session: crate::ui::agent_session::AgentSession,
+) -> Unlisted {
     if needs_agent(id) && no_agent_in_session {
         Unlisted::NoAgent
+    } else if BROKER_SOURCES.contains(&id)
+        && session == crate::ui::agent_session::AgentSession::ConsoleHost
+    {
+        Unlisted::NotReadByConsoleHost
     } else if BROKER_SOURCES.contains(&id) {
         Unlisted::BrokerNotInstalled
     } else {
@@ -71,6 +86,19 @@ pub const CONSOLE_WITHOUT_BROKER: &str = "This console collector was started wit
 pub const CONSOLE_WITHOUT_BROKER_SHORT: &str =
     "not read by this console collector (started without --broker-pipe)";
 
+/// The sentence of a broker source that a console host's status does not list ([`Unlisted::NotReadByConsoleHost`],
+/// item 619): a console host started with a `--source` other than native (synthetic, none, replay) runs no hardware
+/// provider and connects to no hardware sensors service, with or without `--broker-pipe`.
+pub const CONSOLE_NOT_NATIVE: &str = "This console collector was started with a --source other than native, so it \
+                                      reads no hardware, and not Perfy's hardware sensors service. To read it, start \
+                                      the service's console host with perfy-broker --console --pipe <name>, then \
+                                      start this collector again with --source native --broker-pipe <name>; it will \
+                                      then connect to it.";
+
+/// [`CONSOLE_NOT_NATIVE`] after "<source>: " on Now's cards.
+pub const CONSOLE_NOT_NATIVE_SHORT: &str =
+    "not read by this console collector (started with a --source other than native)";
+
 /// The sentence of a broker source whose service could not query the service manager (item 619): the service asks
 /// once, when it starts (`perfy-collector` `broker_client::service_providers`), so a restart of Windows asks again.
 pub const BROKER_NOT_QUERIED: &str = "When Perfy's service started, it could not ask Windows whether Perfy's \
@@ -87,6 +115,28 @@ impl BrokerLink {
         match self {
             BrokerLink::NotConnected => CONSOLE_WITHOUT_BROKER,
             BrokerLink::NotQueried => BROKER_NOT_QUERIED,
+        }
+    }
+
+    /// The sentence of the state with the status detail `detail` when it adds something: Windows' error of a failed
+    /// query; a console host's detail repeats its sentence (as item 623 found for PresentMon, R-B-23).
+    pub fn sentence_with(self, detail: &str) -> String {
+        match self {
+            BrokerLink::NotConnected => self.sentence().to_owned(),
+            BrokerLink::NotQueried => with_detail(self.sentence(), detail),
+        }
+    }
+
+    /// The Status cell of the state in the hardware and stored reports, without its code: "off: <sentence>" for a
+    /// console host, whose source is off as PresentMon without `--frame-target` is (`tone::standing`), and
+    /// "unavailable: <sentence> (<detail>)" for a failed query, whose detail carries Windows' error.
+    pub fn report_text(self, detail: &str) -> String {
+        match self {
+            BrokerLink::NotConnected => format!("off: {}", self.sentence()),
+            BrokerLink::NotQueried if detail.is_empty() => {
+                format!("unavailable: {}", self.sentence())
+            }
+            BrokerLink::NotQueried => format!("unavailable: {} ({detail})", self.sentence()),
         }
     }
 
@@ -1139,6 +1189,35 @@ mod tests {
             for text in [link.sentence(), link.short()] {
                 assert!(!text.contains("not installed"), "{text}");
             }
+        }
+    }
+
+    /// Item 619 review (BC-3786): on a console host's window a missing broker entry is a console host of another
+    /// source than native, which reads no hardware; elsewhere it stays the service manager's not-installed answer,
+    /// and an agent source keeps its own cause.
+    #[test]
+    fn a_console_host_s_missing_broker_entry_is_not_read_by_it() {
+        use crate::ui::agent_session::AgentSession;
+        assert_eq!(
+            [
+                unlisted("pawnio", false, AgentSession::ConsoleHost),
+                unlisted("rmsdk", true, AgentSession::ConsoleHost),
+                unlisted("pawnio", false, AgentSession::Console),
+                unlisted("rmsdk", false, AgentSession::Other),
+                unlisted("nvml", true, AgentSession::ConsoleHost),
+                unlisted("pdh", false, AgentSession::ConsoleHost),
+            ],
+            [
+                Unlisted::NotReadByConsoleHost,
+                Unlisted::NotReadByConsoleHost,
+                Unlisted::BrokerNotInstalled,
+                Unlisted::BrokerNotInstalled,
+                Unlisted::NoAgent,
+                Unlisted::NotInThisService,
+            ]
+        );
+        for text in [CONSOLE_NOT_NATIVE, CONSOLE_NOT_NATIVE_SHORT] {
+            assert!(!text.contains("not installed"), "{text}");
         }
     }
 
