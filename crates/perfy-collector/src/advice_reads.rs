@@ -545,8 +545,9 @@ const DAY_US: i64 = 86_400_000_000;
 ///
 /// What a span costs depends on the reader. Item 610: H1-01's memory need (`workload_cmd::memory_need`) gives no
 /// result for its whole 30-day window as soon as one span exists, so one moved block of a series it reads (a
-/// `mem.commit` block, or a `mem.total` or `mem.available` block of a day with `mem.commit` minutes) that reads as not
-/// read withholds the need while it lies in the window, not only on its own day.
+/// `mem.commit` block, or a `mem.total` or `mem.available` block of a day with `mem.commit` minutes; or a ticks row of
+/// the memory group, which this function lists for each series of the group) that reads as not read withholds the need
+/// while it lies in the window, not only on its own day.
 pub(crate) fn query_known(
     view: &StoreView,
     e: &SeriesEntry,

@@ -616,6 +616,57 @@ impl Store {
             .collect()
     }
 
+    /// Item 617: the chunk of the series `metric` of `entity` in the block that starts at `block` (s) spoiled and moved
+    /// to quarantine, left there (the store is the test's own, never put back): what the daily job leaves of a chunk
+    /// that does not decode.
+    fn quarantine_chunk(&self, metric: &str, entity: &EntityKey, block: i64) {
+        self.spoil(metric, entity, block);
+        let e = self.entry(metric, entity);
+        let row = self
+            .view()
+            .read_series(e.id, ts(block), ts(block + DAY))
+            .expect("read")
+            .corrupt
+            .into_iter()
+            .find(|c| c.ts == ts(block))
+            .expect("the spoiled chunk");
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        perfy_store::quarantine::move_row(&conn, &row)
+            .expect("move")
+            .expect("moved");
+    }
+
+    /// Item 617: the ticks row of the sample group `group` in the block that starts at `block` (s) spoiled and moved to
+    /// quarantine, left there, as [`Store::quarantine_chunk`] does for a chunk. `series` is a series of the group,
+    /// whose read reports the spoiled row.
+    fn quarantine_ticks(&self, group: GroupId, series: (&str, &EntityKey), block: i64) {
+        let conn = open(&self.db, Access::ReadWrite).expect("open");
+        let (id, mut data): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT id, data FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
+                (i64::from(group.0), block * 1_000_000),
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("ticks row");
+        if let Some(last) = data.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute("UPDATE raw_ticks SET data = ?1 WHERE id = ?2", (data, id))
+            .expect("spoil");
+        let e = self.entry(series.0, series.1);
+        let row = self
+            .view()
+            .read_series(e.id, ts(block), ts(block + DAY))
+            .expect("read")
+            .corrupt
+            .into_iter()
+            .find(|c| c.origin == perfy_store::quarantine::Origin::RawTicks && c.ts == ts(block))
+            .expect("the spoiled ticks row");
+        perfy_store::quarantine::move_row(&conn, &row)
+            .expect("move")
+            .expect("moved");
+    }
+
     fn evaluate(&self) -> Evaluation {
         evaluate(&self.view(), ts(END)).expect("evaluate")
     }
@@ -2561,6 +2612,122 @@ fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
         (true, 1, None, 4 * H as u64, true),
         "{not_read:?}"
     );
+}
+
+// Item 617 (MEMORY-NEED-SERIES, BC-3494): which raw rows moved to quarantine withhold H1-01's RAM need. H1-01 reads
+// `mem.commit` on every day of its 30 days, and `mem.total` and `mem.available` only on a day with `mem.commit`
+// minutes, as per-minute envelopes; a moved row that reads as not read (item 584) on one of those reads withholds the
+// need for the whole window (advisor.md §12.2b, item 610). The third day lies on the raw tier, where the moved row's
+// block reads as not read: each test moves one row of that day in a store of its own and reads the need.
+
+/// What H1-01 reads from `store` at [`END`]: whether the RAM need is sized, and the seconds of its minutes not read.
+fn h1_01_need(store: &Store) -> (bool, u64) {
+    let (peaks, not_read) = h1_01(store, END);
+    (peaks.is_some(), not_read.seconds)
+}
+
+/// The third day's 00:00 block, the one the item 584 tests move a chunk of, lasts 4 h.
+const THIRD_DAY_BLOCK_SECONDS: u64 = 4 * H as u64;
+
+/// A store whose memory rows are all intact sizes the need: the baseline of the tests of item 617.
+#[test]
+fn h1_01_sizes_the_ram_need_of_an_intact_store() {
+    let store = Store::build("points-617-intact");
+    assert_eq!(h1_01_need(&store), (true, 0));
+}
+
+/// Item 617: a `mem.commit` chunk moved to quarantine withholds the need.
+#[test]
+fn h1_01_withholds_the_need_for_a_moved_commit_chunk() {
+    let store = Store::build("points-617-commit");
+    store.quarantine_chunk("mem.commit", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+}
+
+/// Item 617: a `mem.total` chunk of a day that holds `mem.commit` minutes, moved to quarantine, withholds the need.
+#[test]
+fn h1_01_withholds_the_need_for_a_moved_total_chunk_of_a_day_with_commit_minutes() {
+    let store = Store::build("points-617-total");
+    store.quarantine_chunk("mem.total", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+}
+
+/// Item 617: a `mem.available` chunk of a day that holds `mem.commit` minutes, moved to quarantine, withholds the need.
+#[test]
+fn h1_01_withholds_the_need_for_a_moved_available_chunk_of_a_day_with_commit_minutes() {
+    let store = Store::build("points-617-available");
+    store.quarantine_chunk("mem.available", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+}
+
+/// Item 617: a `mem.commit.limit` chunk moved to quarantine withholds nothing: H1-01 does not read that series.
+#[test]
+fn h1_01_sizes_the_need_with_a_moved_commit_limit_chunk() {
+    let store = Store::build("points-617-limit");
+    store.quarantine_chunk("mem.commit.limit", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (true, 0));
+}
+
+/// Item 617: a `mem.pagefile.usage` chunk moved to quarantine withholds nothing: H1-01 does not read that series.
+#[test]
+fn h1_01_sizes_the_need_with_a_moved_pagefile_usage_chunk() {
+    let store = Store::build("points-617-pagefile");
+    store.quarantine_chunk("mem.pagefile.usage", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (true, 0));
+}
+
+/// Item 617: a `mem.total` chunk of a day without `mem.commit` minutes, moved to quarantine, withholds nothing: H1-01
+/// reads `mem.total` only on a day that has such minutes. The third day's `mem.commit` chunks are deleted, so that day
+/// reads no commit minute, and the need is sized from the other two days.
+#[test]
+fn h1_01_sizes_the_need_with_a_moved_total_chunk_of_a_day_without_commit_minutes() {
+    let store = Store::build("points-617-total-no-commit");
+    let commit = store.entry("mem.commit", &EntityKey::memory());
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let deleted = conn
+        .execute(
+            "DELETE FROM raw_chunk WHERE series = ?1 AND block_start >= ?2",
+            (i64::from(commit.id.0), (T0 + 2 * DAY) * 1_000_000),
+        )
+        .expect("delete");
+    drop(conn);
+    assert_eq!(deleted, 2, "the third day's two sealed commit chunks");
+    assert_eq!(h1_01_need(&store), (true, 0), "without the move");
+    store.quarantine_chunk("mem.total", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (true, 0));
+}
+
+/// Item 617: the memory group's ticks row of the third day, moved to quarantine, withholds the need: the read of
+/// `mem.commit` lists the group's moved ticks rows too, whichever series' data the row held.
+#[test]
+fn h1_01_withholds_the_need_for_a_moved_ticks_row_of_the_memory_group() {
+    let store = Store::build("points-617-ticks");
+    store.quarantine_ticks(FAST, ("mem.commit", &EntityKey::memory()), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+}
+
+/// Item 617: a ticks row of another sample group (the label group's) moved to quarantine withholds nothing: only the
+/// memory group's rows are listed for the memory series.
+#[test]
+fn h1_01_sizes_the_need_with_a_moved_ticks_row_of_another_group() {
+    let store = Store::build("points-617-ticks-label");
+    store.quarantine_ticks(
+        LABEL_GROUP.id,
+        ("label.state", &EntityKey::system()),
+        T0 + 2 * DAY,
+    );
+    assert_eq!(h1_01_need(&store), (true, 0));
+}
+
+/// Item 617: the memory group's ticks row of a rolled-up day, moved to quarantine, withholds nothing: the day reads its
+/// stored rollup, written while the row decoded, as it does for a moved chunk of that day (item 584's test of the chunk).
+/// So a moved ticks row withholds the need where its block is read from raw data, or where the rollup of its day holds
+/// no sample over the block, not on any day.
+#[test]
+fn h1_01_sizes_the_need_with_a_moved_ticks_row_of_a_rolled_up_day() {
+    let store = Store::build("points-617-ticks-rolled");
+    store.quarantine_ticks(FAST, ("mem.commit", &EntityKey::memory()), DAY1);
+    assert_eq!(h1_01_need(&store), (true, 0));
 }
 
 /// A store with one SATA disk's `disk.reallocated` read every hour over 40 days (from [`HISTORY_T0`] to

@@ -2952,11 +2952,17 @@ request).
   `mem.available` that does not decode; before, a `mem.commit` day that did not decode read as a day without memory
   data), named in the line of samples not read ("daily memory peaks over the last 30 days: 86400 s, so the RAM need is
   not sized (...)"). That holds for the whole 30-day window: one span not read on any day, such as a `mem.commit`
-  block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit` minutes, moved to quarantine and
-  read as not read (item 584, §12.5a), withholds the need, and the peaks of the other days are not used, for as long
-  as the block lies in the window (its quarantine row stays until the history retention deletes it,
-  [storage.md](storage.md) §10; item 610). A moved block of another `mem.*` series, such as `mem.commit.limit` or
-  `mem.pagefile.usage`, is not read by H1-01 and withholds nothing. The kit is the smallest
+  block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit` minutes, or a ticks row of the
+  memory group (the sample group of those series; each read of one of its series lists the group's moved ticks rows,
+  whichever series' data the row held), moved to quarantine and read as not read (item 584, §12.5a), withholds the
+  need, and the peaks of the other days are not used, for as long as the row lies in the window (its quarantine row
+  stays until the history retention deletes it, [storage.md](storage.md) §10; items 610 and 617). A row reads as not
+  read where its block is read from raw data, or where its day's rollup holds no sample over the block; a day rolled
+  up while the row decoded reads that rollup and the moved row changes nothing. A moved block of another `mem.*`
+  series, such as `mem.commit.limit` or `mem.pagefile.usage`, a moved `mem.total` or `mem.available` block of a day
+  without `mem.commit` minutes, and a ticks row of another sample group are not read by H1-01 and withhold nothing.
+  The tests `advice_points_tests::h1_01_withholds_the_need_for_a_moved_*` and `h1_01_sizes_the_need_with_a_moved_*`
+  pin each case. The kit is the smallest
   two-module kit of the installed type (`memory.N.type`; DDR5 modules up to 64 GB, DDR4 up to 32 GB) that holds the
   need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
   modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
@@ -3474,8 +3480,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   (tests `advice_points_tests::the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read`,
   `h1_01_reads_a_*`). A rollup row moved to quarantine still reads as a gap on every tier, since it keeps no series
   ([storage.md](storage.md) §4). Each reader leaves out what its spans cover, except H1-01: one span anywhere in its 30
-  days withholds the RAM need for the whole window (§12.2b), so one moved `mem.commit` block, or `mem.total` or
-  `mem.available` block of a day with `mem.commit` minutes, that reads as not read withholds it until the block leaves the window or the history retention deletes its quarantine row (item 610;
+  days withholds the RAM need for the whole window (§12.2b), so one moved `mem.commit` block, `mem.total` or
+  `mem.available` block of a day with `mem.commit` minutes, or ticks row of the memory group, that reads as not read
+  withholds it until the block leaves the window or the history retention deletes its quarantine row (item 610;
   whether H1-01 should leave out only the days that hold a span, at the risk of a need understated by the other days'
   peaks, is an open point).
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of

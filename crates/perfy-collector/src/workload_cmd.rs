@@ -1770,9 +1770,14 @@ impl StressMinutes<'_> {
 /// span not read on any day of the window gives no peaks for the whole window, the days without a span included; so
 /// one block moved to quarantine that reads as not read (item 584, [`crate::advice_reads::query_known`]) withholds the
 /// need for as long as it lies in the window, its quarantine row staying until the history retention deletes it
-/// (advisor.md §12.2b). Only the series this function reads count: a `mem.commit` block, or a `mem.total` or
+/// (advisor.md §12.2b). Only the rows this function reads count: a `mem.commit` block, or a `mem.total` or
 /// `mem.available` block of a day that holds `mem.commit` minutes (the other two are read only on such days); a
-/// moved block of another `mem.*` series (`mem.commit.limit`, `mem.pagefile.usage`) withholds nothing.
+/// ticks row of the memory group, which every read of a series of the group lists (`quarantine::raw_blocks_of`),
+/// whichever series' data it held; a moved block of another `mem.*` series (`mem.commit.limit`,
+/// `mem.pagefile.usage`), or a ticks row of another sample group, withholds nothing. A moved row counts only where
+/// its block reads as not read: from raw data, or where the rollup of its day holds no sample over it; a day rolled
+/// up while the row decoded reads its rollup, and the moved row changes nothing. Tests (item 617):
+/// `advice_points_tests::h1_01_withholds_the_need_for_a_moved_*` and `h1_01_sizes_the_need_with_a_moved_*`.
 fn memory_need(
     view: &StoreView,
     entries: &[SeriesEntry],
