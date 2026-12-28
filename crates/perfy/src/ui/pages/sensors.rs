@@ -1053,6 +1053,11 @@ pub fn reason_line(
     if let Some(line) = source_names::gpu_reason_line(session, id, &detail, gpu_words) {
         return Some(line);
     }
+    // Item 619: a broker source on a console host without --broker-pipe, or whose service could not query the
+    // service manager; the service gives their reasons to other states too.
+    if let Some(link) = source_names::broker_link(id, s) {
+        return Some(source_names::with_detail(link.sentence(), &detail));
+    }
     // LA-13: the runtime's detail for a hung source names an internal function; the wait is said in words.
     if reason == ReasonCode::Hung
         && let Some(wait) = hung_wait(&detail)
@@ -2653,6 +2658,43 @@ fn cpu_totals(items: &[(String, String)]) -> Vec<InventoryRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 619 (BC-3787): About's Sources table words a broker source of a console host without `--broker-pipe`
+    /// with the console host's sentence and a failed query of the service manager with its own, each with the
+    /// collector's detail; before, the first read as turned off in `config.toml` and the second as a stopped service
+    /// to start in Services.
+    #[test]
+    fn the_sources_table_words_a_broker_not_connected_or_not_queried() {
+        use perfy_model::source_names::{BROKER_NOT_CONNECTED, BROKER_NOT_QUERIED};
+        let queried = format!("{BROKER_NOT_QUERIED}: Win32 error 1722");
+        let line = |reason, detail: &str| {
+            reason_line(
+                "pawnio",
+                &SourceStatus::Unavailable {
+                    reason,
+                    detail: detail.to_owned(),
+                },
+                &|_| None,
+                AgentSession::Console,
+            )
+        };
+        assert_eq!(
+            (
+                line(ReasonCode::DisabledByConfig, BROKER_NOT_CONNECTED),
+                line(ReasonCode::BrokerNotRunning, &queried),
+            ),
+            (
+                Some(source_names::with_detail(
+                    source_names::CONSOLE_WITHOUT_BROKER,
+                    BROKER_NOT_CONNECTED
+                )),
+                Some(source_names::with_detail(
+                    source_names::BROKER_NOT_QUERIED,
+                    &queried
+                )),
+            )
+        );
+    }
 
     /// BC-2881 (#130): a DDR4 kit whose part number does not say the profile kind is rated with XMP, which DDR4 has;
     /// EXPO exists only for DDR5. A DDR5 kit of unknown kind keeps "EXPO or XMP".

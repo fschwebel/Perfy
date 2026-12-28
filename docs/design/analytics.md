@@ -1240,7 +1240,7 @@ before it runs as a service (AGENTS.md §6).
   - the rule path: idle gate, workload rule, causality marks, suppressions, tie-break, CAPPED tests (F, T, n, G, C, H);
   - the confidence breakdown: coverage, margin, independent signals, caps;
   - missing sources with their `Unavailable` reason, worded for the second explained (for example "Perfy's hardware
-    sensors service was not installed, or Perfy could not reach it; Components says its current state"), or "no
+    sensors service was not installed, or Perfy was not connected to it; Components says its current state"), or "no
     reading of it is stored for the last 300 s" when the stored series cannot tell why (it read "for this range",
     which samples stored in the 80 s after the second belied once item 567 counted the 300 s up to it; 567-tests-1,
     BC-3471); and, from the stored samples' flags (item 116, BC-3419), each source of a series the classifier reads
@@ -1272,10 +1272,13 @@ before it runs as a service (AGENTS.md §6).
         agent that ran) it keeps the flags' words. It read "no usable reading ... it was not available or reported
         errors" beside the AMD GPU library's no-agent words, for one cause.
       - No series of any of the broker's sources (none with a sample over the 300 s, as below): "Perfy's hardware
-        sensors service was not installed, or Perfy could not reach it; Components says its current state". The collector writes their series whenever the service is
-        installed, running or not, so the cause is a service not installed (or, rarely, a connection thread that did
-        not start or a service query that failed), never a stopped one. About, Sources lists the broker's sources
-        only while the service is installed; Components says that it is not and what installing it adds.
+        sensors service was not installed, or Perfy was not connected to it; Components says its current state". The
+        collector writes their series whenever the service is installed, running or not, so the cause is a service
+        not installed (or, rarely, a connection thread that did not start or a service query that failed, or a
+        console host started without `--broker-pipe`), never a stopped one. About, Sources leaves the broker's
+        sources out when the service manager says that the service is not installed, and Components then says that
+        it is not and what installing it adds; a failed query and that console host list them with their own reason
+        (item 619).
     - A 1 s sample counts at its second; a slower group's sample counts at each second the classifier uses it
       (`[tick + period, tick + 3·period)`, §3.1), so SATA SMART, read every 600 s, is named exactly while the
       readings in use over the 300 s gave none. The seconds the recompute does not read (a process block, a block of

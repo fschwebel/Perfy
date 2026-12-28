@@ -2225,7 +2225,7 @@ fn a_limit_source_without_series_gets_no_reason_the_stored_data_cannot_tell() {
 
 /// Item 547: the Ryzen Master SDK without series is worded from the series of the broker's sources. Beside PawnIO's
 /// Tctl, which the broker writes while it is installed, the stored data does not tell why the SDK has none; without any
-/// series of the broker's sources, the service was not installed or the collector could not reach it. Only
+/// series of the broker's sources, the service was not installed or the collector was not connected to it. Only
 /// [`absent_limit_source`] was tested, not which series count as the broker's. Each series has a sample at the second,
 /// as the broker writes PawnIO's Tctl every second (item 567: a series without a sample over the window counts for no
 /// source).

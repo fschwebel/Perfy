@@ -352,8 +352,8 @@ fn n3c_f10_intel_without_the_broker_misses_the_msr_reads_not_the_sdk() {
     assert!(
         e.render().contains(
             "missing source: Board sensors (PawnIO), Intel CPU temperatures, throttle reasons and power limits \
-             (Perfy's hardware sensors service was not installed, or Perfy could not reach it; Components says its \
-             current state)"
+             (Perfy's hardware sensors service was not installed, or Perfy was not connected to it; Components says \
+             its current state)"
         ),
         "{}",
         e.render()

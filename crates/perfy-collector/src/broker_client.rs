@@ -525,10 +525,7 @@ fn providers_with(
             skipped.push(format!(
                 "providers {SOURCE} and {PAWNIO_SOURCE} not started: {e}"
             ));
-            vec![
-                Box::new(Unstarted::new(SOURCE, &e)),
-                Box::new(Unstarted::new(PAWNIO_SOURCE, &e)),
-            ]
+            unstarted(&e)
         }
     }
 }
@@ -1292,23 +1289,65 @@ pub fn pawnio_exposure_warning(e: perfy_win::exposure::Exposure) -> Option<Strin
     }
 }
 
+/// An `Unstarted` provider for each of the broker's sources, with the status `error` gives them.
+fn unstarted(error: &ProviderError) -> Vec<Box<dyn Provider>> {
+    vec![
+        Box::new(Unstarted::new(SOURCE, error)),
+        Box::new(Unstarted::new(PAWNIO_SOURCE, error)),
+    ]
+}
+
+/// The broker's sources on a console host started without `--broker-pipe` (item 619, as #181 lists PresentMon
+/// without `--frame-target`): both listed as `Unavailable{DisabledByConfig}` with
+/// [`perfy_model::source_names::BROKER_NOT_CONNECTED`], so that the window does not read their absence as the
+/// hardware sensors service not installed.
+pub fn console_without_pipe() -> Vec<Box<dyn Provider>> {
+    unstarted(&ProviderError::Unavailable {
+        reason: ReasonCode::DisabledByConfig,
+        detail: perfy_model::source_names::BROKER_NOT_CONNECTED.to_owned(),
+    })
+}
+
 /// The providers of the service: `rmsdk` and `pawnio` over one connection, only when the broker service is
-/// installed (the Broker feature); otherwise `Unavailable{BrokerNotRunning}` and no provider is started. A
-/// connection thread that cannot start is reported as in [`providers`].
+/// installed (the Broker feature); `Unavailable{BrokerNotRunning}` and no provider when the service manager says it
+/// is not, so that the window reads the missing entries as not installed. A connection thread that cannot start is
+/// reported as in [`providers`].
 pub fn service_providers(
     recording: &RecordingSwitch,
     skipped: &mut Vec<String>,
 ) -> Result<Vec<Box<dyn Provider>>, ProviderError> {
-    match perfy_win::scm::query_service(SERVICE_NAME) {
-        Ok(Some(_)) => Ok(providers(Target::Service, recording, skipped)),
-        Ok(None) => Err(ProviderError::Unavailable {
+    let installed = perfy_win::scm::query_service(SERVICE_NAME)
+        .map(|config| config.is_some())
+        .map_err(|e| e.to_string());
+    service_providers_for(installed, recording, skipped)
+}
+
+/// [`service_providers`] for the service manager's answer `installed` (Windows' error as text when the query
+/// failed). Item 619: a failed query lists both sources as `Unavailable{BrokerNotRunning}` with
+/// [`perfy_model::source_names::BROKER_NOT_QUERIED`] and the error, and adds one line to `skipped`: left out, they
+/// read as a service that is not installed, while it may be installed and running. The query runs once, when the
+/// service starts.
+fn service_providers_for(
+    installed: Result<bool, String>,
+    recording: &RecordingSwitch,
+    skipped: &mut Vec<String>,
+) -> Result<Vec<Box<dyn Provider>>, ProviderError> {
+    match installed {
+        Ok(true) => Ok(providers(Target::Service, recording, skipped)),
+        Ok(false) => Err(ProviderError::Unavailable {
             reason: ReasonCode::BrokerNotRunning,
             detail: "the hardware sensors service is not installed".to_owned(),
         }),
-        Err(e) => Err(ProviderError::Unavailable {
-            reason: ReasonCode::BrokerNotRunning,
-            detail: format!("the hardware sensors service cannot be queried: {e}"),
-        }),
+        Err(e) => {
+            let error = ProviderError::Unavailable {
+                reason: ReasonCode::BrokerNotRunning,
+                detail: format!("{}: {e}", perfy_model::source_names::BROKER_NOT_QUERIED),
+            };
+            skipped.push(format!(
+                "providers {SOURCE} and {PAWNIO_SOURCE} not started: {error}"
+            ));
+            Ok(unstarted(&error))
+        }
     }
 }
 

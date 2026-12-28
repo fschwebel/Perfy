@@ -413,7 +413,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `Contended` status (a sample skipped on a held `Global\Access_PCI`, retried 250 ms later) carries the latest
   sample the same way while it is within 1.8 s, without writing it again (BC-351; it was written again flagged
   ESTIMATED). The
-  service starts the client only when the `PerfyBroker` service exists; the console host with `--broker-pipe`.
+  service starts the client only when the `PerfyBroker` service exists, and lists `rmsdk` and `pawnio` as
+  `Unavailable{BrokerNotRunning}` with "the hardware sensors service could not be queried: <error>" when its query
+  of the service manager fails (item 619); the console host starts it with `--broker-pipe`, and without it lists
+  both as `Unavailable{DisabledByConfig}` with "this console host reads the hardware sensors service only when
+  started with --broker-pipe <name>" (item 619, as #181 for PresentMon).
   Batch 3 (capabilities.md §5): -1 for the second-CCD voltage, TDC and EDC values and every SoC and CCD TDC/EDC
   field; the VDD TDC/EDC, PPT, cHTC (95 °C), Fmax and FCLK values are reported.
 - Why a separate SYSTEM helper: the SDK needs admin rights, and Device.dll imports `CreateServiceW`, `StartServiceW`,

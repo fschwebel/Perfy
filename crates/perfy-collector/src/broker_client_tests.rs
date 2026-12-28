@@ -663,6 +663,86 @@ fn a_connection_thread_that_cannot_start_is_reported_for_both_sources() {
     );
 }
 
+/// The source and the sample answer of each provider of `providers`.
+fn answers(providers: Vec<Box<dyn Provider>>) -> Vec<(String, Result<(), ProviderError>)> {
+    providers
+        .into_iter()
+        .map(|mut p| {
+            let answer = p.sample(&ctx(), &mut FrameWriter::new());
+            (p.source().to_owned(), answer)
+        })
+        .collect()
+}
+
+/// Item 619 (BC-3786): a failed query of the service manager lists both broker sources, as
+/// `Unavailable{BrokerNotRunning}` with the "could not be queried" detail and Windows' error, and logs one line;
+/// before, both were left out of the status, which the window reads as the hardware sensors service not installed.
+#[test]
+fn a_failed_query_of_the_service_manager_lists_both_sources_as_not_queried() {
+    let mut skipped = Vec::new();
+    let providers = service_providers_for(
+        Err("Win32 error 1722".to_owned()),
+        &RecordingSwitch::default(),
+        &mut skipped,
+    )
+    .unwrap_or_default();
+    let detail = format!(
+        "{}: Win32 error 1722",
+        perfy_model::source_names::BROKER_NOT_QUERIED
+    );
+    let expected = |source: &str| {
+        (
+            source.to_owned(),
+            Err(ProviderError::Unavailable {
+                reason: ReasonCode::BrokerNotRunning,
+                detail: detail.clone(),
+            }),
+        )
+    };
+    assert_eq!(
+        (answers(providers), skipped.len()),
+        (vec![expected(SOURCE), expected(PAWNIO_SOURCE)], 1),
+        "{skipped:?}"
+    );
+}
+
+/// Item 619: the service manager's answer that the broker service is not installed still starts no provider, so that
+/// the status leaves both sources out ("not installed" in the window stays for this answer only).
+#[test]
+fn the_service_manager_s_not_installed_answer_lists_neither_source() {
+    let answer = service_providers_for(Ok(false), &RecordingSwitch::default(), &mut Vec::new())
+        .map(|p| p.len());
+    assert!(
+        matches!(
+            answer,
+            Err(ProviderError::Unavailable {
+                reason: ReasonCode::BrokerNotRunning,
+                ..
+            })
+        ),
+        "{answer:?}"
+    );
+}
+
+/// Item 619 (BC-3786): a console host started without `--broker-pipe` lists both broker sources as
+/// `Unavailable{DisabledByConfig}` with its own detail, as #181 lists PresentMon without `--frame-target`.
+#[test]
+fn a_console_host_without_a_broker_pipe_lists_both_sources_with_its_own_reason() {
+    let expected = |source: &str| {
+        (
+            source.to_owned(),
+            Err(ProviderError::Unavailable {
+                reason: ReasonCode::DisabledByConfig,
+                detail: perfy_model::source_names::BROKER_NOT_CONNECTED.to_owned(),
+            }),
+        )
+    };
+    assert_eq!(
+        answers(console_without_pipe()),
+        vec![expected(SOURCE), expected(PAWNIO_SOURCE)]
+    );
+}
+
 /// The core entities of a 24-core layout split in two groups (ranks 0-7 in ccd0, 8-23 in ccd1).
 fn cores24() -> CoreEntities {
     CoreEntities(

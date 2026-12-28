@@ -380,6 +380,7 @@ fn production(
         // M9.7).
         // SIDE-01: without the broker service the two sources get no status entry, as before: BrokerNotRunning is
         // a failure in the window's Sources table, and the Broker feature is optional (a decision for the user).
+        // Item 619: a failed query of the service manager lists both, with that failure as their detail.
         match crate::broker_client::service_providers(&layout.recording, &mut skipped) {
             Ok(p) => providers.extend(p),
             Err(e) => skipped.push(format!("providers rmsdk and pawnio not started: {e}")),

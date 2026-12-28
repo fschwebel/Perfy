@@ -54,6 +54,6 @@ confidence: coverage 0.80, margin 1.00, f 1.0, cap - -> 0.80
 tags: -
 top processes on CPU (all cores): cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %, cl.exe 3 %; other 73 %
 missing source: Perfy agent (no Perfy agent was running in the session shown on the computer's own screen; About, Sources says its current state)
-missing source: Ryzen Master SDK (Perfy's hardware sensors service was not installed, or Perfy could not reach it; Components says its current state)
+missing source: Ryzen Master SDK (Perfy's hardware sensors service was not installed, or Perfy was not connected to it; Components says its current state)
 missing source: AMD GPU (ADLX) (no Perfy agent was running in the session shown on the computer's own screen; About, Sources says its current state)
 stored record: Limited, dominant CPU (all cores), workload Compiling, confidence 80 %

@@ -496,8 +496,9 @@ pub const BROKER_FOR_PAWNIO: &str = "Perfy's hardware sensors service is not ins
 pub const BROKER_FOR_RMSDK: &str = "Perfy's hardware sensors service is not installed or not running; Perfy reads \
                                     this through it and AMD's Ryzen Master Monitoring SDK. Modify for Perfy in \
                                     Settings > Apps adds it.";
-/// The sentence of a broker source the status does not list: the service lists them whenever the broker service
-/// is installed (`source_names::BROKER_SOURCES`), so it is not.
+/// The sentence of a broker source the status does not list: the service leaves them out only when the service
+/// manager says that the broker service is not installed, and a console host of this build lists them always
+/// (`source_names::BROKER_SOURCES`, item 619).
 pub const BROKER_MISSING: &str = "Perfy's hardware sensors service is not installed; Modify for Perfy in Settings > \
                                   Apps adds it.";
 pub const BROKER_MISSING_FOR_RMSDK: &str = "Perfy's hardware sensors service is not installed; Perfy reads this \
@@ -572,6 +573,11 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
             source_names::Unlisted::NotInThisService => Got::Unlisted,
         };
     };
+    // Item 619: a broker source on a console host without --broker-pipe (not the service's settings file, which
+    // reports the same reason), or whose service could not query the service manager (not a stopped service).
+    if let Some(link) = source_names::broker_link(source, status) {
+        return Got::Missing(link.sentence().to_owned());
+    }
     let has = input.has(source, wants);
     // Item 309: the agent's GPU sources share the agent's merged status; each is judged by its own state
     // (`source_names::own_status`, decided 2026-11-18), so an AMD GPU's frozen sample does not make the NVIDIA
@@ -2514,6 +2520,100 @@ mod tests {
                 format!("{RMSDK_READS}: not read. {BROKER_MISSING_FOR_RMSDK}"),
                 true,
                 true
+            )
+        );
+    }
+
+    /// This machine with both broker sources in `status` and none of their series.
+    fn broker_sources_as(status: &SourceStatus) -> Input {
+        let mut input = this_machine();
+        let st = input.statuses.as_mut().expect("statuses");
+        for source in source_names::BROKER_SOURCES {
+            st.insert(source.to_owned(), status.clone());
+        }
+        input
+            .series
+            .retain(|(_, source)| !source_names::BROKER_SOURCES.contains(&source.as_str()));
+        input
+    }
+
+    /// The texts of every line of `s` that say "not installed".
+    fn not_installed(s: &Support) -> Vec<String> {
+        s.rows
+            .iter()
+            .flat_map(|r| &r.lines)
+            .filter(|l| l.text.contains("not installed"))
+            .map(|l| l.text.clone())
+            .collect()
+    }
+
+    /// Item 619 (BC-3787): a console host started without `--broker-pipe` lists both broker sources as
+    /// `DisabledByConfig` with its own detail. Components gave them the service's sentence for that reason (the
+    /// settings file turns them off) before the console host listed them, "is not installed" for the missing
+    /// entries; each line now says how to connect the console host, and no line says "not installed".
+    #[test]
+    fn a_console_host_without_a_broker_pipe_is_not_called_a_service_not_installed() {
+        let s = assess(&broker_sources_as(&SourceStatus::Unavailable {
+            reason: ReasonCode::DisabledByConfig,
+            detail: perfy_model::source_names::BROKER_NOT_CONNECTED.to_owned(),
+        }));
+        assert_eq!(
+            (
+                not_installed(&s),
+                text_of(&s, "cpu.rmsdk"),
+                text_of(&s, "board.chip"),
+            ),
+            (
+                Vec::<String>::new(),
+                format!(
+                    "{RMSDK_READS}: not read. {}",
+                    source_names::CONSOLE_WITHOUT_BROKER
+                ),
+                format!(
+                    "Temperatures, voltages and fans: not read. {}",
+                    source_names::CONSOLE_WITHOUT_BROKER
+                ),
+            )
+        );
+    }
+
+    /// Item 619 (BC-3787): a service whose query of the service manager failed lists both broker sources as
+    /// `BrokerNotRunning` with the "could not be queried" detail; Components says so and what to do, never that the
+    /// hardware sensors service is not installed or that Settings > Apps adds it.
+    #[test]
+    fn a_failed_query_of_the_service_manager_is_not_called_a_service_not_installed() {
+        let s = assess(&broker_sources_as(&SourceStatus::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail: format!(
+                "{}: Win32 error 1722",
+                perfy_model::source_names::BROKER_NOT_QUERIED
+            ),
+        }));
+        assert_eq!(
+            (not_installed(&s), text_of(&s, "cpu.rmsdk")),
+            (
+                Vec::<String>::new(),
+                format!(
+                    "{RMSDK_READS}: not read. {}",
+                    source_names::BROKER_NOT_QUERIED
+                ),
+            )
+        );
+    }
+
+    /// Item 619: the broker's switch in `config.toml` keeps the service's sentence, which names the file and the
+    /// setting: only the console host's own detail gets the console host's words.
+    #[test]
+    fn the_broker_switch_of_the_settings_file_keeps_its_sentence() {
+        let s = assess(&broker_sources_as(&SourceStatus::Unavailable {
+            reason: ReasonCode::DisabledByConfig,
+            detail: "[vendors] pawnio = \"off\" in config.toml".to_owned(),
+        }));
+        assert_eq!(
+            text_of(&s, "board.chip"),
+            format!(
+                "Temperatures, voltages and fans: off. {}",
+                source_names::source_reason_sentence("pawnio", ReasonCode::DisabledByConfig)
             )
         );
     }

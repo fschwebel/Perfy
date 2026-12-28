@@ -1,7 +1,8 @@
 //! UI against the console host (docs/design/ui.md §6, testing.md §11): `perfy-collector --console` replays the
 //! committed E2E trace at maximum speed on a `perfy-test-<uuid>` pipe; the UI's production data path (the pipe
 //! `DataSource` on a worker thread, with the owner and PID checks) feeds a headless kittest harness, and the pages
-//! are read through AccessKit. No window is opened.
+//! are read through AccessKit. No window is opened. One test runs the console host on this PC's native sources
+//! instead, without `--broker-pipe` (item 619).
 //!
 //! The collector executable is the workspace build's `perfy-collector.exe` next to this test's `deps` folder
 //! (`cargo nextest run --workspace` builds it); the test fails with a clear message when it is missing.
@@ -41,15 +42,39 @@ struct Host {
 
 impl Host {
     fn start() -> Host {
-        let dir = TempDir::new("console-host");
+        let replay = format!("replay:{}", trace_path().display());
+        let host = Host::spawn(
+            "console-host",
+            &[
+                "--source",
+                &replay,
+                "--replay-speed",
+                "max",
+                "--interval-s",
+                "3600",
+            ],
+        );
+        host.expect_line("replay finished: the pipe is served until the host is stopped");
+        host
+    }
+
+    /// A console host reading this PC with the native source, without `--broker-pipe` (item 619).
+    fn start_native() -> Host {
+        let host = Host::spawn("console-host-native", &["--interval-s", "1"]);
+        host.expect_line(": listening");
+        host
+    }
+
+    /// The console host with `args` after its data folder and test pipe.
+    fn spawn(folder: &str, args: &[&str]) -> Host {
+        let dir = TempDir::new(folder);
         let name = perfy_ipc::name::test_name();
         let mut child = Command::new(collector_exe())
             .arg("--console")
             .arg("--data-dir")
             .arg(dir.0.join("data"))
-            .args(["--pipe", &name, "--source"])
-            .arg(format!("replay:{}", trace_path().display()))
-            .args(["--replay-speed", "max", "--interval-s", "3600"])
+            .args(["--pipe", &name])
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -62,14 +87,12 @@ impl Host {
                 let _ = send.send(line);
             }
         });
-        let host = Host {
+        Host {
             child,
             lines,
             name,
             _dir: dir,
-        };
-        host.expect_line("replay finished: the pipe is served until the host is stopped");
-        host
+        }
     }
 
     fn expect_line(&self, text: &str) {
@@ -226,4 +249,58 @@ fn os_a_protocol_mismatch_is_shown_and_nothing_else_is_requested() {
     });
     assert!(value_of(&h, "Connection").starts_with("Protocol mismatch"));
     assert!(h.state().model.series.is_empty());
+}
+
+/// Every name, value and description of the window's AccessKit tree under `node`.
+fn texts_of(node: &egui_kittest::kittest::AccessKitNode<'_>, out: &mut Vec<String>) {
+    out.extend(node.label());
+    out.extend(node.value());
+    out.extend(node.description());
+    for c in node.children() {
+        texts_of(&c, out);
+    }
+}
+
+/// The texts of the page shown that say that the hardware sensors service is not installed.
+fn service_not_installed(h: &egui_kittest::Harness<'static, App>, page: &str) -> Vec<String> {
+    use egui_kittest::kittest::NodeT;
+    let mut texts = Vec::new();
+    texts_of(&h.root().accesskit_node(), &mut texts);
+    texts
+        .into_iter()
+        .filter(|t| {
+            let lower = t.to_lowercase();
+            lower.contains("hardware sensors service") && lower.contains("not installed")
+        })
+        .map(|t| format!("{page}: {t}"))
+        .collect()
+}
+
+/// Item 619 (BC-3787): a console host started without `--broker-pipe` lists the Ryzen Master SDK and PawnIO with its
+/// own reason, and Now, Components and About word that state. Before, it listed neither, and the window read the
+/// missing entries as "Hardware sensors service not installed" on Now and "Perfy's hardware sensors service is not
+/// installed" on Components, whether or not the service was installed.
+#[test]
+fn os_a_console_host_without_a_broker_pipe_is_never_called_a_service_not_installed() {
+    let host = Host::start_native();
+    let endpoint = host.endpoint();
+    let feed = ThreadFeed::spawn(PipeSource::new(endpoint.clone()), |_| {}).expect("worker");
+    let mut h = harness(app(Box::new(feed), DARK, None, Some(endpoint)));
+    // Components judges the CPU's and the board's lines from the inventory.
+    run_until(&mut h, "the status, the inventory and a live tick", |app| {
+        app.model.latest_tick.is_some()
+            && matches!(app.model.inventory.as_ref(), Some(Some(_)))
+            && app
+                .model
+                .status
+                .as_ref()
+                .is_some_and(|s| !s.sources.is_empty())
+    });
+    tall(&mut h);
+    let mut found = service_not_installed(&h, "Now");
+    open_components(&mut h);
+    found.extend(service_not_installed(&h, "Components"));
+    open(&mut h, "About");
+    found.extend(service_not_installed(&h, "About"));
+    assert_eq!(found, Vec::<String>::new());
 }

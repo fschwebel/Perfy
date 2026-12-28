@@ -44,7 +44,7 @@ const NO_AGENT: &str = "missing source: Perfy agent (no Perfy agent was running 
                         computer's own screen; About, Sources says its current state)";
 /// The Ryzen Master SDK, with no sample of any of the broker's sources (the SDK's and PawnIO's series) either.
 const NO_SDK: &str = "missing source: Ryzen Master SDK (Perfy's hardware sensors service was not installed, or Perfy \
-                      could not reach it; Components says its current state)";
+                      was not connected to it; Components says its current state)";
 /// AMD's GPU library, whose series hold no sample, named for the agent of [`NO_AGENT`].
 const NO_ADLX: &str = "missing source: AMD GPU (ADLX) (no Perfy agent was running in the session shown on the \
                        computer's own screen; About, Sources says its current state)";

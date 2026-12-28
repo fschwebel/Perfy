@@ -163,7 +163,8 @@ pub const NEEDS_AGENT: &str = "Needs the Perfy agent";
 pub const FRAME_TIMING_NOT_INSTALLED: &str = "Frame timing is not installed";
 
 /// What a line of a broker source says when the status does not list it: the service lists the broker's sources
-/// whenever the broker service is installed (`source_names::BROKER_SOURCES`).
+/// unless the service manager says that the broker service is not installed, and a console host of this build lists
+/// them always (`source_names::BROKER_SOURCES`, item 619).
 pub const BROKER_NOT_INSTALLED: &str = "Hardware sensors service not installed";
 
 /// What the cooler line says while a listed Kraken has sent no status report (Perfy does not ask for one).
@@ -200,6 +201,11 @@ pub fn reason_phrase(
 /// vendor's reason (review minor 2): with no part of its own, it is off or not reported by the agent.
 pub fn source_reason(model: &Model, source: &str, st: &SourceStatus) -> String {
     use crate::ui::source_names::{self, GpuShare};
+    // Item 619: a console host without --broker-pipe and a failed query of the service manager, which share their
+    // reasons with other states.
+    if let Some(link) = source_names::broker_link(source, st) {
+        return format!("{}: {}", source_names::display_name(source), link.short());
+    }
     let detail = crate::ui::off::detail(st);
     let text = match source_names::gpu_share(source, &detail) {
         GpuShare::Own(part) => match part.gpu_sample() {

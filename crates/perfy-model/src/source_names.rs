@@ -144,6 +144,18 @@ pub const HOST_PARTS: [SourceName; 2] = [
     ),
 ];
 
+/// The status detail of the hardware sensors service's sources (`rmsdk`, `pawnio`) on a console host started
+/// without `--broker-pipe`, which lists both as `Unavailable{DisabledByConfig}` with this detail (item 619, as #181
+/// lists PresentMon without `--frame-target`). The window words that state from this detail, since the service
+/// reports the same reason when `config.toml` turns a source off.
+pub const BROKER_NOT_CONNECTED: &str = "this console host reads the hardware sensors service only when started with --broker-pipe <name>";
+
+/// The start of the status detail of the hardware sensors service's sources when the service's query of the service
+/// manager failed (`Unavailable{BrokerNotRunning}`, then ": " and Windows' error; item 619): the service does not
+/// know whether the hardware sensors service is installed, so it lists both sources instead of leaving them out,
+/// which the window reads as not installed.
+pub const BROKER_NOT_QUERIED: &str = "the hardware sensors service could not be queried";
+
 /// The display name and feeds of `id`; an unknown source (an older or newer collector) keeps its id.
 pub fn lookup(id: &str) -> SourceName {
     SOURCES

@@ -292,9 +292,9 @@ pub const SOURCE_STATE_PAGE: &str = "About, Sources says its current state";
 /// `ui::support::BROKER_MISSING`, the setup's name; 546-tests-2: Explain said "the Perfy broker service").
 pub const BROKER_SERVICE: &str = "Perfy's hardware sensors service";
 
-/// Where the window shows the broker service's state while it is not installed, with what installing it adds
-/// (the Components page; About, Sources lists the broker's sources only while the service is installed), as
-/// Explain's lines name it (item 546).
+/// Where the window shows the broker service's state, with what installing it adds while it is not installed (the
+/// Components page; About, Sources leaves the broker's sources out when the service manager says that the service
+/// is not installed), as Explain's lines name it (item 546).
 pub const SERVICE_STATE_PAGE: &str = "Components says its current state";
 
 /// The words of a source that was not available at the second explained ([`Missing::Unavailable`]), for the reasons
@@ -308,16 +308,18 @@ pub const SERVICE_STATE_PAGE: &str = "Components says its current state";
 ///   active console session), so an agent that runs in a Remote Desktop session counts as not running
 ///   (546-tests-3: "the Perfy agent was not running" was false there).
 /// - BrokerNotRunning: given without any series of the broker's sources over the range, which the collector writes
-///   whenever the service is installed, running or not; so the service was not installed, or the collector could not
-///   use it (its connection thread did not start, or the service could not be queried). "Was not running" sent the
-///   reader to Services, where a service that is not installed is not listed (546-robustness-1, 546-tests-2).
+///   whenever the service is installed, running or not; so the service was not installed, or the collector was not
+///   connected to it (its connection thread did not start, the service could not be queried, or a console host ran
+///   without `--broker-pipe`; item 619: "could not reach it" was false for that console host, which does not try).
+///   "Was not running" sent the reader to Services, where a service that is not installed is not listed
+///   (546-robustness-1, 546-tests-2).
 fn unavailable_text(reason: ReasonCode) -> String {
     match reason {
         ReasonCode::NoAgentInSession => format!(
             "no Perfy agent was running in the session shown on the computer's own screen; {SOURCE_STATE_PAGE}"
         ),
         ReasonCode::BrokerNotRunning => format!(
-            "{BROKER_SERVICE} was not installed, or Perfy could not reach it; {SERVICE_STATE_PAGE}"
+            "{BROKER_SERVICE} was not installed, or Perfy was not connected to it; {SERVICE_STATE_PAGE}"
         ),
         // This build's own feature, so the present tense.
         ReasonCode::BuiltWithoutFeature => "this build of Perfy does not include it".to_owned(),
@@ -326,10 +328,10 @@ fn unavailable_text(reason: ReasonCode) -> String {
 }
 
 /// Why a source is missing, in words: the reason of a source that was not available at the second, in the past
-/// tense ("Perfy's hardware sensors service was not installed, or Perfy could not reach it"), that no reading of it is
-/// stored for the 300 s up to the second ("no reading of it is stored for the last 300 s"), or what the samples of a
-/// source carried when none had a usable value (item 116): "no usable reading in the last 300 s: it was not available
-/// or reported errors". SOURCE_ERROR is worded as broadly as the runtime writes it,
+/// tense ("Perfy's hardware sensors service was not installed, or Perfy was not connected to it"), that no reading of
+/// it is stored for the 300 s up to the second ("no reading of it is stored for the last 300 s"), or what the samples
+/// of a source carried when none had a usable value (item 116): "no usable reading in the last 300 s: it was not
+/// available or reported errors". SOURCE_ERROR is worded as broadly as the runtime writes it,
 /// for a failed read and for a source that is absent, turned off or not installed alike (116-tests-3, BC-2750:
 /// "source errors" called a calm absence a fault); a sample STALE "sent no new reading", one IMPLAUSIBLE "gave
 /// implausible readings". A line whose cause is the source's state names where the window shows it

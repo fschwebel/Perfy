@@ -16,8 +16,10 @@ pub fn needs_agent(id: &str) -> bool {
     matches!(id, "adlx" | "adl" | "nvml" | "kraken" | "agent")
 }
 
-/// The broker's sources: the service lists them only while the Perfy broker service (the hardware sensors service
-/// of the setup) is installed (`perfy-collector` `broker_client::service_providers`, SIDE-01).
+/// The broker's sources: the service leaves them out of its status only when the service manager says that the
+/// Perfy broker service (the hardware sensors service of the setup) is not installed (`perfy-collector`
+/// `broker_client::service_providers`, SIDE-01; a failed query lists them, item 619); a console host lists them
+/// always, without `--broker-pipe` as not connected ([`BrokerLink`]).
 pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
 
 /// Why the service's status has no entry for a source the window knows (T4-UI): the cause is said from what is
@@ -26,7 +28,8 @@ pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
 pub enum Unlisted {
     /// A source of the agent ([`needs_agent`]) while the status says no agent runs in the session.
     NoAgent,
-    /// A broker source ([`BROKER_SOURCES`]): Perfy's hardware sensors service is not installed.
+    /// A broker source ([`BROKER_SOURCES`]): the service manager said that Perfy's hardware sensors service is not
+    /// installed.
     BrokerNotInstalled,
     /// Any other source: this service does not report it (an older build than the window).
     NotInThisService,
@@ -40,6 +43,79 @@ pub fn unlisted(id: &str, no_agent_in_session: bool) -> Unlisted {
         Unlisted::BrokerNotInstalled
     } else {
         Unlisted::NotInThisService
+    }
+}
+
+/// What the status of a broker source ([`BROKER_SOURCES`]) says beyond its reason, read from its detail (item 619):
+/// the service reports the same reasons for other states (`DisabledByConfig` when `config.toml` turns the source
+/// off, `BrokerNotRunning` when the connection to the hardware sensors service fails).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerLink {
+    /// A console host started without `--broker-pipe` (`perfy_model::source_names::BROKER_NOT_CONNECTED`).
+    NotConnected,
+    /// The service's query of the service manager failed when the service started
+    /// (`perfy_model::source_names::BROKER_NOT_QUERIED`).
+    NotQueried,
+}
+
+/// The sentence of a broker source on a console host started without `--broker-pipe` (item 619): the console host
+/// connects only to a console host of the hardware sensors service (`perfy-broker --console --pipe <name>`; it
+/// refuses the installed service's pipe names), and its connection thread connects again with a backoff until that
+/// host answers.
+pub const CONSOLE_WITHOUT_BROKER: &str = "This console collector was started without --broker-pipe, so it does not \
+                                          read Perfy's hardware sensors service. To read it, start the service's \
+                                          console host with perfy-broker --console --pipe <name>, then start this \
+                                          collector again with --broker-pipe <name>; it will then connect to it.";
+
+/// [`CONSOLE_WITHOUT_BROKER`] after "<source>: " on Now's cards.
+pub const CONSOLE_WITHOUT_BROKER_SHORT: &str =
+    "not read by this console collector (started without --broker-pipe)";
+
+/// The sentence of a broker source whose service could not query the service manager (item 619): the service asks
+/// once, when it starts (`perfy-collector` `broker_client::service_providers`), so a restart of Windows asks again.
+pub const BROKER_NOT_QUERIED: &str = "When Perfy's service started, it could not ask Windows whether Perfy's \
+                                      hardware sensors service is installed, so it does not read this. Restart \
+                                      Windows: Perfy's service will ask again when it starts.";
+
+/// [`BROKER_NOT_QUERIED`] after "<source>: " on Now's cards.
+pub const BROKER_NOT_QUERIED_SHORT: &str =
+    "Perfy could not check its hardware sensors service: restart Windows";
+
+impl BrokerLink {
+    /// The sentence of the state, for About's Sources table and Components.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            BrokerLink::NotConnected => CONSOLE_WITHOUT_BROKER,
+            BrokerLink::NotQueried => BROKER_NOT_QUERIED,
+        }
+    }
+
+    /// The short phrase of the state, for Now's cards.
+    pub fn short(self) -> &'static str {
+        match self {
+            BrokerLink::NotConnected => CONSOLE_WITHOUT_BROKER_SHORT,
+            BrokerLink::NotQueried => BROKER_NOT_QUERIED_SHORT,
+        }
+    }
+}
+
+/// What the status `status` of the source `id` says beyond its reason ([`BrokerLink`]); `None` for any other source
+/// or state.
+pub fn broker_link(id: &str, status: &SourceStatus) -> Option<BrokerLink> {
+    use perfy_model::source_names::{BROKER_NOT_CONNECTED, BROKER_NOT_QUERIED};
+    if !BROKER_SOURCES.contains(&id) {
+        return None;
+    }
+    match status {
+        SourceStatus::Unavailable {
+            reason: ReasonCode::DisabledByConfig,
+            detail,
+        } if detail == BROKER_NOT_CONNECTED => Some(BrokerLink::NotConnected),
+        SourceStatus::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail,
+        } if detail.starts_with(BROKER_NOT_QUERIED) => Some(BrokerLink::NotQueried),
+        _ => None,
     }
 }
 
@@ -990,6 +1066,74 @@ mod tests {
             sentence.contains("--frame-target") && phrase.contains("--frame-target"),
             "{sentence} / {phrase}"
         );
+    }
+
+    /// Item 619 (BC-3787): the two states that share their reason with another state of the service are read from
+    /// the collector's detail, for the broker's sources only; the broker's switch in `config.toml`, a broker that
+    /// does not answer and any other source keep their reason's words.
+    #[test]
+    fn a_broker_link_is_read_from_its_own_detail_only() {
+        use perfy_model::source_names::{BROKER_NOT_CONNECTED, BROKER_NOT_QUERIED};
+        let unavailable = |reason, detail: &str| SourceStatus::Unavailable {
+            reason,
+            detail: detail.to_owned(),
+        };
+        let queried = format!("{BROKER_NOT_QUERIED}: Win32 error 5");
+        let cases = [
+            (
+                "pawnio",
+                unavailable(ReasonCode::DisabledByConfig, BROKER_NOT_CONNECTED),
+                Some(BrokerLink::NotConnected),
+            ),
+            (
+                "rmsdk",
+                unavailable(ReasonCode::BrokerNotRunning, &queried),
+                Some(BrokerLink::NotQueried),
+            ),
+            (
+                "pawnio",
+                unavailable(ReasonCode::DisabledByConfig, "[vendors] pawnio = \"off\""),
+                None,
+            ),
+            (
+                "rmsdk",
+                unavailable(ReasonCode::BrokerNotRunning, "the pipe is not open"),
+                None,
+            ),
+            (
+                "rmsdk",
+                unavailable(ReasonCode::Transient, BROKER_NOT_CONNECTED),
+                None,
+            ),
+            (
+                "presentmon",
+                unavailable(ReasonCode::DisabledByConfig, BROKER_NOT_CONNECTED),
+                None,
+            ),
+            (
+                "pawnio",
+                SourceStatus::Disabled {
+                    reason: ReasonCode::DisabledByConfig,
+                },
+                None,
+            ),
+        ];
+        let got: Vec<_> = cases
+            .iter()
+            .map(|(id, status, _)| broker_link(id, status))
+            .collect();
+        let expected: Vec<_> = cases.iter().map(|(_, _, link)| *link).collect();
+        assert_eq!(got, expected);
+    }
+
+    /// Item 619: each state's words say who acts and how, and neither says that the service is not installed.
+    #[test]
+    fn a_broker_link_never_says_not_installed() {
+        for link in [BrokerLink::NotConnected, BrokerLink::NotQueried] {
+            for text in [link.sentence(), link.short()] {
+                assert!(!text.contains("not installed"), "{text}");
+            }
+        }
     }
 
     /// Item 546 (BC-3459): Explain's missing-source lines, which the collector writes, name each source as About's

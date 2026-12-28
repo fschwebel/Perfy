@@ -157,12 +157,20 @@ fn main() -> ExitCode {
             // #88: the broker client follows the recording switch of the host's settings, and connects only once the
             // host has read them (S6-L1).
             let recording = settings_control::RecordingSwitch::until_known();
-            if let (Some(name), cli::Source::Native) = (&args.broker_pipe, &args.source) {
-                providers.extend(broker_client::providers(
-                    broker_client::Target::Console(name.clone()),
-                    &recording,
-                    &mut skipped,
-                ));
+            match (&args.broker_pipe, &args.source) {
+                (Some(name), cli::Source::Native) => {
+                    providers.extend(broker_client::providers(
+                        broker_client::Target::Console(name.clone()),
+                        &recording,
+                        &mut skipped,
+                    ));
+                }
+                // Item 619: no broker pipe, no connection; the two sources are still listed with why (as #181 for
+                // PresentMon), so the window does not say the hardware sensors service is not installed.
+                (None, cli::Source::Native) => {
+                    providers.extend(broker_client::console_without_pipe());
+                }
+                _ => {}
             }
             // M8: the frames of a fixed process, with the installed PresentMon (FrameTiming feature).
             let _capture = match args.frame_target {

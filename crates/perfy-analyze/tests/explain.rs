@@ -348,7 +348,7 @@ fn a_source_not_available_at_the_second_is_worded_for_that_second() {
         [
             "no Perfy agent was running in the session shown on the computer's own screen; About, Sources says its \
              current state",
-            "Perfy's hardware sensors service was not installed, or Perfy could not reach it; Components says its \
+            "Perfy's hardware sensors service was not installed, or Perfy was not connected to it; Components says its \
              current state",
             "this build of Perfy does not include it",
         ]

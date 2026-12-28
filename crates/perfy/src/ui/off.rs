@@ -309,6 +309,13 @@ pub fn history_text(id: &str, status: &SourceStatus) -> String {
             "{name} {is} off: there are no readings since Perfy turned {} off.",
             short(id)
         )
+    } else if source_names::broker_link(id, status) == Some(source_names::BrokerLink::NotConnected)
+    {
+        // Item 619: the console host's own reason, not the service's settings file.
+        format!(
+            "{name} {is} not read: there are no readings while this console collector runs without --broker-pipe \
+             (About, Sources says how to connect it)."
+        )
     } else {
         format!(
             "{name} {is} off: there are no readings while {it} turned off in Perfy's service settings (About, \
@@ -626,6 +633,21 @@ mod tests {
         assert_eq!(
             history_text("pawnio", &stop),
             "Board sensors (PawnIO) are off: there are no readings since Perfy turned PawnIO off."
+        );
+    }
+
+    /// Item 619 (BC-3787): Measurements' line of a broker source that a console host without `--broker-pipe` lists
+    /// says that state; it read "turned off in Perfy's service settings", which that console host has none of.
+    #[test]
+    fn the_history_line_of_a_broker_not_connected_names_the_console_host() {
+        let console = SourceStatus::Unavailable {
+            reason: ReasonCode::DisabledByConfig,
+            detail: perfy_model::source_names::BROKER_NOT_CONNECTED.to_owned(),
+        };
+        assert_eq!(
+            history_text("pawnio", &console),
+            "Board sensors (PawnIO) are not read: there are no readings while this console collector runs without \
+             --broker-pipe (About, Sources says how to connect it)."
         );
     }
 

@@ -1538,6 +1538,51 @@ fn optional_features_not_installed_are_named_as_such_in_both_themes() {
     }
 }
 
+/// [`core_only_status`] with both broker sources listed as `status`.
+fn broker_listed_as(status: &SourceStatus) -> StatusReply {
+    let mut reply = core_only_status();
+    for source in ["rmsdk", "pawnio"] {
+        reply.sources.push(entry(source, status.clone()));
+    }
+    reply
+}
+
+/// Item 619 (BC-3787): the broker's sources listed by a console host started without `--broker-pipe`, and by a
+/// service whose query of the service manager failed, get their own words on Now's lines; only the service manager's
+/// not-installed answer, which leaves them out, says "Hardware sensors service not installed".
+#[test]
+fn broker_sources_not_connected_or_not_queried_are_not_called_not_installed() {
+    use perfy::ui::source_names::{BROKER_NOT_QUERIED_SHORT, CONSOLE_WITHOUT_BROKER_SHORT};
+    let console = SourceStatus::Unavailable {
+        reason: ReasonCode::DisabledByConfig,
+        detail: perfy_model::source_names::BROKER_NOT_CONNECTED.to_owned(),
+    };
+    let not_queried = SourceStatus::Unavailable {
+        reason: ReasonCode::BrokerNotRunning,
+        detail: format!(
+            "{}: Win32 error 1722",
+            perfy_model::source_names::BROKER_NOT_QUERIED
+        ),
+    };
+    for (status, phrase) in [
+        (console, CONSOLE_WITHOUT_BROKER_SHORT),
+        (not_queried, BROKER_NOT_QUERIED_SHORT),
+    ] {
+        let mut h = source_harness(trace_source().with_status(broker_listed_as(&status)), DARK);
+        tall(&mut h);
+        assert_eq!(
+            (
+                value_of(&h, "Tctl, PPT, TDC, EDC and voltages"),
+                value_of(&h, "Board temperatures, voltages and fans"),
+            ),
+            (
+                format!("Ryzen Master SDK: {phrase}"),
+                format!("Board sensors (PawnIO): {phrase}"),
+            )
+        );
+    }
+}
+
 /// Bug class BC-374 (PA-02): without the agent, the cooler's rows without a recent value are not drawn (they read
 /// "source error · kraken Unavailable" in the error colour under the card's "Needs the Perfy agent" line); the one
 /// line says why, in both themes.
