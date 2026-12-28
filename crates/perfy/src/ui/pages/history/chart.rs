@@ -3210,8 +3210,9 @@ mod tests {
 
     /// Item 525: a flat line on a chart of one unit that does not start at zero, with automatic bounds, reaches the
     /// least step's multiples one step either side of a value on a multiple (a flat 1.2 V over 15 minutes, 1.199 to
-    /// 1.201 V; a flat 0 V, -0.001 to 0.001 V), and the two around a value off the multiples (a stored 1.1 V),
-    /// where egui_plot widens it by the time span (about -449 to 451 V). A 0-based unit's flat line keeps its bounds.
+    /// 1.201 V; a stored 1.1 V, 1.099 to 1.101 V; a flat 0 V, -0.001 to 0.001 V), and the two around a value off the
+    /// multiples (1.1004 V), where egui_plot widens it by the time span (about -449 to 451 V). A 0-based unit's flat
+    /// line keeps its bounds.
     #[test]
     fn a_flat_line_reaches_a_step_either_side_of_its_value() {
         let reach = |unit: Unit, drawn: (f64, f64)| {
@@ -3223,7 +3224,9 @@ mod tests {
         let flat = reach(Unit::Volt, (1.2, 1.2));
         assert!(close(flat, (1.199, 1.201)), "{flat:?}");
         let stored = f64::from(1.1f32);
-        let off = reach(Unit::Volt, (stored, stored));
+        let on = reach(Unit::Volt, (stored, stored));
+        assert!(close(on, (1.099, 1.101)), "{on:?}");
+        let off = reach(Unit::Volt, (1.1004, 1.1004));
         assert!(close(off, (1.100, 1.101)), "{off:?}");
         let zero = reach(Unit::Volt, (0.0, 0.0));
         assert!(close(zero, (-0.001, 0.001)), "{zero:?}");
@@ -3266,6 +3269,30 @@ mod tests {
             );
             assert!(marks.len() >= 2, "in {height}: {marks:?}");
         }
+    }
+
+    /// Item 525: a flat voltage read from the store, an `f32` a little above or below its multiple (1.2 V is
+    /// 1.200 000 047 7, 1.3 V is 1.299 999 952 3), is drawn in the middle third of the plot with a mark at its value.
+    /// Before, the tolerance of a billionth took it for a value off the multiples: 1.2 V reached 1.200 to 1.201 V
+    /// and was drawn on the plot's bottom edge, 1.3 V reached 1.299 to 1.300 V and was drawn on its top edge.
+    #[test]
+    fn a_stored_flat_voltage_is_drawn_in_the_middle_of_the_plot() {
+        let volts = display_scale(Unit::Volt, "cpu.voltage.soc", 1.1);
+        let height = plot_heights(super::super::compose::ChartSize::ALL[0].height(), 15.0)[0];
+        let placed: Vec<(f32, bool, bool)> = [1.2f32, 1.3, 0.9]
+            .into_iter()
+            .map(|stored| {
+                let v = f64::from(stored);
+                let (marks, (lo, hi)) = left_marks(Unit::Volt, &volts, (v, v), height);
+                let at = (v - lo) / (hi - lo);
+                let marked = marks.iter().any(|m| (m.0 - v).abs() < 1e-6);
+                (stored, (1.0 / 3.0..=2.0 / 3.0).contains(&at), marked)
+            })
+            .collect();
+        assert_eq!(
+            placed,
+            [(1.2, true, true), (1.3, true, true), (0.9, true, true)]
+        );
     }
 
     /// A catalogued series of package 0 with id `id`.
