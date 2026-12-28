@@ -1138,7 +1138,9 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
 
 /// N3R-F06: the search of the episodes and sessions of the relabelled seconds (the older rows, and the current rows a
 /// row of the rewrite replaces, item 607), one per table and rewrite since item 614, searches the end index; it never
-/// scans the whole table (both are kept forever, so a scan would grow every commit with the store's age).
+/// scans the whole table (both are kept forever, so a scan would grow every commit with the store's age). Item 628:
+/// each batch starts its search at the row after the last one read (end and id, both in the index), in the index's
+/// order, so no batch sorts its rows or reads again those of an end it shares with the previous batch.
 #[test]
 fn the_row_delete_searches_the_end_index() {
     let dir = TestDir::new("relabel-delete-plan");
@@ -1147,17 +1149,27 @@ fn the_row_delete_searches_the_end_index() {
         .into_iter()
         .zip(["episode_end", "workload_session_end"])
     {
-        let sql = format!("EXPLAIN QUERY PLAN {}", row_search_sql(table, key));
-        let mut stmt = conn.prepare(&sql).expect("plan");
-        let plan: Vec<String> = stmt
-            .query_map([ts(BASE).micros()], |r| r.get::<_, String>(3))
-            .expect("rows")
-            .collect::<Result<_, _>>()
-            .expect("detail");
+        let plans: Vec<Vec<String>> = row_search_sql(table, key)
+            .iter()
+            .map(|search| {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {search}"))
+                    .expect("plan");
+                stmt.query_map((ts(BASE).micros(), 7, 4_096), |r| r.get::<_, String>(3))
+                    .expect("rows")
+                    .collect::<Result<_, _>>()
+                    .expect("detail")
+            })
+            .collect();
         assert_eq!(
-            plan,
-            [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
-            "{sql}"
+            plans,
+            [
+                [format!(
+                    "SEARCH {table} USING INDEX {index} (end_ts=? AND rowid>?)"
+                )],
+                [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+            ],
+            "{table}: one index search each, in the index's order (no sort)"
         );
     }
 }
@@ -1321,7 +1333,8 @@ fn a_rewrite_of_many_runs_reads_each_row_once() {
 }
 
 /// Item 614 (BC-3723): over random runs (in any order, some overlapping or touching) and random stored rows of every
-/// version, key and length, the single search deletes exactly the rows the per-run delete deleted, and as many.
+/// version, key and length, the single search deletes exactly the rows the per-run delete deleted, and as many; item
+/// 628 (BC-3746): in batches of any size, each row that ends after the first run's start read once.
 #[test]
 fn the_single_search_deletes_the_rows_of_the_per_run_delete() {
     let dir = TestDir::new("relabel-delete-differential");
@@ -1385,19 +1398,133 @@ fn the_single_search_deletes_the_rows_of_the_per_run_delete() {
         let reference = row_ids(&tx);
         tx.execute("ROLLBACK TO reference", [])
             .map_err(|e| e.to_string())?;
-        let done = delete_replaced_rows(&tx, &r).map_err(|e| e.to_string())?;
+        // Item 628: batches of a few rows as well as the shipped size, so that batches end inside the rows of one end
+        // (the 10 s grid makes many rows share theirs) and between rows to keep and rows to delete.
+        let batch = [1, 2, 3, 7, DELETE_BATCH][rng.below(5) as usize];
+        // Each row that ends after the first run's start is read once, whatever the batches.
+        let first = merged_runs(&r.replace_rows_in).first().map(|(a, _)| *a);
+        let mut to_read = 0usize;
+        for (table, _) in ROW_TABLES {
+            let n = first.map_or(Ok(0), |f| {
+                tx.query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE end_ts > ?1"),
+                    [f],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())
+            })?;
+            to_read += usize::try_from(n).map_err(|e| e.to_string())?;
+        }
+        let done = delete_replaced_rows_in_batches(&tx, &r, batch).map_err(|e| e.to_string())?;
         let found = row_ids(&tx);
         tx.rollback().map_err(|e| e.to_string())?;
-        if (done.deleted, &found) == (reference_deleted, &reference) {
+        if (done.deleted, done.read, &found) == (reference_deleted, to_read, &reference) {
             Ok(())
         } else {
             Err(format!(
-                "{stored} rows, runs {:?}: deleted {} leaving {found:?}, the per-run delete {reference_deleted} \
-                 leaving {reference:?}",
-                r.replace_rows_in, done.deleted
+                "{stored} rows, runs {:?}, batches of {batch}: deleted {} and read {} leaving {found:?}, the \
+                 per-run delete {reference_deleted} leaving {reference:?}, {to_read} rows to read",
+                r.replace_rows_in, done.deleted, done.read
             ))
         }
     });
+}
+
+/// Item 628 (BC-3746): a rewrite whose run holds 15,000 rows to replace (10,000 older episodes and 5,000 older
+/// sessions, half of each sharing one end so that a batch ends inside them) and 1,000 current episodes that it keeps
+/// deletes the 15,000 in batches: it reads each of the 16,000 rows once and holds at most one batch of ids at a time.
+/// Collecting every id before the first delete held 10,000 at once.
+#[test]
+fn the_rows_to_replace_are_deleted_in_batches() {
+    let dir = TestDir::new("relabel-delete-batches");
+    let mut conn = row_store(&dir);
+    let block = BASE + DAY + 4 * HOUR;
+    let end = |i: i64| ts(block + if i % 2 == 0 { HOUR } else { HOUR + i * SECOND });
+    let tx = conn.transaction().expect("tx");
+    for i in 0..10_000 {
+        let mut e = episode(block, OLD);
+        e.end = end(i);
+        labels::insert_episode(&tx, &e).expect("episode");
+    }
+    for i in 0..5_000 {
+        let mut s = session(block, OLD);
+        s.end = end(i);
+        labels::insert_session(&tx, &s).expect("session");
+    }
+    // Current rows that no row of the rewrite overlaps, ending after the older ones: kept.
+    for _ in 0..1_000 {
+        let mut e = episode(block, NEW);
+        e.end = ts(block + 2 * DAY);
+        labels::insert_episode(&tx, &e).expect("episode");
+    }
+    tx.commit().expect("commit");
+    let r = row_rewrite(vec![(ts(block), ts(block + STEP))], Vec::new(), Vec::new());
+    let done = delete_replaced_rows(&conn, &r).expect("delete");
+    assert_eq!(
+        (
+            done.deleted,
+            done.read,
+            done.most_held,
+            row_ids(&conn).len()
+        ),
+        (15_000, 16_000, DELETE_BATCH, 1_000),
+        "the older rows deleted, each row read once, one batch of ids held at most"
+    );
+}
+
+/// Item 628 (BC-3745): an episode whose entity is longer than `MAX_TEXT` (here 9 MiB, which only a damaged or crafted
+/// file holds: the writer refuses it) is refused by its length, unread, by the three reads of the entity, under a
+/// SQLite heap limit of 8 MiB: the episodes read reports it as a row that does not decode and reads the other; the
+/// restart rule's read leaves it out; the relabel's delete keeps it (no row of a rewrite has its key) and deletes the
+/// older episode of its run. Each of these reads failed for lack of memory when it read the entity whole.
+#[test]
+fn an_oversized_entity_is_refused_without_being_read() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str = "relabel::tests::an_oversized_entity_is_refused_without_being_read";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    let dir = TestDir::new("relabel-oversized-entity");
+    let block = BASE + DAY + 4 * HOUR;
+    {
+        let conn = row_store(&dir);
+        labels::insert_episode(&conn, &episode(block, OLD)).expect("older episode");
+        labels::insert_episode(&conn, &episode(block, NEW)).expect("current episode");
+    }
+    crate::testutil::oversize(
+        &dir.join("perfy.db"),
+        "UPDATE episode SET entity = printf('%.*c', ?1, 'x') WHERE version = 6",
+        9 * 1024 * 1024,
+    );
+    let conn = row_store(&dir);
+    let limit = crate::testutil::heap_limit(&conn, 8 * 1024 * 1024);
+    let (from, to) = (ts(block - HOUR), ts(block + HOUR));
+    let episodes = labels::episodes(&conn, from, to)
+        .map(|r| (r.rows.len(), r.corrupt.len()))
+        .map_err(|e| e.to_string());
+    let spans = row_spans(&conn, from, to)
+        .map(|s| s.len())
+        .map_err(|e| e.to_string());
+    let mut current = episode(block, NEW);
+    current.end = ts(block + 2 * HOUR);
+    let r = row_rewrite(
+        vec![(ts(block), ts(block + STEP))],
+        vec![current],
+        Vec::new(),
+    );
+    let deleted = delete_replaced_rows(&conn, &r)
+        .map(|d| d.deleted)
+        .map_err(|e| e.to_string());
+    let left: i64 = conn
+        .query_row("SELECT count(*) FROM episode WHERE version = 6", [], |r| {
+            r.get(0)
+        })
+        .expect("left");
+    assert_eq!(
+        (limit, episodes, spans, deleted, left),
+        (8 * 1024 * 1024, Ok((1, 1)), Ok(1), Ok(1), 1),
+        "the heap limit set; the oversized row refused by each read, the other read; the older episode deleted"
+    );
 }
 
 /// Item 614 (BC-3723): `apply` checks that each row of the rewrite starts in a run by a binary search over the runs

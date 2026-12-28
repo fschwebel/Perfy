@@ -690,6 +690,29 @@ fn a_summary_of_a_later_version_is_left_out_and_the_others_read() {
     assert_eq!((read.rows, read.corrupt.len()), (vec![session(0, 100)], 1));
 }
 
+/// Item 628 (BC-3745): an episode whose entity is not UTF-8 (only a damaged or crafted file holds one) is left out as
+/// a row that does not decode; the other rows read. Reading it as a `String` failed the whole read.
+#[test]
+fn an_episode_whose_entity_is_not_utf8_is_left_out_and_the_others_read() {
+    let dir = TestDir::new("labels-entity-not-utf8");
+    let conn = crate::db::open(&dir.join("l.db"), crate::db::Access::ReadWrite).expect("open");
+    insert_episode(&conn, &episode(0, 4)).expect("insert");
+    insert_episode(&conn, &episode(200, 4)).expect("insert");
+    conn.execute(
+        "UPDATE episode SET entity = CAST(x'ff' AS TEXT) WHERE id = (SELECT max(id) FROM episode)",
+        [],
+    )
+    .expect("entity that is not UTF-8");
+    let read = episodes(
+        &conn,
+        Timestamp::from_micros(0),
+        Timestamp::from_micros(i64::MAX),
+    )
+    .map(|r| (r.rows, r.corrupt.len()))
+    .map_err(|e| e.to_string());
+    assert_eq!(read, Ok((vec![episode(0, 4)], 1)));
+}
+
 /// SOAK-REVIEW-FIX L1 (BC-942): no window pass over the range rows (which would hold every summary blob before
 /// the limit) and no full scan of the table; the count reads the `end_ts` index.
 #[test]

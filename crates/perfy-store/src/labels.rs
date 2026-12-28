@@ -130,6 +130,18 @@ macro_rules! summary_data {
 }
 pub(crate) use summary_data;
 
+/// The value of `episode.entity` that every read selects in its place (item 628, BC-3745; [`MAX_TEXT`] written as a
+/// number): the text when it has at most that many bytes, else NULL, unread (SQLite takes the byte length from the
+/// record header, as for [`crate::capped::capped_blob!`]). The writer refuses a longer entity
+/// ([`EpisodeRow::valid`]), so only a damaged or crafted file holds one, up to SQLite's limit of 10^9 bytes; the
+/// column is NOT NULL, so NULL stands for such a value and no stored key equals it.
+macro_rules! entity_data {
+    () => {
+        "CASE WHEN octet_length(entity) > 1024 THEN NULL ELSE entity END"
+    };
+}
+pub(crate) use entity_data;
+
 /// An episode's top images as [`top_data!`] selects them, decoded; a blob longer than [`MAX_TOP_BLOB`] and a value
 /// that is no blob are refused with their reason.
 fn stored_top(value: ValueRef<'_>) -> Result<Vec<(String, f64)>, DecodeError> {
@@ -540,9 +552,12 @@ pub fn episodes(
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<Read<EpisodeRow>> {
-    // Item 518 (BC-3327): the top images through their size cap, so a longer blob is refused unread.
+    // Item 518 (BC-3327): the top images through their size cap, so a longer blob is refused unread; item 628
+    // (BC-3745): the entity through `MAX_TEXT`, so a longer text is refused unread.
     let mut st = conn.prepare(concat!(
-        "SELECT id, resource, entity, start_ts, end_ts, sustained, tags, confidence, workload, version, ",
+        "SELECT id, resource, ",
+        entity_data!(),
+        ", start_ts, end_ts, sustained, tags, confidence, workload, version, ",
         top_data!(),
         " FROM episode WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3"
     ))?;
@@ -554,9 +569,19 @@ pub fn episodes(
             out.corrupt.push(id);
             continue;
         };
+        // An entity longer than `MAX_TEXT` (NULL here) or that is not UTF-8 is a row that does not decode, never an
+        // error of the whole read.
+        let entity = match r.get_ref(2)? {
+            ValueRef::Text(t) => std::str::from_utf8(t).ok().map(str::to_owned),
+            _ => None,
+        };
+        let Some(entity) = entity else {
+            out.corrupt.push(id);
+            continue;
+        };
         out.rows.push(EpisodeRow {
             resource: u8::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-            entity: r.get(2)?,
+            entity,
             start: Timestamp::from_micros(r.get(3)?),
             end: Timestamp::from_micros(r.get(4)?),
             sustained: r.get::<_, i64>(5)? != 0,

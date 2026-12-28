@@ -715,18 +715,25 @@ fn key_bytes(values: &[rusqlite::types::ValueRef<'_>]) -> Vec<u8> {
     out
 }
 
-/// What [`delete_replaced_rows`] did: the rows it deleted, and the rows its searches read (each stored row that ends
-/// after the first run's start, once per table).
+/// What [`delete_replaced_rows`] did: the rows it deleted, the rows its searches read (each stored row that ends
+/// after the first run's start, once per table), and the most ids of rows to delete it held at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct ReplacedRows {
     deleted: usize,
     read: usize,
+    most_held: usize,
 }
 
-/// The tables of [`delete_replaced_rows`]: name and key columns (a fixed list, never from the store).
-const ROW_TABLES: [(&str, &str); 2] = [
-    ("episode", "resource, entity"),
-    ("workload_session", "workload"),
+/// The rows of one batch of [`delete_replaced_rows`]: it reads at most this many rows, keeps the ids of those to
+/// replace (8 bytes each, at most 32 KiB) and deletes them before it reads the next batch.
+const DELETE_BATCH: usize = 4_096;
+
+/// The tables of [`delete_replaced_rows`] and [`row_spans`]: name and key columns (a fixed list, never from the
+/// store). The entity is read through its length cap ([`labels::entity_data!`]): NULL past [`labels::MAX_TEXT`]
+/// bytes, a key that no row of a rewrite holds ([`key_bytes`]).
+const ROW_TABLES: [(&str, &[&str]); 2] = [
+    ("episode", &["resource", labels::entity_data!()]),
+    ("workload_session", &["workload"]),
 ];
 
 /// Deletes the stored episodes and sessions that start in one of the runs of relabelled seconds of `rewrite`
@@ -752,7 +759,24 @@ const ROW_TABLES: [(&str, &str); 2] = [
 /// and 1,000,000 rows that end far in the future, about 4.3e10 reads in one transaction on the writer thread, which
 /// commits no frame meanwhile. A row that ends after the run's start and starts in it is read once here, as before
 /// by its run; the ids kept are those of rows that start in the block.
+///
+/// Item 628 (BC-3746): the search reads the rows in batches of [`DELETE_BATCH`], in the order of the end index, and
+/// deletes each batch's rows to replace before it reads the next, from after the last row read ([`row_search_sql`]),
+/// so each row is still read once and at most [`DELETE_BATCH`] ids are held at once. Collecting every id before the
+/// first delete held one id per replaced row on the writer thread: a crafted store of 10,000,000 replaceable episodes
+/// made a list of about 134 MB (capacity 2^24) in the service, above DEC-81's 100 MB.
 fn delete_replaced_rows(conn: &Connection, rewrite: &Rewrite) -> rusqlite::Result<ReplacedRows> {
+    delete_replaced_rows_in_batches(conn, rewrite, DELETE_BATCH)
+}
+
+/// [`delete_replaced_rows`] with batches of `batch` rows (at least 1): a test reads batches smaller than
+/// [`DELETE_BATCH`] to cross their bounds within a few rows.
+fn delete_replaced_rows_in_batches(
+    conn: &Connection,
+    rewrite: &Rewrite,
+    batch: usize,
+) -> rusqlite::Result<ReplacedRows> {
+    let batch = batch.max(1);
     let runs = merged_runs(&rewrite.replace_rows_in);
     let mut done = ReplacedRows::default();
     let Some(first) = runs.first().map(|(a, _)| *a) else {
@@ -801,49 +825,79 @@ fn delete_replaced_rows(conn: &Connection, rewrite: &Rewrite) -> rusqlite::Resul
             .collect(),
     );
     for ((table, key), spans) in ROW_TABLES.into_iter().zip([&episodes, &sessions]) {
-        let key_count = key.split(',').count();
-        let mut ids = Vec::new();
-        {
-            let mut search = conn.prepare(&row_search_sql(table, key))?;
-            let mut rows = search.query([first])?;
-            while let Some(row) = rows.next()? {
-                done.read = done.read.saturating_add(1);
-                let start: i64 = row.get(1)?;
-                if !in_runs(&runs, start) {
-                    continue;
+        let [same_end, later_end] = row_search_sql(table, key);
+        let mut same_end = conn.prepare(&same_end)?;
+        let mut later_end = conn.prepare(&later_end)?;
+        let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE id = ?1"))?;
+        let mut ids = Vec::with_capacity(batch.min(DELETE_BATCH));
+        // The first batch starts after (first run's start, the largest id): the rows that end after the start.
+        let mut after = (first, i64::MAX);
+        loop {
+            let mut read = 0usize;
+            for search in [&mut same_end, &mut later_end] {
+                // The rows of the end of the batch's start all end there, so `after.0` is still that end here.
+                let left = i64::try_from(batch.saturating_sub(read)).unwrap_or(i64::MAX);
+                if left == 0 {
+                    break;
                 }
-                let replaced = if row.get::<_, i64>(3)? < below {
-                    true
-                } else {
+                let mut rows = search.query((after.0, after.1, left))?;
+                while let Some(row) = rows.next()? {
+                    read = read.saturating_add(1);
+                    let id: i64 = row.get(0)?;
+                    let start: i64 = row.get(1)?;
                     let end: i64 = row.get(2)?;
-                    let mut values = Vec::with_capacity(key_count);
-                    for i in 0..key_count {
-                        values.push(row.get_ref(4 + i)?);
+                    after = (end, id);
+                    if !in_runs(&runs, start) {
+                        continue;
                     }
-                    let k = key_bytes(&values);
-                    !k.is_empty() && spans.get(&k).is_some_and(|s| s.overlap(start, end))
-                };
-                if replaced {
-                    ids.push(row.get::<_, i64>(0)?);
+                    let replaced = if row.get::<_, i64>(3)? < below {
+                        true
+                    } else {
+                        let mut values = Vec::with_capacity(key.len());
+                        for i in 0..key.len() {
+                            values.push(row.get_ref(4 + i)?);
+                        }
+                        let k = key_bytes(&values);
+                        !k.is_empty() && spans.get(&k).is_some_and(|s| s.overlap(start, end))
+                    };
+                    if replaced {
+                        ids.push(id);
+                    }
                 }
             }
-        }
-        let mut delete = conn.prepare(&format!("DELETE FROM {table} WHERE id = ?1"))?;
-        for id in ids {
-            done.deleted = done.deleted.saturating_add(delete.execute([id])?);
+            done.read = done.read.saturating_add(read);
+            done.most_held = done.most_held.max(ids.len());
+            for id in ids.drain(..) {
+                done.deleted = done.deleted.saturating_add(delete.execute([id])?);
+            }
+            if read < batch {
+                break;
+            }
         }
     }
     Ok(done)
 }
 
-/// The search of [`delete_replaced_rows`] (`table` and `key`, from [`ROW_TABLES`]): the id, start, end, version and key
-/// of the rows that end after `?1`, the first run's start. A row that starts in a run ends after it (CHECK
-/// `end_ts > start_ts`), so `end_ts > ?1` keeps every such row and lets SQLite search the end index (`episode_end`,
-/// `workload_session_end`) instead of scanning the whole table, which is kept forever (N3R-F06;
-/// `the_row_delete_searches_the_end_index`). The start is tested in memory, so that each row the search reads is
-/// counted ([`ReplacedRows::read`]); SQLite reads the row for its start either way, which the index does not hold.
-fn row_search_sql(table: &str, key: &str) -> String {
-    format!("SELECT id, start_ts, end_ts, version, {key} FROM {table} WHERE end_ts > ?1")
+/// The two searches of a batch of [`delete_replaced_rows`] (`table` and `key`, from [`ROW_TABLES`]), each giving the
+/// id, start, end, version and key of at most `?3` rows in the order of end and id: the rows of the end `?1` after
+/// the id `?2`, then the rows that end after `?1`. A batch reads the first, then the second up to its size, from
+/// after the last row read; the first batch from after (the first run's start, the largest id), that is the rows that
+/// end after the start. A row that starts in a run ends after it (CHECK `end_ts > start_ts`), so the first batch
+/// keeps every such row, and SQLite searches the end index (`episode_end`, `workload_session_end`, whose entries hold
+/// the id after the end) from each batch's first row, in its order: it never scans the whole table, which is kept
+/// forever, nor reads again the rows of an end that two batches share (N3R-F06;
+/// `the_row_delete_searches_the_end_index`). One search `(end_ts, id) > (?1, ?2)` would: SQLite seeks it by the end
+/// only (measured with 1,000,000 rows of one end: 50 ms for a batch of 10, against 0.02 ms for `end_ts = ?1 AND
+/// id > ?2`). The start is tested in memory, so that each row the search reads is counted ([`ReplacedRows::read`]);
+/// SQLite reads the row for its start either way, which the index does not hold.
+fn row_search_sql(table: &str, key: &[&str]) -> [String; 2] {
+    let key = key.join(", ");
+    let select = format!("SELECT id, start_ts, end_ts, version, {key} FROM {table}");
+    [
+        format!("{select} WHERE end_ts = ?1 AND id > ?2 ORDER BY id LIMIT ?3"),
+        // `?2` is bound and unused (SQLite counts the parameters up to `?3`), so both take the same parameters.
+        format!("{select} WHERE end_ts > ?1 ORDER BY end_ts, id LIMIT ?3"),
+    ]
 }
 
 /// A stored episode or session as the relabel's restart rule reads it ([`row_spans`]): its table, a hash of its key
@@ -862,7 +916,8 @@ pub struct RowSpan {
 pub const ROW_SPANS_MAX: usize = 1 << 16;
 
 /// The stored episodes and sessions that overlap `[from, to)` (end after `from`, start before `to`), at most
-/// [`ROW_SPANS_MAX`] of each table, those that end first; rows whose key is NULL are left out. One search of each
+/// [`ROW_SPANS_MAX`] of each table, those that end first; rows whose key is NULL, or whose entity is longer than
+/// [`labels::MAX_TEXT`] bytes (read through its cap, [`ROW_TABLES`]), are left out. One search of each
 /// table over its end index (`end_ts > from`, as [`row_search_sql`]): each row that ends after `from` is read once
 /// (BC-3723), whatever the number of gaps the caller tests afterwards. Only the key, start and end are read, never a
 /// blob, so a row whose summary or top images do not decode is read like any other.
@@ -874,7 +929,7 @@ pub fn row_spans(
     use std::hash::{Hash, Hasher};
     let mut out = Vec::new();
     for (table, key) in ROW_TABLES {
-        let key_count = key.split(',').count();
+        let key_count = key.len();
         let mut st = conn.prepare(&row_spans_sql(table, key))?;
         let cap = i64::try_from(ROW_SPANS_MAX).unwrap_or(i64::MAX);
         let mut rows = st.query((from.micros(), to.micros(), cap))?;
@@ -903,7 +958,8 @@ pub fn row_spans(
 /// The search of [`row_spans`] (`table` and `key`, from [`ROW_TABLES`]): the start, end and key of the rows that
 /// end after `?1` and start before `?2`, by end, at most `?3`; SQLite searches the end index
 /// (`the_row_spans_search_the_end_index`).
-fn row_spans_sql(table: &str, key: &str) -> String {
+fn row_spans_sql(table: &str, key: &[&str]) -> String {
+    let key = key.join(", ");
     format!(
         "SELECT start_ts, end_ts, {key} FROM {table} WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY end_ts LIMIT ?3"
     )

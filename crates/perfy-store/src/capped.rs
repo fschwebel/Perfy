@@ -22,7 +22,8 @@
 //! the copy of a row into quarantine (`quarantine::move_row`, which keeps an empty blob in place of a longer one or of
 //! a value that is no blob). Each cap is an upper bound of the longest blob of its kind, computed from the encoder's
 //! limits or, where the encoder leaves its counts to its callers, from the decoder's (storage.md §7, "Blob size
-//! caps"). The stage rows and the process blocks have no cap: their encoders' limits bound no blob usefully below
+//! caps"). Item 628: the episode's entity, a text (`labels::entity_data!`, NULL past `labels::MAX_TEXT`). The stage
+//! rows and the process blocks have no cap: their encoders' limits bound no blob usefully below
 //! SQLite's own limit of 10^9 bytes (a stage blob may exceed it, a process block reach about 0.41 GB).
 //!
 //! Refused rows (item 519, BC-3329): the inventory and event reads count the rows they refuse and keep the newest
@@ -241,6 +242,9 @@ mod tests {
                     crate::labels::MAX_SUMMARY_BLOB
                 )
                 && states(crate::event::event_data!(), crate::event::MAX_PAYLOAD)
+                // Item 628: the entity, NULL past its cap.
+                && crate::labels::entity_data!()
+                    .contains(&format!(" > {} THEN NULL ", crate::labels::MAX_TEXT))
         );
     }
 
