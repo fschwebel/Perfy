@@ -1199,11 +1199,13 @@ pub fn fed_sources(model: &crate::ui::model::Model) -> std::collections::BTreeSe
 
 /// Whether source `id` is listed as Ok without any series in the catalogue (`fed`: the sources with one), so that it
 /// delivers nothing (LA-01, BC-461). A GPU vendor's library without series is normal while another vendor's delivers
-/// (an AMD GPU and no NVIDIA one): the agent lists both as Ok.
+/// (an AMD GPU and no NVIDIA one): the agent lists both as Ok. An event source ([`source_names::EVENT_SOURCES`])
+/// stores events and no series by design, so it is never silent for lack of one (item 621, BC-3780).
 pub fn silent(id: &str, status: &SourceStatus, fed: &std::collections::BTreeSet<String>) -> bool {
     let vendor_gpu = ["adlx", "adl", "nvml"];
     status.is_ok()
         && !fed.contains(id)
+        && !source_names::EVENT_SOURCES.iter().any(|s| s.id == id)
         && !(vendor_gpu.contains(&id)
             && vendor_gpu
                 .iter()

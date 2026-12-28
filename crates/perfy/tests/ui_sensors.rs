@@ -554,6 +554,51 @@ fn an_ok_source_without_series_is_flagged() {
     }
 }
 
+/// Item 621 (R-B-01, BC-3780): a source that stores events and no series (`EVENT_SOURCES`: the Windows System log) is
+/// never judged by its series: listed as Ok, it gets no reason line and a good dot, while an Ok source without a series
+/// next to it still gets the warning. In both themes.
+#[test]
+fn an_ok_event_source_is_not_flagged_for_having_no_series() {
+    use perfy::ui::pages::sensors::OK_WITHOUT_SERIES;
+    use perfy::ui::source_names::EVENT_SOURCES;
+    use perfy::ui::tone::Tone;
+    let entry = |id: &str| SourceEntry {
+        source: SourceName::new(id).expect("name"),
+        status: SourceStatus::Ok,
+    };
+    let status = StatusReply {
+        state: ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: EVENT_SOURCES
+            .iter()
+            .map(|s| entry(s.id))
+            .chain([entry("kraken")])
+            .collect(),
+    };
+    assert!(!EVENT_SOURCES.is_empty());
+    for look in [DARK, LIGHT] {
+        let mut h = sensors(
+            trace_source().with_status(status.clone()),
+            look,
+            FixedLocal::default(),
+        );
+        tall(&mut h);
+        let v = visuals(&h);
+        for source in &EVENT_SOURCES {
+            let id = source.id;
+            assert_eq!(value_of(&h, &format!("{id} status")), "Ok", "{id}");
+            assert!(!has_value(&h, &format!("{id} reason")), "{id}");
+            assert_eq!(
+                dot_before(&h, &format!("{id} status")),
+                Some(Tone::Good.colour_in(&v)),
+                "{id}"
+            );
+        }
+        assert_eq!(value_of(&h, "kraken reason"), OK_WITHOUT_SERIES);
+    }
+}
+
 /// LA-12: the sources table's count column says what it counts, the successful reads since the service started (one
 /// per tick, also when a read delivers no value): it was headed "Samples" and read as values delivered. In both
 /// themes.
