@@ -1432,6 +1432,29 @@ fn stretch_lines(
     lines
 }
 
+/// The line of the merged Workload segment `stretch` that holds `strip` (item 313), when it spans more than the strip:
+/// "Mostly Compiling, 13:00\–15:00 (2 h 00 min)", each strip of it being led by that workload. None for a segment no
+/// longer than the strip, one without a name, or none.
+fn bin_stretch_line(
+    strip: &Strip,
+    stretch: Option<&Segment>,
+    p: &FormatProfile,
+    dated: bool,
+) -> Option<String> {
+    let s = stretch?;
+    let name = s.text.as_deref()?;
+    let (from, to) = (Timestamp::from_micros(s.from), Timestamp::from_micros(s.to));
+    if (from, to) == (strip.from, strip.to) || to <= from {
+        return None;
+    }
+    let len = to.micros_since(from) / SECOND_US;
+    Some(format!(
+        "Mostly {name}, {} ({})",
+        span_text(p, from, to, dated),
+        p.duration(len as f64)
+    ))
+}
+
 /// An episode: "Limited by: CPU (all cores), high confidence (79 %) \· 02:01:00\–02:02:59 \· 2 min 00 s \·
 /// sustained \· Workload: Compiling \· Tags: ... \· Top CPU time: cl.exe 27 %".
 pub fn episode_text(
@@ -2689,7 +2712,14 @@ fn hover_text(
         }
     };
     let bin = strip.and_then(|s| {
-        let lines = bin_lines(s);
+        let mut lines = bin_lines(s);
+        // Item 313: a strip of a merged Workload segment also gives the segment's span.
+        if lane == WORKLOAD_LANE && !lines.is_empty() {
+            let stretch = lanes
+                .get(WORKLOAD_LANE)
+                .and_then(|l| lanes::segment_at(&l.segments, t));
+            lines.extend(bin_stretch_line(s, stretch, p, dated));
+        }
         (!lines.is_empty()).then(|| {
             let mut all = vec![span_text(p, s.from, s.to, dated)];
             all.extend(lines);
@@ -4805,6 +4835,39 @@ mod tests {
         let mut r = six_runs(false);
         r.to = t(600);
         assert_eq!(spans(&lanes_of(&r, 300)[0]), [(0, 600)]);
+    }
+
+    /// Item 313: a strip of a merged Workload segment gives the segment's span after its own shares; a segment no
+    /// longer than the strip gives no such line.
+    #[test]
+    fn the_workload_hover_of_a_bin_gives_its_stretch() {
+        let mut r = six_runs(false);
+        r.to = t(600);
+        let bins = strips(&r, 300, &crate::ui::tz::TimeZone::utc());
+        let lanes = lanes_of(&r, 300);
+        let p = FormatProfile::en_us();
+        let stretch = lanes::segment_at(&lanes[0].segments, t(50).micros());
+        let alone = Segment {
+            from: t(0).micros(),
+            to: t(300).micros(),
+            fill: Fill::Solid(Color32::WHITE),
+            text: Some(workload_text(Some(3))),
+        };
+        assert_eq!(
+            (
+                bin_stretch_line(&bins[0], stretch, &p, false),
+                bin_stretch_line(&bins[0], Some(&alone), &p, false),
+            ),
+            (
+                Some(format!(
+                    "Mostly {}, {} ({})",
+                    workload_text(Some(3)),
+                    span_text(&p, t(0), t(600), false),
+                    p.duration(600.0)
+                )),
+                None,
+            )
+        );
     }
 
     /// Item 313: on the Workload lane the hover gives the span of the merged segment in the workload line, and the

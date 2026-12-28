@@ -2688,6 +2688,37 @@ fn a_gap_keeps_two_workload_stretches_in_both_themes() {
     }
 }
 
+/// Item 313: in 5 min strips, the two touching bins of Compiling are one Workload segment: hovering either bin gives
+/// its own span and shares, then the segment's span from 0 to 600 s, in both themes.
+#[test]
+fn touching_bins_of_one_workload_hover_their_stretch_in_both_themes() {
+    use perfy::ui::pages::timeline::{span_text, workload_text};
+    for look in [DARK, LIGHT] {
+        let mut r = six_compiling_runs(false);
+        r.per = TimelinePer::Minute;
+        let (source, _) = Labelled::new(r);
+        let mut h = timeline_harness(source, look);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "5 min")
+            .click();
+        h.run();
+        let p = profile(look);
+        let line = format!(
+            "Mostly {}, {} (",
+            workload_text(Some(3)),
+            span_text(&p, t(0), t(600), false)
+        );
+        let mut seen = Vec::new();
+        for secs in [50.0, 550.0] {
+            let at = lane_point(&h, 0, secs);
+            hover_at(&mut h, at);
+            seen.push(shows(&h, &line));
+            // Moved away, so that the next tooltip is the only one.
+            hover_at(&mut h, egui::pos2(1.0, 1.0));
+        }
+        assert_eq!(seen, [true, true]);
+    }
+}
+
 /// TL-AGG: a click on a bin of any lane explains the bin's first second; "Per second" keeps the exact runs, so that
 /// a click selects the second under the pointer.
 #[test]

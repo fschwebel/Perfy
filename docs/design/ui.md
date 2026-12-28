@@ -1658,10 +1658,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Compiling with six limiter changes could read "Compiling" six times): the Limited by lane keeps one segment per run,
   and with "Shade by confidence" on, runs of another confidence have another fill and stay apart. Hovering a merged
   segment per second gives the stretch in the workload line, "Workload: Compiling, 13:00:00–13:10:00 (10 min 00 s)",
-  after the run's own span (tests: `timeline` `touching_runs_of_one_workload_are_one_workload_segment`,
+  after the run's own span; with a strip size, after the strip's span and shares, the line "Mostly Compiling,
+  13:00–15:00 (2 h 00 min)" (tests: `timeline` `touching_runs_of_one_workload_are_one_workload_segment`,
   `shaded_runs_of_another_confidence_keep_their_workload_segments`, `a_gap_keeps_a_workload_segment_either_side`,
-  `touching_bins_of_one_workload_are_one_workload_segment`, `the_workload_hover_gives_the_stretch_and_the_run`;
+  `touching_bins_of_one_workload_are_one_workload_segment`, `the_workload_hover_gives_the_stretch_and_the_run`,
+  `the_workload_hover_of_a_bin_gives_its_stretch`;
   `ui_timeline` `touching_runs_of_one_workload_hover_as_one_stretch_in_both_themes`,
+  `touching_bins_of_one_workload_hover_their_stretch_in_both_themes`,
   `shaded_runs_of_another_confidence_hover_alone_in_both_themes`, `a_gap_keeps_two_workload_stretches_in_both_themes`).
   The legend's first row names the workloads of the
   visible range and "No workload"; the next lists the families, the states and, while Details draws the resource
