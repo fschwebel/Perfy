@@ -1383,3 +1383,29 @@ fn the_display_refresh_rate_reads_in_hertz_in_both_themes() {
         );
     }
 }
+
+/// The names of the scroll bars the window shows.
+fn scroll_bar_names(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> Vec<String> {
+    h.query_all_by_role(egui::accesskit::Role::ScrollBar)
+        .map(|n| n.accesskit_node().label().unwrap_or_default())
+        .collect()
+}
+
+/// Review 623 (A-18, BC-3794): the picker list's scroll bar carries its name, which `widgets::name_scroll_bars`
+/// sets from egui's own bar ids: a change of those ids would leave it unnamed. In both themes (the legend table's:
+/// `ui_history_chart`).
+#[test]
+fn the_series_list_names_its_scroll_bar_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(fixture_source(), look);
+        open(&mut h, "Measurements");
+        h.get_by_label("Add series").click();
+        h.run();
+        h.run();
+        let names = scroll_bar_names(&h);
+        assert!(
+            names.iter().any(|n| n == "Series list") && names.iter().all(|n| !n.is_empty()),
+            "{names:?}"
+        );
+    }
+}

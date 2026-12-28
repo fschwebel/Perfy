@@ -2772,6 +2772,12 @@ fn a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes() {
             value_of(&h, "Visible period summary"),
             format!("1 episode \u{b7} Filtered out: 2{nb}min{nb}00{nb}s")
         );
+        // Review 623 (A-07): the heading's base is the filtered workload's time, not the labelled time (the other
+        // 2 min are labelled, as other workloads, and filtered out).
+        assert_eq!(
+            value_of(&h, "Visible period"),
+            format!("Visible period (4{nb}min{nb}00{nb}s, 2{nb}min{nb}00{nb}s of Compiling)")
+        );
         click_lanes(&mut h);
         for node in ["Bottlenecks cursor", "Explain verdict"] {
             let text = value_of(&h, node);
@@ -6283,6 +6289,9 @@ fn a_second_not_read_is_worded_not_read_in_both_themes() {
             value_of(&h, "Visible period summary"),
             "1 episode \u{b7} Not recorded: 0 gaps (0\u{a0}s) \u{b7} Not read: 1\u{a0}min\u{a0}56\u{a0}s"
         );
+        // Review 623 (A-07): the seconds not read were labelled; the heading's base is the seconds read.
+        let heading = value_of(&h, "Visible period");
+        assert!(heading.ends_with(" labelled and read)"), "{heading}");
         assert!(shows(&h, "Not read"), "the legend names it");
         let rect = h.get_by_label("Bottlenecks lanes").rect();
         let p = egui::pos2(

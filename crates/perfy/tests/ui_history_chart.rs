@@ -721,6 +721,26 @@ fn the_legend_table_shows_eight_rows_with_the_active_drive_first_in_both_themes(
     }
 }
 
+/// Review 623 (A-18, BC-3794): the scroll bar of a legend table that scrolls carries the table's name, which
+/// `widgets::name_scroll_bars` sets from egui's own bar ids: a change of those ids would leave it unnamed. In both
+/// themes.
+#[test]
+fn a_legend_table_that_scrolls_names_its_scroll_bar_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(idle_disks_source(), look);
+        open(&mut h, "Measurements");
+        h.run();
+        let names: Vec<String> = h
+            .query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.accesskit_node().label().unwrap_or_default())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "Legend table") && names.iter().all(|n| !n.is_empty()),
+            "{names:?}"
+        );
+    }
+}
+
 /// UIR-14 (BC-137): ten series with long names made the legend table wider than a 1 280-point window; its value
 /// columns ran off the right edge. The series column is bounded and the names are cut with the full name on hover,
 /// so the table and the plot stay inside the window, in both themes.

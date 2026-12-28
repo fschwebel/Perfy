@@ -1611,11 +1611,18 @@ pub fn period_block(reply: &Answered, p: &FormatProfile, devices: &DeviceNames) 
             p.duration(gap_seconds as f64)
         )
     };
-    // Item 623 (A-07): the workloads' shares are of the labelled seconds; a range with fewer states that base, so
-    // that "6 min 51 s (60 %)" under "15 min 00 s" is not read as a share of the range.
+    // Item 623 (A-07): the workloads' shares are of the runs' seconds; a range with fewer states that base, so that
+    // "6 min 51 s (60 %)" under "15 min 00 s" is not read as a share of the range. Review 623: under a workload filter
+    // the runs hold that workload's seconds only (the others are filtered out, not unlabelled), and seconds whose
+    // stored labels were not read were labelled: the base says which.
     let heading = if total > 0 && (total as f64) < length - 0.5 {
+        let base = match reply.workload {
+            Some(w) => format!("of {}", workload_text(Some(w))),
+            None if not_read_seconds > 0 => "labelled and read".to_owned(),
+            None => "labelled".to_owned(),
+        };
         format!(
-            "Visible period ({}, {} labelled)",
+            "Visible period ({}, {} {base})",
             p.duration(length),
             p.duration(total as f64)
         )

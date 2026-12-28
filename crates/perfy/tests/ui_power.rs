@@ -140,6 +140,32 @@ fn type_into(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>, label:
     h.run();
 }
 
+/// Review 623 (R-B-11): the empty price field's example is written in the reader's number style ("for example 0,25"
+/// with a decimal comma, "for example 0.25" with a point), so that it shows what the field accepts.
+#[test]
+fn the_price_example_follows_the_number_style() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::NodeT;
+    let hints: Vec<Option<String>> = [DARK, LIGHT]
+        .into_iter()
+        .map(|look| {
+            let mut h = trace_harness(look);
+            open(&mut h, "Settings");
+            h.get_by_role_and_label(Role::TextInput, "Price per kWh:")
+                .accesskit_node()
+                .placeholder()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            Some("for example 0,25".to_owned()),
+            Some("for example 0.25".to_owned())
+        ]
+    );
+}
+
 /// A price that is not a number is refused with a reason, and the last valid price stays.
 #[test]
 fn a_price_that_is_not_a_number_is_refused_with_a_reason() {

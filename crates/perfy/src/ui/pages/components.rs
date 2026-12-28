@@ -365,10 +365,25 @@ fn edition_name(id: &str) -> &str {
     }
 }
 
+/// The name of a Windows Server edition from its edition id after `Server`: "Datacenter" for `ServerDatacenter`,
+/// "Standard Evaluation" for `ServerStandardEval`; another id is shown as it is.
+fn server_edition_name(rest: &str) -> &str {
+    match rest {
+        "DatacenterEval" => "Datacenter Evaluation",
+        "StandardEval" => "Standard Evaluation",
+        "DatacenterCor" => "Datacenter (Server Core)",
+        "StandardCor" => "Standard (Server Core)",
+        "Azure" | "AzureEdition" => "Datacenter: Azure Edition",
+        other => other,
+    }
+}
+
 /// The OS row's device as Windows names it (item 623, R-B-16): "Windows 11 Pro, version 26H2", from the edition id,
 /// the display version and the build (Windows 11 from build 22000; the registry's `ProductName` says "Windows 10" on
-/// Windows 11, so it is not read). Before, the row showed the registry's id, "Professional 26H2". `None` without an
-/// edition and a version.
+/// Windows 11, so it is not read). Before, the row showed the registry's id, "Professional 26H2". Review 623: an
+/// edition id that starts with `Server` is Windows Server, whatever its build ("Windows Server Datacenter, version
+/// 24H2"; Windows Server 2025 shares build 26100 with Windows 11); its year is not named, since the build alone does
+/// not say it. `None` without an edition and a version.
 pub fn os_name(
     edition: Option<&str>,
     version: Option<&str>,
@@ -377,12 +392,18 @@ pub fn os_name(
     let major = build
         .and_then(|b| b.split('.').next())
         .and_then(|b| b.parse::<u32>().ok());
-    let product = match major {
-        Some(b) if b >= 22_000 => "Windows 11",
-        Some(_) => "Windows 10",
-        None => "Windows",
+    let server = edition.and_then(|e| e.strip_prefix("Server"));
+    let product = match (server, major) {
+        (Some(_), _) => "Windows Server",
+        (None, Some(b)) if b >= 22_000 => "Windows 11",
+        (None, Some(_)) => "Windows 10",
+        (None, None) => "Windows",
     };
-    match (edition.map(edition_name), version) {
+    let edition = match server {
+        Some(rest) => Some(server_edition_name(rest)).filter(|e| !e.is_empty()),
+        None => edition.map(edition_name),
+    };
+    match (edition, version) {
         (Some(e), Some(v)) => Some(format!("{product} {e}, version {v}")),
         (Some(e), None) => Some(format!("{product} {e}")),
         (None, Some(v)) => Some(format!("{product}, version {v}")),
@@ -1078,6 +1099,27 @@ mod tests {
             Some("Windows SomethingNew")
         );
         assert_eq!(os_name(None, None, Some("26300")), None);
+    }
+
+    /// Review 623 (R-B-16): Windows Server shares its builds with Windows 10 and 11 (Windows Server 2025 is build
+    /// 26100); its edition id names it. Before, it read "Windows 11 ServerDatacenter, version 24H2".
+    #[test]
+    fn a_windows_server_edition_is_named_windows_server() {
+        use super::os_name;
+        assert_eq!(
+            [
+                os_name(Some("ServerDatacenter"), Some("24H2"), Some("26100.1742")),
+                os_name(Some("ServerStandard"), None, Some("20348")),
+                os_name(Some("ServerStandardEval"), Some("21H2"), Some("20348")),
+                os_name(Some("Server"), Some("24H2"), Some("26100")),
+            ],
+            [
+                Some("Windows Server Datacenter, version 24H2".to_owned()),
+                Some("Windows Server Standard".to_owned()),
+                Some("Windows Server Standard Evaluation, version 21H2".to_owned()),
+                Some("Windows Server, version 24H2".to_owned()),
+            ]
+        );
     }
 
     use super::natural_cmp;

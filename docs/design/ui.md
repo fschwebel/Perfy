@@ -1598,7 +1598,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `the_answer_of_a_pending_end_asks_the_scores_again`.
 - Visible period (DEC-128): a block under the lanes, each line its own node: the heading "Visible period (<length>)",
   or "Visible period (<length>, <labelled time> labelled)" when fewer seconds are labelled, since the workloads'
-  shares are of the labelled time (item 623, A-07); one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
+  shares are of the labelled time (item 623, A-07): "labelled and read" when some stored labels were not read
+  (their seconds were labelled, and the closing line counts them as "Not read"), and "<time> of <workload>" under a
+  workload filter, whose other seconds are labelled but filtered out; one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
   share ("Limited by GPU · 93 %", "Not limited", "Not limited (idle)", "Capped by vsync") with a small bar, and the
   closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)". A share that rounds to 0 % is left out; every
   other share has its row (item 470: three were kept and the others dropped without a count). A session's line
