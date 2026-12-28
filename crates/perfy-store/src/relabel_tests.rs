@@ -1216,10 +1216,30 @@ fn row_ids(conn: &Connection) -> Vec<(&'static str, i64)> {
 /// The delete before item 614, kept as the reference of the differential test: per run, the older rows of each table
 /// that start in it, then per row of the rewrite the current rows of its key that start in the run and overlap it;
 /// and since item 626, per row of the rewrite the current rows of its key that start at or after `past` and that it
-/// contains.
+/// contains. Since the correction of item 607 of 2026-12-28 (BC-3720), a current row that starts in a run and ends
+/// after `past` is deleted only when the latest end of the rewrite's rows of its key (a scan of them all) is at or
+/// after its end.
 fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
     let below = i64::from(rewrite.replace_below);
     let mut deleted = 0;
+    let episode_reach = |e: &EpisodeRow| {
+        rewrite
+            .episodes
+            .iter()
+            .filter(|o| (o.resource, &o.entity) == (e.resource, &e.entity))
+            .map(|o| o.end.micros())
+            .max()
+            .unwrap_or(i64::MIN)
+    };
+    let session_reach = |s: &SessionRow| {
+        rewrite
+            .sessions
+            .iter()
+            .filter(|o| o.workload == s.workload)
+            .map(|o| o.end.micros())
+            .max()
+            .unwrap_or(i64::MIN)
+    };
     let contained = |table: &str, key: &str| {
         format!(
             "DELETE FROM {table} WHERE start_ts >= ?1 AND start_ts >= ?2 AND end_ts <= ?3 AND version >= ?4 AND {key}"
@@ -1276,7 +1296,10 @@ fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
         for e in &rewrite.episodes {
             deleted += conn
                 .execute(
-                    &current("episode", "resource = ?6 AND entity = ?7"),
+                    &current(
+                        "episode",
+                        "resource = ?6 AND entity = ?7 AND (end_ts <= ?8 OR end_ts <= ?9)",
+                    ),
                     rusqlite::params![
                         e.start.micros().max(from_us),
                         from_us,
@@ -1285,6 +1308,8 @@ fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
                         below,
                         i64::from(e.resource),
                         e.entity,
+                        past,
+                        episode_reach(e),
                     ],
                 )
                 .expect("current episodes");
@@ -1292,7 +1317,10 @@ fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
         for s in &rewrite.sessions {
             deleted += conn
                 .execute(
-                    &current("workload_session", "workload = ?6"),
+                    &current(
+                        "workload_session",
+                        "workload = ?6 AND (end_ts <= ?7 OR end_ts <= ?8)",
+                    ),
                     rusqlite::params![
                         s.start.micros().max(from_us),
                         from_us,
@@ -1300,6 +1328,8 @@ fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
                         s.end.micros(),
                         below,
                         i64::from(s.workload),
+                        past,
+                        session_reach(s),
                     ],
                 )
                 .expect("current sessions");
@@ -1722,6 +1752,82 @@ fn a_current_row_past_the_block_that_a_rewritten_row_contains_is_replaced() {
             4
         ),
         "(rows deleted, episodes kept, sessions kept)"
+    );
+}
+
+/// Item 607, corrected 2026-12-28 (BC-3720): in a 20:00 block relabelled with unknown versions, a live episode and
+/// session of the current version that start at 23:30, in the block's run, and run on to 00:40 of the next day (a
+/// current block, never relabelled) stay when the rewrite's rows of their key end at 23:58: the replay's later row of
+/// that key starts past the block and is not inserted, so deleting the live rows left 23:58 to 00:40 in no row (42
+/// minutes, 40 of them in the next block, whose labels still show the limit). A live row of the same span is replaced
+/// when a rewrite's row of its key reaches its end, and a live row that ends in the block, or at its last tick + 1 µs,
+/// on the overlap alone (item 607's rule).
+#[test]
+fn a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays() {
+    let dir = TestDir::new("relabel-delete-runs-on");
+    let mut conn = row_store(&dir);
+    let block = BASE + DAY + 20 * HOUR;
+    let past = block + 4 * HOUR - STEP + 1;
+    let at = |h: i64, m: i64| block + (h - 20) * HOUR + m * 60 * SECOND;
+    let span = |start: i64, end: i64, key: u8| {
+        let mut e = episode(0, NEW);
+        (e.start, e.end, e.resource) = (ts(start), ts(end), key);
+        let mut s = session(0, NEW);
+        (s.start, s.end, s.workload) = (ts(start), ts(end), key);
+        (e, s)
+    };
+    // (case, live row, rewrite's row of the same key)
+    let cases = [
+        (
+            "runs on past the block and the rewritten row",
+            span(at(23, 30), at(24, 40), 1),
+            span(at(23, 30), at(23, 58), 1),
+        ),
+        (
+            "runs on past the block, reached by the rewritten row",
+            span(at(23, 30), at(24, 40), 2),
+            span(at(23, 30), at(24, 50), 2),
+        ),
+        (
+            "ends in the block",
+            span(at(23, 30), at(23, 50), 3),
+            span(at(23, 30), at(23, 40), 3),
+        ),
+        (
+            "ends at the block's last tick + 1 us",
+            span(at(23, 30), past, 4),
+            span(at(23, 30), at(23, 40), 4),
+        ),
+    ];
+    let tx = conn.transaction().expect("tx");
+    for (_, (e, s), _) in &cases {
+        labels::insert_episode(&tx, e).expect("episode");
+        labels::insert_session(&tx, s).expect("session");
+    }
+    tx.commit().expect("commit");
+    let (eps, ses): (Vec<EpisodeRow>, Vec<SessionRow>) = cases
+        .iter()
+        .map(|(_, _, rewritten)| rewritten.clone())
+        .unzip();
+    let r = row_rewrite(vec![(ts(block), ts(past))], eps, ses);
+    let done = delete_replaced_rows(&conn, &r, past).expect("delete");
+    let kept = |table: &str, key: &str| -> Vec<i64> {
+        let mut st = conn
+            .prepare(&format!("SELECT {key} FROM {table} ORDER BY {key}"))
+            .expect("rows");
+        st.query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("key")
+    };
+    assert_eq!(
+        (
+            done.deleted,
+            kept("episode", "resource"),
+            kept("workload_session", "workload")
+        ),
+        (6, vec![1], vec![1]),
+        "(rows deleted, keys of the episodes kept, keys of the sessions kept)"
     );
 }
 

@@ -891,7 +891,10 @@ before it runs as a service (AGENTS.md §6).
   twice). Where the replay continues a row across a restart that the rows do not show and the online classifier began
   another row of the key past the block, the rewrite replaces that row when the replay's row contains it (starts at or
   before it and ends at or after it; item 626, `perfy_store::relabel` `delete_replaced_rows`): its seconds were stored
-  twice before. A row that runs on past the replay's row stays, so that none of its seconds is lost. A plan reads
+  twice before. A row past the block that runs on past the replay's row stays, so that none of its seconds is lost,
+  and so does a row that starts in the block, runs on past its last tick + 1 µs and past every replay row of its key
+  (item 607's rule, corrected on 2026-12-28, BC-3720, below); each stays beside the replay's row, its seconds up to
+  that row's end stored twice. A plan reads
   these rows once, with one search of each table over its end index (each row that ends after W, as the rewrite's
   delete reads the rows that end after its first run's start), and keeps at most 65,536 per table
   (`relabel::ROW_SPANS_MAX`, 2 MiB each as read), those that end first in `[W, tail limit + 61 s)`. It holds them for
@@ -908,13 +911,20 @@ before it runs as a service (AGENTS.md §6).
   show, and what each costs:
   - An engine restart without a gap (a caught panic, `Worker::restart`; the LE-02 rebind, `Worker::rebind`; a change
     of facts; a configuration reload): the replay continues the episodes the online engine ended there, and the
-    rewrite replaces the online rows of each key that its row overlaps (in the block) or contains (past it) with that
-    one row over the same seconds: one episode where the online store had two, nothing lost (tests
+    rewrite replaces the online rows of each key that its row contains (past the block) or overlaps (in the block,
+    where the online row ends at or before the block's last tick + 1 µs or the replay's row ends at or after it) with
+    that one row: one episode where the online store had two, each second past the block in the replay's row (tests
     `an_engine_restart_at_a_gap_of_dropped_seconds_keeps_the_live_session` and
     `a_relabel_after_an_engine_restart_without_a_gap_past_the_block_stores_no_row_twice`; before item 626 an online
     episode begun past the block was stored twice). An online episode past the block that ends after the replay's
     (the restarted engine ending it later) stays beside it: its seconds up to the end of the replay's row are stored
-    twice (read in the code, not run). An inventory snapshot is replayed, so its restart also happens in the replay.
+    twice (read in the code, not run). So does an online episode that starts in the block and ends past it after the
+    replay's row of its key (the warm replay's run ended before the cold online one): before the correction of
+    2026-12-28 (BC-3720) the rewrite deleted it on the overlap alone, and the replay's later row of its key, which
+    starts past the block, is not inserted, so its seconds past the replay's row were in no row while the next block's
+    labels, current and never relabelled, still showed them (test
+    `a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays`: a VRAM episode of 23:30 to 00:40 against
+    a replay's row of 23:30 to 23:58 lost 42 minutes before the fix). An inventory snapshot is replayed, so its restart also happens in the replay.
     At the other restarts the online engine began a cold classifier (`LabelEngine::finish` replaces it: smoothing,
     hysteresis, the run counters, the VRAM baselines and the memory-bandwidth rules start again), where the replay's
     goes on warm: the labels after the restart can differ for up to 300 s, and the VRAM `s` and the spill and offload
@@ -1153,7 +1163,8 @@ before it runs as a service (AGENTS.md §6).
   these series (they only grow); the episodes and workload sessions that start at a relabelled second of the block:
   those of an older version, and those of the current version (or a later one) that a replay row of the same key
   overlaps in time (sessions: the workload; episodes: the resource and the entity), the same episode or session
-  derived again (deleted in the block: the rows that start in runs of relabelled seconds, which never reach past the
+  derived again, unless the row ends after the block's last tick + 1 µs and every replay row of its key ends before
+  it (kept, next point) (deleted in the block: the rows that start in runs of relabelled seconds, which never reach past the
   block's last tick and never cross a gap of more than the label group's period between two stored labels, so the
   rows that start at kept seconds, at seconds of the current version or in a gap stay, N3R-F03, N3R-F17; past the
   block's last tick only a row of the current version or a later one that a replay row of its key contains in time,
@@ -1190,7 +1201,13 @@ before it runs as a service (AGENTS.md §6).
   moved, the live episode and session of the restart (about 23 min each) were deleted and nothing replaced them
   (test `a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`, also with an upgrade at the restart).
   A current row that no replay row of its key overlaps is now kept: its seconds are of the current version, and the
-  replay's rows were derived at that version. Ending the replay's episodes and session at every gap before a
+  replay's rows were derived at that version. A current row that a replay row of its key overlaps is kept too when it
+  runs on past the block's last tick + 1 µs and past every replay row of its key (correction of 2026-12-28, BC-3720):
+  the replay's later row of the key starts past the block and is not inserted, and the next block is current, never
+  relabelled, so deleting it left its seconds past the replay's row in no row (a VRAM episode of 23:30 to 00:40
+  against a replay's row of 23:30 to 23:58: 42 minutes, 40 of them in the next block, whose labels still showed the
+  limit; perfy-store test `a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays`). It stays beside
+  the replay's row, its seconds up to that row's end stored twice, the cost item 626 accepts past the block. Ending the replay's episodes and session at every gap before a
   relabelled second was not taken: a gap is also a run of seconds the online queue dropped (the online classifier
   continued through it), and a restart of the analytics thread after a caught panic (`Online::restart`) ends the live
   episodes without a gap, so the plan cannot tell from the gap alone what the live classifier did. The stored rows,
@@ -1208,8 +1225,10 @@ before it runs as a service (AGENTS.md §6).
   not show (Determinism, above), the row that the restarted classifier began past the block was stored beside the
   replay's (tests `a_relabel_after_an_engine_restart_without_a_gap_past_the_block_stores_no_row_twice`,
   `a_relabel_past_the_row_bound_stores_no_row_twice`; perfy-store
-  `a_current_row_past_the_block_that_a_rewritten_row_contains_is_replaced`). A live row that runs on past the replay
-  row is kept, so that no second is lost.
+  `a_current_row_past_the_block_that_a_rewritten_row_contains_is_replaced`). A live row past the block that runs on
+  past the replay row is kept, and so is a live row that starts in the block and runs on past the block and past
+  every replay row of its key (BC-3720), so that no second is lost; each such row's seconds up to the end of the
+  replay row are stored twice.
 - **Cursor, no schema change.** The stored data is the cursor: a block is pending while the minimum of its
   `label.version` chunk (`raw_chunk.min_value`) is below the version, or its version chunk counts fewer valid
   samples than its state chunk; plus the `relabel/kept/*` rows. A restart lists the pending blocks again and goes on;

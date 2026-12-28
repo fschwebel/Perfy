@@ -696,6 +696,11 @@ impl KeySpans {
             .and_then(|i| self.latest_end.get(i))
             .is_some_and(|e| *e >= end)
     }
+
+    /// Whether one of the spans ends at or after `end` (the latest end of them all).
+    fn reaches(&self, end: i64) -> bool {
+        self.latest_end.last().is_some_and(|e| *e >= end)
+    }
 }
 
 /// The key of a stored or rewritten row as bytes (sessions: the workload; episodes: the resource and the entity), each
@@ -751,7 +756,8 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// (`replace_rows_in`) and that its rows replace; returns how many, and how many rows its searches read. A row of a
 /// version below `rewrite.replace_below` is always replaced. A row of that version or a later one is replaced only by a
 /// row of the rewrite of the same key (sessions: the workload; episodes: the resource and the entity) that overlaps it
-/// in time: the same episode or session, derived again.
+/// in time: the same episode or session, derived again; when it ends after `past`, only if a row of the rewrite of its
+/// key also ends at or after its end.
 ///
 /// Item 607 (BC-3700, BC-3720): the seconds of the current version are relabelled when their versions are unknown
 /// (their block's `label.version` chunk moved to quarantine), although the live classifier wrote their rows at the
@@ -762,6 +768,15 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// a restart (the stop ended the first one), so the replay's row starts at a second it does not own and is not
 /// inserted, and the live row was lost (sessions are kept forever). A live row that no row of the rewrite overlaps
 /// is kept: its seconds are of the current version, and the replay's rows were derived at that version.
+///
+/// Corrected 2026-12-28 (BC-3720): a live row that a row of the rewrite overlaps but that runs on past `past` and
+/// past every row of the rewrite of its key is kept too. The replay's later row of that key starts past the block and
+/// is not inserted, and the next block is current (never relabelled), so deleting the live row on the overlap alone
+/// left its seconds past the rewrite's row in no row: a VRAM episode of 23:30 to 00:40 replaced by a replayed one of
+/// 23:30 to 23:58 (the replay read less VRAM, or its warm classifier ended the run before the cold live one after an
+/// engine restart) lost 42 minutes. The kept row's seconds up to the rewrite's row's end are stored twice, the cost
+/// item 626 accepts past the block. A live row that ends at or before `past` lies in the block, whose seconds the
+/// replay derives again.
 ///
 /// Item 614 (BC-3723): each table is searched once per rewrite, over the rows that end after the first run's start
 /// ([`row_search_sql`], the end index), and the runs and the rewrite's rows are tested in memory by binary searches;
@@ -904,7 +919,9 @@ fn delete_replaced_rows_in_batches(
                                 if past_block {
                                     s.contains(start, end)
                                 } else {
-                                    s.overlap(start, end)
+                                    // A row that runs on past the block and past the rewrite's rows of its key
+                                    // stays: its later seconds are in no row of the rewrite (BC-3720).
+                                    s.overlap(start, end) && (end <= past || s.reaches(end))
                                 }
                             })
                     };
