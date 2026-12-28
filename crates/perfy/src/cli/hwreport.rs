@@ -268,7 +268,7 @@ pub fn support_section(support: &Support, md: &dyn Fn(&str) -> String) -> Vec<St
 }
 
 /// [`support_section`] with `extra`'s lines (already escaped) added after the lines of a component's row: the report
-/// adds the broker's chip IDs line to the Board sensors row, which the window's card does not show.
+/// adds the broker's chip IDs line to the BIOS and board row, which the window's card does not show.
 pub fn support_section_with(
     support: &Support,
     md: &dyn Fn(&str) -> String,
@@ -614,7 +614,7 @@ fn hardware_support(o: &mut Out, input: &HardwareInput<'_>, support: &Support, m
         )),
         (Ok(_), Ok(_)) => {}
     }
-    // DEC-248 HRS-5: the Super I/O chip IDs the hardware sensors service read, under the Board sensors row.
+    // DEC-248 HRS-5: the Super I/O chip IDs the hardware sensors service read, under the BIOS and board row.
     let chips = |component: support::Component| match (component, input.extras.chips) {
         (support::Component::Board, Some(read)) => vec![md.text(&hwchip::line(read))],
         (support::Component::Board, None) => {

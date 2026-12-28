@@ -30,7 +30,7 @@ an item is advised only when the problem comes back, and a purchase only after e
 Measurements shows stacked charts over a chosen range, from 15 minutes to all stored data, with linked cursors and
 zoom. Views answer common questions, such as "Is memory running out?" or "Is it running hot?". The PPT, TDC, EDC and
 HTC limits are drawn as lines, aggregated samples show their minimum-maximum band, and gaps are shaded and labelled
-with their cause. "Whole history" opens an overview of all stored data to pick the range, and the lanes of
+with their cause. "Whole history overview" opens an overview of all stored data to pick the range, and the lanes of
 Bottlenecks (workload and limiter) can sit above the charts. Both pages share the range and the selected second.
 
 ![Measurements page with the memory view](docs/screenshots/history-dark.png)

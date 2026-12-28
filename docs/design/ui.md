@@ -724,9 +724,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - One time context with Bottlenecks (item 297 SHARED-TIME, DEC-214 step 9, `pages/history/range.rs`): the range (a
   preset or a span), "Follow live", the ranges kept for "Back", the "Custom" fields and the selected second belong to
   both pages (`HistoryState`), so that switching pages keeps them, whichever page changed them; Bottlenecks draws the
-  same range bar without "Whole history" (`history::shared_bar`). ui.toml's `[history] range` stays the stored
-  preset. The selected second (`HistoryState::selected_second`) is set only by a selection: a click or a key on
-  Bottlenecks' lanes, a click, Enter or Space on a second Measurements' lanes item shows (item 298), "What limited
+  same range bar without "Whole history overview" (`history::shared_bar`). ui.toml's `[history] range` stays the
+  stored preset. The selected second (`HistoryState::selected_second`) is set only by a selection: a click or a key
+  on Bottlenecks' lanes, a click, Enter or Space on a second Measurements' lanes item shows (item 298), "What limited
   this?" on Measurements, "Show in Measurements" on Bottlenecks' Explain panel (SD6, SD10). Bottlenecks selects
   and explains it once its lanes hold it, and Measurements places its cursor on it (held, see the cursor readout
   below); the pointer on Measurements' charts moves the cursor only, and the second Bottlenecks explains
@@ -779,9 +779,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `a_range_that_does_not_follow_is_taken_once_for_both_pages`,
   `now_takes_the_timeline_range_again_and_drops_the_selected_second`; `history::tests`
   `a_query_of_the_same_range_keeps_the_range_shown`.
-- Whole history (item 295 NAV-RANGE, DEC-214 SD1, `pages/history/navigator.rs`): the toggle "Whole history" in the
-  range row, after "Custom" (a Tab stop that Space or Enter toggles, drawn selected while open), opens the overview of
-  the whole stored history under the row, above the View row, as wide as the page. It is closed by default and its
+- Whole history (item 295 NAV-RANGE, DEC-214 SD1, `pages/history/navigator.rs`): the toggle "Whole history overview"
+  in the range row (item 623, A-16: "Whole history" read like a range choice beside the preset "All"), after
+  "Custom" (a Tab stop that Space or Enter toggles, drawn selected while open), opens the overview of the whole
+  stored history under the row, above the View row, as wide as the page. It is closed by default and its
   state is kept in ui.toml's `[sections]` as `history_overview`. Bottlenecks' range row has no such toggle (the shared
   `widgets::range_bar` takes the overview as an optional part, `Bar::overview`). The overview is 40 points of bars over
   the retained span and a row of time marks under them:
@@ -1385,11 +1386,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Implemented (UIR-40, wire v3 `Timeline` and `Explain`; `pages/timeline.rs`, `lanes.rs`): the range bar of the range
   shared with Measurements (item 297, §3.2 "One time context"; `history::shared_bar` over `widgets::range_bar`,
   LUI-40: presets of 15 min to All, 15 min by default, "Custom", Earlier and Later by half the range, Zoom out, Back,
-  Now, Follow live, Refresh, the same keys, without "Whole history"; per second up to 6 h, per minute beyond; before,
-  a range of its own, 15 min to 30 days without "All", 1 h by default, "Custom" refused past 31 days). The service
-  answers 31 days at most: on a longer range (SD9: "All", a custom range, "Zoom out") the page asks and draws its last
-  31 days (`timeline::asked_part`) and says so under the range line, "Bottlenecks range note": "The range is longer
-  than 31 days: Bottlenecks shows its last 31 days, the most the service answers."; the shared range is not changed.
+  Now, Follow live, Refresh, the same keys, without "Whole history overview"; per second up to 6 h, per minute beyond;
+  before, a range of its own, 15 min to 30 days without "All", 1 h by default, "Custom" refused past 31 days). The
+  service answers 31 days at most: on a longer range (SD9: "All", a custom range, "Zoom out") the page asks and draws
+  its last 31 days (`timeline::asked_part`) and says so under the range line, "Bottlenecks range note": "The range is
+  longer than 31 days: Bottlenecks shows its last 31 days, the most the service answers."; the shared range is not
+  changed.
   The note follows the range both pages show (§3.2), so that "All" stands for its year until Measurements has
   narrowed it to where the data is. The runs come from the window's Timeline cache (§3.2): a key answered already,
   by this page or by Measurements' lanes item, is drawn without a request; the answer of another key stays drawn,
@@ -2107,7 +2109,8 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   storage efficiency (bytes per sample).
 - Perfy health (UIR-34, `pages/health.rs`): the service's build, protocol and uptime, the collector's CPU share and
   working set (the share is measured from the `Diagnostics` answers over the awake time of this connection, "Collector
-  CPU 0.31 % of the machine over the last 12 min", "measured after 30 s of this connection" before that, LE-21: the
+  CPU 0.31 % of the whole CPU over the last 12 min", the words of the cost card's "Of the whole CPU" column, item
+  623, R-B-09, "measured after 30 s of this connection" before that, LE-21: the
   share since the service started divided by an uptime that counts every sleep; an uptime step of more than a minute
   between two answers starts the measurement again), the database size, the wire v3 `Health` counters (failed
   writes, dropped analytics seconds, refused
@@ -2115,7 +2118,7 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   Diagnostics card's). Over
   protocol 2 the counters give way to the "older service" sentence. Database growth per day and the gaps of the last
   7 days by cause are not shown yet.
-- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Updating the stored seconds to the new workload rules: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("in progress" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest is updated within 4 h, once its block of data is closed", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
+- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB, under "Private memory", item 623, R-B-09: "Memory" beside the health card's working set did not say which measure it was). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Updating the stored seconds to the new workload rules: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("in progress" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest is updated within 4 h, once its block of data is closed", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
 - A source listed as Ok without any series in the catalogue delivers nothing: warning dot and the reason line
   "Listed as working, but Perfy has stored no reading from it." (BC-481, LA-01; item 496). A source that stores
   events and no series (`perfy_model::source_names::EVENT_SOURCES`: the Windows System log, `eventlog`) is exempt:
@@ -2197,11 +2200,12 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
 The assessment is drawn by Components (§3.6): a component's state is its row's chip, its first limitation line the
 reason under the row, all its lines are under What Perfy reads, and the page ends with the Hardware support card
 ("Copy the report", the invitation, "Save the report"). The assessment has one row per component (CPU, GPU, Memory,
-Board sensors, Cooler, Storage, Network, Battery, Frame timing; Components shows Board sensors in its BIOS and board
-row and Cooler in its Cooling row) with its state, the device it names from the inventory, and one line per missing or
-unchecked part with the reason in words; it ends with the invitation to report. The window derives it alone
-(`ui::support`) from what it already receives: each source's status and reason code (the merged entry of
-`merged_sources`), the catalogue's series (metric, source) and the inventory facts. No wire change. The Storage row
+BIOS and board, Cooling, Storage, Network, Battery, Frame timing: each named by its Components row's title, in Now's
+notice, the summary, the accessible names and the hardware report, item 623, A-10 and R-B-06) with its state, the device
+it names from the inventory, and one line per missing or unchecked part with the reason in words; it ends with the
+invitation to report. The window derives it alone (`ui::support`) from what it already receives: each source's status
+and reason code (the merged entry of `merged_sources`), the catalogue's series (metric, source) and the inventory facts.
+No wire change. The Storage row
 names the drives' models, at most eight each. The Network row names the hardware adapters by kind and driver
 description and counts the virtual ones, "Wired: Realtek PCIe 2.5GbE Family Controller; Wi-Fi: Intel(R) Wi-Fi 6E AX211
 160MHz; 13 virtual adapters" (DEC-248 HRS-4: `net.N.kind` is `wired`, `wifi` or `other`; an adapter is named only when
@@ -2213,7 +2217,7 @@ adapters not connected", LD-09, `providers::net::describable`). The inventory ha
 drives, so the Storage row does not mark removable drives.
 
 States (only Partial and Not supported are limitations; they make the card's summary and the Now line; Off is named in
-the summary, "off: Board sensors", and is not one):
+the summary, "off: BIOS and board", and is not one):
 
 | State | Meaning |
 |---|---|
@@ -3211,7 +3215,10 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   item); the exact range of one item is not on the wire. Day-0 cards have none.
 - Compare page (`pages::compare`, M7b.6): window A is the earlier ("before") and B the latest ("after"), now up
   to 30 days long; the units are the sessions of a workload (or all) or the `perfy run` runs of a label (a valid
-  label replaces the workload filter; an invalid one disables "Compare the windows" and says why). The answer
+  label replaces the workload filter; an invalid one disables "Compare the windows" and says why). The row of the
+  workloads is captioned "Sessions:" and, before a request, the page says "Choose the windows and the sessions, then
+  press Compare the windows; the statistics will show here."; the intro names runs "made with the perfy run command"
+  (item 623, R-B-18: "Units:" is Settings' word for measurement units). The answer
   shows per metric A and B with their 95 % intervals and n, B − A with its interval, the not-comparable reasons
   and the checks not made, the limiter shares, and that the frame-time CDF waits for M8.
 - Tests of the count (`tests/ui_advice_badge.rs`, dark and light): shown on every page, singular and plural names,

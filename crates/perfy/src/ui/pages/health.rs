@@ -127,7 +127,8 @@ pub fn cpu_share(p: &crate::ui::format::FormatProfile, share: f64) -> String {
 }
 
 /// The collector's CPU on the "Perfy health" card (LE-21): its share of the machine over the awake time of this
-/// connection ("Collector CPU 0.31 % of the machine over the last 12 min"; a sleep starts the measurement again,
+/// connection ("Collector CPU 0.31 % of the whole CPU over the last 12 min", worded as the "Of the whole CPU"
+/// column of "Perfy's own cost", item 623, R-B-09; a sleep starts the measurement again,
 /// [`crate::ui::model::Model::collector_cpu`]), "measured after 30 s of this connection" before that, and a dash for
 /// a source without CPU figures (a trace). The share since the service started counted every sleep in its uptime.
 pub fn collector_cpu_text(
@@ -144,7 +145,7 @@ pub fn collector_cpu_text(
     }
     match model.collector_cpu() {
         Some((per_processor, over_us)) => format!(
-            "Collector CPU {} of the machine over the last {}",
+            "Collector CPU {} of the whole CPU over the last {}",
             cpu_share(p, per_processor / logical.max(1) as f64 * 100.0),
             p.duration((over_us / 1_000_000) as f64)
         ),

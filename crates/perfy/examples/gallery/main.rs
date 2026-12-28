@@ -952,7 +952,7 @@ fn scenes() -> Vec<Scene> {
         },
         Scene {
             range: Some(RangePreset::Day1),
-            actions: &[Action::Click("Whole history")],
+            actions: &[Action::Click("Whole history overview")],
             scroll: false,
             ..scene(
                 History,

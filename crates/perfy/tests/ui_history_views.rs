@@ -476,13 +476,13 @@ fn page_wide(
     open(&mut h, "Measurements");
     h.set_size(egui::vec2(SIZE[0], PAGE_HEIGHT));
     h.run_steps(3);
-    h.get_by_label("Whole history").click();
+    h.get_by_label("Whole history overview").click();
     h.run_steps(3);
     let chrome = SIZE[0]
         - h.get_by_label(perfy::ui::pages::history::OVERVIEW_NAME)
             .rect()
             .width();
-    h.get_by_label("Whole history").click();
+    h.get_by_label("Whole history overview").click();
     h.run_steps(3);
     h.set_size(egui::vec2(page + chrome, PAGE_HEIGHT));
     h.run_steps(4);

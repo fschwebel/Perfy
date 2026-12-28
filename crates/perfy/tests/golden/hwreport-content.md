@@ -15,15 +15,15 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 
 Summary: 5 of the 9 components of this PC supported; partial: CPU, GPU, Memory, Battery.
 - CPU: Partial (AMD Ryzen 9 9950X3D 16-Core Processor)
-  - PPT, TDC, EDC, the HTC limit and core voltages: not read. Ryzen Master SDK delivers no reading.
+  - PPT, TDC, EDC, the HTC limit and voltages: not read. Ryzen Master SDK delivers no reading.
 - GPU: Partial (AMD Radeon RX 9070)
   - Memory controller load: not read. AMD GPU \(ADL\) delivers no reading.
 - Memory: Partial (1 module, DDR5)
   - Memory use, commit and cache: not read. Memory counters delivers no reading.
-- Board sensors: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
+- BIOS and board: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Input names: they follow the layout of MSI's 800-series boards, checked against HWiNFO on one of them.
   - Super I/O chip IDs the hardware sensors service read: at 0x2E 0xD802; at 0x4E no chip answered \(from the Application log\)
-- Cooler: Supported (NZXT Kraken)
+- Cooling: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB)
   - SATA health \(temperature and errors\): not known. This version of the service does not report SATA health \(SMART\).
 - Network: Supported (Wired: Realtek PCIe 2.5GbE Family Controller; Wi-Fi: Intel\(R\) Wi-Fi 6E AX211 160MHz; 13 virtual adapters)

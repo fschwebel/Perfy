@@ -897,7 +897,7 @@ fn overview_track(h: &Harness<'static, App>) -> egui::Rect {
 /// Opens the overview of the whole history from the range row.
 fn open_overview(h: &mut Harness<'static, App>) {
     if h.query_by_label(OVERVIEW_NAME).is_none() {
-        h.get_by_label("Whole history").click();
+        h.get_by_label("Whole history overview").click();
         h.run_steps(4);
     }
 }
@@ -988,7 +988,7 @@ fn the_overviews_brush_pans_resizes_and_centres_the_range_in_both_themes() {
     }
 }
 
-/// Item 295: the range row's "Whole history" toggle opens the overview of the whole history under the row, above
+/// Item 295: the range row's "Whole history overview" toggle opens the overview of the whole history under the row, above
 /// the View row and as wide as the page, and closes it; closed by default; the toggle is a Tab stop that Space
 /// opens and closes; its node names the stored span and the page range, in both themes.
 #[test]
@@ -999,12 +999,12 @@ fn whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_theme
             h.query_by_label(OVERVIEW_NAME).is_none(),
             "closed by default"
         );
-        assert!(!ticked(&h, "Whole history"));
-        h.get_by_label("Whole history").click();
+        assert!(!ticked(&h, "Whole history overview"));
+        h.get_by_label("Whole history overview").click();
         h.run_steps(4);
-        assert!(ticked(&h, "Whole history"));
+        assert!(ticked(&h, "Whole history overview"));
         let overview = h.get_by_label(OVERVIEW_NAME).rect();
-        let toggle = h.get_by_label("Whole history").rect();
+        let toggle = h.get_by_label("Whole history overview").rect();
         let view = h
             .get_by_role_and_label(egui::accesskit::Role::RadioButton, "Overview")
             .rect();
@@ -1025,7 +1025,7 @@ fn whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_theme
         );
         assert!(named.ends_with(&p.date_time(at(x1))), "{named}");
         // The keyboard: the toggle takes the focus and Space closes the overview, then opens it again.
-        h.get_by_label("Whole history").focus();
+        h.get_by_label("Whole history overview").focus();
         h.run();
         h.key_press(egui::Key::Space);
         h.run_steps(3);
@@ -1037,7 +1037,7 @@ fn whole_history_opens_and_closes_the_overview_under_the_range_row_in_both_theme
         open(&mut h, "Bottlenecks");
         h.run();
         assert!(h.query_by_label("Earlier").is_some());
-        assert!(h.query_by_label("Whole history").is_none());
+        assert!(h.query_by_label("Whole history overview").is_none());
     }
 }
 
@@ -1939,7 +1939,7 @@ fn without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes(
 /// The items of the range bar after its presets, in their order.
 const RANGE_ITEMS: [&str; 9] = [
     "Custom",
-    "Whole history",
+    "Whole history overview",
     "Earlier",
     "Later",
     "Zoom out",

@@ -10,8 +10,9 @@ code and the other code files cited are unchanged at 2c6e8047)
 
 Status: open. Items 618 to 622 (2026-12-28) fixed the six Minor findings (A-01, A-02 with R-B-04, A-03, R-B-01 and
 R-B-02), and item 619 also R-B-05 (question Q2: option B, decided 2026-12-28). Item 623 (2026-12-28) fixed the Low and
-Info findings that need no decision; A-06, A-08, A-10 with R-B-06, A-16, A-17 with R-B-21, A-19, R-B-09, R-B-15, R-B-18
-and R-B-24 wait for question Q3. Next steps in section 7, questions in section 8.
+Info findings that need no decision, then the renames of question Q3 (decided 2026-12-28): A-10 with R-B-06, A-16, A-17
+with R-B-21, R-B-09 and R-B-18. A-06, A-08, A-19, R-B-15 and R-B-24 wait for a decision each. Next steps in section 7,
+questions in section 8.
 
 ## 1. Scope and method
 
@@ -702,3 +703,10 @@ BC-3528) or concern a console host only, and need no decision.
 
 Recommendation: B: the renames are local wording changes, while the five others change documented behaviour or a text
 kept on purpose.
+
+Decided 2026-12-28: B. Item 623 applied the renames: the components are named by their Components row titles
+("BIOS and board", "Cooling") in Now's notice, the summary, the accessible names and the hardware report; the toggle is
+"Whole history overview"; the source is "the Ryzen Master SDK" in every sentence (AMD's product name once, where the
+reader has to install it) with the catalogue's list of what it reads on Now and Components, Tctl left out while PawnIO
+reads it; About's cost card says "Private memory" and the health card's CPU share "of the whole CPU"; Compare's
+caption is "Sessions:" with the sentence and intro as proposed. A-06, A-08, A-19, R-B-15 and R-B-24 are open.

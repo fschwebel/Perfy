@@ -220,7 +220,7 @@ pub fn reveal(
 }
 
 /// Shows Components at the component(s) Perfy reads through source `id`, with What Perfy reads open on its home
-/// component (DEC-166, DEC-212: Now's off notice): PawnIO opens Board sensors and every component whose rule asks it
+/// component (DEC-166, DEC-212: Now's off notice): PawnIO opens BIOS and board and every component whose rule asks it
 /// (the CPU and the memory where it reads them), the Ryzen Master SDK the CPU.
 pub fn reveal_source(ctx: &egui::Context, app: &mut App, id: &str) {
     let assessed = app.model.support();
@@ -1146,6 +1146,20 @@ mod tests {
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), super::SECTIONS.len());
+    }
+
+    /// Item 623 (A-10, R-B-06): a component has one name, its row's title: Now's Hardware support notice, the summary
+    /// and the accessible names use `Component::title`, which read "Board sensors" and "Cooler" beside the rows
+    /// "BIOS and board" and "Cooling".
+    #[test]
+    fn each_component_is_named_by_its_row_title() {
+        for c in crate::ui::support::Component::ALL {
+            assert_eq!(
+                super::section_of(c).map(|s| s.title),
+                Some(c.title()),
+                "{c:?}"
+            );
+        }
     }
 
     /// LC-02: the board inputs read in their numbers' order.

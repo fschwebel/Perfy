@@ -112,7 +112,8 @@ pub const EXPECTED: [Expected; 8] = [
     Expected {
         domain: Domain::Cpu,
         source: "rmsdk",
-        what: "Tctl, PPT, TDC, EDC and voltages",
+        // Not shown: [`missing_what`] gives the catalogue's list (item 623).
+        what: "Ryzen Master SDK readings",
     },
     Expected {
         domain: Domain::Cpu,
@@ -448,6 +449,16 @@ fn and_list(parts: &[&str]) -> String {
 /// source delivers on the card ("GPU power, clocks and fan" when the OS gives temperature and VRAM); `None` when
 /// nothing is missing.
 pub fn missing_what(model: &Model, e: &Expected) -> Option<String> {
+    // Item 623 (A-17, R-B-21): the Ryzen Master SDK's list is the catalogue's, as on Components and About; Tctl is
+    // left out while another source (PawnIO) gives a current one.
+    if e.source == "rmsdk" {
+        let tctl_elsewhere = model.series.values().any(|s| {
+            s.metric() == "cpu.tctl"
+                && s.desc.key.source.as_str() != "rmsdk"
+                && model.recently_valid(s.id)
+        });
+        return Some(crate::ui::source_names::rmsdk_reads(tctl_elsewhere).to_owned());
+    }
     let Some((_, parts)) = EXPECTED_PARTS.iter().find(|(s, _)| *s == e.source) else {
         // The CPU temperatures PawnIO brings are CCD temperatures on an AMD part with CCDs, package and core
         // temperatures on Intel; a one-group part has no CCD to name.

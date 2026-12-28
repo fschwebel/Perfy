@@ -737,16 +737,23 @@ fn snapshot(items: Vec<(String, String)>) -> InventorySnapshot {
     }
 }
 
-/// CP2-11 G2, G3 (H2-16): on Intel, Now names no AMD-only source as missing: no "Tctl, PPT, TDC, EDC and voltages"
-/// line (the Ryzen Master SDK is AMD's) and no "DIMM temperatures" line (Perfy reads them through AMD chipsets only
-/// so far); the AMD fixtures keep both lines, in both themes. Before, the Intel fixtures showed both lines.
+/// CP2-11 G2, G3 (H2-16): on Intel, Now names no AMD-only source as missing: no line for the Ryzen Master SDK, which
+/// is AMD's ("Tctl, PPT, TDC, EDC, the HTC limit and voltages", without Tctl while PawnIO gives it), and no "DIMM
+/// temperatures" line (Perfy reads them through AMD chipsets only so far); the AMD fixtures keep both lines, in both
+/// themes. Before, the Intel fixtures showed both lines.
 #[test]
 fn now_names_no_amd_only_source_as_missing_on_intel_in_both_themes() {
     for look in [DARK, LIGHT] {
         for cpu in fixtures() {
             let h = harness_on(&cpu, facts(&cpu), look, "Now");
-            let lines = ["Tctl, PPT, TDC, EDC and voltages", "DIMM temperatures"]
-                .map(|what| h.query_all_by_label(what).count());
+            let rmsdk = [false, true]
+                .map(|elsewhere| {
+                    h.query_all_by_label(perfy::ui::source_names::rmsdk_reads(elsewhere))
+                        .count()
+                })
+                .iter()
+                .sum::<usize>();
+            let lines = [rmsdk, h.query_all_by_label("DIMM temperatures").count()];
             let want = if cpu.intel() { [0, 0] } else { [1, 1] };
             assert_eq!(lines, want, "{}", cpu.name);
         }

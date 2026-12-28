@@ -2,7 +2,7 @@
 //! controls with the same labels, step sizes and keys.
 //!
 //! - The presets in one Tab stop (`option_row`), then "Custom", which opens the "From" and "To" fields.
-//! - On a page that has one (Measurements, item 295), "Whole history", a toggle that opens the overview of the whole
+//! - On a page that has one (Measurements, item 295), "Whole history overview", a toggle that opens the overview of the whole
 //!   stored history under the row ([`Bar::overview`]); Bottlenecks has none.
 //! - "Earlier" and "Later" move the range by half its length (keys `[` and `]`), "Zoom out" doubles it (key `-`),
 //!   "Back" returns to the previous range, "Now" keeps the length and ends the range now (key End).
@@ -109,7 +109,7 @@ pub struct Bar<'a> {
 }
 
 /// The label of the toggle that opens the overview of the whole stored history under the row (item 295).
-pub const OVERVIEW: &str = "Whole history";
+pub const OVERVIEW: &str = "Whole history overview";
 
 /// The hover text of [`OVERVIEW`].
 pub const OVERVIEW_HINT: &str = "Show the whole stored history under this row: the load, the gaps and the range \

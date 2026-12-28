@@ -238,7 +238,7 @@ fn the_now_notice_of_a_stop_not_recorded_says_so_in_both_themes() {
         h.run();
         // DEC-212: Components, at what Perfy reads through PawnIO.
         assert_eq!(h.state().page, perfy::ui::app::Page::Components);
-        assert!(has_value(&h, "Board sensors: pawnio end"));
+        assert!(has_value(&h, "BIOS and board: pawnio end"));
         assert_eq!(value_of(&h, &state_name(Component::Board)), "Off");
         assert!(values_with(&h, "StopNotRecorded").is_empty());
     }
@@ -338,10 +338,10 @@ fn how_to_turn_it_back_on_opens_what_perfy_reads_and_links_to_the_sources_row() 
                 .rect();
             r.top() >= 0.0 && r.bottom() <= SIZE[1]
         };
-        assert_eq!(value_of(&h, "Board sensors: pawnio status"), "Off");
+        assert_eq!(value_of(&h, "BIOS and board: pawnio status"), "Off");
         assert!(in_view(&h, "BIOS and board: What Perfy reads"), "{look:?}");
         assert_eq!(
-            value_of(&h, "Board sensors: pawnio command"),
+            value_of(&h, "BIOS and board: pawnio command"),
             r#"reg.exe delete "HKLM\SOFTWARE\Perfy" /v PawnioDisabled /f"#
         );
         for row in ["BIOS and board", "CPU"] {

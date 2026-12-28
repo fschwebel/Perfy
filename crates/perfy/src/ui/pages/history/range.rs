@@ -610,7 +610,7 @@ fn refresh_range(app: &mut App) {
 
 /// The range control (`widgets::range_bar`, shared with Bottlenecks, LUI-40, item 297): the presets, "Custom", "Whole
 /// history", the steps, "Back", "Follow live" and "Refresh", the keys of the steps (read only while the page has a
-/// chart, `charted`), and under the row, while "Whole history" is open, the overview of the whole stored history
+/// chart, `charted`), and under the row, while "Whole history overview" is open, the overview of the whole stored history
 /// (`navigator`, item 295), whose drag or click chooses the range. The overview is closed by default and its state is
 /// kept in `[sections]`.
 pub(super) fn bar(ui: &mut egui::Ui, app: &mut App, charted: bool) {

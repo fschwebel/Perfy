@@ -17,10 +17,10 @@ Summary: All 8 components of this PC are supported.
 - CPU: Supported (AMD Ryzen 9 9950X3D 16-Core Processor)
 - GPU: Supported (AMD Radeon RX 9070)
 - Memory: Supported (2 modules, DDR5)
-- Board sensors: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
+- BIOS and board: Supported (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Input names: they follow the layout of MSI's 800-series boards, checked against HWiNFO on one of them.
   - Super I/O chip IDs the hardware sensors service read: not checked
-- Cooler: Supported (NZXT Kraken)
+- Cooling: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB, WDC WD80EAAZ-00BXBB0)
 - Network: Supported (\<interface-alias\>)
   - Wi-Fi signal: not known. This version of the service does not report Wi-Fi.

@@ -1447,7 +1447,7 @@ fn absent_sources_say_why_instead_of_empty_cells() {
         let h = source_harness(trace_source().with_status(status.clone()), look);
         for (what, why) in [
             (
-                "Tctl, PPT, TDC, EDC and voltages",
+                RMSDK_LINE,
                 "Ryzen Master SDK: hardware sensors service not running".to_owned(),
             ),
             (
@@ -1525,7 +1525,7 @@ fn optional_features_not_installed_are_named_as_such_in_both_themes() {
                 "Frame timing is not installed",
             ),
             (
-                "Tctl, PPT, TDC, EDC and voltages",
+                RMSDK_LINE,
                 "Ryzen Master SDK: Hardware sensors service not installed",
             ),
             (
@@ -1535,6 +1535,49 @@ fn optional_features_not_installed_are_named_as_such_in_both_themes() {
         ] {
             assert_eq!(value_of(&h, what), why, "{what}");
         }
+    }
+}
+
+/// Now's line for the Ryzen Master SDK without another Tctl: the catalogue's list (item 623, A-17 and R-B-21).
+const RMSDK_LINE: &str = "Tctl, PPT, TDC, EDC, the HTC limit and voltages";
+
+/// Item 623 (A-17, R-B-21): Now's line for the Ryzen Master SDK names the catalogue's list, as Components and About
+/// do; while PawnIO gives a current Tctl, which Now shows, the list leaves Tctl out. In both themes.
+#[test]
+fn the_rmsdk_line_leaves_out_the_tctl_pawnio_gives_in_both_themes() {
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    for look in [DARK, LIGHT] {
+        let source = scenario_source(vec![(
+            "cpu.tctl",
+            EntityKey::cpu_package(0),
+            "pawnio",
+            Signal::constant(55.0),
+        )])
+        .with_status(StatusReply {
+            state: ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: vec![
+                entry("pawnio", SourceStatus::Ok),
+                entry(
+                    "rmsdk",
+                    SourceStatus::Unavailable {
+                        reason: ReasonCode::DriverNotRunning,
+                        detail: String::new(),
+                    },
+                ),
+            ],
+        });
+        let mut h = source_harness(source, look);
+        tall(&mut h);
+        assert_eq!(
+            (
+                h.query_all_by_label(RMSDK_LINE).count(),
+                value_of(&h, "PPT, TDC, EDC, the HTC limit and voltages"),
+            ),
+            (0, "Ryzen Master SDK: its driver is not running".to_owned())
+        );
     }
 }
 
@@ -1572,7 +1615,7 @@ fn broker_sources_not_connected_or_not_queried_are_not_called_not_installed() {
         tall(&mut h);
         assert_eq!(
             (
-                value_of(&h, "Tctl, PPT, TDC, EDC and voltages"),
+                value_of(&h, RMSDK_LINE),
                 value_of(&h, "Board temperatures, voltages and fans"),
             ),
             (
@@ -1842,7 +1885,7 @@ fn an_absence_line_takes_the_tone_of_its_reason() {
             assert_eq!(dot_before(&h, what), None, "{what}");
             assert_eq!(text_colour(&h, what), Tone::Weak.colour_in(&v), "{what}");
         }
-        let failed = "Tctl, PPT, TDC, EDC and voltages";
+        let failed = RMSDK_LINE;
         assert_eq!(dot_before(&h, failed), Some(Tone::Failure.colour_in(&v)));
         // A source this service does not list.
         let mut h = trace_harness(look);

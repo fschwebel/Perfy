@@ -306,7 +306,7 @@ fn the_hardware_report_of_this_machine_matches_its_golden() {
     golden("hwreport-documents.md", &report(Some(&fake_redactor())));
 }
 
-/// DEC-166 (BC-2750): PawnIO switched off by Perfy's safety check is reported as off, once under Board sensors, not
+/// DEC-166 (BC-2750): PawnIO switched off by Perfy's safety check is reported as off, once under BIOS and board, not
 /// as missing support of three components; the Sources table says "off" with the broker's detail.
 #[test]
 fn a_source_switched_off_reads_off_in_the_report() {

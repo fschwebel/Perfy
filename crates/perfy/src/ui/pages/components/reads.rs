@@ -17,23 +17,23 @@ use std::collections::BTreeMap;
 /// The text of a link from a source of Components to its row in About's Sources table.
 pub const SHOW_IN_SOURCES: &str = "Show in Sources";
 
-/// The accessible name of a source's status under a component: `Board sensors: pawnio status`.
+/// The accessible name of a source's status under a component: `BIOS and board: pawnio status`.
 pub fn status_name(c: Component, id: &str) -> String {
     format!("{}: {id} status", c.title())
 }
 
-/// The accessible name of a source's reason under a component: `Board sensors: pawnio reason`.
+/// The accessible name of a source's reason under a component: `BIOS and board: pawnio reason`.
 pub fn reason_name(c: Component, id: &str) -> String {
     format!("{}: {id} reason", c.title())
 }
 
-/// The accessible name of a source's link to About: `Board sensors: pawnio in Sources`.
+/// The accessible name of a source's link to About: `BIOS and board: pawnio in Sources`.
 pub fn link_name(c: Component, id: &str) -> String {
     format!("{}: {id} in Sources", c.title())
 }
 
 /// The prefix of the accessible names of a safety stop's lines under a component (`sensors::off_lines`):
-/// `Board sensors: pawnio`, so that "Board sensors: pawnio command" names the command.
+/// `BIOS and board: pawnio`, so that "BIOS and board: pawnio command" names the command.
 pub fn off_prefix(c: Component, id: &str) -> String {
     format!("{}: {id}", c.title())
 }

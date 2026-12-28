@@ -906,6 +906,42 @@ fn a_gpu_vendor_switched_off_reads_off_in_both_themes() {
     }
 }
 
+/// Item 623 (A-10, R-B-06): each component Now's Hardware support notice names is the title of a row Components draws
+/// (the notice said "Board sensors partial" beside the row "BIOS and board").
+#[test]
+fn each_component_the_now_line_names_is_a_components_row_title_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(intel(), look);
+        let notice = value_of(&h, NOTICE);
+        let named = notice
+            .strip_prefix("Hardware support: ")
+            .and_then(|t| t.split_once(". "))
+            .map(|(list, _)| list.to_owned())
+            .unwrap_or_else(|| panic!("{notice}"));
+        let names: Vec<&str> = named
+            .split(", ")
+            .map(|part| {
+                part.strip_suffix(" partial")
+                    .or_else(|| part.strip_suffix(" not supported"))
+                    .unwrap_or_else(|| panic!("{part} in {notice}"))
+            })
+            .collect();
+        assert!(names.contains(&"BIOS and board"), "{notice}");
+        h.get_by_label(SHOW).click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Components);
+        tall(&mut h);
+        for name in names {
+            assert!(
+                h.query_all_by_role_and_label(egui::accesskit::Role::Label, name)
+                    .next()
+                    .is_some(),
+                "Components draws no row titled {name}"
+            );
+        }
+    }
+}
+
 #[test]
 fn the_now_line_names_the_limits_and_opens_the_card_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -913,7 +949,7 @@ fn the_now_line_names_the_limits_and_opens_the_card_in_both_themes() {
         let notice = value_of(&h, NOTICE);
         assert!(
             notice.starts_with(
-                "Hardware support: CPU partial, GPU partial, Memory partial, Board sensors partial, Frame \
+                "Hardware support: CPU partial, GPU partial, Memory partial, BIOS and board partial, Frame \
                  timing partial."
             ),
             "{notice}"

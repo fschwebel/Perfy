@@ -971,7 +971,7 @@ fn the_chip_ids_line_is_under_the_board_sensors_row() {
     let support = section(&text, "Hardware support");
     let at = support
         .iter()
-        .position(|l| l.starts_with("- Board sensors"))
+        .position(|l| l.starts_with("- BIOS and board"))
         .expect("the row");
     let lines: Vec<&&str> = support
         .iter()

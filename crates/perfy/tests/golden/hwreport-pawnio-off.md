@@ -1,6 +1,6 @@
 # Perfy hardware report
 
-Summary: 7 of the 8 components of this PC supported; off: Board sensors; not on this computer: Battery. 20 sources listed, 1 not ok: pawnio; 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue.
+Summary: 7 of the 8 components of this PC supported; off: BIOS and board; not on this computer: Battery. 20 sources listed, 1 not ok: pawnio; 2 with no device on this computer: nvml, battery. With series but not in the status: only-in-catalogue.
 
 As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T10:53:20Z)
 
@@ -13,16 +13,16 @@ As of: 2026-10-31 (status read 2026-10-31T12:00:00Z; inventory taken 2026-10-31T
 
 ## Hardware support
 
-Summary: 7 of the 8 components of this PC supported; off: Board sensors; not on this computer: Battery.
+Summary: 7 of the 8 components of this PC supported; off: BIOS and board; not on this computer: Battery.
 - CPU: Supported (AMD Ryzen 9 9950X3D 16-Core Processor)
   - CCD temperatures: not read while PawnIO is off.
 - GPU: Supported (AMD Radeon RX 9070)
 - Memory: Supported (2 modules, DDR5)
   - DIMM temperatures: not read while PawnIO is off.
-- Board sensors: Off (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
+- BIOS and board: Off (Micro-Star International Co., Ltd. MPG X870E CARBON WIFI \(MS-7E49\))
   - Temperatures, voltages and fans: off. Perfy turned PawnIO off as a precaution; About, Sources says why and how to turn it back on.
   - Super I/O chip IDs the hardware sensors service read: not checked
-- Cooler: Supported (NZXT Kraken)
+- Cooling: Supported (NZXT Kraken)
 - Storage: Supported (WD\_BLACK SN850X 4000GB, WDC WD80EAAZ-00BXBB0)
 - Network: Supported (\<interface-alias\>)
   - Wi-Fi signal: not known. This version of the service does not report Wi-Fi.

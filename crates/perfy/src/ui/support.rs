@@ -72,14 +72,17 @@ impl Component {
         Component::Frames,
     ];
 
-    /// The component's name in the card.
+    /// The component's name: the title of its row on Components (`pages::components::SECTIONS`), also in Now's
+    /// Hardware support notice, the summary, the accessible names and the hardware report (item 623, A-10 and
+    /// R-B-06: the notice said "Board sensors" and the nodes "Cooler support" under the rows "BIOS and board" and
+    /// "Cooling").
     pub fn title(self) -> &'static str {
         match self {
             Component::Cpu => "CPU",
             Component::Gpu => "GPU",
             Component::Memory => "Memory",
-            Component::Board => "Board sensors",
-            Component::Cooler => "Cooler",
+            Component::Board => "BIOS and board",
+            Component::Cooler => "Cooling",
             Component::Storage => "Storage",
             Component::Network => "Network",
             Component::Battery => "Battery",
@@ -210,7 +213,7 @@ impl Support {
             .collect()
     }
 
-    /// "4 of the 6 components of this PC supported; partial: CPU, GPU; not on this computer: Cooler"; "All 6
+    /// "4 of the 6 components of this PC supported; partial: CPU, GPU; not on this computer: Cooling"; "All 6
     /// components of this PC are supported" (item 458 (h): it read "6 of 8 components supported; not on this
     /// computer: Battery, Cooler"); "Not checked now: CPU, ..." when no component could be checked (LE-28: without a
     /// service it read "0 of 8 components supported").
@@ -265,7 +268,7 @@ impl Support {
     }
 
     /// The text of the Now line, `None` while nothing is Partial or Not supported: "Hardware support: CPU
-    /// partial, Board sensors not supported. ...".
+    /// partial, BIOS and board not supported. ...".
     pub fn notice(&self) -> Option<String> {
         let limited: Vec<String> = self
             .rows
@@ -533,8 +536,8 @@ pub const BROKER_FOR_PAWNIO: &str = concat!(
      readings will then appear on their own."
 );
 pub const BROKER_FOR_RMSDK: &str = concat!(
-    "Perfy's hardware sensors service is not installed or not running; Perfy reads this through it and AMD's Ryzen \
-     Master Monitoring SDK. To add or start it, ",
+    "Perfy's hardware sensors service is not installed or not running; Perfy reads this through it and the Ryzen \
+     Master SDK. To add or start it, ",
     open_setup!(),
     "tick Hardware sensors service and press Change components, or press Repair if it is ticked already. These \
      readings will then appear on their own."
@@ -551,16 +554,17 @@ pub const BROKER_MISSING: &str = concat!(
      restart Perfy's service, and these readings will then appear on their own."
 );
 pub const BROKER_MISSING_FOR_RMSDK: &str = concat!(
-    "Perfy's hardware sensors service is not installed; Perfy reads this through it and AMD's Ryzen Master \
-     Monitoring SDK. To add it, ",
+    "Perfy's hardware sensors service is not installed; Perfy reads this through it and the Ryzen Master \
+     SDK. To add it, ",
     open_setup!(),
     "tick Hardware sensors service (shown once the SDK or PawnIO is installed) and press Change components. The \
      setup will restart Perfy's service, and these readings will then appear on their own."
 );
 pub const PAWNIO_MISSING: &str =
     "PawnIO is not installed or its driver is not running; installing PawnIO adds this.";
-pub const RMSDK_MISSING: &str =
-    "The AMD Ryzen Master Monitoring SDK is not installed; installing it adds this.";
+/// Item 623 (A-17, R-B-21): the display name, then once AMD's product name, which the reader looks for to install it.
+pub const RMSDK_MISSING: &str = "The Ryzen Master SDK (AMD's Ryzen Master Monitoring SDK) is not installed; installing it \
+                                 adds this.";
 /// The Frame timing box shows in every maintenance run of the setup.
 pub const PRESENTMON_MISSING: &str = concat!(
     "PresentMon, the Frame timing component of Perfy's setup, is not installed. To add it, ",
@@ -972,9 +976,6 @@ fn assess_one(input: &Input, component: Component) -> Row {
 pub const RMSDK_AMD_CLIENT: &str = "If AMD Software is running, its CPU metrics (CPUMetricsServer.exe) can make \
                                     these reads fail; AMD's Ryzen Master notes describe the same conflict.";
 
-/// What PPT, TDC, EDC, the HTC limit and the voltages come from on AMD.
-const RMSDK_READS: &str = "PPT, TDC, EDC, the HTC limit and core voltages";
-
 fn cpu(b: &mut Builder<'_>) {
     let input = b.input;
     let name = input.fact("cpu.name");
@@ -1099,7 +1100,16 @@ fn zen(input: &Input, family: Option<u32>) -> bool {
 
 fn amd_cpu(b: &mut Builder<'_>, family: Option<u32>, model: Option<u32>) {
     let input = b.input;
-    let rmsdk = b.need("rmsdk", &|m| m == "cpu.ppt", item("rmsdk", RMSDK_READS));
+    // Item 623 (A-17, R-B-21): the catalogue's list, Tctl left out while PawnIO reads it.
+    let tctl_elsewhere = matches!(
+        got(input, "pawnio", &|m| m == "cpu.tctl"),
+        Got::Delivers | Got::Degraded { .. }
+    );
+    let rmsdk = b.need(
+        "rmsdk",
+        &|m| m == "cpu.ppt",
+        item("rmsdk", source_names::rmsdk_reads(tctl_elsewhere)),
+    );
     let rmsdk_tctl = matches!(rmsdk, Got::Delivers | Got::Degraded { .. })
         && input.has("rmsdk", &|m| m == "cpu.tctl");
     if !zen(input, family) {
@@ -2196,7 +2206,7 @@ mod tests {
             let text = text_of(&assess(&input), "cpu.rmsdk");
             assert!(text.contains("CPUMetricsServer.exe"), "{reason:?}: {text}");
             assert!(
-                text.starts_with(&format!("{RMSDK_READS}: not read")),
+                text.starts_with(&format!("{}: not read", source_names::rmsdk_reads(true))),
                 "{reason:?}: {text}"
             );
         }
@@ -2216,7 +2226,7 @@ mod tests {
     }
 
     /// DEC-166 (BC-2750): PawnIO switched off by Perfy's safety check is one cause, not a limitation of three
-    /// components: Board sensors Off with the reason, CPU and Memory Supported with one weak short line each, no Now
+    /// components: BIOS and board Off with the reason, CPU and Memory Supported with one weak short line each, no Now
     /// line and no limitation key; the summary names it as off, not partial.
     #[test]
     fn a_source_switched_off_is_one_cause_and_no_limitation() {
@@ -2248,7 +2258,7 @@ mod tests {
         assert!(s.limit_keys().is_empty());
         assert_eq!(
             s.summary(),
-            "7 of the 8 components of this PC supported; off: Board sensors; not on this computer: Battery"
+            "7 of the 8 components of this PC supported; off: BIOS and board; not on this computer: Battery"
         );
         // Know your PC (DEC-157): the row switched off, and the rows with a short off line, have a "Why?".
         for c in [Component::Board, Component::Cpu, Component::Memory] {
@@ -2392,7 +2402,7 @@ mod tests {
         assert_eq!(
             s.notice().as_deref(),
             Some(
-                "Hardware support: CPU partial, GPU partial, Memory partial, Board sensors partial, Frame timing \
+                "Hardware support: CPU partial, GPU partial, Memory partial, BIOS and board partial, Frame timing \
              partial. Some readings are missing or unchecked on this computer; Components says which and why."
             )
         );
@@ -2538,7 +2548,10 @@ mod tests {
         let s = assess(&input);
         assert_eq!(
             text_of(&s, "cpu.rmsdk"),
-            format!("{RMSDK_READS}: not read. {RMSDK_MISSING}")
+            format!(
+                "{}: not read. {RMSDK_MISSING}",
+                source_names::rmsdk_reads(false)
+            )
         );
         assert_eq!(
             text_of(&s, "cpu.ccd"),
@@ -2579,7 +2592,10 @@ mod tests {
                 BROKER_MISSING_FOR_RMSDK.starts_with(BROKER_SERVICE),
             ),
             (
-                format!("{RMSDK_READS}: not read. {BROKER_MISSING_FOR_RMSDK}"),
+                format!(
+                    "{}: not read. {BROKER_MISSING_FOR_RMSDK}",
+                    source_names::rmsdk_reads(false)
+                ),
                 true,
                 true
             )
@@ -2693,7 +2709,8 @@ mod tests {
             (
                 Vec::<String>::new(),
                 format!(
-                    "{RMSDK_READS}: not read. {}",
+                    "{}: not read. {}",
+                    source_names::rmsdk_reads(false),
                     source_names::CONSOLE_WITHOUT_BROKER
                 ),
                 format!(
@@ -2721,7 +2738,8 @@ mod tests {
             (
                 Vec::<String>::new(),
                 format!(
-                    "{RMSDK_READS}: not read. {}",
+                    "{}: not read. {}",
+                    source_names::rmsdk_reads(false),
                     source_names::BROKER_NOT_QUERIED
                 ),
             )
@@ -3403,8 +3421,8 @@ mod tests {
         let s = assess(&intel_without_broker());
         assert_eq!(
             s.summary(),
-            "2 of the 7 components of this PC supported; partial: CPU, GPU, Memory, Board sensors, Frame timing; not \
-             on this computer: Cooler, Battery"
+            "2 of the 7 components of this PC supported; partial: CPU, GPU, Memory, BIOS and board, Frame timing; not \
+             on this computer: Cooling, Battery"
         );
     }
 
@@ -3414,7 +3432,7 @@ mod tests {
         let s = assess(&Input::default());
         assert_eq!(
             s.summary(),
-            "Not checked now: CPU, GPU, Memory, Board sensors, Cooler, Storage, Network, Battery, Frame timing"
+            "Not checked now: CPU, GPU, Memory, BIOS and board, Cooling, Storage, Network, Battery, Frame timing"
         );
         let mut partly = this_machine();
         partly.facts = None;

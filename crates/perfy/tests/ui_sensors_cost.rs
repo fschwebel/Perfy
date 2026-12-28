@@ -150,7 +150,7 @@ fn styled(look: Look, text: &str) -> String {
 }
 
 /// The card gives the collector's CPU time now (13.6 ms/s), its mean and p95 over the ring, the shares of one core
-/// (1.4 %) and of the whole CPU on 32 logical processors (0.04 %), and its memory, in both themes.
+/// (1.4 %) and of the whole CPU on 32 logical processors (0.04 %), and its private memory, in both themes.
 #[test]
 fn the_cost_card_gives_the_collectors_rates_and_shares_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -168,12 +168,14 @@ fn the_cost_card_gives_the_collectors_rates_and_shares_in_both_themes() {
         assert_eq!(cost_of(&h, "p95, 15 min"), unit("10.0"));
         assert_eq!(cost_of(&h, "Of one logical processor"), pct("1.4"));
         assert_eq!(cost_of(&h, "Of the whole CPU"), pct("0.04"));
-        let memory = cost_of(&h, "Memory");
+        let memory = cost_of(&h, "Private memory");
         assert_eq!(
             memory,
             profile(look).quantity(Unit::Byte, "self.mem.private", bytes)
         );
         assert!(memory.contains("MiB"), "{memory}");
+        // Item 623 (R-B-09): the column says which memory measure it shows.
+        assert!(h.query_by_label("Private memory").is_some());
         assert_eq!(
             value_of(&h, "Perfy cost: Collector: budget"),
             "budget 15\u{a0}ms/s"
@@ -239,7 +241,7 @@ fn missing_data_gives_dashes_and_the_broker_and_agent_have_no_figures() {
             "p95, 15 min",
             "Of one logical processor",
             "Of the whole CPU",
-            "Memory",
+            "Private memory",
         ] {
             assert_eq!(cost_of(&h, column), DASH, "{column}");
         }
@@ -291,7 +293,7 @@ fn absurd_cost_values_render_as_dashes_in_both_themes() {
                 "CPU now",
                 "Of one logical processor",
                 "Of the whole CPU",
-                "Memory",
+                "Private memory",
             ] {
                 assert_eq!(cost_of(&h, column), DASH, "{raw}: {column}");
             }
@@ -397,7 +399,7 @@ fn the_collector_cpu_share_counts_the_awake_time_of_the_connection_in_both_theme
         h.run();
         let collector = value_of(&h, "Health collector");
         assert!(
-            collector.contains(" of the machine over the last 1"),
+            collector.contains(" of the whole CPU over the last 1"),
             "{collector}"
         );
         assert!(!collector.contains("below"), "{collector}");
@@ -664,7 +666,7 @@ fn the_relabel_line_wraps_in_a_narrow_window() {
         let (mean, budget, memory) = (
             cost_at(&h, "Mean, 15 min"),
             cost_at(&h, "budget"),
-            cost_at(&h, "Memory"),
+            cost_at(&h, "Private memory"),
         );
         assert!(
             budget.y_range().intersects(mean.y_range()) && memory.top() > mean.bottom(),
@@ -672,7 +674,7 @@ fn the_relabel_line_wraps_in_a_narrow_window() {
         );
         h.set_size(egui::vec2(1600.0, 8000.0));
         h.run();
-        let (mean, memory) = (cost_at(&h, "Mean, 15 min"), cost_at(&h, "Memory"));
+        let (mean, memory) = (cost_at(&h, "Mean, 15 min"), cost_at(&h, "Private memory"));
         assert!(
             memory.y_range().intersects(mean.y_range()),
             "one row of columns at 1600 pt"

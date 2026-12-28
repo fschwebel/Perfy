@@ -11,6 +11,23 @@ pub use perfy_model::source_names::{
 };
 use perfy_model::status::{ReasonCode, SourceStatus};
 
+/// The part of the Ryzen Master SDK's list in the catalogue ([`SOURCES`]) that another source also reads: the CPU's
+/// Tctl, which PawnIO reads from the CPU's registers.
+const RMSDK_TCTL: &str = "Tctl, ";
+
+/// What the Ryzen Master SDK reads, in the one list of the catalogue (About's Sources table) for Now's CPU card and
+/// Components (item 623, A-17 and R-B-21: Now said "Tctl, PPT, TDC, EDC and voltages" and Components "PPT, TDC, EDC,
+/// the HTC limit and core voltages"). With `tctl_elsewhere` (another source reads the CPU's Tctl), the list leaves
+/// Tctl out, which is not lost then.
+pub fn rmsdk_reads(tctl_elsewhere: bool) -> &'static str {
+    let all = lookup("rmsdk").feeds;
+    if tctl_elsewhere {
+        all.strip_prefix(RMSDK_TCTL).unwrap_or(all)
+    } else {
+        all
+    }
+}
+
 /// Whether the agent of the console session provides the source.
 pub fn needs_agent(id: &str) -> bool {
     matches!(id, "adlx" | "adl" | "nvml" | "kraken" | "agent")
@@ -183,7 +200,8 @@ pub const REPAIR_PERFY: &str = "repair Perfy: in Settings > Apps > Installed app
 fn component(id: &str) -> String {
     match id {
         "pawnio" => "PawnIO".to_owned(),
-        "rmsdk" => "AMD's Ryzen Master Monitoring SDK".to_owned(),
+        // Item 623 (A-17, R-B-21): the display name of About's Sources table and Explain, not the product name.
+        "rmsdk" => "the Ryzen Master SDK".to_owned(),
         "adlx" | "adl" => "the AMD graphics driver".to_owned(),
         "nvml" => "the NVIDIA graphics driver".to_owned(),
         "presentmon" => "PresentMon".to_owned(),
@@ -268,8 +286,7 @@ pub fn source_reason_sentence_in(session: AgentSession, id: &str, reason: Reason
         // Item 211: setup configures the Ryzen Master SDK's folder on an AMD CPU only; elsewhere the source has
         // nothing to read.
         ("rmsdk", NotPresent) => {
-            "Not configured: AMD's Ryzen Master Monitoring SDK reads AMD CPUs only, and setup configures it on an AMD \
-             CPU."
+            "Not configured: the Ryzen Master SDK reads AMD CPUs only, and setup configures it on an AMD CPU."
                 .to_owned()
         }
         // #181: the development console host started without `--frame-target`.
@@ -854,6 +871,27 @@ fn generic_sentence(reason: ReasonCode) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Item 623 (A-17, R-B-21): the Ryzen Master SDK's list is the catalogue's, Tctl left out only while another
+    /// source reads it; and no sentence names the source by AMD's product name.
+    #[test]
+    fn the_rmsdk_list_is_the_catalogues_and_its_sentences_use_its_display_name() {
+        assert_eq!(rmsdk_reads(false), lookup("rmsdk").feeds);
+        assert_eq!(
+            rmsdk_reads(true),
+            "PPT, TDC, EDC, the HTC limit and voltages"
+        );
+        assert_eq!(display_name("rmsdk"), "Ryzen Master SDK");
+        for &reason in ReasonCode::all() {
+            let sentence = source_reason_sentence("rmsdk", reason);
+            assert!(
+                !sentence.contains("Monitoring SDK"),
+                "{reason:?}: {sentence}"
+            );
+            let short = reason_short("rmsdk", reason);
+            assert!(!short.contains("Monitoring SDK"), "{reason:?}: {short}");
+        }
+    }
+
     /// Item 211: the Ryzen Master SDK's NotPresent (its folder not configured, which setup does on an AMD CPU only)
     /// says why instead of "the device is not present"; its other reasons keep their sentences.
     #[test]
@@ -887,14 +925,14 @@ mod tests {
             (
                 "rmsdk",
                 HashNotAllowListed,
-                "This build of AMD's Ryzen Master Monitoring SDK",
-                "Update AMD's",
+                "This build of the Ryzen Master SDK",
+                "Update the Ryzen Master SDK",
             ),
             (
                 "rmsdk",
                 UnsafeDirectoryAcl,
-                "Perfy does not use AMD's Ryzen Master",
-                "reinstall AMD's",
+                "Perfy does not use the Ryzen Master SDK",
+                "reinstall the Ryzen Master SDK",
             ),
             (
                 "pawnio",

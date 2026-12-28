@@ -1,5 +1,5 @@
 //! The navigator of Measurements (UIR-27; item 295 NAV-RANGE, DEC-214): the overview of the whole stored history,
-//! opened under the range row by its "Whole history" toggle (`range::bar`; closed by default, its state kept in
+//! opened under the range row by its "Whole history overview" toggle (`range::bar`; closed by default, its state kept in
 //! ui.toml's `[sections]`). Over the retained span it shows the whole machine's Load per column: the column mean as
 //! the bar and the column maximum as a light band above it, from one `QuerySeriesMeans` of at most [`NAV_PX`]
 //! columns. Before, the strip stood under the range line on the page, each bar was the column maximum (so that most

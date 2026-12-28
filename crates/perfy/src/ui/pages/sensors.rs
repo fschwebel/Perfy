@@ -89,7 +89,7 @@ fn named_label(ui: &mut egui::Ui, name: &str, text: RichText, value: &str) -> eg
 /// record (DEC-173) has no command either (the mark it deletes is not there): it says so, and what ends the stop.
 ///
 /// The accessible names start with `prefix`: the source id in About's table (`pawnio command`), the component and the
-/// source on Components (`Board sensors: pawnio command`).
+/// source on Components (`BIOS and board: pawnio command`).
 pub(crate) fn off_lines(ui: &mut egui::Ui, prefix: &str, id: &str, status: &SourceStatus) {
     use crate::ui::off;
     let unrecorded = crate::ui::tone::stop_not_recorded(status);
@@ -470,7 +470,8 @@ fn own_cost(ui: &mut egui::Ui, app: &App) {
         // Item 458 (c): a share of one logical processor, not of a core.
         ("Of one logical processor", "99.9\u{a0}%"),
         ("Of the whole CPU", "99.9\u{a0}%"),
-        ("Memory", "999.9\u{a0}MiB"),
+        // Item 623 (R-B-09): the private bytes, beside the working set of the Perfy health card.
+        ("Private memory", "999.9\u{a0}MiB"),
     ];
     let widths: Vec<f32> = columns
         .iter()

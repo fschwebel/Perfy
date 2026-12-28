@@ -59,24 +59,28 @@ fn compare(h: &mut egui_kittest::Harness<'static, perfy::ui::app::App>) {
     h.run();
 }
 
-/// Without advice there is no change anchor: the page opens on two periods of 24 h.
+/// Without advice there is no change anchor: the page opens on two periods of 24 h. Item 623 (R-B-18): the line
+/// under the button says to press it and what will show, in the words of the Sessions row; in both themes.
 #[test]
-fn compare_shows_two_windows_and_waits_for_a_request() {
-    let mut h = trace_harness(DARK);
-    open(&mut h, "Compare");
-    assert!(value_of(&h, "Window A").contains(" to "));
-    assert!(value_of(&h, "Window B").contains(" to "));
-    assert!(
-        selected(&h, "Two periods"),
-        "two periods by default without a change event"
-    );
-    assert_eq!(
-        value_of(&h, "Comparability"),
-        "Choose the windows and the units, then Compare the windows"
-    );
+fn compare_shows_two_windows_and_waits_for_a_request_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Compare");
+        assert!(value_of(&h, "Window A").contains(" to "));
+        assert!(value_of(&h, "Window B").contains(" to "));
+        assert!(
+            selected(&h, "Two periods"),
+            "two periods by default without a change event"
+        );
+        assert_eq!(
+            value_of(&h, "Comparability"),
+            "Choose the windows and the sessions, then press Compare the windows; the statistics will show here."
+        );
+    }
 }
 
-/// PA-20: the introduction names the runs in words; before, "workload sessions or perfy run runs".
+/// PA-20: the introduction names the runs in words; before, "workload sessions or perfy run runs". Item 623 (R-B-18):
+/// it says that perfy run is a command.
 #[test]
 fn the_introduction_names_labelled_runs_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -84,8 +88,10 @@ fn the_introduction_names_labelled_runs_in_both_themes() {
         open(&mut h, "Compare");
         assert!(h.query_by_label_contains("perfy run runs").is_none());
         assert!(
-            h.query_by_label_contains("workload sessions or labelled runs (perfy run)")
-                .is_some()
+            h.query_by_label_contains(
+                "workload sessions or labelled runs (made with the perfy run command)"
+            )
+            .is_some()
         );
     }
 }
@@ -591,7 +597,7 @@ fn compare_option_rows_are_radio_groups_in_both_themes() {
         for (caption, options, checked) in [
             ("Compare:", 3, "Two periods"),
             ("Each side:", 5, "24 h"),
-            ("Units:", 9, "All sessions"),
+            ("Sessions:", 9, "All sessions"),
         ] {
             let group = h.get_by_role_and_label(Role::RadioGroup, caption);
             let buttons: Vec<_> = group.get_all_by_role(Role::RadioButton).collect();

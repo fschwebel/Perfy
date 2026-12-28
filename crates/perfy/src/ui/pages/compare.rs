@@ -717,8 +717,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     ui.heading("Compare");
     ui.label(
         RichText::new(
-            "Window A (before) and window B (after): workload sessions or labelled runs (perfy run), with 95 % \
-             confidence intervals.",
+            "Window A (before) and window B (after): workload sessions or labelled runs (made with the perfy run \
+             command), with 95 % confidence intervals.",
         )
         .weak(),
     );
@@ -810,7 +810,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             let selected = (mode != Mode::Runs)
                 .then(|| offered.iter().position(|i| *i == state.workload))
                 .flatten();
-            if let Some(i) = option_row(ui, "Units:", &texts, selected).picked
+            if let Some(i) = option_row(ui, "Sessions:", &texts, selected).picked
                 && let Some(index) = offered.get(i)
             {
                 state.workload = *index;
@@ -1052,7 +1052,8 @@ fn result(
                 if pending {
                     "Waiting for the service"
                 } else {
-                    "Choose the windows and the units, then Compare the windows"
+                    "Choose the windows and the sessions, then press Compare the windows; the statistics will show \
+                     here."
                 },
                 false,
             );
