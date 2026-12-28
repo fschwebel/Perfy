@@ -1055,7 +1055,9 @@ before it runs as a service (AGENTS.md §6).
   rewrite over the end index from the first run's start, the runs and the replay's rows tested in memory and the
   rows deleted by id, so a rewrite reads once each row that ends after its first run's start, whatever its number
   of runs, where a delete per run searched those rows again for each run, item 614; in batches of 4,096 rows,
-  each batch's rows deleted before the next is read, so at most 4,096 ids are held at once, item 628), and the replay's ones that
+  each batch's rows deleted before the next is read, so at most 4,096 ids are held at once, item 628; a row that
+  does not come after the last one read in the order of end and id, from a damaged end index, fails the rewrite
+  with SQLITE_CORRUPT, so no batch reads rows again and the pass ends), and the replay's ones that
   start at a relabelled second (inserted with the current version; item 607, next point); the day's label rollups
   (L1 and L2) when the day is before the `label_rollup` mark, and the numeric rollups of the rewritten `label.*`
   series when it is before the `rollup` mark, each only when every sealed row it reads decodes and no sealed row of

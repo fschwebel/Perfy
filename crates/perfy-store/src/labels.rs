@@ -130,11 +130,13 @@ macro_rules! summary_data {
 }
 pub(crate) use summary_data;
 
-/// The value of `episode.entity` that every read selects in its place (item 628, BC-3745; [`MAX_TEXT`] written as a
-/// number): the text when it has at most that many bytes, else NULL, unread (SQLite takes the byte length from the
-/// record header, as for [`crate::capped::capped_blob!`]). The writer refuses a longer entity
+/// The value of `episode.entity` that every read of its text selects in its place (item 628, BC-3745; [`MAX_TEXT`]
+/// written as a number): the text when it has at most that many bytes, else NULL, unread (SQLite takes the byte
+/// length from the record header, as for [`crate::capped::capped_blob!`]). The writer refuses a longer entity
 /// ([`EpisodeRow::valid`]), so only a damaged or crafted file holds one, up to SQLite's limit of 10^9 bytes; the
-/// column is NOT NULL, so NULL stands for such a value and no stored key equals it.
+/// column is NOT NULL, so NULL stands for such a value and no stored key equals it. A read of its size only takes
+/// `octet_length(entity)`, also from the header (the history profile, `stats::history_profile_of`); never
+/// `length(CAST(entity AS BLOB))` or `length(entity)`, which read the whole value.
 macro_rules! entity_data {
     () => {
         "CASE WHEN octet_length(entity) > 1024 THEN NULL ELSE entity END"

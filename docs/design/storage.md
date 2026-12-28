@@ -576,7 +576,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   1 440 bytes, and the ticks test encodes 2^20 ticks of random gaps below 2^43 µs (about 5.8 MB). The episode's
   entity, a text, is read the same way (`labels::entity_data!`, item 628, BC-3745): NULL past `labels::MAX_TEXT`
   (1 024 bytes), the most the writer writes; the episodes read leaves such a row out, as one whose entity is not
-  UTF-8, and the relabel's delete and its restart rule's row read take it as a key that no replayed row holds. A
+  UTF-8, and the relabel's delete and its restart rule's row read take it as a key that no replayed row holds; the
+  history profile sums its byte length with `octet_length`, also from the record header. A
   refused row goes
   the read's way for a row that does not decode: the raw reader, the compaction, the label rollups and the daily job
   report it and the writer moves it to quarantine; the format statistics count it as undecodable; the Ryzen Master

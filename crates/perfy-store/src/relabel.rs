@@ -764,7 +764,11 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// deletes each batch's rows to replace before it reads the next, from after the last row read ([`row_search_sql`]),
 /// so each row is still read once and at most [`DELETE_BATCH`] ids are held at once. Collecting every id before the
 /// first delete held one id per replaced row on the writer thread: a crafted store of 10,000,000 replaceable episodes
-/// made a list of about 134 MB (capacity 2^24) in the service, above DEC-81's 100 MB.
+/// made a list of about 134 MB (capacity 2^24) in the service, above DEC-81's 100 MB. Each row read must come after
+/// the last one in (end, id) order, or the delete fails with SQLITE_CORRUPT ([`out_of_order`]): in an end index whose
+/// entries are out of order (a damaged or crafted file), a batch could end before rows it had already read and the
+/// next batch read them again, without end, on the writer thread, which has no interrupt. With the check, each index
+/// entry is read at most once, so the pass ends whatever the file holds.
 fn delete_replaced_rows(conn: &Connection, rewrite: &Rewrite) -> rusqlite::Result<ReplacedRows> {
     delete_replaced_rows_in_batches(conn, rewrite, DELETE_BATCH)
 }
@@ -846,6 +850,14 @@ fn delete_replaced_rows_in_batches(
                     let id: i64 = row.get(0)?;
                     let start: i64 = row.get(1)?;
                     let end: i64 = row.get(2)?;
+                    // Each row read must come after the last one in (end, id) order: an end index whose entries are
+                    // out of order (a damaged or crafted file that `quick_check` accepts) would otherwise send a
+                    // batch back to rows already read, and the loop, whose batches start after the last row read,
+                    // would read them again without end (item 628, BC-3746). With this check, no index entry is read
+                    // twice, so the search ends after at most one read per entry.
+                    if (end, id) <= after {
+                        return Err(out_of_order(table));
+                    }
                     after = (end, id);
                     if !in_runs(&runs, start) {
                         continue;
@@ -876,6 +888,17 @@ fn delete_replaced_rows_in_batches(
         }
     }
     Ok(done)
+}
+
+/// The error of [`delete_replaced_rows`] when the end index of `table` gives a row that does not come after the last
+/// one read: the file is damaged (SQLITE_CORRUPT), and the rewrite fails as on any other damaged page.
+fn out_of_order(table: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        Some(format!(
+            "the end index of {table} gives its rows out of order"
+        )),
+    )
 }
 
 /// The two searches of a batch of [`delete_replaced_rows`] (`table` and `key`, from [`ROW_TABLES`]), each giving the

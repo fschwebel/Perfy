@@ -1472,11 +1472,82 @@ fn the_rows_to_replace_are_deleted_in_batches() {
     );
 }
 
+/// Item 628's review (BC-3746): an `episode_end` index whose entries of ids 5 and 8 are swapped in the file (a damage
+/// that `quick_check` accepts) ends the batched delete with SQLITE_CORRUPT. Before the check that each row read comes
+/// after the last one, its batches of 4 rows read ids 1-4, then 8, 6, 7, 5, and every later batch sought the rows
+/// that end after the 5th, landed on the misplaced 8th again and read the same 4 rows, without end: none of them starts
+/// in the run, so none was deleted.
+#[test]
+fn a_damaged_end_index_ends_the_delete() {
+    let dir = TestDir::new("relabel-damaged-end-index");
+    let block = BASE + DAY + 4 * HOUR;
+    let end = |id: i64| block + id * SECOND;
+    {
+        let mut conn = row_store(&dir);
+        let tx = conn.transaction().expect("tx");
+        // Ids 1 to 40, ending one second apart after the run's start; all start before the run, so all are kept.
+        for id in 1..=40 {
+            let mut e = episode(block - HOUR, NEW);
+            e.end = ts(end(id));
+            labels::insert_episode(&tx, &e).expect("episode");
+        }
+        tx.commit().expect("commit");
+    }
+    let path = dir.join("perfy.db");
+    let wal = std::fs::metadata(dir.join("perfy.db-wal")).map_or(0, |m| m.len());
+    assert_eq!(
+        wal, 0,
+        "the last connection checkpointed the log into the file"
+    );
+    let mut file = std::fs::read(&path).expect("read the file");
+    // An index record (end_ts, rowid): header of 3 bytes (its size, an 8-byte integer, a 1-byte integer), the end,
+    // the id.
+    let record = |id: i64| {
+        let mut r = vec![3u8, 6, 1];
+        r.extend_from_slice(&end(id).to_be_bytes());
+        r.push(u8::try_from(id).expect("small id"));
+        r
+    };
+    let at = |file: &[u8], id: i64| {
+        let r = record(id);
+        let found: Vec<usize> = file
+            .windows(r.len())
+            .enumerate()
+            .filter(|(_, w)| *w == r.as_slice())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            found.len(),
+            1,
+            "the index record of id {id} once in the file"
+        );
+        found[0]
+    };
+    let (a, b) = (at(&file, 5), at(&file, 8));
+    let len = record(5).len();
+    let (ra, rb) = (record(5), record(8));
+    file[a..a + len].copy_from_slice(&rb);
+    file[b..b + len].copy_from_slice(&ra);
+    std::fs::write(&path, &file).expect("write the file");
+    let conn = row_store(&dir);
+    let check: String = conn
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .expect("quick check");
+    let r = row_rewrite(vec![(ts(block), ts(block + STEP))], Vec::new(), Vec::new());
+    let outcome = delete_replaced_rows_in_batches(&conn, &r, 4).map_err(|e| e.sqlite_error_code());
+    assert_eq!(
+        (check.as_str(), outcome),
+        ("ok", Err(Some(rusqlite::ErrorCode::DatabaseCorrupt))),
+        "a damage quick_check accepts; the delete ends with a corruption error"
+    );
+}
+
 /// Item 628 (BC-3745): an episode whose entity is longer than `MAX_TEXT` (here 9 MiB, which only a damaged or crafted
 /// file holds: the writer refuses it) is refused by its length, unread, by the three reads of the entity, under a
 /// SQLite heap limit of 8 MiB: the episodes read reports it as a row that does not decode and reads the other; the
 /// restart rule's read leaves it out; the relabel's delete keeps it (no row of a rewrite has its key) and deletes the
-/// older episode of its run. Each of these reads failed for lack of memory when it read the entity whole.
+/// older episode of its run. Each of these reads failed for lack of memory when it read the entity whole, and so did
+/// the history profile (item 628's review), which summed `length(CAST(entity AS BLOB))`.
 #[test]
 fn an_oversized_entity_is_refused_without_being_read() {
     use crate::inventory::tests::fresh;
@@ -1520,10 +1591,15 @@ fn an_oversized_entity_is_refused_without_being_read() {
             r.get(0)
         })
         .expect("left");
+    // Item 628's review (BC-3745): the history profile sums the entity's length without reading it.
+    let profile = crate::stats::history_profile(&conn, ts(block))
+        .map(|_| ())
+        .map_err(|e| e.to_string());
     assert_eq!(
-        (limit, episodes, spans, deleted, left),
-        (8 * 1024 * 1024, Ok((1, 1)), Ok(1), Ok(1), 1),
-        "the heap limit set; the oversized row refused by each read, the other read; the older episode deleted"
+        (limit, episodes, spans, deleted, left, profile),
+        (8 * 1024 * 1024, Ok((1, 1)), Ok(1), Ok(1), 1, Ok(())),
+        "the heap limit set; the oversized row refused by each read, the other read; the older episode deleted; \
+         its length summed unread"
     );
 }
 

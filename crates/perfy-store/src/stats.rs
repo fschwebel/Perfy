@@ -410,8 +410,9 @@ pub fn history_profile_of(
     let (label_l2, label_l2_days) = label(Level::L2)?;
     let rest = [
         "SELECT coalesce(sum(length(data)), 0) FROM event".to_owned(),
-        "SELECT coalesce(sum(length(top) + length(CAST(entity AS BLOB))), 0) FROM episode"
-            .to_owned(),
+        // The entity's byte length from the record header (item 628's review, BC-3745): `length(CAST(entity AS
+        // BLOB))` read each value whole, up to 10^9 bytes in a damaged or crafted file.
+        "SELECT coalesce(sum(length(top) + octet_length(entity)), 0) FROM episode".to_owned(),
         "SELECT coalesce(sum(length(summary)), 0) FROM workload_session".to_owned(),
         "SELECT coalesce(sum(length(data)), 0) FROM inventory_snapshot".to_owned(),
         format!("SELECT count(*) * {PROC_DAY_ROW_BYTES} FROM proc_day"),
