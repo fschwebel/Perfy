@@ -51,6 +51,8 @@ mod config_file;
 mod datadir;
 mod diagnostics_cmd;
 mod doctor;
+#[cfg(test)]
+mod eval_spans_tests;
 mod exits;
 mod format;
 mod frametiming;

@@ -234,9 +234,7 @@ pub(crate) fn soc_voltage(
     }
     let mut summary = fold.finish();
     if let Some(s) = summary.as_mut()
-        && not_read
-            .spans()
-            .any(|u| u.meets(recent_from.micros(), to.micros()))
+        && not_read.meets(recent_from.micros(), to.micros())
     {
         s.recent_peak_volts = None;
     }
@@ -342,22 +340,22 @@ pub(crate) fn vram_peaks_with(
                 continue;
             };
             let mut peak: Option<f64> = None;
-            let mut unread: Vec<UnreadSpan> = Vec::new();
+            // Item 616 (BC-3771): the spans of every GPU's read, within the bound of a `NotReadSeries`, not gathered
+            // whole (one read per GPU series of the catalogue).
+            let mut unread = NotReadSeries::default();
             for e in &gpus {
                 let read = reads
                     .read_known(view, e, s.start, s.end)
                     .map_err(ctx("read"))?;
-                unread.extend(read.unread);
+                unread.add(&e.metric, "", &read.unread);
                 for v in read.points.iter().filter_map(|p| p.usable()) {
                     if v.is_finite() {
                         peak = Some(peak.map_or(v, |p| p.max(v)));
                     }
                 }
             }
-            out.not_read.add(
-                crate::advice_reads::span_seconds(&unread),
-                unread.first().map(|u| u.cause.as_str()),
-            );
+            let unread = unread.seconds();
+            out.not_read.add(unread.seconds, unread.cause.as_deref());
             let Some(bytes) = peak.filter(|p| *p > 0.0).map(|p| p as u64) else {
                 continue;
             };
@@ -1767,8 +1765,8 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     // change took memory away. Item 530: a block after the newest reading read that does not decode may hold a newer
     // one, so the RAM is not known then (D4 then sizes nothing); the reading found still counts the seconds below 10 %
     // of the RAM, which D4 then does not judge.
+    // Item 616 (BC-3771): each day's spans go to `not_read` as they are read, within its bound, not gathered first.
     let mut ram = 0.0;
-    let mut ram_unread: Vec<UnreadSpan> = Vec::new();
     for &(a, b) in days.iter().rev() {
         let (v, unread) = day("mem.total", a, b)?;
         let latest = v
@@ -1778,14 +1776,17 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
             .copied();
         match latest {
             Some((t, v)) => {
-                ram_unread.extend(crate::advice_reads::unread_after(&unread, t));
+                not_read.add(
+                    "mem.total",
+                    "mem",
+                    &crate::advice_reads::unread_after(&unread, t),
+                );
                 ram = v;
                 break;
             }
-            None => ram_unread.extend(unread),
+            None => not_read.add("mem.total", "mem", &unread),
         }
     }
-    not_read.add("mem.total", "mem", &ram_unread);
     // Seconds with a commit value, a positive limit and finite numbers: (tick in µs, commit, limit).
     let mut seconds_in: Vec<(i64, f64, f64)> = Vec::new();
     // The first and the last tick with a commit value.
@@ -1879,7 +1880,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
                     // block stayed in it (7 days). One without a high second leaves out nothing D4 reads.
                     if let Some(u) = unread.iter().find(|u| holds_second_of(u, &wanted)) {
                         labels_left_out.insert(day);
-                        labels_left_out_cause.get_or_insert_with(|| u.cause.clone());
+                        labels_left_out_cause.get_or_insert_with(|| u.cause.to_string());
                         continue;
                     }
                     labels.extend(

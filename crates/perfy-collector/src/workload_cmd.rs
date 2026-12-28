@@ -466,7 +466,7 @@ pub(crate) fn quarantined_label_hours(
                     continue;
                 }
                 let left = LeftOutHour {
-                    cause: u.cause.clone(),
+                    cause: u.cause.to_string(),
                     scanned,
                 };
                 match out.entry(hour) {
@@ -1506,7 +1506,8 @@ pub(crate) fn cool_start_clock(
             );
             if let Some(u) = unknown.iter().find(|u| u.meets(kept.0, kept.1)) {
                 read.not_read += 1;
-                read.not_read_cause.get_or_insert_with(|| u.cause.clone());
+                read.not_read_cause
+                    .get_or_insert_with(|| u.cause.to_string());
                 continue;
             }
             read.read += 1;
@@ -1846,7 +1847,7 @@ fn memory_need(
     if !unread.is_empty() {
         stress.read.not_read.add(
             crate::advice_reads::span_seconds(&unread),
-            unread.first().map(|u| u.cause.as_str()),
+            unread.first().map(|u| &*u.cause),
         );
         return Ok((None, stress.read));
     }
@@ -2841,7 +2842,7 @@ fn ai_vram_peak(
         }
         not_read.add(
             crate::advice_reads::span_seconds(&unread),
-            unread.first().map(|u| u.cause.as_str()),
+            unread.first().map(|u| &*u.cause),
         );
         if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
             peaks.push((s.start, p as u64));
@@ -4178,7 +4179,7 @@ pub(crate) fn nvme_throttle(
         if !unread.is_empty() {
             not_read.add(
                 crate::advice_reads::span_seconds(&unread),
-                unread.first().map(|u| u.cause.as_str()),
+                unread.first().map(|u| &*u.cause),
             );
             continue;
         }
@@ -4243,7 +4244,7 @@ pub(crate) fn nvme_temp_peaks(
     let mut not_read = UnreadSeconds::default();
     not_read.add(
         crate::advice_reads::span_seconds(&unread),
-        unread.first().map(|u| u.cause.as_str()),
+        unread.first().map(|u| &*u.cause),
     );
     Ok((peaks.into_iter().collect(), not_read))
 }

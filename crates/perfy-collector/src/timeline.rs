@@ -803,7 +803,8 @@ pub(crate) fn minute_unread(
                     "labels: the block of {} does not decode ({})",
                     format::utc(c.ts),
                     c.reason
-                ),
+                )
+                .into(),
                 quarantined: false,
                 block: (c.ts.micros(), end.micros()),
                 past_bound: false,

@@ -586,7 +586,7 @@ fn unread(from: i64, to: i64, quarantined: bool) -> UnreadSpan {
         from: at(from).micros(),
         to: at(to).micros(),
         cause: "label.tags: the block of 2026-10-04T00:00:00Z does not decode (bad checksum)"
-            .to_owned(),
+            .into(),
         quarantined,
         block: (at(from).micros(), at(to).micros()),
         past_bound: false,

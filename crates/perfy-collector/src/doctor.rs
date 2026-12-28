@@ -400,7 +400,7 @@ fn self_cost(
     let mut not_read = crate::advice_reads::UnreadSeconds::default();
     not_read.add(
         crate::advice_reads::span_seconds(&unread),
-        unread.first().map(|u| u.cause.as_str()),
+        unread.first().map(|u| &*u.cause),
     );
     Some(SelfCostFacts {
         cpu,

@@ -250,7 +250,7 @@ fn a_range_with_more_moved_blocks_than_the_bound_is_unknown_whole() {
     let (at_bound, past) = (spans(1), spans(2));
     let past: Vec<(i64, i64, bool, String)> = past
         .iter()
-        .map(|u| (u.from / US, u.to / US, u.quarantined, u.cause.clone()))
+        .map(|u| (u.from / US, u.to / US, u.quarantined, u.cause.to_string()))
         .collect();
     assert_eq!(
         (at_bound.len(), past),
@@ -453,7 +453,7 @@ fn the_per_second_timeline_leaves_a_span_past_the_bound_out_whole_without_readin
     let span = UnreadSpan {
         from: T0 * US,
         to: (T0 + 6 * H) * US,
-        cause: "label.state: more than 1024 stored rows of the range do not decode".to_owned(),
+        cause: "label.state: more than 1024 stored rows of the range do not decode".into(),
         quarantined: true,
         block: (T0 * US, (T0 + 6 * H) * US),
         past_bound: true,
@@ -479,7 +479,7 @@ fn past_bound_read(skipped: Vec<i64>) -> crate::timeline::StoredRead {
         unread: vec![UnreadSpan {
             from: T0 * US,
             to: (T0 + 6 * H) * US,
-            cause: "label.state: more than 1024 stored rows of the range do not decode".to_owned(),
+            cause: "label.state: more than 1024 stored rows of the range do not decode".into(),
             quarantined: true,
             block: (T0 * US, (T0 + 6 * H) * US),
             past_bound: true,
@@ -511,7 +511,7 @@ fn overlapping_spans_leave_out_the_stretches_of_their_union_once() {
         .map(|k| UnreadSpan {
             from: (T0 + k) * US,
             to: (T0 + 6 * H + k) * US,
-            cause: format!("label.state: the block of row {k} was moved to quarantine"),
+            cause: format!("label.state: the block of row {k} was moved to quarantine").into(),
             quarantined: true,
             block: ((T0 + k) * US, (T0 + 6 * H + k) * US),
             past_bound: false,
@@ -548,7 +548,7 @@ fn span_of(from: i64, to: i64, block: (i64, i64)) -> UnreadSpan {
     UnreadSpan {
         from: from * US,
         to: to * US,
-        cause: format!("label.state: the block of {} does not decode", block.0),
+        cause: format!("label.state: the block of {} does not decode", block.0).into(),
         quarantined: false,
         block: (block.0 * US, block.1 * US),
         past_bound: false,

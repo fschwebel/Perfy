@@ -3276,7 +3276,26 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       entries keep). The read sorts its ticks once, finds each chunk's ticks by binary search, adds its spans through
       a set of those held and checks the job's interrupt at each moved block; `NotReadSeries` and the per-second
       timeline's labels (`timeline::stored_labels`, through `advice_reads::SpanUnion`) find a span in a set or by
-      binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. The
+      binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. What
+      an evaluation holds across its reads is bounded too (item 616, 2026-12-28, BC-3769, BC-3770, BC-3771): the
+      readers keep the spans they did not read in `advice_reads::NotReadSeries` holders, 16 kept until the rules run
+      (the memory reader's 5 series over 8 UTC days, the SoC voltage's 31 days per series, the 3 holders of the disks
+      and the 3 of the drive health with one read per disk series, the network's 2 reads per interface and one more,
+      the power settings, the wired links, the free space, the drive writes, and the CPU telemetry's 3), one per drive
+      (at most `advice_drive::DRIVES_MAX`, 64) during the drive-writes read with its up to 180 write-day reads, and
+      one per session at a time in the VRAM history (one read per GPU series). Their reads add up: the memory
+      holder's 40 reads alone could hold about 205,000 spans, each twice with its own copy of a cause. A holder now
+      keeps each series' extents once (a set) and the cause of its first span, which is all its readers use (the
+      seconds, the first cause, whether a window meets a span), and at most 4,096 extents in all
+      (`advice_reads::MAX_HELD_SPANS`); a series whose next extent finds the holder full is left out whole, one extent
+      from the start of its first span to the end of its last, named "more than 4096 stretches of the stored data read
+      do not decode or were moved to quarantine" (never fewer seconds than its spans hold). So an evaluation holds at
+      most 81 holders of 4,096 extents plus one per series, 16 bytes each plus the set's nodes; a span's cause is
+      shared (`Arc<str>`) by the spans of one row of a read and by every copy of a span; and the readers that gathered
+      the spans of many reads before adding them (the RAM's days, a drive's reads, the VRAM history's GPUs) add each
+      read's spans to a holder as they read (test
+      `eval_spans_tests::the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound`: 6,000 spans of 30
+      day reads, held as one extent where all 6,000 were held before). The
       per-second timeline's left-out seconds (`timeline::StoredRead::left_out`, item 625, BC-3710) give the union of
       the spans' pieces: the spans are taken in groups that share their ticks (past-bound spans first, then the spans
       holding skipped ticks and the spans of each block), each group cut once over each second of its spans, each

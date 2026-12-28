@@ -328,9 +328,12 @@ struct Drive<'a> {
     error: Option<String>,
     /// The store error of its latest-level read (review F06 of 375: named only while its days are kept).
     latest_error: Option<String>,
-    /// Item 557: the spans of its `disk.fill` and `disk.write.bytes` reads whose data could not be read.
-    fill_unread: Vec<UnreadSpan>,
-    writes_unread: Vec<UnreadSpan>,
+    /// Its model, as the rules name it.
+    model: String,
+    /// Item 557: the spans of its `disk.fill` and `disk.write.bytes` reads whose data could not be read. Item 616
+    /// (BC-3771): added as each read gives them, within the bound of a `NotReadSeries`, not gathered first (up to
+    /// `DRIVE_WRITE_DAYS_MAX` write-day reads).
+    unread: NotReadSeries,
 }
 
 /// A drive's latest level ([`latest_fill`]) and the spans that may hold a newer reading.
@@ -380,8 +383,8 @@ fn read_drives_with(
             write_days: 0,
             error: None,
             latest_error: None,
-            fill_unread: Vec::new(),
-            writes_unread: Vec::new(),
+            model: model.clone(),
+            unread: NotReadSeries::default(),
         };
         let (mut fills, mut latest_level) = (Vec::new(), None);
         if drives.len() >= max_drives {
@@ -397,7 +400,7 @@ fn read_drives_with(
                 match crate::advice_cmd::optional(day_fills(view, f, first, DRIVE_DAYS, now))? {
                     Ok((f, unread)) => {
                         fills = f;
-                        drive.fill_unread = unread;
+                        drive.unread.add("disk.fill", &drive.model, &unread);
                     }
                     Err(e) => drive.error = Some(e),
                 }
@@ -406,7 +409,7 @@ fn read_drives_with(
                     match crate::advice_cmd::optional(latest(view, f, now))? {
                         Ok((l, unread)) => {
                             latest_level = l;
-                            drive.fill_unread.extend(unread);
+                            drive.unread.add("disk.fill", &drive.model, &unread);
                         }
                         Err(e) => drive.latest_error = Some(e),
                     }
@@ -452,7 +455,7 @@ fn read_drives_with(
         };
         match crate::advice_cmd::optional(day_rates(view, writes, day, now))? {
             Ok((rates, unread)) => {
-                drive.writes_unread.extend(unread);
+                drive.unread.add("disk.write.bytes", &drive.model, &unread);
                 if let Some(d) = read.drives.get_mut(i).and_then(|w| w.days.get_mut(j)) {
                     d.long_write_rates = rates;
                 }
@@ -487,13 +490,8 @@ fn read_drives_with(
                 // Item 557: only a drive kept with its days passes what it could not read. Review 557-correctness-2:
                 // D11 takes the drive's own spans (a drive of the same model has its own); `read.unread` merges them
                 // by model for the Inputs line and D17, which cannot tell two disks of one model apart.
-                let mut own = NotReadSeries::default();
-                own.add("disk.fill", &w.model, &d.fill_unread);
-                own.add("disk.write.bytes", &w.model, &d.writes_unread);
-                w.not_read = own.entries();
-                read.unread.add("disk.fill", &w.model, &d.fill_unread);
-                read.unread
-                    .add("disk.write.bytes", &w.model, &d.writes_unread);
+                w.not_read = d.unread.entries();
+                read.unread.absorb(&d.unread);
             }
         }
     }

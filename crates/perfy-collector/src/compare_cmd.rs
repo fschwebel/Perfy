@@ -521,7 +521,7 @@ fn complete(
     }
     means_unread.add(
         crate::advice_reads::span_seconds(&spans),
-        spans.first().map(|s| s.cause.as_str()),
+        spans.first().map(|s| &*s.cause),
     );
     let length = (u.end.micros_since(u.start) / SECOND_US).max(1);
     u.values.push((Metric::Duration, length as f64));
@@ -540,7 +540,7 @@ fn complete(
         )?;
         let seconds = crate::advice_reads::span_seconds(&read.unread);
         unknown = unknown.saturating_add(seconds);
-        unread.add(seconds, read.unread.first().map(|s| s.cause.as_str()));
+        unread.add(seconds, read.unread.first().map(|s| &*s.cause));
         let labels = read.labels;
         labelled = labelled.saturating_add(labels.len() as u64);
         for l in &labels {

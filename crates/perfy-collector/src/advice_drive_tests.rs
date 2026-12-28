@@ -927,7 +927,7 @@ fn d11_takes_no_latest_level_from_before_a_newer_fill_block_that_does_not_decode
     let spoiled = read(&db);
     assert_eq!(spoiled.drives[0].latest_fill, None);
     assert!(
-        spoiled.unread.spans().any(|u| u
+        spoiled.unread.entries().iter().any(|n| n
             .cause
             .starts_with("disk.fill: the block of 2026-10-14T00:00:00Z does not decode")),
         "{:?}",
