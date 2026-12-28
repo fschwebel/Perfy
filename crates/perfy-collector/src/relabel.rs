@@ -90,21 +90,46 @@ pub(crate) const LABEL_COLUMNS: usize = 7 + 2 * (5 + 4 * perfy_analyze::score::M
 /// The most bytes of one packed sample of a label column (`perfy_store::open_column`): an unset sample or a value
 /// that repeats takes 1 byte; a value clamped at one end of the quantum range after one clamped at the other (a
 /// series whose stored scale is tampered with) takes the header, the escaped 10-byte delta and the flag byte
-/// (12 304 bytes for 1 024 such samples and the interval's reference counts, measured on 2026-12-28).
+/// (12 288 bytes of samples for 1 024 such samples, measured on 2026-12-28).
 pub(crate) const COLUMN_SAMPLE_MAX: usize = 12;
+/// The most heap bytes one label column of `samples` samples holds (`PackedColumn::heap_bytes`, item 613's review):
+/// each full interval of `MARK_EVERY` samples frozen at its exact size with its two reference counts; the open
+/// interval, whose buffer starts at the previous interval's length and doubles, so below twice an interval's largest
+/// size (16 384 bytes when 12 288 follow an interval of 8 192, 24 554 when they follow one of 12 277); and the slots
+/// of the frozen intervals and their delta bases, vectors that double from 4 slots.
+pub(crate) const fn column_bytes_max(samples: usize) -> usize {
+    use perfy_store::open_column::MARK_EVERY;
+    let intervals = samples.div_ceil(MARK_EVERY);
+    let frozen = intervals.saturating_sub(1);
+    let interval = MARK_EVERY * COLUMN_SAMPLE_MAX;
+    frozen * (interval + 2 * std::mem::size_of::<usize>())
+        + 2 * interval
+        + (2 * frozen + 4) * std::mem::size_of::<std::sync::Arc<[u8]>>()
+        + (2 * intervals + 4) * std::mem::size_of::<i64>()
+}
+/// The most bytes the label columns of a plan hold for `samples` relabelled seconds: [`LABEL_COLUMNS`] columns at
+/// [`column_bytes_max`] each, and 4 slots of the columns' map per column for its B-tree nodes (every node but the
+/// root at least 5 of its 11 slots full, and the edges of the inner nodes).
+pub(crate) const fn label_columns_bytes_max(samples: usize) -> usize {
+    LABEL_COLUMNS
+        * (column_bytes_max(samples) + 4 * std::mem::size_of::<(SeriesId, PackedColumn)>())
+}
 // What the label columns hold beside the 39 108 660 bytes above, from the first relabelled second to the rewrite,
 // through the replay and while an Advice evaluation reads during it (item 613, BC-3739): at most `LABEL_COLUMNS`
-// columns of one sample per relabelled second each, and per column 40 bytes per 1 024 samples for its marks and the
-// spare capacity of its last interval of 1 024 samples. Measured on the F10d test store (heap bytes, test profile,
-// `relabel::tests::the_label_columns_of_a_plan_are_those_of_the_series_it_writes`): 30 columns and 65 426 bytes
-// for the 1 397 relabelled seconds of its 04:00 block, about 1.6 bytes a sample, so about 0.67 MB for a 4 h block
-// of 14 400 relabelled seconds at that rate. At most 25 228 800 bytes for such a block, and 1 837 105 152 bytes at
-// the tick cap of a damaged or tampered store (2^20 relabelled seconds), every sample at its largest size.
+// columns of one sample per relabelled second each, at `label_columns_bytes_max`. Measured on the F10d test store
+// (heap bytes, test profile, `relabel::tests::the_label_columns_of_a_plan_are_those_of_the_series_it_writes`): 30
+// columns and 65 426 bytes for the 1 397 relabelled seconds of its 04:00 block, about 1.6 bytes a sample, so about
+// 0.67 MB for a 4 h block of 14 400 relabelled seconds at that rate. At most 28 945 376 bytes for such a block
+// (26 999 488 measured for 146 columns with every sample at its largest size,
+// `relabel::tests::a_label_column_holds_at_most_its_stated_bytes_at_every_length`, which checks a column against
+// `column_bytes_max` at every length up to the tick cap), and 1 848 567 904 bytes at the tick cap of a damaged or
+// tampered store (2^20 relabelled seconds). Item 613 stated
+// 25 228 800 and 1 837 105 152 bytes, the samples alone: the open interval's spare capacity, the frozen intervals'
+// reference counts and the vectors' slots were left out (item 613's review, BC-3736).
 const _: () = assert!(
     LABEL_COLUMNS == 146
-        && LABEL_COLUMNS * 14_400 * COLUMN_SAMPLE_MAX == 25_228_800
-        && LABEL_COLUMNS * perfy_store::validity::MAX_CHUNK_SAMPLES * COLUMN_SAMPLE_MAX
-            == 1_837_105_152
+        && label_columns_bytes_max(14_400) == 28_945_376
+        && label_columns_bytes_max(perfy_store::validity::MAX_CHUNK_SAMPLES) == 1_848_567_904
 );
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;

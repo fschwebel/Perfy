@@ -1699,9 +1699,13 @@ Verification:
   the catalogue holds (`relabel::LABEL_COLUMNS`; one per label series of the catalogue before the item, so a
   crafted store of 100 000 label series made the plan of a 4 h block hold at least 1.44 GB), each one packed
   sample of 1 to 12 bytes per relabelled second, held until the rewrite is built: 65 426 bytes for the 1 397
-  relabelled seconds of the F10d test store's 04:00 block (30 columns, measured), at most 25 228 800 bytes for a
-  4 h block of 14 400 relabelled seconds and 1 837 105 152 bytes at the tick cap of a damaged or tampered store
-  (computed from the caps and asserted in `relabel.rs` beside the label block's figure below); the machine facts
+  relabelled seconds of the F10d test store's 04:00 block (30 columns, measured), at most 28 945 376 bytes for a
+  4 h block of 14 400 relabelled seconds and 1 848 567 904 bytes at the tick cap of a damaged or tampered store
+  (`relabel::label_columns_bytes_max`, computed from the caps and asserted in `relabel.rs` beside the label
+  block's figure below: the samples, each column's open interval at up to twice its 12 288 bytes, its frozen
+  intervals' reference counts and its vectors' slots, and the columns' map; 26 999 488 bytes measured for 146
+  columns of 14 400 samples at their largest size, and each column checked against its bound at every length up
+  to the tick cap; item 613 stated 25 228 800 and 1 837 105 152 bytes, the samples alone, BC-3736); the machine facts
   of the replay's range (item 517), at most those of 1 001 inventory snapshots: 54.0 to 54.2 MB (51.5 to 51.7 MiB)
   measured at the caps of `MachineFacts::from_items`
   (`recompute::facts_tests::slow_the_facts_of_1001_snapshots_at_the_caps_take_less_than_60_mb`, test profile, six runs

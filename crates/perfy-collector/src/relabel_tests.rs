@@ -1272,31 +1272,104 @@ fn the_label_columns_of_a_plan_are_those_of_the_series_it_writes() {
     );
 }
 
-/// Item 613: the label series the replay can write, those of every resource the engine can bind (each on an entity
-/// of its own), are [`LABEL_COLUMNS`], the bound stated beside the plan's held bytes.
+/// Item 613: the label series the replay can write, those the engine binds (`record::bind`) on a machine with more
+/// GPUs, disks and network interfaces than it scores (each on an entity of its own), are [`LABEL_COLUMNS`], the bound
+/// stated beside the plan's held bytes; and that binding holds every resource kind the record stores, so that a kind
+/// added to the record without an instance here fails the test (item 613's review: the binding was written out by
+/// hand, so a new kind left the test and the bound passing).
 #[test]
 fn the_label_series_a_replay_can_write_are_the_stated_column_bound() {
-    use perfy_analyze::score::{MAX_INSTANCES, ResourceId};
-    // The entities `record::entity_of` gives the single resources.
-    let mut bound: Vec<(ResourceId, EntityKey)> = vec![
-        (ResourceId::CPU_ALL, EntityKey::cpu_package(0)),
-        (ResourceId::CPU_1T, EntityKey::cpu_package(0)),
-        (ResourceId::MEM, EntityKey::memory()),
-        (ResourceId::COMMIT, EntityKey::memory()),
-        (ResourceId::MEM_BW, EntityKey::memory()),
-    ];
-    for i in 0..MAX_INSTANCES {
-        let gpu = EntityKey::gpu(&format!("PCI\\VEN_0000&DEV_{i:04}")).expect("gpu");
-        bound.push((ResourceId::gpu(i), gpu.clone()));
-        bound.push((ResourceId::vram(i), gpu));
-        let disk = EntityKey::disk("Model", &format!("SN-PLACEHOLDER-{i}")).expect("disk");
-        bound.push((ResourceId::disk(i), disk));
-        let net = EntityKey::net(&format!("{{00000000-0000-0000-0000-{i:012x}}}")).expect("net");
-        bound.push((ResourceId::net(i), net));
+    use perfy_analyze::inventory::{GpuKind, Inventory};
+    use perfy_analyze::mapper::Layout;
+    use perfy_analyze::score::MAX_INSTANCES;
+    let many = MAX_INSTANCES + 4;
+    let mut inv = Inventory::reference_machine();
+    let mut gpu = *inv.gpus.first().expect("a GPU");
+    gpu.kind = GpuKind::Discrete;
+    let disk = *inv.disks.first().expect("a disk");
+    let net = *inv.nets.first().expect("a network interface");
+    inv.gpus = vec![gpu; many];
+    inv.disks = vec![disk; many];
+    inv.nets = vec![net; many];
+    let mut layout = Layout::default();
+    for i in 0..many {
+        layout
+            .gpus
+            .push(EntityKey::gpu(&format!("PCI\\VEN_0000&DEV_{i:04}")).expect("gpu"));
+        layout
+            .disks
+            .push(EntityKey::disk("Model", &format!("SN-PLACEHOLDER-{i}")).expect("disk"));
+        layout
+            .nets
+            .push(EntityKey::net(&format!("{{00000000-0000-0000-0000-{i:012x}}}")).expect("net"));
     }
+    let bound = record::bind(&layout, &inv);
+    let kinds: std::collections::BTreeSet<ResourceKind> =
+        bound.iter().map(|(r, _)| r.kind).collect();
+    let stored: std::collections::BTreeSet<ResourceKind> =
+        (0..=u8::MAX).filter_map(record::kind_of_code).collect();
     let keys: std::collections::BTreeSet<SeriesKey> =
         record::series(&bound).into_iter().map(|d| d.key).collect();
-    assert_eq!(keys.len(), LABEL_COLUMNS, "{keys:?}");
+    assert_eq!((keys.len(), &kinds), (LABEL_COLUMNS, &stored), "{keys:?}");
+}
+
+/// Item 613's review (BC-3736): a label column holds at most [`column_bytes_max`] heap bytes at every length up to
+/// the tick cap, for the samples that make it largest: every sample at its 12 bytes, and intervals of unset samples
+/// or one sample short of that before such an interval, so that its buffer doubles from a shorter one. Item 613's
+/// bound, 12 bytes a sample, was below what a column of 14 400 such samples holds (184 928 bytes, against 172 800).
+#[test]
+fn a_label_column_holds_at_most_its_stated_bytes_at_every_length() {
+    use perfy_store::open_column::MARK_EVERY;
+    let largest = |i: usize| ChunkSample {
+        value: Some(if i.is_multiple_of(2) {
+            1 << 62
+        } else {
+            -(1 << 62)
+        }),
+        flags: SampleFlags::CLAMPED,
+    };
+    let unset = ChunkSample {
+        value: None,
+        flags: SampleFlags::NONE,
+    };
+    // Each pattern gives the sample at index `i`.
+    let patterns: [(&str, &dyn Fn(usize) -> ChunkSample); 3] = [
+        ("every sample at its largest", &largest),
+        ("every other interval unset", &|i| {
+            if (i / MARK_EVERY).is_multiple_of(2) {
+                unset
+            } else {
+                largest(i)
+            }
+        }),
+        ("every other interval one sample short", &|i| {
+            if (i / MARK_EVERY).is_multiple_of(2) && i % MARK_EVERY == MARK_EVERY - 1 {
+                unset
+            } else {
+                largest(i)
+            }
+        }),
+    ];
+    let cap = perfy_store::validity::MAX_CHUNK_SAMPLES;
+    let mut over = Vec::new();
+    let mut at_4h = Vec::new();
+    for (name, sample) in patterns {
+        let mut column = PackedColumn::new();
+        for i in 0..cap {
+            column.push(sample(i));
+            let len = i + 1;
+            if len.is_multiple_of(MARK_EVERY) || len == 14_400 || len == cap {
+                let held = column.heap_bytes();
+                if held > column_bytes_max(len) {
+                    over.push((name, len, held, column_bytes_max(len)));
+                }
+                if len == 14_400 {
+                    at_4h.push((name, held));
+                }
+            }
+        }
+    }
+    assert_eq!(over, Vec::new(), "held at 14 400 samples: {at_4h:?}");
 }
 
 /// The label series of the aged store at `db` and its label block at `start`, read before any of its rows is damaged.
