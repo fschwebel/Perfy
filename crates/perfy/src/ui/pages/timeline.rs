@@ -2399,9 +2399,20 @@ fn limiter_fill_in(state: State, limiter: Option<&str>, c: &Colours) -> Fill {
     match state {
         State::Idle => Fill::Solid(c.idle),
         State::Unconstrained => Fill::Solid(c.unconstrained),
-        State::Capped => Fill::Hatched(c.gap),
+        State::Capped => gap_fill_in(c),
         State::Limited => Fill::Solid(limiter.map_or(c.limited, |l| c.resource(l))),
     }
+}
+
+/// The hatch of the seconds no run covers (the Not recorded lane); a Capped run of the Limited by lane has the same
+/// one, so that the legend names each by its lane (item 594).
+fn gap_fill_in(c: &Colours) -> Fill {
+    Fill::Hatched(c.gap)
+}
+
+/// [`gap_fill_in`] in the theme of `visuals`: the swatch of the Not recorded entry of Measurements' lanes legend.
+pub(crate) fn gap_fill(visuals: &egui::Visuals) -> Fill {
+    gap_fill_in(&Colours::from_visuals(visuals))
 }
 
 /// [`limiter_fill_in`] in the theme of `visuals`: the swatches of Measurements' lanes legend (item 298).
@@ -2532,7 +2543,7 @@ fn not_recorded_lane(reply: &Answered, c: &Colours, strips: &[Strip]) -> Lane {
         ),
         None => (
             "Seconds without a label: the service was stopped or the computer asleep".to_owned(),
-            Fill::Hatched(c.gap),
+            gap_fill_in(c),
         ),
     };
     // Review 531-tests-6: the lane also holds the seconds whose labels were recorded but do not read.
@@ -3265,9 +3276,19 @@ fn legend(
         for (fill, name, colour) in [
             (Fill::Solid(c.unconstrained), "Not limited", "light grey"),
             (Fill::Solid(c.idle), "Not limited (idle)", "faint grey"),
-            (Fill::Hatched(c.gap), "Capped", "hatched"),
+            (gap_fill_in(c), "Capped", "hatched, in the Limited by lane"),
         ] {
             legend_entry(ui, fill, name, colour);
+        }
+        // Item 594: the gap's hatch is the Capped swatch's, so the entry says which lane it is drawn in. Under a
+        // workload filter that lane is "Filtered out", neutral and not hatched, and has its own entry below.
+        if reply.workload.is_none() {
+            legend_entry(
+                ui,
+                gap_fill_in(c),
+                uncovered_lane_name(reply),
+                "hatched, in the Not recorded lane",
+            );
         }
         // H3-01: only while a workload filter leaves time out.
         if reply.workload.is_some() {

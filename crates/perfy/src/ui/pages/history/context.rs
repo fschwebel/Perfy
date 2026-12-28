@@ -106,8 +106,10 @@ struct Built {
     run_keys: Vec<Option<usize>>,
     /// The shares: their name (a limiter by its resource, a state by its words) and the fill of their swatch.
     keys: Vec<(String, Fill)>,
-    /// The fill of the idle seconds (the legend's last entry).
+    /// The fill of the idle seconds (the legend's second last entry).
     idle: Fill,
+    /// The fill of the seconds no run covers, the Not recorded lane's (the legend's last entry, item 594).
+    gap: Fill,
 }
 
 /// What the lanes are built from beside the answer itself: every input of [`build`] (BC-2976).
@@ -242,6 +244,7 @@ fn build(
         run_keys,
         keys,
         idle: timeline::limiter_fill(State::Idle, None, visuals),
+        gap: timeline::gap_fill(visuals),
     }
 }
 
@@ -1055,7 +1058,8 @@ fn swatch(ui: &mut egui::Ui, fill: Fill, name: &str) {
 
 /// The legend of the Limited by lane (SD8): what the shares count (over the range shown, or its last 31 days when it is
 /// longer, `beyond`), then one row per share, its swatch in the lane's colour, its name and its whole percentage
-/// (cells of one width, BC-600), and the idle seconds' swatch, which the shares leave out. Without a counted second,
+/// (cells of one width, BC-600), the idle seconds' swatch, which the shares leave out, and the swatch of the seconds no
+/// run covers (item 594). Without a counted second,
 /// one line says so. Its height is the same whatever the shares (BC-766): the first line is one line, cut with an
 /// ellipsis on a narrow page (the whole text in its node and hover text), and a row is kept for each of the
 /// [`MAX_SHARES`] shares the range does not have, so that a limiter entering or leaving the range moves nothing below
@@ -1098,6 +1102,11 @@ fn legend(
             // Item 458 (a): the state's name everywhere else (DEC-128).
             swatch(ui, built.idle, "Not limited (idle)");
             ui.label(RichText::new("Not limited (idle), not counted").weak());
+            widgets::empty_cell(ui);
+            ui.end_row();
+            // Item 594: the Not recorded lane's hatch is the Capped share's, so it has its own entry.
+            swatch(ui, built.gap, NAMES[2]);
+            ui.label(RichText::new("Not recorded, not counted").weak());
             widgets::empty_cell(ui);
             ui.end_row();
             // The rows of the shares the range does not have, empty: as high as a share's (a swatch and a cell of one

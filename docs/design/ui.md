@@ -960,7 +960,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     fixed width (node "Measurements Bottlenecks lanes share: Memory"). Every share is listed while there are at most
     six, else the five largest and "Other (n)"; the percentages add up to 100, the largest remainders taking the
     points the rounding down left (BC-135, `context::percents`); each run counts for its part inside the range shown,
-    idle seconds are left out, and a row "Not limited (idle), not counted" shows their swatch. Without a counted
+    idle seconds are left out, a row "Not limited (idle), not counted" shows their swatch, and a row "Not recorded, not
+    counted" shows the hatch of the Not recorded lane (node "Legend: Not recorded"; item 594: that hatch is the one of
+    the Capped share, so the lane has its own entry). Without a counted
     second: "Limited by: no second with work in the range shown" (item 458). The legend keeps one height whatever the
     shares (BC-766): its first line is one line, cut with an ellipsis on a narrow page (the whole text in its node and
     hover text), and an empty row is kept for each of the six shares the range does not have, so that a limiter
@@ -1576,7 +1578,15 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   recorded lane (Filtered out under a filter) its part is a solid grey fainter than a gap's hatch (the gap's grey at
   45 %), named "Not read" in the segment; the lane's hover adds that its "Not read" parts hold stored labels that do
   not decode, and the legend's State row has the entry "Not read" (its accessible text names the lane as shown,
-  "Not recorded" or "Filtered out") while the answer holds such a span. A strip of the aggregated sizes is drawn so
+  "Not recorded" or "Filtered out") while the answer holds such a span. Item 594: the gap's diagonal hatch is the
+  Capped state's, so Bottlenecks' State row also has the entry "Not recorded" ("hatched, in the Not recorded lane";
+  "Capped" reads "hatched, in the Limited by lane") without a workload filter, and Measurements' lanes legend has the
+  row "Not recorded, not counted" (§3.2); the gap's pattern itself is not changed. Many short not-read spans differ
+  between the pages on purpose: Bottlenecks draws each span as its own segment, so that spans of 1 s on a long range read
+  as fine vertical stripes that show where each unread second lies, while Measurements' lanes item merges touching
+  segments of one fill into one solid "Not read" block, which summarises. Tests: `ui_timeline`
+  `the_legend_names_the_colours_of_the_lanes_in_both_themes`, `ui_history_lanes`
+  `the_legend_names_the_hatch_of_the_not_recorded_lane_in_both_themes`. A strip of the aggregated sizes is drawn so
   when most of its seconds without a run are not read, touching strips joined only when drawn alike, and its hover
   gives "Not recorded: n %" and "Not read: n %" apart; the shares of every strip are worked out from one split of the
   gaps by the spans (a 31-day answer at the wire's caps, 4 096 runs and 256 spans in 5 min strips: 0.05 s in the test

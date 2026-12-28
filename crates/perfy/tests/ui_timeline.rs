@@ -1065,7 +1065,9 @@ fn the_legend_names_the_colours_of_the_lanes_in_both_themes() {
             "Legend: Network, vermillion, a second shade for the second resource",
             "Legend: Not limited, light grey",
             "Legend: Not limited (idle), faint grey",
-            "Legend: Capped, hatched",
+            // Item 594: the two hatched swatches are told apart by the lane each is drawn in.
+            "Legend: Capped, hatched, in the Limited by lane",
+            "Legend: Not recorded, hatched, in the Not recorded lane",
             "Legend: Dominant, solid, in the family colour",
             "Legend: On, light, in the family colour",
             "Legend: Not saturated, empty",
@@ -2760,14 +2762,13 @@ fn a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes() {
         let mut h = timeline_harness(source, look);
         let nb = "\u{a0}";
         // The lane and, in the legend, its entry.
-        assert_eq!(
-            lane_names(&h),
-            ["Workload", "Limited by", "Filtered out", "Filtered out"]
-        );
+        assert_eq!(lane_names(&h), ["Workload", "Limited by", "Filtered out"]);
         assert!(
             h.query_by_label("Legend: Filtered out, very faint grey")
                 .is_some()
         );
+        // Item 594: the hatched Not recorded entry is for the unfiltered lane only.
+        assert!(h.query_by_label_contains("Legend: Not recorded").is_none());
         assert_eq!(
             value_of(&h, "Visible period summary"),
             format!("1 episode \u{b7} Filtered out: 2{nb}min{nb}00{nb}s")
@@ -2831,6 +2832,10 @@ fn without_a_filter_the_uncovered_time_is_still_not_recorded_in_both_themes() {
         let (source, _) = Labelled::new(seconds());
         let h = timeline_harness(source, look);
         assert!(h.query_by_label_contains("Legend: Filtered out").is_none());
+        assert!(
+            h.query_by_label("Legend: Not recorded, hatched, in the Not recorded lane")
+                .is_some()
+        );
         assert_eq!(lane_names(&h), ["Workload", "Limited by", "Not recorded"]);
     }
 }
@@ -2882,9 +2887,12 @@ fn the_visible_period_is_a_block_of_headings_rows_and_a_gap_line_in_both_themes(
     }
 }
 
-/// The names of the lane labels shown.
+/// The names of the lane labels shown, in the gutter left of the plot (the legend's entries of the same words, such as
+/// "Not recorded" and "Filtered out", stand under it).
 fn lane_names(h: &Harness<'static, App>) -> Vec<String> {
+    let plot = h.get_by_label("Bottlenecks lanes").rect();
     h.query_all_by_role(egui::accesskit::Role::Label)
+        .filter(|n| n.rect().right() <= plot.left() + 0.5)
         .filter_map(|n| n.value())
         .filter(|v| {
             [

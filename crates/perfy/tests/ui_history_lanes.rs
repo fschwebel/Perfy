@@ -557,6 +557,27 @@ fn the_legend_lists_the_shares_beside_or_under_the_lanes_in_both_themes() {
     }
 }
 
+/// Item 594: the Not recorded lane's hatch is the Capped share's, so the legend of the lanes item gives it an entry of
+/// its own under the shares and the idle row, whatever the shares and whether the range holds a gap. In both themes.
+#[test]
+fn the_legend_names_the_hatch_of_the_not_recorded_lane_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let h = page(reply(), look);
+        assert!(
+            h.query_by_label("Legend: Not recorded").is_some(),
+            "the swatch"
+        );
+        assert!(
+            h.query_by_label_contains("Not recorded, not counted")
+                .is_some(),
+            "its row"
+        );
+        let idle = h.get_by_label("Legend: Not limited (idle)").rect();
+        let gap = h.get_by_label("Legend: Not recorded").rect();
+        assert!(gap.top() > idle.top(), "{gap:?} under {idle:?}");
+    }
+}
+
 /// BC-600: the lanes item keeps its shape when its shares change: the share cells are of one width, so 5 % becoming
 /// 25 % moves no row, swatch or name, and the lanes keep their place. In both themes.
 #[test]
