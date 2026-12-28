@@ -713,6 +713,81 @@ fn an_episode_whose_entity_is_not_utf8_is_left_out_and_the_others_read() {
     assert_eq!(read, Ok((vec![episode(0, 4)], 1)));
 }
 
+/// A store holding `episodes` and `sessions` of one second each, one every 10 s from `BASE`, written in one
+/// transaction.
+fn many_rows(name: &str, episodes: usize, sessions: usize) -> (TestDir, Connection) {
+    let dir = TestDir::new(name);
+    let conn = crate::db::open(&dir.join("l.db"), crate::db::Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    for n in 0..episodes {
+        insert_episode(&conn, &episode(n as i64 * 10, 1)).expect("episode");
+    }
+    for n in 0..sessions {
+        insert_session(&conn, &session(n as i64 * 10, 1)).expect("session");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    (dir, conn)
+}
+
+/// The whole range of [`many_rows`].
+fn all_time() -> (Timestamp, Timestamp) {
+    (Timestamp::from_micros(0), Timestamp::from_micros(i64::MAX))
+}
+
+/// Item 597 (BC-911): over [`MAX_ROWS`] episodes, the read keeps the newest by start, in start order, and counts the
+/// older one it left out.
+#[test]
+fn an_episode_read_over_its_row_cap_keeps_the_newest_and_counts_the_rest() {
+    let (_dir, conn) = many_rows("labels-episode-cap", MAX_ROWS + 1, 0);
+    let (from, to) = all_time();
+    let read = episodes(&conn, from, to).expect("read");
+    assert_eq!(
+        (
+            read.rows.len(),
+            read.rows.first().map(|e| e.start),
+            read.rows.is_sorted_by_key(|e| e.start),
+            read.left_out,
+        ),
+        (MAX_ROWS, Some(episode(10, 1).start), true, 1)
+    );
+}
+
+/// Item 597 (BC-911): the same for sessions.
+#[test]
+fn a_session_read_over_its_row_cap_keeps_the_newest_and_counts_the_rest() {
+    let (_dir, conn) = many_rows("labels-session-cap", 0, MAX_ROWS + 1);
+    let (from, to) = all_time();
+    let read = sessions(&conn, from, to).expect("read");
+    assert_eq!(
+        (
+            read.rows.len(),
+            read.rows.first().map(|s| s.start),
+            read.rows.is_sorted_by_key(|s| s.start),
+            read.left_out,
+        ),
+        (MAX_ROWS, Some(session(10, 1).start), true, 1)
+    );
+}
+
+/// Item 597: within the cap nothing is left out, and the count covers only the range (rows outside it are not
+/// counted).
+#[test]
+fn a_read_within_its_row_cap_leaves_nothing_out() {
+    let (_dir, conn) = many_rows("labels-within-cap", 30, 30);
+    let (from, to) = (
+        Timestamp::from_micros(BASE),
+        Timestamp::from_micros(BASE + 100 * SECOND),
+    );
+    let (e, s) = (
+        episodes(&conn, from, to).expect("episodes"),
+        sessions(&conn, from, to).expect("sessions"),
+    );
+    assert_eq!(
+        (e.rows.len(), e.left_out, s.rows.len(), s.left_out),
+        (10, 0, 10, 0)
+    );
+}
+
 /// SOAK-REVIEW-FIX L1 (BC-942): no window pass over the range rows (which would hold every summary blob before
 /// the limit) and no full scan of the table; the count reads the `end_ts` index.
 #[test]

@@ -3535,6 +3535,10 @@ pub(crate) struct ReadNotes {
     /// as episodes whose counters were not read).
     pub nvme_temp_not_read: UnreadSeconds,
     pub nvme_throttle_not_read: UnreadSeconds,
+    /// Item 597 (BC-911): the session and episode rows of the window that their reads left out (the older ones past
+    /// `labels::MAX_ROWS`, those that did not decode).
+    pub sessions_left: crate::timeline::RowsLeftOut,
+    pub episodes_left: crate::timeline::RowsLeftOut,
 }
 
 /// The Inputs line of the cool-start clock (DEC-152): what it read and what it learned; empty after a read error
@@ -3739,6 +3743,32 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
             n.ai_offload_not_read.seconds
         ));
     }
+    for (what, left) in [
+        ("workload sessions", n.sessions_left),
+        ("limiter episodes", n.episodes_left),
+    ] {
+        out.push_str(&rows_left_lines(what, left));
+    }
+    out
+}
+
+/// Item 597 (BC-911): the Inputs lines of the session or episode rows (`what`) the window's read left out; empty when
+/// it left none out.
+fn rows_left_lines(what: &str, left: crate::timeline::RowsLeftOut) -> String {
+    let mut out = String::new();
+    if left.older > 0 {
+        out.push_str(&format!(
+            "  {what}: more than {} stored rows in the window, the newest read; {} older left out\n",
+            perfy_store::labels::MAX_ROWS,
+            left.older
+        ));
+    }
+    if left.corrupt > 0 {
+        out.push_str(&format!(
+            "  {what}: {} that did not decode left out\n",
+            perfy_analyze::advice::words::count(left.corrupt, "stored row", "stored rows")
+        ));
+    }
     out
 }
 
@@ -3801,9 +3831,9 @@ pub(crate) fn telemetry_read(
     let mut out = Vec::new();
     let mut versions = BTreeSet::new();
     days(&names, &rollups.days, &mut out, &mut versions);
-    let sessions: Vec<SessionSummary> = view
-        .sessions(from, to)
-        .map_err(ctx("sessions"))?
+    let sessions_read = view.sessions(from, to).map_err(ctx("sessions"))?;
+    let sessions_left = crate::timeline::RowsLeftOut::of(&sessions_read);
+    let sessions: Vec<SessionSummary> = sessions_read
         .rows
         .into_iter()
         .filter_map(|s| {
@@ -3840,9 +3870,9 @@ pub(crate) fn telemetry_read(
             })
         })
         .collect();
-    let episodes: Vec<EpisodeSummary> = view
-        .episodes(from, to)
-        .map_err(ctx("episodes"))?
+    let episodes_read = view.episodes(from, to).map_err(ctx("episodes"))?;
+    let episodes_left = crate::timeline::RowsLeftOut::of(&episodes_read);
+    let episodes: Vec<EpisodeSummary> = episodes_read
         .rows
         .into_iter()
         .filter_map(|e| {
@@ -3915,6 +3945,8 @@ pub(crate) fn telemetry_read(
         minutes,
         memory_need_error,
         ai_vram_not_read,
+        sessions_left,
+        episodes_left,
         ..ReadNotes::default()
     };
     // An optional input as well: without it GAME.vram names the missing input and buys nothing; the Inputs paragraph

@@ -922,6 +922,42 @@ fn a_unit_across_the_boundary_is_left_out_of_both_sides() {
     assert!(spanning(&c).is_empty(), "{:?}", c.not_checked);
 }
 
+/// Item 597 (BC-911): over `labels::MAX_ROWS` sessions in a window, the side's "not checked" lines say how many older
+/// session rows the store did not read and how many units the side's own cap left out.
+#[test]
+fn the_session_rows_and_units_a_side_left_out_are_named() {
+    let n = perfy_store::labels::MAX_ROWS + 1;
+    let dir = crate::timeline::tests::many_label_rows("compare-row-cap", n);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let end = Timestamp::from_secs(T0 + i64::try_from(n).expect("fits") * 60);
+    let c = compare(
+        &view,
+        (Timestamp::from_secs(T0 - 3600), Timestamp::from_secs(T0)),
+        (Timestamp::from_secs(T0), end),
+        &Filter {
+            workload: Some(Workload::Build),
+            label: None,
+        },
+        ("A", "B"),
+        &crate::logging::null(),
+    )
+    .expect("compare");
+    let lines: Vec<&str> = c
+        .not_checked
+        .iter()
+        .map(String::as_str)
+        .filter(|l| l.starts_with("the sessions of") || l.starts_with("the units of"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "the sessions of B: more than 10000 stored session rows in the window, the newest read; 1 older one(s) \
+             not read: a unit they record may be missing",
+            "the units of B: the newest 500 of 10000 compared, the older ones left out",
+        ]
+    );
+}
+
 /// Item 453: several units left out are counted, and at most three are named.
 #[test]
 fn several_units_left_out_are_counted_and_three_named() {

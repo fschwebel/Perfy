@@ -60,6 +60,109 @@ fn missing_in(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Item 597: a fresh store holding `n` episodes and `n` BUILD sessions of 30 s, one of each every 60 s from `T0`,
+/// written in one transaction.
+pub(crate) fn many_label_rows(name: &str, n: usize) -> perfy_testkit::TestDir {
+    use perfy_store::labels::{EpisodeRow, SessionRow, insert_episode, insert_session};
+    let dir = perfy_testkit::TestDir::new(name);
+    let conn = perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+        .expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    for k in 0..n {
+        let start = at(i64::try_from(k).expect("fits") * 60);
+        let end = Timestamp::from_micros(start.micros() + 30_000_000);
+        let build = Workload::Build.code();
+        insert_episode(
+            &conn,
+            &EpisodeRow {
+                resource: 0x10,
+                entity: "cpu/pkg0".to_owned(),
+                start,
+                end,
+                sustained: false,
+                tags: 0,
+                confidence: 0.75,
+                workload: Some(build),
+                version: 1,
+                top: vec![("cl.exe".to_owned(), 0.5)],
+            },
+        )
+        .expect("episode");
+        insert_session(
+            &conn,
+            &SessionRow {
+                workload: build,
+                start,
+                end,
+                seconds: 30,
+                version: 1,
+                states: vec![(2, 30)],
+                limiters: vec![(0x10, "cpu/pkg0".to_owned(), 30)],
+                peaks: Vec::new(),
+                means: Vec::new(),
+                top: vec![("cl.exe".to_owned(), 0.5)],
+                fps_p50: None,
+                fps_p1: None,
+                game: None,
+                fps_capped: None,
+            },
+        )
+        .expect("session");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    dir
+}
+
+/// Item 597 (BC-911): over `labels::MAX_ROWS` episodes and sessions in the range, `query timeline` says how many
+/// older ones the store did not read.
+#[test]
+fn the_timeline_text_names_the_rows_past_the_stores_read_cap() {
+    let n = perfy_store::labels::MAX_ROWS + 1;
+    let dir = many_label_rows("timeline-text-row-cap", n);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let minutes = u64::try_from(n).expect("fits") + 1;
+    let end = at(i64::try_from(minutes).expect("fits") * 60);
+    let text = render_timeline(&view, minutes, end, None).expect("timeline");
+    let notes: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("older one(s) were not"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "note: the range holds more than 10000 episodes: the newest were read, 1 older one(s) were not",
+            "note: the range holds more than 10000 sessions: the newest were read, 1 older one(s) were not",
+        ]
+    );
+}
+
+/// Item 597: a store of [`many_label_rows`] whose newest session's summary is not a summary (only a damaged or
+/// crafted file holds one).
+pub(crate) fn one_session_not_decoding(name: &str) -> perfy_testkit::TestDir {
+    let dir = many_label_rows(name, 2);
+    let conn = perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+        .expect("open");
+    conn.execute(
+        "UPDATE workload_session SET summary = x'ff' WHERE id = (SELECT max(id) FROM workload_session)",
+        [],
+    )
+    .expect("damage");
+    dir
+}
+
+/// Item 597 (BC-911): a session row that does not decode is named, as an episode row is.
+#[test]
+fn the_timeline_text_names_a_session_row_that_does_not_decode() {
+    let dir = one_session_not_decoding("timeline-text-session-corrupt");
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let text = render_timeline(&view, 3, at(180), None).expect("timeline");
+    assert!(
+        text.lines()
+            .any(|l| l == "note: 1 session row(s) could not be read"),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_timeline_prints_runs_of_seconds_episodes_and_sessions() {
     let h = scenario("timeline-seconds");

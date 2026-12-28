@@ -285,6 +285,61 @@ fn a_workload_filter_names_the_time_it_leaves_out() {
     assert!(all.notes.is_empty(), "{:?}", all.notes);
 }
 
+/// Item 597 (BC-911): over `labels::MAX_ROWS` episodes and sessions in the range, the store reads the newest and the
+/// reply's notes say how many older ones it did not read; the newest are the ones sent (H3-01).
+#[test]
+fn rows_past_the_stores_read_cap_are_named_in_a_note() {
+    let n = perfy_store::labels::MAX_ROWS + 1;
+    let dir = crate::timeline::tests::many_label_rows("timeline-wire-row-cap", n);
+    let last = i64::try_from(n).expect("fits") * 60;
+    let reply = timeline(
+        &dir.join("perfy.db"),
+        &Arc::new(SharedOpenBlock::new()),
+        &request(0, last, TimelinePer::Minute, None),
+    )
+    .expect("timeline");
+    let notes: Vec<&str> = reply
+        .notes
+        .iter()
+        .map(Line::as_str)
+        .filter(|l| l.contains("older one(s) were not"))
+        .collect();
+    assert_eq!(
+        (notes, reply.episodes.last().map(|e| e.start)),
+        (
+            vec![
+                "the range holds more than 10000 episodes: the newest were read, 1 older one(s) were not",
+                "the range holds more than 10000 sessions: the newest were read, 1 older one(s) were not",
+            ],
+            Some(at(last - 60))
+        )
+    );
+}
+
+/// Item 597 (BC-911): a session row that does not decode is named in the notes, as an episode row is.
+#[test]
+fn a_session_row_that_does_not_decode_is_named_in_a_note() {
+    let dir = crate::timeline::tests::one_session_not_decoding("timeline-wire-session-corrupt");
+    let reply = timeline(
+        &dir.join("perfy.db"),
+        &Arc::new(SharedOpenBlock::new()),
+        &request(0, 180, TimelinePer::Minute, None),
+    )
+    .expect("timeline");
+    assert_eq!(
+        (
+            reply.sessions.len(),
+            reply
+                .notes
+                .iter()
+                .any(|l| l.as_str() == "1 session row(s) could not be read")
+        ),
+        (1, true),
+        "{:?}",
+        reply.notes
+    );
+}
+
 fn run(from: i64, to: i64, state: LabelState, workload: Option<u8>) -> TimelineRun {
     TimelineRun {
         from: at(from),

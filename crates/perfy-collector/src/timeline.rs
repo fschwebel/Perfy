@@ -843,6 +843,33 @@ fn kind_of(code: u8) -> Option<ResourceKind> {
     record::kind_of_code(code)
 }
 
+/// Item 597 (BC-911): the episode or session rows of a range that a read left out: the older ones past
+/// `labels::MAX_ROWS` (the store reads the newest) and those whose blob did not decode.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowsLeftOut {
+    pub older: u64,
+    pub corrupt: usize,
+}
+
+impl RowsLeftOut {
+    pub(crate) fn of<T>(read: &perfy_store::labels::Read<T>) -> Self {
+        RowsLeftOut {
+            older: read.left_out,
+            corrupt: read.corrupt.len(),
+        }
+    }
+}
+
+/// Item 597 (BC-911): the note of an episode or session read that reached `labels::MAX_ROWS` (`what`: "episodes" or
+/// "sessions"; the Timeline reply and `query timeline`), in the words of the event read's note
+/// (`ipc::sessions_wire::events_note`).
+pub(crate) fn rows_cap_note(what: &str, older: u64) -> String {
+    format!(
+        "the range holds more than {} {what}: the newest were read, {older} older one(s) were not",
+        perfy_store::labels::MAX_ROWS
+    )
+}
+
 fn episodes_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<String, String> {
     let read = view.episodes(from, to).map_err(ctx("episodes"))?;
     let mut t = Table::new(&[
@@ -895,6 +922,12 @@ fn episodes_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
     }
     if read.rows.len() > MAX_LISTED {
         out.push_str(&format!("... and {} more\n", read.rows.len() - MAX_LISTED));
+    }
+    if read.left_out > 0 {
+        out.push_str(&format!(
+            "note: {}\n",
+            rows_cap_note("episodes", read.left_out)
+        ));
     }
     if !read.corrupt.is_empty() {
         out.push_str(&format!(
@@ -977,6 +1010,19 @@ fn sessions_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
     }
     if read.rows.len() > MAX_LISTED {
         out.push_str(&format!("... and {} more\n", read.rows.len() - MAX_LISTED));
+    }
+    if read.left_out > 0 {
+        out.push_str(&format!(
+            "note: {}\n",
+            rows_cap_note("sessions", read.left_out)
+        ));
+    }
+    // Item 597 (BC-911): as for the episodes, the rows left out are said.
+    if !read.corrupt.is_empty() {
+        out.push_str(&format!(
+            "note: {} session row(s) could not be read\n",
+            read.corrupt.len()
+        ));
     }
     Ok(out)
 }
@@ -1479,4 +1525,4 @@ pub(crate) fn difference_cause(
 
 #[cfg(test)]
 #[path = "timeline_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -537,6 +537,9 @@ pub fn insert_session(conn: &Connection, s: &SessionRow) -> rusqlite::Result<()>
 pub struct Read<T> {
     pub rows: Vec<T>,
     pub corrupt: Vec<i64>,
+    /// Item 597 (BC-911): the rows of the range older than the rows read, past [`MAX_ROWS`], not read (0 for
+    /// [`longest_sessions`], whose [`Ranked::total`] counts every row).
+    pub left_out: u64,
 }
 
 impl<T> Default for Read<T> {
@@ -544,11 +547,36 @@ impl<T> Default for Read<T> {
         Read {
             rows: Vec::new(),
             corrupt: Vec::new(),
+            left_out: 0,
         }
     }
 }
 
-/// The episodes overlapping `[from, to)`, by start (at most [`MAX_ROWS`]).
+/// The rows a capped read read and the count of every row of its range (the last column of its statement).
+#[derive(Default)]
+struct Counted {
+    read: u64,
+    total: u64,
+}
+
+impl Counted {
+    /// One row of the statement, whose column `total` holds the count of the range.
+    fn row(&mut self, r: &rusqlite::Row<'_>, total: usize) -> rusqlite::Result<()> {
+        self.read = self.read.saturating_add(1);
+        self.total = u64::try_from(r.get::<_, i64>(total)?).unwrap_or(0);
+        Ok(())
+    }
+
+    /// The rows of the range not read.
+    fn left_out(&self) -> u64 {
+        self.total.saturating_sub(self.read)
+    }
+}
+
+/// The episodes overlapping `[from, to)`, by start: the newest [`MAX_ROWS`] by start, the older ones counted in
+/// [`Read::left_out`] (item 597, BC-911, as `event::load_range_capped`). One statement, so the rows and the count
+/// come from one snapshot (BC-99); the ids of the newest are picked first, so only their blobs are read, and the
+/// count is a scalar subquery over the `end_ts` index (as [`longest_sessions`], BC-942).
 pub fn episodes(
     conn: &Connection,
     from: Timestamp,
@@ -561,12 +589,16 @@ pub fn episodes(
         entity_data!(),
         ", start_ts, end_ts, sustained, tags, confidence, workload, version, ",
         top_data!(),
-        " FROM episode WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3"
+        ", (SELECT count(*) FROM episode WHERE end_ts > ?1 AND start_ts < ?2) FROM episode WHERE id IN \
+         (SELECT id FROM episode WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts DESC, id DESC LIMIT ?3) \
+         ORDER BY start_ts, id"
     ))?;
     let mut out = Read::default();
+    let mut counted = Counted::default();
     let mut rows = st.query((from.micros(), to.micros(), MAX_ROWS as i64))?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
+        counted.row(r, 11)?;
         let Ok(top) = stored_top(r.get_ref(10)?) else {
             out.corrupt.push(id);
             continue;
@@ -596,10 +628,12 @@ pub fn episodes(
             top,
         });
     }
+    out.left_out = counted.left_out();
     Ok(out)
 }
 
-/// The sessions overlapping `[from, to)`, by start (at most [`MAX_ROWS`]).
+/// The sessions overlapping `[from, to)`, by start: the newest [`MAX_ROWS`] by start, the older ones counted in
+/// [`Read::left_out`] (item 597, BC-911; one statement, as [`episodes`]).
 pub fn sessions(
     conn: &Connection,
     from: Timestamp,
@@ -609,18 +643,23 @@ pub fn sessions(
     let mut st = conn.prepare(concat!(
         "SELECT id, workload, start_ts, end_ts, seconds, version, ",
         summary_data!(),
-        " FROM workload_session WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY start_ts, id LIMIT ?3"
+        ", (SELECT count(*) FROM workload_session WHERE end_ts > ?1 AND start_ts < ?2) FROM workload_session \
+         WHERE id IN (SELECT id FROM workload_session WHERE end_ts > ?1 AND start_ts < ?2 \
+         ORDER BY start_ts DESC, id DESC LIMIT ?3) ORDER BY start_ts, id"
     ))?;
     let mut out = Read::default();
+    let mut counted = Counted::default();
     let mut rows = st.query((from.micros(), to.micros(), MAX_ROWS as i64))?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
+        counted.row(r, 7)?;
         let mut row = session_row(r)?;
         match stored_summary(&mut row, r.get_ref(6)?) {
             Ok(()) => out.rows.push(row),
             Err(_) => out.corrupt.push(id),
         }
     }
+    out.left_out = counted.left_out();
     Ok(out)
 }
 

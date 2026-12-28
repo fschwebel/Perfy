@@ -7,7 +7,8 @@
 //!   minute group consecutive minutes with the same main label of the L1 label rollups. With a workload, only its
 //!   runs, episodes and sessions are kept, and a note names the time left out (H3-02). Over [`MAX_RUNS`],
 //!   neighbouring runs are merged so the whole range stays covered, with a note ([`coalesce`], H3-01); over
-//!   [`MAX_EPISODES`], the newest episodes and sessions are kept. Resources are named by
+//!   [`MAX_EPISODES`], the newest episodes and sessions are kept (the store reads the newest `labels::MAX_ROWS` of
+//!   each and a note counts the older ones, item 597). Resources are named by
 //!   [`crate::timeline::resource_label`] (no serial number); image names are cut to the wire's caps and escaped by
 //!   the client.
 //! - `TimelineNotRead` (protocol 10, item 531) is the same reply with the spans of the range whose stored labels were
@@ -563,6 +564,14 @@ fn reply(
     let runs_total = runs.len();
     let runs = capped_runs(runs, (from, to), unit, &mut notes);
     let episodes = view.episodes(from, to).map_err(internal)?;
+    // Item 597 (BC-911): the store reads the newest rows of the range; the older ones are counted apart from
+    // `episodes_left_out` (which counts the rows read and not sent) and named in a note.
+    if episodes.left_out > 0 {
+        notes.push(crate::timeline::rows_cap_note(
+            "episodes",
+            episodes.left_out,
+        ));
+    }
     if !episodes.corrupt.is_empty() {
         notes.push(format!(
             "{} episode row(s) could not be read",
@@ -588,6 +597,18 @@ fn reply(
     // H3-01: over the cap, the newest episodes and sessions are kept (the Timeline follows live data).
     keep_newest(&mut episode_lines, MAX_EPISODES);
     let sessions = view.sessions(from, to).map_err(internal)?;
+    if sessions.left_out > 0 {
+        notes.push(crate::timeline::rows_cap_note(
+            "sessions",
+            sessions.left_out,
+        ));
+    }
+    if !sessions.corrupt.is_empty() {
+        notes.push(format!(
+            "{} session row(s) could not be read",
+            sessions.corrupt.len()
+        ));
+    }
     let mut session_lines: Vec<SessionLine> = sessions
         .rows
         .iter()

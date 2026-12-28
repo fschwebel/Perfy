@@ -1899,6 +1899,46 @@ fn the_ai_placement_read_of_a_heavy_user_is_capped_and_bounded_in_time() {
     assert!(read.is_err(), "an interrupted read ends it: {read:?}");
 }
 
+/// Item 597 (BC-911): over `labels::MAX_ROWS` sessions and episodes in the window, the Advice's Inputs lines say how
+/// many older rows the store did not read.
+#[test]
+fn the_inputs_lines_name_the_session_and_episode_rows_left_out() {
+    let n = perfy_store::labels::MAX_ROWS + 1;
+    let dir = crate::timeline::tests::many_label_rows("workload-row-cap", n);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let now = Timestamp::from_secs(T0 + i64::try_from(n).expect("fits") * 60);
+    let (_, notes) =
+        telemetry_read(&view, now, &crate::advice_cmd::StressHours::default()).expect("telemetry");
+    let text = notes_lines(&notes);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("stored rows in the window"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "  workload sessions: more than 10000 stored rows in the window, the newest read; 1 older left out",
+            "  limiter episodes: more than 10000 stored rows in the window, the newest read; 1 older left out",
+        ]
+    );
+}
+
+/// Item 597: the rows that did not decode are named apart from those the cap left out.
+#[test]
+fn the_inputs_lines_name_the_session_rows_that_did_not_decode() {
+    let text = notes_lines(&ReadNotes {
+        sessions_left: crate::timeline::RowsLeftOut {
+            older: 0,
+            corrupt: 2,
+        },
+        ..ReadNotes::default()
+    });
+    assert_eq!(
+        text,
+        "  workload sessions: 2 stored rows that did not decode left out\n"
+    );
+}
+
 /// BOUND (BC-975, BC-977): the Inputs lines name what the optional reads could not read, and nothing when they read.
 #[test]
 fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
@@ -1992,6 +2032,9 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
                     .to_owned(),
             ),
         },
+        // Item 597: their lines are checked by `the_inputs_lines_name_the_session_and_episode_rows_left_out`.
+        sessions_left: Default::default(),
+        episodes_left: Default::default(),
     };
     let text = notes_lines(&notes);
     // Item 530 (BC-977): the seconds the H1-03 peaks and the NVMe reads left out, as parts of the one Inputs line of

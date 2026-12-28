@@ -19,6 +19,7 @@
 //!   series exists yet, so the coolant check is reported as not checked.
 
 use crate::advice_reads::{UnreadSeconds, UnreadSpan};
+use crate::timeline::RowsLeftOut;
 use crate::workload_cmd::Names;
 use perfy_analyze::compare::{self, Comparison, Metric, Side, Unit};
 use perfy_analyze::inventory::GpuKind;
@@ -679,15 +680,17 @@ fn runs(
     Ok((out, refused))
 }
 
+/// The sessions of `[from, to)` as units (of workload `w` when given), and the session rows the read left out
+/// (item 597, BC-911).
 fn sessions(
     view: &StoreView,
     w: Option<Workload>,
     from: Timestamp,
     to: Timestamp,
-) -> Result<Vec<Unit>, String> {
-    Ok(view
-        .sessions(from, to)
-        .map_err(ctx("sessions"))?
+) -> Result<(Vec<Unit>, RowsLeftOut), String> {
+    let read = view.sessions(from, to).map_err(ctx("sessions"))?;
+    let left = RowsLeftOut::of(&read);
+    let units = read
         .rows
         .into_iter()
         .filter_map(|s| {
@@ -715,24 +718,69 @@ fn sessions(
                 versions: Vec::new(),
             })
         })
-        .collect())
+        .collect();
+    Ok((units, left))
 }
 
-/// The units of the window `(from, to)`: the runs of the filter's label, else its workload's sessions; the most
-/// recent [`MAX_UNITS`]. With the event rows the read of the runs' marks refused (none for sessions).
+/// Item 597 (BC-911): the "not checked" lines of the session rows a side's read left out (none without any): "the
+/// sessions of after: more than 10000 stored session rows in the window, the newest read; 12 older one(s) not read: a
+/// unit they record may be missing", and "the sessions of after: 2 stored session row(s) of the window could not be
+/// read: a unit they record may be missing".
+fn sessions_left_lines(side: &str, left: RowsLeftOut) -> Vec<String> {
+    let mut lines = Vec::new();
+    if left.older > 0 {
+        lines.push(format!(
+            "the sessions of {side}: more than {} stored session rows in the window, the newest read; {} older one(s) \
+             not read: a unit they record may be missing",
+            perfy_store::labels::MAX_ROWS,
+            left.older
+        ));
+    }
+    if left.corrupt > 0 {
+        lines.push(format!(
+            "the sessions of {side}: {} stored session row(s) of the window could not be read: a unit they record may \
+             be missing",
+            left.corrupt
+        ));
+    }
+    lines
+}
+
+/// Item 597 (BC-911): the "not checked" line of the units a side left out over [`MAX_UNITS`] (`None` within it): "the
+/// units of after: the newest 500 of 640 compared, the older ones left out".
+fn units_cap_line(side: &str, units: usize) -> Option<String> {
+    (units > MAX_UNITS).then(|| {
+        format!("the units of {side}: the newest {MAX_UNITS} of {units} compared, the older ones left out")
+    })
+}
+
+/// The units of the window `(from, to)` of the side named `side`: the runs of the filter's label, else its workload's
+/// sessions; the most recent [`MAX_UNITS`]. With the "not checked" lines of what the reads and the cap left out: the
+/// event rows the read of the runs' marks refused, the session rows the read of the sessions left out (item 597).
 fn units(
     view: &StoreView,
+    side: &str,
     (from, to): (Timestamp, Timestamp),
     filter: &Filter,
-) -> Result<(Vec<Unit>, RefusedMarks), String> {
-    let (mut units, refused) = match &filter.label {
-        Some(l) => runs(view, l, from, to)?,
-        None => (sessions(view, filter.workload, from, to)?, (0, None)),
+) -> Result<(Vec<Unit>, Vec<String>), String> {
+    let (mut units, mut lines) = match &filter.label {
+        Some(l) => {
+            let (units, refused) = runs(view, l, from, to)?;
+            (
+                units,
+                refused_marks_line(side, &refused).into_iter().collect(),
+            )
+        }
+        None => {
+            let (units, left) = sessions(view, filter.workload, from, to)?;
+            (units, sessions_left_lines(side, left))
+        }
     };
+    lines.extend(units_cap_line(side, units.len()));
     if units.len() > MAX_UNITS {
         units.drain(..units.len() - MAX_UNITS);
     }
-    Ok((units, refused))
+    Ok((units, lines))
 }
 
 /// Item 453 (review 447, C2-02): whether `u`'s time falls in both windows.
@@ -850,8 +898,10 @@ pub fn compare(
         .unwrap_or_default();
     let label_names = Names::from_facts(facts.clone(), &entries);
     let sources = Sources::new(&entries, &facts);
-    let ((mut ua, refused_a), (mut ub, refused_b)) =
-        (units(view, a, filter)?, units(view, b, filter)?);
+    let ((mut ua, left_a), (mut ub, left_b)) = (
+        units(view, names.0, a, filter)?,
+        units(view, names.1, b, filter)?,
+    );
     // Item 453: a unit in both windows is left out of both, before the means and the workload mix.
     let mut spanning: Vec<Unit> = Vec::new();
     for u in ua.iter().chain(&ub).filter(|u| in_both(u, a, b)) {
@@ -878,12 +928,8 @@ pub fn compare(
     comparison.not_checked.extend(left_out_line(&spanning));
     comparison.not_checked.extend(unread_a);
     comparison.not_checked.extend(unread_b);
-    comparison
-        .not_checked
-        .extend(refused_marks_line(names.0, &refused_a));
-    comparison
-        .not_checked
-        .extend(refused_marks_line(names.1, &refused_b));
+    comparison.not_checked.extend(left_a);
+    comparison.not_checked.extend(left_b);
     Ok(comparison)
 }
 
