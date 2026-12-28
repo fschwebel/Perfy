@@ -28,7 +28,7 @@ use perfy_model::time::{ManualClock, Timestamp};
 use perfy_wire::timeline::{
     LabelState, Name, SessionLine, TimelinePer, TimelineReply, TimelineRun,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The workload codes of the fixture (analytics.md section 4).
@@ -1167,6 +1167,38 @@ fn the_end_of_a_followed_range_says_when_the_lanes_are_asked_again_in_both_theme
 fn lanes_panic(_: &mut App, part: Part) {
     if part == Part::HistoryLanes {
         panic!("the lanes broke at {}", f64::NAN);
+    }
+}
+
+/// The line of the panic of [`lanes_panic_at_a_profile_path`], which it stores before it panics.
+static LANES_PANIC_LINE: AtomicU32 = AtomicU32::new(0);
+
+/// A part hook that makes the lanes item panic with a message that holds a file in a user profile folder.
+fn lanes_panic_at_a_profile_path(_: &mut App, part: Part) {
+    if part == Part::HistoryLanes {
+        LANES_PANIC_LINE.store(line!() + 1, Ordering::SeqCst);
+        panic!(r"cannot draw C:\Users\Someone\AppData\Local\Perfy\lanes.bin");
+    }
+}
+
+/// Item 580 (BC-3597): the notice of a part of a page has the technical detail of a page's notice: the panic's
+/// message with the user profile folder redacted, then the place of the panic from its crate's folder, with no folder
+/// of the build account before it. With the window's panic hook installed as `ui::run` installs it. In both themes.
+#[test]
+fn a_failing_lanes_item_names_its_place_and_redacts_a_profile_folder_in_both_themes() {
+    perfy::ui::start::record_panics();
+    for look in [DARK, LIGHT] {
+        let mut h = page(reply(), look);
+        h.state_mut().set_part_hook(lanes_panic_at_a_profile_path);
+        h.run();
+        let notice = value_of(&h, PART_NOTICE).replace('/', "\\");
+        let line = LANES_PANIC_LINE.load(Ordering::SeqCst);
+        assert!(
+            notice.ends_with(&format!(
+                r"Technical detail: cannot draw %USERPROFILE%\AppData\Local\Perfy\lanes.bin (at crates\perfy\tests\ui_history_lanes.rs:{line})"
+            )),
+            "{notice}"
+        );
     }
 }
 

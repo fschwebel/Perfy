@@ -2596,7 +2596,9 @@ mod tests {
         ) -> Result<perfy_wire::ui::SeriesData, SourceError> {
             if !self.panicked {
                 self.panicked = true;
-                panic!("a bug in the source's decoding");
+                panic!(
+                    r"a bug in the source's decoding of C:\Users\Someone\AppData\Local\Perfy\trace.bin"
+                );
             }
             self.inner.query_series(q)
         }
@@ -2711,6 +2713,42 @@ mod tests {
                 }
             )),
             "{answered:?}"
+        );
+    }
+
+    /// Item 580 (BC-3597): the lost connection that a panic in the source causes carries the panic's message with the
+    /// user profile folder redacted, as a page's notice does, and without the place of the panic (docs/design/ui.md
+    /// section 2), although the window's panic hook recorded it on the worker's thread.
+    #[test]
+    fn a_panic_in_the_source_is_reported_redacted_and_without_its_place() {
+        crate::ui::start::record_panics();
+        let inner = TraceSource::from_bytes(E2E).expect("reads");
+        let (from, to) = inner.span().expect("a span");
+        let id = inner.trace().header.series.first().expect("a series").id;
+        let source = Panicking {
+            inner,
+            panicked: false,
+            every_push: false,
+        };
+        let mut feed = ThreadFeed::spawn(source, |_| {}).expect("worker");
+        feed.send(Command::Query {
+            request: 1,
+            query: perfy_wire::ui::SeriesQuery {
+                ids: vec![id],
+                from,
+                to,
+                px: 10,
+            },
+        });
+        let lost = events_until(&mut feed, Duration::from_secs(30), |e| {
+            matches!(e, Event::Disconnected { .. })
+        });
+        let Some(Event::Disconnected { error, .. }) = lost.last() else {
+            panic!("no lost connection: {lost:?}");
+        };
+        assert_eq!(
+            error.detail,
+            r"a bug in the source's decoding of %USERPROFILE%\AppData\Local\Perfy\trace.bin"
         );
     }
 

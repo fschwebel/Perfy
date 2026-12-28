@@ -314,18 +314,37 @@ mod tests {
     }
 
     /// Item 580: the message is redacted before it is cut to its bound, so that no part of a profile folder's name is
-    /// left at the cut.
+    /// left at the cut. The profile lies outside `\Users\`, which any `<drive>:\Users\<name>` match would redact
+    /// whatever was cut: a cut made first would keep `D:\Profiles\Some…`.
     #[test]
     fn a_long_caught_message_keeps_no_part_of_a_profile_folder() {
-        let text = message_caught(|| {
-            panic!(
-                r"{} C:\Users\SomeoneWithALongName\file.txt",
-                "x".repeat(180)
-            )
-        });
+        let payload: Box<dyn Any + Send> = Box::new(format!(
+            r"{} D:\Profiles\SomeoneWithALongName\file.txt",
+            "x".repeat(180)
+        ));
+        let profile = std::path::Path::new(r"D:\Profiles\SomeoneWithALongName");
+        let text = message_of(payload.as_ref(), &Redaction::new(None, &[profile]));
         assert!(
             text.len() <= MAX_MESSAGE && !text.contains("Some"),
             "{text}"
+        );
+    }
+
+    /// Item 580: a panic inside a dependency names its place from the dependency's folder (`emath-<version>\src\…`),
+    /// without the folders of Cargo's registry and of the build account above it, which a build that remaps no path
+    /// records.
+    #[test]
+    fn a_caught_panic_in_a_dependency_names_its_place_from_the_crate_folder() {
+        start::record_panics();
+        let axis = std::hint::black_box(2);
+        let caught = catch(|| egui::Rect::ZERO.range_along(axis)).expect_err("panics");
+        let at = caught.at.unwrap_or_default().replace('/', "\\");
+        assert!(
+            at.starts_with("emath-")
+                && at.contains(r"\src\rect.rs:")
+                && !at.contains("registry")
+                && !at.contains("Users"),
+            "{at}"
         );
     }
 
