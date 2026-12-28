@@ -3447,25 +3447,32 @@ pub(crate) fn evaluate_bounded(
             .map_or("no data".to_owned(), |m| format!("{} s", m.seconds)),
         memory_read.not_read.seconds().suffix()
     ));
+    // Item 559 (BC-820): the optional lines, written only for what a read left out, did not read or did not check,
+    // go after the other lines, just before the platform facts line, so that the reply's cap of Inputs lines cuts
+    // them first (`ipc::advice_wire::inputs_lines` cuts from the last line back, keeping the platform facts line,
+    // the D16-D19 line and the lines read back in place). Before, the stress-tool lines followed the memory line and
+    // the samples not read the drive and network lines, so the cap cut the peak VRAM, parked flags, Windows game list
+    // and System log lines and kept them.
+    let mut optional = String::new();
     if let Some(e) = &memory_read.read_error {
-        out.push_str(&format!(
+        optional.push_str(&format!(
             "  stress tools: {} high-commit seconds unknown, their process rows did not read ({e})\n",
             memory_read.unreadable
         ));
     }
-    out.push_str(&labels_line(
+    optional.push_str(&labels_line(
         memory_read.labels_error.as_deref(),
         memory_read.labels_left_out_cause.as_deref(),
         memory_read.labels_days_left_out,
     ));
     if memory_read.not_checked > 0 {
-        out.push_str(&format!(
+        optional.push_str(&format!(
             "  stress tools: {} high-commit seconds not checked (process rows read for {} h, at most \
              {STRESS_HOURS_MAX})\n",
             memory_read.not_checked, memory_read.stress_hours
         ));
     }
-    out.push_str(&stress_bound_line(stress_hours));
+    optional.push_str(&stress_bound_line(stress_hours));
     // BC-3238: a line for an input the PC does not have (an AMD processor's SoC voltage, a V-Cache CCD's parked flags)
     // is not written; data that was read is written whatever the inventory says.
     let applies = InputsApply::of(inventory.as_ref());
@@ -3610,7 +3617,7 @@ pub(crate) fn evaluate_bounded(
     }
     not_read_parts.extend(crate::workload_cmd::not_read_parts(&notes));
     if !not_read_parts.is_empty() {
-        out.push_str(&format!(
+        optional.push_str(&format!(
             "  samples not read, left out: {}\n",
             not_read_parts.join("; ")
         ));
@@ -3625,7 +3632,7 @@ pub(crate) fn evaluate_bounded(
     ) {
         out.push_str(&line);
     }
-    out.push_str(&crate::workload_cmd::notes_lines(&notes));
+    optional.push_str(&crate::workload_cmd::notes_lines(&notes));
     out.push_str(&crate::workload_cmd::cool_line(&notes.cool));
     out.push_str(&format!(
         "  peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): {}
@@ -3698,12 +3705,13 @@ pub(crate) fn evaluate_bounded(
                 .fold(0u64, u64::saturating_add)
         ),
     });
+    out.push_str(&optional);
     out.push_str(&format!("  {PLATFORM_FACTS_LINE}\n"));
     // Item 410: D16, D18 and D19 by their titles (T5-30), in one line and last. The reply carries at most 16 Inputs
-    // lines (`perfy_wire::advice::MAX_INPUTS`): `ipc::advice_wire::inputs_lines` keeps this line and the platform
-    // facts line before it in place and cuts the optional lines (the samples not read, the stress hours and the
-    // like) from the last one back (item 559, BC-820). Item 419: D17's
-    // free space at the end of the same line.
+    // lines (`perfy_wire::advice::MAX_INPUTS`): `ipc::advice_wire::inputs_lines` keeps this line, the platform facts
+    // line before it and the lines read back in place, and cuts the others from the last one back: first the notes
+    // of the events read, which follow the paragraph, then the optional lines written just before the platform facts
+    // line (item 559, BC-820). Item 419: D17's free space at the end of the same line.
     out.push_str(&format!(
         "  {} over the last {D16_RISE_DAYS} days: {health_line}; {} (power mode and Energy saver over the last \
          {POWER_HOURS} h): {power_line}; {} (link speed of the network adapters other than Wi-Fi over the last \

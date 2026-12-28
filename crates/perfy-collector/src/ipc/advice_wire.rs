@@ -436,7 +436,10 @@ fn reply(
 /// the lines the window takes back from their text (`perfy_wire::advice::is_read_back`: the events refused and left
 /// out by the cap, the labels line while the relabel runs) keep their place; the others are cut from the last back.
 /// Item 559 (BC-820): the platform facts line ([`crate::advice_cmd::PLATFORM_FACTS_LINE`], before the D16-D19 line)
-/// keeps its place too, so that only the optional lines (the samples not read, the stress hours and the like) are cut.
+/// keeps its place too. The evaluation writes its optional lines (the samples not read, the stress hours and the like)
+/// just before the platform facts line, so that the cut takes the notes of the events read that are not read back,
+/// then those optional lines, before any other line of the paragraph (review 559-tests-1); a paragraph still over the
+/// cap without them loses its last other lines.
 pub(crate) fn inputs_lines(inputs: &str, events_note: Vec<String>) -> Vec<Line> {
     let body: Vec<String> = inputs
         .lines()
@@ -1051,7 +1054,8 @@ mod tests {
     }
 
     /// Item 559 (BC-820): the replayed week's paragraph (15 lines, the platform facts line and the D16-D19 line last)
-    /// with enough optional lines before the platform facts line to pass the cap, and the notes of an events read.
+    /// with enough optional lines before the platform facts line, where the evaluation writes them (review
+    /// 559-tests-1), to pass the cap, and the notes of an events read.
     /// The reply keeps 16 lines: the platform facts line, the D16-D19 line and the lines read back all stay, the
     /// optional lines are cut from the last one back and one "... and n more" counts them. Before, the platform facts
     /// line was the first one cut.

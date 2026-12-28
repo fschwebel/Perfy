@@ -3315,3 +3315,53 @@ fn the_rules_say_that_the_readings_of_a_failed_read_could_not_be_read() {
         d18.summary
     );
 }
+
+/// Item 559 (review 559-tests-1, BC-820): the optional lines of the Advice evaluation's Inputs paragraph, written only
+/// for what a read left out, did not read or did not check, come just before the platform facts line, so that the
+/// reply's cap of 16 Inputs lines cuts them first. A `mem.commit` chunk of the third day moved to quarantine and an
+/// evaluation without process-row reads give 4 of them (the stress-tool seconds not checked, the stress-tool bound,
+/// the samples not read, the memory peaks not checked) in a paragraph of 19 lines: the reply cuts exactly those 4 and
+/// keeps every other line. Before, the optional lines came early in the paragraph, and the cap cut the last other
+/// lines (the cool-start clock, peak VRAM, the System log) and kept them.
+#[test]
+fn the_advice_reply_cuts_only_the_optional_inputs_lines() {
+    let store = Store::build("points-559-optional");
+    store.quarantine_chunk("mem.commit", &EntityKey::memory(), T0 + 2 * DAY);
+    let e = crate::advice_cmd::evaluate_bounded(
+        &store.view(),
+        ts(END),
+        None,
+        &crate::advice_cmd::StressHours::with_budget(0),
+    )
+    .expect("advice");
+    let body: Vec<&str> = e
+        .inputs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "Inputs (read-only):")
+        .collect();
+    let optional = |l: &str| {
+        [
+            "stress tools",
+            "samples not read, left out:",
+            "daily memory peaks:",
+            "workload labels of the high-commit seconds:",
+        ]
+        .iter()
+        .any(|p| l.starts_with(p))
+    };
+    let reply = crate::ipc::advice_wire::inputs_lines(&e.inputs, Vec::new());
+    let kept: Vec<&str> = reply.iter().map(|l| l.as_str()).collect();
+    // A line longer than the wire's 1024 B is kept cut, ending in "…".
+    let is_kept = |l: &str| {
+        kept.iter()
+            .any(|k| *k == l || k.strip_suffix('…').is_some_and(|k| l.starts_with(k)))
+    };
+    let cut: Vec<&str> = body.iter().copied().filter(|l| !is_kept(l)).collect();
+    let optional_lines: Vec<&str> = body.iter().copied().filter(|l| optional(l)).collect();
+    assert_eq!(
+        (body.len(), optional_lines.len(), kept.len(), &cut),
+        (19, 4, perfy_wire::advice::MAX_INPUTS, &optional_lines),
+        "{body:#?}\n{kept:#?}"
+    );
+}
