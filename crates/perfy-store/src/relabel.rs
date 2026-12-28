@@ -1067,7 +1067,9 @@ pub(crate) fn apply(
     }
     let n = usize::try_from(tick_count).map_err(|_| RelabelError::Invalid("tick count"))?;
     let start = rewrite.start;
-    // N3R-F03: the rows the rewrite replaces end at the block's last tick, never past it.
+    // N3R-F03: the runs of relabelled seconds end at the block's last tick, never past it. A row that starts past
+    // the block's last tick is deleted only when it is of the current version or a later one and a rewritten row of
+    // its key contains it in time (item 626, `delete_replaced_rows`).
     let ticks = decode_ticks(&ticks_blob).map_err(|e| RelabelError::Corrupt(e.to_string()))?;
     let after_last = ticks.last().map_or(start, |t| {
         Timestamp::from_micros(t.micros().saturating_add(1))

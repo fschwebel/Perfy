@@ -868,8 +868,11 @@ before it runs as a service (AGENTS.md §6).
   `a_short_switch_of_workload_after_a_gap_is_not_a_stop`: before the fix the replay cut the live episode in two at
   the gap); a session across it, that the collector did not stop. A crash writes no row, so no split shows it: the
   replay finds its tail instead (Look-ahead, below), and a gap right after a crash's tail shows a stop unless a stored
-  row is across it; the rewrite then also stores the episodes and the session that the crash lost, ended at its last
-  labelled second (test `a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice`: before the fix the
+  row is across it (an unlabelled run cut by its length inside a run of ticks is no crash's tail, below); the rewrite
+  then also stores the episodes and the session that the crash lost: the session ended at its last labelled second,
+  the episodes at its last stored second, as the replay's engine settles the tail's two look-ahead seconds at the
+  stop (the episodes count those seconds, which have no stored label; item 626's review) (test
+  `a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice`, which asserts both ends: before the fix the
   replay continued them across the crash, and with the next block current the restart's 23 minutes were stored
   twice). Where the replay continues a row across a restart that the rows do not show and the online classifier began
   another row of the key past the block, the rewrite replaces that row when the replay's row contains it (starts at or
@@ -899,14 +902,23 @@ before it runs as a service (AGENTS.md §6).
     of the replay's row; read in the code, not run). The replay keeps across the gap what the classifier keeps at a gap
     (the VRAM baselines, the memory-bandwidth rules), where the restarted online classifier began cold: the labels
     after the stop can differ, for up to 300 s and longer for the VRAM baselines (labels of a warm classifier). A
-    session that ends at the gap's first second is not read as a stop: a switch of workload during dropped seconds
-    ends it at the same second.
+    session that ends at the gap's first second, with another of its workload begun within 60 s after the gap, reads
+    as a stop, although a switch of workload during dropped seconds ends it at that second too; an episode or a
+    session across the gap overrules it (the case of a short switch, below).
   - A crash whose tail the store does not hold (its last labels committed with their seconds, or the seconds lost with
     them): as a stop that no row shows, above (the replay's rows of the episodes and the session open at the crash
     join those the restarted classifier began, or end where their workload or resource did).
   - A drop in the last seconds of a run, followed by a gap of the ticks, reads as a crash's tail (Look-ahead, below):
     with no row across the gap (no episode or session open there) the replay starts a cold engine there, where the
     online classifier went on (labels of a cold classifier, for up to 300 s and longer for the VRAM baselines).
+  - An unlabelled run longer than 76 s inside a run of ticks (the online queue dropped it, the collector went on) is
+    stepped as a tail (Look-ahead, below) but is no crash's tail: the replay reads no stop after it and keeps its
+    classifier warm across the gap, as the online one did (item 626's review, BC-3730; test
+    `a_long_drop_inside_a_run_of_ticks_is_not_a_stop`: before the fix it read as a stop and the replay started a cold
+    classifier there, so with the game spilling into non-local VRAM after a 100 s drop, all 800 labels after it
+    differed from the live ones). Its two look-ahead seconds settle the two seconds before the drop with more samples
+    than the online classifier had, and the episodes open there end 2 s later than the online ones (they count those
+    seconds, which have no stored label; the test asserts this end).
   - A gap followed, after a short run of another workload, by a session of the workload that the switch ended, with no
     episode across the gap (none open, or each ended before it): it reads as a stop; the replay ends its session
     there, as the switch did, and starts a cold engine (labels of a cold classifier, as above).
@@ -945,8 +957,9 @@ before it runs as a service (AGENTS.md §6).
     seconds: unlabelled seconds right after a labelled one that end their run of consecutive seconds are a
     crash's tail, and the first two are stepped as look-ahead only (their labels are not written, as online);
     unlabelled seconds that a labelled one follows in the run are a gap, and an unlabelled run longer than 76 s
-    (`label_feed::RUN_END_SECONDS`, the relabel's silence; Explain reads that far past its look-ahead) is a
-    crash's tail whatever follows. A drop in the last seconds of a run, at any gap after it, reads as a crash's
+    (`label_feed::RUN_END_SECONDS`, the relabel's silence; Explain reads that far past its look-ahead) is
+    stepped as a tail whatever follows; inside a run of ticks it is no crash's tail for the relabel's restart rule
+    (`label_feed::Fed::crash`; Determinism, above). A drop in the last seconds of a run, at any gap after it, reads as a crash's
     tail, so the replay settles the seconds before it with more samples than the online classifier did, and the
     relabel reads a stop at that gap unless a stored row is across it (Determinism, above). A second
     the idle gate cannot judge has no label online either and is stepped, so a short stall (LV-SR-03) carries the
@@ -1103,9 +1116,13 @@ before it runs as a service (AGENTS.md §6).
   these series (they only grow); the episodes and workload sessions that start at a relabelled second of the block:
   those of an older version, and those of the current version (or a later one) that a replay row of the same key
   overlaps in time (sessions: the workload; episodes: the resource and the entity), the same episode or session
-  derived again (deleted: runs of relabelled seconds, never past the block's last tick and never across a gap of more
-  than the label group's period between two stored labels, so the rows of kept seconds, of seconds of the current
-  version, of a gap and of a later block gone from the day stay, N3R-F03, N3R-F17; each table searched once per
+  derived again (deleted in the block: the rows that start in runs of relabelled seconds, which never reach past the
+  block's last tick and never cross a gap of more than the label group's period between two stored labels, so the
+  rows that start at kept seconds, at seconds of the current version or in a gap stay, N3R-F03, N3R-F17; past the
+  block's last tick only a row of the current version or a later one that a replay row of its key contains in time,
+  item 626: the replay's rows end at most 24 h past the block, `relabel::MAX_TAIL`, and the older-version rows past
+  the block, the rows of other keys and the rows that run on past the replay's stay, those of a later block gone
+  from the day among them, test `a_missing_label_block_does_not_widen_the_row_delete`; each table searched once per
   rewrite over the end index from the first run's start, the runs and the replay's rows tested in memory and the
   rows deleted by id, so a rewrite reads once each row that ends after its first run's start, whatever its number
   of runs, where a delete per run searched those rows again for each run, item 614; in batches of 4,096 rows,

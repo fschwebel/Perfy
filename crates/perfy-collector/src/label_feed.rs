@@ -9,9 +9,10 @@
 //! tail, and the first [`LOOKAHEAD`] of them are stepped as look-ahead only (their own labels are not recorded, as
 //! the online classifier wrote none); unlabelled seconds that a labelled one follows in the run were dropped and are
 //! not stepped, so the classifier sees a gap there, as online. An unlabelled run longer than [`RUN_END_SECONDS`]
-//! is a crash's tail whatever follows. Left apart: a drop in the last seconds of a run, at any gap after it, reads
-//! as a crash's tail, and the relabel reads a stop at that gap unless a stored row is across it (item 626,
-//! `relabel::Restarts`). A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
+//! is stepped as a tail whatever follows, but not as a crash ([`Fed::crash`]): the ticks went on, so the collector
+//! did not stop there and the relabel reads no stop after it (item 626's review). Left apart: a drop in the last
+//! seconds of a run, at any gap after it, reads as a crash's tail, and the relabel reads a stop at that gap unless a
+//! stored row is across it (item 626, `relabel::Restarts`). A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
 //! as labelled, so the classifier decides between a short stall and the end of the run, as online.
 
 use perfy_analyze::pipeline::LOOKAHEAD;
@@ -30,6 +31,10 @@ pub(crate) const RUN_END_SECONDS: i64 = perfy_analyze::session::MERGE_GAP_SECOND
 pub(crate) struct Fed {
     pub input: SecondInput,
     pub look_ahead: bool,
+    /// For a look-ahead second: its tail ended at a gap of the ticks or at the end of the data, where the collector
+    /// may have stopped (a crash). `false` for a tail cut by its length ([`RUN_END_SECONDS`]) inside a run of
+    /// consecutive ticks: the collector went on there, and its online queue dropped the seconds (item 626's review).
+    pub crash: bool,
 }
 
 /// The rule of the module over the stored seconds, in tick order.
@@ -60,7 +65,7 @@ impl LabelFeed {
         if self.in_tail {
             if !consecutive {
                 // The run ended without a labelled second: a crash's tail.
-                self.end(out);
+                self.emit(out, true);
             } else if labelled {
                 // A labelled second follows: the unlabelled ones were dropped, a gap for the classifier.
                 self.held.clear();
@@ -71,7 +76,8 @@ impl LabelFeed {
                 }
                 self.run = self.run.saturating_add(1);
                 if self.run > RUN_END_SECONDS {
-                    self.end(out);
+                    // The ticks went on: the online queue dropped these seconds, the collector did not stop.
+                    self.emit(out, false);
                 }
                 return;
             }
@@ -80,6 +86,7 @@ impl LabelFeed {
             out.push(Fed {
                 input,
                 look_ahead: false,
+                crash: false,
             });
         } else if consecutive && prev_labelled {
             self.in_tail = true;
@@ -88,11 +95,17 @@ impl LabelFeed {
         }
     }
 
-    /// The end of the stored data (or of the run): the held seconds are a crash's tail, stepped as look-ahead.
+    /// The end of the stored data: the held seconds are a crash's tail, stepped as look-ahead.
     pub(crate) fn end(&mut self, out: &mut Vec<Fed>) {
+        self.emit(out, true);
+    }
+
+    /// Steps the held seconds as look-ahead, `crash` when their run of ticks ended with them.
+    fn emit(&mut self, out: &mut Vec<Fed>, crash: bool) {
         out.extend(self.held.drain(..).map(|input| Fed {
             input,
             look_ahead: true,
+            crash,
         }));
         self.in_tail = false;
         self.run = 0;
@@ -143,8 +156,8 @@ mod tests {
         let got = fed(&[(1, false), (2, false), (5, true)]);
         assert_eq!(got, [(5, false)]);
     }
-    /// 322 (review L3, BC-3024): an unlabelled run longer than [`RUN_END_SECONDS`] after a labelled second is a
-    /// crash's tail whatever follows, for the relabel (whose silence ends the run there) and Explain alike.
+    /// 322 (review L3, BC-3024): an unlabelled run longer than [`RUN_END_SECONDS`] after a labelled second is
+    /// stepped as a tail whatever follows, for the relabel (whose silence ends the run there) and Explain alike.
     #[test]
     fn an_unlabelled_run_longer_than_the_run_end_is_a_crash_tail() {
         let run = RUN_END_SECONDS + 1;
@@ -153,5 +166,36 @@ mod tests {
         seconds.push((2 + run, true));
         let got = fed(&seconds);
         assert_eq!(got, [(1, false), (2, true), (3, true), (2 + run, false)]);
+    }
+
+    /// Item 626's review (BC-3730): the tail of a run that a gap of the ticks or the end of the data ends may be a
+    /// crash's; a tail cut by its length inside a run of consecutive ticks is not (the collector went on).
+    #[test]
+    fn only_a_tail_that_ends_its_run_of_ticks_may_be_a_crash() {
+        let crashes = |seconds: &[(i64, bool)]| {
+            let mut feed = LabelFeed::new();
+            let mut out = Vec::new();
+            for (t, labelled) in seconds {
+                feed.take(second(*t), *labelled, &mut out);
+            }
+            feed.end(&mut out);
+            out.iter()
+                .filter(|f| f.look_ahead)
+                .map(|f| f.crash)
+                .collect::<Vec<bool>>()
+        };
+        let run = RUN_END_SECONDS + 1;
+        let mut long: Vec<(i64, bool)> = vec![(1, true)];
+        long.extend((2..2 + run).map(|t| (t, false)));
+        long.push((2 + run, true));
+        assert_eq!(
+            (
+                crashes(&[(1, true), (2, false), (10, true)]),
+                crashes(&[(1, true), (2, false), (3, false)]),
+                crashes(&long),
+            ),
+            (vec![true], vec![true, true], vec![false, false]),
+            "(a tail ended by a gap of the ticks, by the end of the data, by its length inside a run of ticks)"
+        );
     }
 }

@@ -259,8 +259,10 @@ pub(crate) fn sealed_end(
 /// sessions show: a short switch to another workload in the gap, or right after it, ends the session and begins a new
 /// one of the same workload within the merge gap, which the replay's session tracker does too); a session across it,
 /// that the collector did not stop. A crash writes no row, so no split shows it; the replay finds its tail instead
-/// (`label_feed`: unlabelled seconds that end their run), and a gap right after a crash's tail shows a stop unless a
-/// stored row is across it (a drop in the last seconds of a run reads as a crash's tail too).
+/// (`label_feed`: unlabelled seconds that end their run of ticks), and a gap right after a crash's tail shows a stop
+/// unless a stored row is across it (a drop in the last seconds of a run reads as a crash's tail too). An unlabelled
+/// run cut by its length inside a run of ticks is no crash's tail (item 626's review, BC-3730): the ticks show that
+/// the collector went on, and its online classifier only saw a gap.
 #[derive(Debug, Default)]
 pub(crate) struct Restarts {
     /// Per table (episodes, sessions): the stored rows' starts, sorted, with their key and end.
@@ -415,7 +417,8 @@ struct Replay<'a> {
     restarts: Restarts,
     /// The last second stepped before the latest gap of the stepped seconds.
     gap_after: Option<Timestamp>,
-    /// Whether the last second stepped was look-ahead only: a crash's tail (item 626).
+    /// Whether the last second stepped was look-ahead only, of a tail that ended its run of ticks: a crash's tail
+    /// (item 626; a tail cut by its length inside a run of ticks is not one, item 626's review).
     after_tail: bool,
 }
 
@@ -455,7 +458,7 @@ impl Replay<'_> {
         let mut fed = Vec::new();
         self.feed.end(&mut fed);
         for f in fed {
-            self.step(f.input, None, f.look_ahead, host)?;
+            self.step(f.input, None, f.look_ahead, f.crash, host)?;
         }
         self.stop(host)
     }
@@ -525,20 +528,26 @@ impl Replay<'_> {
     ) -> Result<(), String> {
         let mut fed = Vec::new();
         self.feed.take(input, labelled, &mut fed);
-        for Fed { input, look_ahead } in fed {
+        for Fed {
+            input,
+            look_ahead,
+            crash,
+        } in fed
+        {
             let stored = if look_ahead { None } else { stored };
-            self.step(input, stored, look_ahead, host)?;
+            self.step(input, stored, look_ahead, crash, host)?;
         }
         Ok(())
     }
 
-    /// Steps one stored second whose stored label has `stored` as its version; `look_ahead`: a crash's tail,
-    /// whose label is not recorded.
+    /// Steps one stored second whose stored label has `stored` as its version; `look_ahead`: a tail's second, whose
+    /// label is not recorded; `crash`: that tail ended its run of ticks ([`Fed::crash`]).
     fn step(
         &mut self,
         input: perfy_analyze::signals::SecondInput,
         stored: Option<u32>,
         look_ahead: bool,
+        crash: bool,
         host: &mut dyn Host,
     ) -> Result<(), String> {
         let t = input.t;
@@ -573,7 +582,7 @@ impl Replay<'_> {
             self.last_version = stored;
         }
         self.last_t = Some(t);
-        self.after_tail = look_ahead;
+        self.after_tail = look_ahead && crash;
         let mut settled = Vec::with_capacity(perfy_analyze::pipeline::LOOKAHEAD.saturating_add(1));
         self.engine.push(input, &mut settled);
         self.replayed += 1;

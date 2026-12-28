@@ -1417,8 +1417,10 @@ fn no_read_view_is_open_while_the_plan_paces() {
 }
 
 /// N3R-F03 (the reviewer's probe): the 04:00 label block is gone (as quarantine removes it), and an episode and a
-/// session of version 4 start at 05:00. Relabelling the 00:00 block replaces only the rows that start at its
-/// relabelled seconds: those of 05:00 stay.
+/// session of version 4 start at 05:00, another pair of the current version at 05:20. Relabelling the 00:00 block
+/// replaces only the rows that start at its relabelled seconds, and past the block only a current-version row that a
+/// replay row of its key contains (item 626's review, 626-tests-1): the replay steps no second of the gone block, so
+/// none of its rows reaches 05:00, and the rows of 05:00 and 05:20 stay.
 #[test]
 fn a_missing_label_block_does_not_widen_the_row_delete() {
     let dir = TestDir::new("relabel-gone");
@@ -1434,34 +1436,36 @@ fn a_missing_label_block_does_not_widen_the_row_delete() {
     };
     {
         let mut w = writer(&db);
-        assert!(w.record_episode(EpisodeRow {
-            resource: ResourceKind::Cpu1T as u8,
-            entity: "cpu/pkg0".to_owned(),
-            start: at(5 * 3600),
-            end: at(5 * 3600 + 600),
-            sustained: true,
-            tags: 0,
-            confidence: 0.8,
-            workload: Some(2),
-            version: OLD,
-            top: Vec::new(),
-        }));
-        assert!(w.record_session(SessionRow {
-            workload: 2,
-            start: at(5 * 3600),
-            end: at(5 * 3600 + 600),
-            seconds: 600,
-            version: OLD,
-            states: vec![(State::Limited.code(), 600)],
-            limiters: Vec::new(),
-            peaks: Vec::new(),
-            means: Vec::new(),
-            top: Vec::new(),
-            fps_p50: None,
-            fps_p1: None,
-            game: None,
-            fps_capped: None,
-        }));
+        for (start, version) in [(5 * 3600, OLD), (5 * 3600 + 1200, NOW)] {
+            assert!(w.record_episode(EpisodeRow {
+                resource: ResourceKind::Cpu1T as u8,
+                entity: "cpu/pkg0".to_owned(),
+                start: at(start),
+                end: at(start + 600),
+                sustained: true,
+                tags: 0,
+                confidence: 0.8,
+                workload: Some(2),
+                version,
+                top: Vec::new(),
+            }));
+            assert!(w.record_session(SessionRow {
+                workload: 2,
+                start: at(start),
+                end: at(start + 600),
+                seconds: 600,
+                version,
+                states: vec![(State::Limited.code(), 600)],
+                limiters: Vec::new(),
+                peaks: Vec::new(),
+                means: Vec::new(),
+                top: Vec::new(),
+                fps_p50: None,
+                fps_p1: None,
+                game: None,
+                fps_capped: None,
+            }));
+        }
         w.stage().expect("stage");
         let block = (T0 + 4 * 3600) * SECOND_US;
         w.connection()
@@ -1479,7 +1483,7 @@ fn a_missing_label_block_does_not_widen_the_row_delete() {
             .expect("ticks");
     }
     let before = later(&db);
-    assert!(before.0 >= 1 && before.1 >= 1, "{before:?}");
+    assert!(before.0 >= 2 && before.1 >= 2, "{before:?}");
     assert_eq!(pending_starts(&db), [at(0)]);
     relabel_one(&db, at(0));
     assert_eq!(later(&db), before, "the rows of 04:00 and later stay");
@@ -3091,7 +3095,9 @@ fn crashed_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
 /// gap, so before the fix the replay continued the 00:00 episodes and session across it to 04:23, and the rewrite
 /// stored the restart's 23 minutes twice: in its rows and in the live rows of 04:00, which start past the block.
 /// After the relabel every live row is kept, no row is stored twice, and the rows the relabel adds (those the crash
-/// lost) end at the crash.
+/// lost) end at the crash: the session at its last labelled second, 03:59:53 (end 03:59:54), the episodes at its last
+/// stored second, 03:59:55 (end 03:59:56), as the replay's engine settles the tail's look-ahead seconds at the stop
+/// (item 626's review, 626-correctness-2).
 #[test]
 fn a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice() {
     let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
@@ -3104,6 +3110,8 @@ fn a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice() {
             .any(|r| r.0 == session && r.2 >= at(resumed) && r.2 < at(resumed + 60))
     };
     let added: Vec<&KeyedRow> = after.iter().filter(|r| !live_rows.contains(r)).collect();
+    let added_ends: std::collections::BTreeSet<(bool, Timestamp)> =
+        added.iter().map(|r| (r.0, r.3)).collect();
     if !doubled(&after).is_empty() {
         eprintln!("live {live_rows:?}\nafter {after:?}");
     }
@@ -3114,9 +3122,16 @@ fn a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice() {
             doubled(&live_rows),
             doubled(&after),
             live_rows.iter().all(|r| after.contains(r)),
-            added.iter().any(|r| r.0) && added.iter().all(|r| r.3 <= at(stop + 1)),
+            added_ends,
         ),
-        (true, true, vec![], vec![], true, true),
+        (
+            true,
+            true,
+            vec![],
+            vec![],
+            true,
+            [(false, at(stop + 1)), (true, at(stop - 1))].into(),
+        ),
         "(the 00:00 block pending, live rows of both kinds begun at the restart, live rows stored twice, rows stored \
          twice after the relabel, every live row kept, the rows added end at the crash)"
     );
@@ -3331,6 +3346,92 @@ fn a_short_switch_of_workload_after_a_gap_is_not_a_stop() {
         (pending, sessions_split, episode_across, after == live_rows),
         (true, true, true, true),
         "(the 00:00 block pending, the live sessions split at the gap, a live episode across it, the live rows kept)"
+    );
+}
+
+/// The labels of `[from, to)` without their version: what a relabel to the same rules must give again.
+fn labels_unversioned(path: &Path, from: Timestamp, to: Timestamp) -> Vec<StoredLabel> {
+    labels(path, from, to)
+        .into_iter()
+        .map(|l| StoredLabel { version: None, ..l })
+        .collect()
+}
+
+/// F10d across the 04:00 block boundary ([`f10d`] from [`ACROSS_04`]) with the game's non-local VRAM raised from
+/// 0.25 GiB to 2 GiB from the second `from` (seconds after T0) on: a spill, which the VRAM `s` measures against the
+/// baseline of the game's run as the top GPU process.
+fn f10d_spilled(from: i64) -> Vec<SecondInput> {
+    f10d(ACROSS_04)
+        .into_iter()
+        .map(|mut i| {
+            if i.t >= at(from) {
+                for p in i.processes.iter_mut().flatten() {
+                    for g in &mut p.gpu {
+                        g.nonlocal_bytes = 2 << 30;
+                    }
+                }
+            }
+            i
+        })
+        .collect()
+}
+
+/// Item 626's review (626-correctness-1, BC-3730): F10d with 100 s from 03:45:00 dropped by the online queue while the
+/// ticks went on, inside the 00:00 block, and the game spilling into non-local VRAM after the drop. An unlabelled run
+/// longer than the feed's run end (`RUN_END_SECONDS`) is stepped as a tail (`label_feed`), but inside a run of
+/// consecutive ticks the collector did not stop: the online classifier saw a gap, reset its smoothing and kept the
+/// rest of its state, the game's VRAM baseline among it, so its labels after the drop measure the spill. Every second
+/// of the 00:00 block relabelled (its `label.version` chunk moved to quarantine). Before the fix the tail read as a
+/// crash, so the replay ended its rows there and started a cold classifier, whose VRAM baseline began at the spilled
+/// level. After the relabel the seconds after the drop have the live labels and the sessions are the live ones; the
+/// episodes open at the drop end 2 s later than the live ones, at the tail's two look-ahead seconds (a residual,
+/// analytics.md section 11.3).
+#[test]
+fn a_long_drop_inside_a_run_of_ticks_is_not_a_stop() {
+    let g = 4 * 3600 - 900;
+    let live = dropped_live("relabel-long-drop-live", &f10d_spilled(g + 100), g..g + 100);
+    let live_db = live.dir.join("perfy.db");
+    let (from, to) = (at(g + 100), at(4 * 3600));
+    let live_labels = labels_unversioned(&live_db, from, to);
+    let live_rows = keyed_rows(&live_db);
+    let dir = TestDir::new("relabel-long-drop");
+    let db = copy(&live_db, &dir);
+    assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+    assert_eq!(move_spoiled(&db, at(0)), 1);
+    let pending = pending_starts(&db) == [at(0)];
+    relabel_all(&db);
+    let after_labels = labels_unversioned(&db, from, to);
+    let after_rows = keyed_rows(&db);
+    // The residual: the episodes that the drop ended include the tail's two look-ahead seconds.
+    let expected: Vec<KeyedRow> = live_rows
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            if !r.0 && r.3 == at(g) {
+                r.3 = at(g + 2);
+            }
+            r
+        })
+        .collect();
+    let differ = live_labels
+        .iter()
+        .zip(&after_labels)
+        .filter(|(a, b)| a != b)
+        .count();
+    if differ > 0 || after_rows != expected {
+        eprintln!("{differ} labels differ\nlive {live_rows:?}\nafter {after_rows:?}");
+    }
+    assert_eq!(
+        (
+            pending,
+            live_labels.len(),
+            after_labels == live_labels,
+            expected != live_rows,
+            after_rows == expected,
+        ),
+        (true, 900 - 100, true, true, true),
+        "(the 00:00 block pending, the labelled seconds after the drop, their live labels kept, an episode ended at \
+         the drop, the live rows kept with that episode 2 s longer)"
     );
 }
 
