@@ -199,7 +199,7 @@ fn build(
 ) -> Built {
     let mut lanes = timeline::context_lanes(reply, devices, visuals);
     for lane in &mut lanes {
-        merge_touching(&mut lane.segments);
+        lanes::merge_touching(&mut lane.segments);
     }
     // A run of the Limited by lane that is neither idle, not limited nor capped is limited.
     let plain: Vec<Fill> = [State::Idle, State::Unconstrained, State::Capped]
@@ -246,21 +246,6 @@ fn build(
         idle: timeline::limiter_fill(State::Idle, None, visuals),
         gap: timeline::gap_fill(visuals),
     }
-}
-
-/// Merges the touching segments of one fill and text into one, so that thousands of one-second runs of one state are
-/// one rectangle to draw.
-fn merge_touching(segments: &mut Vec<lanes::Segment>) {
-    let mut merged: Vec<lanes::Segment> = Vec::with_capacity(segments.len());
-    for s in segments.drain(..) {
-        match merged.last_mut() {
-            Some(last) if last.to == s.from && last.fill == s.fill && last.text == s.text => {
-                last.to = s.to;
-            }
-            _ => merged.push(s),
-        }
-    }
-    *segments = merged;
 }
 
 /// The columns of one lane being worked out ([`by_column`]).

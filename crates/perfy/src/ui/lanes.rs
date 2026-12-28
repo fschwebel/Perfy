@@ -108,6 +108,29 @@ pub struct Output {
     pub hovered: Option<(usize, i64)>,
 }
 
+/// Merges the touching segments of one fill and text into one, so that a stretch of one state is one rectangle to
+/// draw and is named once: Measurements' lanes item (thousands of one-second runs) and Bottlenecks' Workload lane (item
+/// 313: a stretch of one workload was named once per run of the Limited by lane below it). Segments of another fill
+/// (another confidence while Bottlenecks shades by it) or with a gap between them stay apart.
+pub fn merge_touching(segments: &mut Vec<Segment>) {
+    let mut merged: Vec<Segment> = Vec::with_capacity(segments.len());
+    for s in segments.drain(..) {
+        match merged.last_mut() {
+            Some(last) if last.to == s.from && last.fill == s.fill && last.text == s.text => {
+                last.to = s.to;
+            }
+            _ => merged.push(s),
+        }
+    }
+    *segments = merged;
+}
+
+/// The segment of `segments` that holds time `t` (`[from, to)`), if any; `segments` in time order without overlap.
+pub fn segment_at(segments: &[Segment], t: i64) -> Option<&Segment> {
+    let i = segments.partition_point(|s| s.to <= t);
+    segments.get(i).filter(|s| s.from <= t)
+}
+
 /// A part of a range from [`cover`]: span `index` of the input, or a gap (`None`), over `[from, to)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Piece {

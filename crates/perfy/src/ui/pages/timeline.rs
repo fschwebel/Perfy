@@ -1402,6 +1402,36 @@ pub fn run_lines(
     lines
 }
 
+/// The hover block of `run` on the Workload lane, where its segment `stretch` may hold the touching runs of its
+/// workload (item 313): when the segment is longer than the run, the workload line gives the segment's span and
+/// length, "Workload: Compiling, 13:00:00\–13:10:00 (10 min 00 s)", and the first line keeps the run's own.
+fn stretch_lines(
+    run: &TimelineRun,
+    stretch: Option<&Segment>,
+    p: &FormatProfile,
+    dated: bool,
+    devices: &DeviceNames,
+) -> Vec<String> {
+    let mut lines = run_lines(run, p, dated, devices);
+    let (Some(w), Some(s)) = (run.workload, stretch) else {
+        return lines;
+    };
+    let (from, to) = (Timestamp::from_micros(s.from), Timestamp::from_micros(s.to));
+    if (from, to) == (run.from, run.to) || to <= from {
+        return lines;
+    }
+    let len = to.micros_since(from) / SECOND_US;
+    if let Some(line) = lines.get_mut(1) {
+        *line = format!(
+            "Workload: {}, {} ({})",
+            workload_text(Some(w)),
+            span_text(p, from, to, dated),
+            p.duration(len as f64)
+        );
+    }
+    lines
+}
+
 /// An episode: "Limited by: CPU (all cores), high confidence (79 %) \· 02:01:00\–02:02:59 \· 2 min 00 s \·
 /// sustained \· Workload: Compiling \· Tags: ... \· Top CPU time: cl.exe 27 %".
 pub fn episode_text(
@@ -2289,6 +2319,10 @@ fn build_lanes(
             })
             .collect();
     }
+    // Item 313: the touching runs (or bins) of one workload and one fill are one segment, named once, as Measurements'
+    // lanes item draws them; the Limited by lane keeps one segment per run, and with "Shade by confidence" on, runs of
+    // another confidence have another fill and stay apart.
+    lanes::merge_touching(&mut workload.segments);
     // AI.4: the phase of local AI inference, as a lane of its own while the period holds AI seconds.
     let ai = ai_phase_lane(reply, c);
     if !state.details {
@@ -2664,6 +2698,12 @@ fn hover_text(
     });
     let mut lines = match (bin, run_at(reply, at)) {
         (Some(lines), _) => lines,
+        (None, Some(r)) if lane == WORKLOAD_LANE => {
+            let stretch = lanes
+                .get(WORKLOAD_LANE)
+                .and_then(|l| lanes::segment_at(&l.segments, t));
+            stretch_lines(r, stretch, p, dated, devices)
+        }
         (None, Some(r)) => run_lines(r, p, dated, devices),
         (None, None) => vec![
             uncovered_line(reply, p, at, dated, stopped)
@@ -4703,6 +4743,108 @@ mod tests {
         assert_eq!(lanes[0].segments[0].text, Some(workload_text(Some(2))));
         assert_eq!(spans(&lanes[1]), [(0, 300), (300, 600), (600, 900)]);
         assert_eq!(spans(&lanes[2]), [(600, 900)]);
+    }
+
+    /// Item 313: six touching 100 s runs of one workload, the limiter changing at each and the confidence alternating
+    /// between 0.9 and 0.5; `gap` leaves 100 s without a run after the third.
+    fn six_runs(gap: bool) -> TimelineReply {
+        let limiters = ["CPU_ALL", "GPU", "CPU_1T", "GPU", "CPU_ALL", "GPU"];
+        let runs = limiters
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let from = 100 * i as i64 + if gap && i >= 3 { 100 } else { 0 };
+                let mut r = run(from, from + 100, LabelState::Limited, Some(l));
+                r.confidence = Some(if i % 2 == 0 { 0.9 } else { 0.5 });
+                r
+            })
+            .collect();
+        let mut r = reply(runs);
+        r.to = t(700);
+        r
+    }
+
+    fn lanes_shaded(r: &TimelineReply, shade: bool) -> Vec<Lane> {
+        let c = Colours::from_visuals(&crate::ui::visuals(egui::Theme::Dark));
+        let state = TimelineState {
+            shade,
+            ..TimelineState::default()
+        };
+        build_lanes(&r.clone().into(), &state, &c, &[])
+    }
+
+    /// Item 313: without shading by confidence, the six touching runs of one workload are one Workload segment, named
+    /// once, over the six Limited by segments (one per run), as Measurements' lanes item draws them.
+    #[test]
+    fn touching_runs_of_one_workload_are_one_workload_segment() {
+        let lanes = lanes_shaded(&six_runs(false), false);
+        assert_eq!(
+            (spans(&lanes[0]), lanes[1].segments.len()),
+            (vec![(0, 600)], 6)
+        );
+    }
+
+    /// Item 313: with "Shade by confidence" on, runs of another confidence have another fill and keep their own
+    /// Workload segments.
+    #[test]
+    fn shaded_runs_of_another_confidence_keep_their_workload_segments() {
+        let lanes = lanes_shaded(&six_runs(false), true);
+        assert_eq!(lanes[0].segments.len(), 6);
+    }
+
+    /// Item 313: a gap between runs of one workload keeps a Workload segment either side of it.
+    #[test]
+    fn a_gap_keeps_a_workload_segment_either_side() {
+        let lanes = lanes_shaded(&six_runs(true), false);
+        assert_eq!(spans(&lanes[0]), [(0, 300), (400, 700)]);
+    }
+
+    /// Item 313: touching bins led by one workload are one Workload segment while the page does not shade.
+    #[test]
+    fn touching_bins_of_one_workload_are_one_workload_segment() {
+        let mut r = six_runs(false);
+        r.to = t(600);
+        assert_eq!(spans(&lanes_of(&r, 300)[0]), [(0, 600)]);
+    }
+
+    /// Item 313: on the Workload lane the hover gives the span of the merged segment in the workload line, and the
+    /// run's own span first; a segment no longer than the run leaves the run's block as it is.
+    #[test]
+    fn the_workload_hover_gives_the_stretch_and_the_run() {
+        let r = six_runs(false);
+        let lanes = lanes_shaded(&r, false);
+        let p = FormatProfile::en_us();
+        let run = &r.runs[2];
+        let stretch = lanes::segment_at(&lanes[0].segments, t(250).micros());
+        let lines = stretch_lines(run, stretch, &p, false, &DeviceNames::default());
+        let alone = Segment {
+            from: run.from.micros(),
+            to: run.to.micros(),
+            fill: Fill::Solid(Color32::WHITE),
+            text: None,
+        };
+        assert_eq!(
+            (
+                lines.get(0..2).map(<[String]>::to_vec),
+                stretch_lines(run, Some(&alone), &p, false, &DeviceNames::default()),
+            ),
+            (
+                Some(vec![
+                    format!(
+                        "{} ({})",
+                        span_text(&p, t(200), t(300), false),
+                        p.duration(100.0)
+                    ),
+                    format!(
+                        "Workload: {}, {} ({})",
+                        workload_text(Some(3)),
+                        span_text(&p, t(0), t(600), false),
+                        p.duration(600.0)
+                    ),
+                ]),
+                run_lines(run, &p, false, &DeviceNames::default()),
+            )
+        );
     }
 
     /// TL-AGG: the workload shares and the share not recorded of each bin, for the hover.

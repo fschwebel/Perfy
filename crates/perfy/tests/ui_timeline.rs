@@ -2583,6 +2583,111 @@ fn every_lane_hovers_its_bin_with_shares_in_both_themes() {
     }
 }
 
+/// Item 313: six touching 100 s runs of Compiling, the limiter changing at each and the confidence alternating between
+/// 0.9 and 0.5, per second over 900 s; `gap` leaves 100 s without a run after the third.
+fn six_compiling_runs(gap: bool) -> TimelineReply {
+    let limiters = ["CPU_ALL", "GPU", "CPU_1T", "GPU", "CPU_ALL", "GPU"];
+    let runs = limiters
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let from = 100 * i as i64 + if gap && i >= 3 { 100 } else { 0 };
+            let confidence = if i % 2 == 0 { 0.9 } else { 0.5 };
+            run(
+                from,
+                from + 100,
+                LabelState::Limited,
+                Some(l),
+                Some(3),
+                confidence,
+                None,
+            )
+        })
+        .collect();
+    let mut r = with_episodes(runs, TimelinePer::Second);
+    r.to = t(900);
+    r.episodes.clear();
+    r.sessions.clear();
+    r
+}
+
+/// The hover text of the Workload lane at `secs` seconds: whether it gives the stretch `[from, to)` of Compiling in
+/// its workload line (item 313).
+fn hovers_stretch(
+    h: &mut Harness<'static, App>,
+    look: Look,
+    secs: f32,
+    (from, to): (i64, i64),
+) -> bool {
+    use perfy::ui::pages::timeline::{span_text, workload_text};
+    let p = profile(look);
+    let line = format!(
+        "Workload: {}, {} (",
+        workload_text(Some(3)),
+        span_text(&p, t(from), t(to), false)
+    );
+    let at = lane_point(h, 0, secs);
+    hover_at(h, at);
+    let shown = shows(h, &line);
+    // Moved away, so that the next tooltip is the only one.
+    hover_at(h, egui::pos2(1.0, 1.0));
+    shown
+}
+
+/// Item 313: the six touching runs of Compiling are one Workload segment: hovering it over the first or the last run
+/// gives the stretch from the first run's start to the last run's end, in both themes.
+#[test]
+fn touching_runs_of_one_workload_hover_as_one_stretch_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(six_compiling_runs(false));
+        let mut h = timeline_harness(source, look);
+        assert_eq!(
+            (
+                hovers_stretch(&mut h, look, 50.0, (0, 600)),
+                hovers_stretch(&mut h, look, 550.0, (0, 600)),
+            ),
+            (true, true)
+        );
+    }
+}
+
+/// Item 313: with "Shade by confidence" on, runs of another confidence keep their own Workload segments: the hover
+/// gives no stretch, only the run's own block, in both themes.
+#[test]
+fn shaded_runs_of_another_confidence_hover_alone_in_both_themes() {
+    use perfy::ui::pages::timeline::workload_text;
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(six_compiling_runs(false));
+        let mut h = timeline_harness(source, look);
+        h.get_by_label("Shade by confidence").click();
+        h.run();
+        let at = lane_point(&h, 0, 250.0);
+        hover_at(&mut h, at);
+        let plain = format!("Workload: {}", workload_text(Some(3)));
+        assert_eq!(
+            (shows(&h, &plain), shows(&h, &format!("{plain}, "))),
+            (true, false)
+        );
+    }
+}
+
+/// Item 313: a gap between the third and the fourth run keeps a Workload segment either side of it, each hovering its
+/// own stretch, in both themes.
+#[test]
+fn a_gap_keeps_two_workload_stretches_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (source, _) = Labelled::new(six_compiling_runs(true));
+        let mut h = timeline_harness(source, look);
+        assert_eq!(
+            (
+                hovers_stretch(&mut h, look, 150.0, (0, 300)),
+                hovers_stretch(&mut h, look, 550.0, (400, 700)),
+            ),
+            (true, true)
+        );
+    }
+}
+
 /// TL-AGG: a click on a bin of any lane explains the bin's first second; "Per second" keeps the exact runs, so that
 /// a click selects the second under the pointer.
 #[test]

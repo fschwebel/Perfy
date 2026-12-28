@@ -1648,7 +1648,17 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   VR violet, Gaming teal, Compiling olive, Local AI sand, Virtual machine slate, Media mauve, General use sage,
   Rendering plum, DEC-172),
   with the workload name in the bar (black or white ink, at least 4.5:1, also at the lowest confidence shading); a
-  second without a workload stays the lane's background. The legend's first row names the workloads of the
+  second without a workload stays the lane's background. Touching runs (or strips) of one workload drawn alike are one
+  segment, named once, as in Measurements' lanes item (item 313, `lanes::merge_touching`; before, ten minutes of
+  Compiling with six limiter changes could read "Compiling" six times): the Limited by lane keeps one segment per run,
+  and with "Shade by confidence" on, runs of another confidence have another fill and stay apart. Hovering a merged
+  segment per second gives the stretch in the workload line, "Workload: Compiling, 13:00:00–13:10:00 (10 min 00 s)",
+  after the run's own span (tests: `timeline` `touching_runs_of_one_workload_are_one_workload_segment`,
+  `shaded_runs_of_another_confidence_keep_their_workload_segments`, `a_gap_keeps_a_workload_segment_either_side`,
+  `touching_bins_of_one_workload_are_one_workload_segment`, `the_workload_hover_gives_the_stretch_and_the_run`;
+  `ui_timeline` `touching_runs_of_one_workload_hover_as_one_stretch_in_both_themes`,
+  `shaded_runs_of_another_confidence_hover_alone_in_both_themes`, `a_gap_keeps_two_workload_stretches_in_both_themes`).
+  The legend's first row names the workloads of the
   visible range and "No workload"; the next lists the families, the states and, while Details draws the resource
   lanes, their roles: "Dominant", "On" and "Not saturated" (item 318, LEGEND-OFF: the word Explain gives the same
   state, `scores::NOT_SATURATED`, also in a resource lane's hover text, "empty while it is not saturated"; it read
