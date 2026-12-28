@@ -57,6 +57,13 @@ pub struct CorruptRow {
 /// (`advice_reads::NotReadSeries::entries`). The reason is an uncapped TEXT that only a damaged or tampered file makes
 /// long (the store writes the reason a read's refusal gave, a short text); read whole, a reason of 1 MiB was copied
 /// into every span and cause its row gave.
+///
+/// Item 624: the cut applies before any sorter of SQLite holds the reason. `rows_in`, `raw_rows_of_groups` and
+/// `raw_rows_in` sort their result rows, whose reason is already cut; `raw_blocks_of` groups the matching rows without
+/// their reason and then reads the cut reason of each returned group's first row by its id. BOUND: a call holds the
+/// cut reasons of the rows it returns, plus one whole reason at a time, which SQLite reads whole before `substr`
+/// applies (a stored reason of 1 MiB: about 1 MiB more at peak, whatever the number of matching rows; test
+/// `quarantine::tests::the_readers_hold_one_whole_reason_at_a_time`).
 pub const REASON_CHARS: usize = 240;
 
 /// A row moved to quarantine, as a reader of its origin's data sees it.
@@ -177,11 +184,16 @@ pub fn raw_blocks_of(
         return Ok(QuarantinedBlocks::default());
     }
     crate::interrupt::check()?;
-    // SQLite takes the bare columns of a group from the row that gives `min(id)`.
+    // Item 624 (BC-3711): the groups are formed from the key columns and `min(id)` alone, and each returned group's
+    // first row is then read by its id for its block and its cut reason. A `reason` among the grouped columns (a bare
+    // column of the GROUP BY) went into SQLite's sorter whole for every matching row, before the LIMIT and the
+    // `substr` applied: 100 rows of 1 MiB held about 103 MiB at peak for 2 or 3 rows returned.
     let mut st = conn.prepare(&format!(
-        "SELECT ts, block_end, substr(reason, 1, {REASON_CHARS}), origin, min(id) FROM quarantine \
-         WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
-         AND {} GROUP BY ts, block_end, origin ORDER BY ts, min(id) LIMIT ?6",
+        "SELECT q.ts, q.block_end, substr(q.reason, 1, {REASON_CHARS}), q.origin FROM \
+         (SELECT min(id) AS first FROM quarantine \
+          WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
+          AND {} GROUP BY ts, block_end, origin ORDER BY ts, min(id) LIMIT ?6) AS g \
+         JOIN quarantine q ON q.id = g.first ORDER BY q.ts, q.id",
         meets_sql("?3", "?4", "?5")
     ))?;
     // One row past `max` tells that more meet the range.
@@ -1016,5 +1028,212 @@ mod tests {
                 .map(|b| (b.ts.micros(), b.chunk))
                 .collect();
         assert_eq!(kinds, vec![(BASE, true), (BASE + 4 * HOUR, false)]);
+    }
+
+    /// `raw_blocks_of` as it was before item 624, its query whole (the reason a bare column of the GROUP BY): the
+    /// reference of [`the_moved_blocks_are_those_the_former_query_gave`].
+    fn blocks_before_624(
+        conn: &Connection,
+        group: GroupId,
+        series: SeriesId,
+        from: Timestamp,
+        to: Timestamp,
+        max: usize,
+    ) -> QuarantinedBlocks {
+        if from >= to {
+            return QuarantinedBlocks::default();
+        }
+        let mut st = conn
+            .prepare(&format!(
+                "SELECT ts, block_end, substr(reason, 1, {REASON_CHARS}), origin, min(id) FROM quarantine \
+                 WHERE ((origin = 'raw_chunk' AND series = ?1) OR (origin = 'raw_ticks' AND sample_group = ?2)) \
+                 AND {} GROUP BY ts, block_end, origin ORDER BY ts, min(id) LIMIT ?6",
+                meets_sql("?3", "?4", "?5")
+            ))
+            .expect("prepare");
+        let limit = i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1);
+        let rows = st
+            .query_map(
+                (
+                    i64::from(series.0),
+                    i64::from(group.0),
+                    from.micros(),
+                    to.micros(),
+                    day_of(from),
+                    limit,
+                ),
+                |r| block_row(r, 0),
+            )
+            .expect("query");
+        let mut out = QuarantinedBlocks::default();
+        let mut seen = std::collections::HashSet::new();
+        for (n, row) in rows.enumerate() {
+            let block = row.expect("row");
+            if n >= max {
+                out.more = true;
+                break;
+            }
+            if seen.insert((block.ts.micros(), block.end.micros(), block.chunk)) {
+                out.blocks.push(block);
+            }
+        }
+        out
+    }
+
+    /// Item 624 (BC-3711): over crafted quarantine tables (both raw origins and a process block, rows of the series,
+    /// of another series or group and without either, copies of one block with other reasons, ids out of time order,
+    /// damaged, inverted and missing ends, blocks across midnight, reasons longer than the cut in two-byte
+    /// characters) and ranges and bounds, `raw_blocks_of`, which groups without the reason and reads each first row's
+    /// reason by its id, returns the same blocks, reasons and `more` as the former query.
+    #[test]
+    fn the_moved_blocks_are_those_the_former_query_gave() {
+        const G1: GroupId = GroupId(1);
+        let dir = TestDir::new("quarantine-raw-blocks-differential");
+        let (w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let s = series[&G1][0];
+        let conn = w.connection();
+        let long = "\u{e9}".repeat(REASON_CHARS + 60);
+        let mut returned = 0usize;
+        let mut cut = 0usize;
+        perfy_testkit::check("quarantine-raw-blocks-differential", 400, |rng, _| {
+            conn.execute_batch("BEGIN; DELETE FROM quarantine")
+                .map_err(|e| e.to_string())?;
+            let offset = rng.range_i64(0, 10_000);
+            let n = rng.range_i64(0, 24);
+            for i in 0..n {
+                let origin =
+                    ["raw_chunk", "raw_chunk", "raw_ticks", "proc_block"][rng.below(4) as usize];
+                let start =
+                    BASE + rng.range_i64(-6, 30) * HOUR + rng.range_i64(0, 2) * 20 * 60 * SECOND;
+                let end = match rng.below(8) {
+                    0 => None,
+                    1 => Some(i64::MAX - rng.range_i64(0, 1)),
+                    _ => Some(start + rng.range_i64(-1, 6) * HOUR),
+                };
+                let in_series =
+                    |rng: &mut perfy_testkit::Rng, own: i64, other: i64| match rng.below(6) {
+                        0 => None,
+                        1 => Some(other),
+                        _ => Some(own),
+                    };
+                let row_series = in_series(rng, i64::from(s.0), i64::from(s.0) + 1);
+                let group = in_series(rng, i64::from(G1.0), i64::from(G1.0) + 1);
+                for copy in 0..rng.range_i64(1, 3) {
+                    let reason = match rng.below(5) {
+                        0 => long.clone(),
+                        r => format!("reason {r} {copy}"),
+                    };
+                    // Distinct ids out of the rows' order (10,007 is prime).
+                    let id = (offset + (i * 3 + copy) * 7_919) % 10_007 + 1;
+                    conn.execute(
+                        "INSERT INTO quarantine (id, ts, origin, origin_id, reason, data, sample_group, series, \
+                         block_end) VALUES (?1, ?2, ?3, ?1, ?4, x'', ?5, ?6, ?7)",
+                        (id, start, origin, &reason, group, row_series, end),
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
+            conn.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+            let from = BASE + rng.range_i64(-6, 30) * HOUR;
+            let to = from + rng.range_i64(-1, 30) * HOUR;
+            let max = rng.range_i64(0, 8) as usize;
+            let got =
+                raw_blocks_of(conn, G1, s, ts(from), ts(to), max).map_err(|e| e.to_string())?;
+            let want = blocks_before_624(conn, G1, s, ts(from), ts(to), max);
+            returned += got.blocks.len();
+            cut += got
+                .blocks
+                .iter()
+                .filter(|b| b.reason.chars().count() == REASON_CHARS)
+                .count();
+            (got == want).then_some(()).ok_or_else(|| {
+                format!("[{from}, {to}) max {max}: {got:?}, before item 624 {want:?}")
+            })
+        });
+        if perfy_testkit::prop::whole_campaigns() {
+            assert!(
+                returned > 400 && cut > 40,
+                "the campaign returned blocks ({returned}) and cut reasons ({cut})"
+            );
+        }
+    }
+
+    /// Item 624 (BC-3711): with SQLite's heap limited to 8 MiB, each reader of the quarantine table reads blocks
+    /// among 16 rows whose reasons are 1 MiB each, and returns them cut. `raw_blocks_of` grouped the matching rows
+    /// with their whole reason in SQLite's sorter before the LIMIT and the `substr` applied, so the call needed the sum
+    /// of the reasons (about 16 MiB here) and failed out of memory. The others sort result rows whose reason is
+    /// already cut. Alone in a process of its own: the heap limit is the whole process's.
+    #[test]
+    fn the_readers_hold_one_whole_reason_at_a_time() {
+        use crate::inventory::tests::fresh;
+        const NAME: &str = "quarantine::tests::the_readers_hold_one_whole_reason_at_a_time";
+        if !fresh::is_child(NAME) {
+            return fresh::run(NAME);
+        }
+        const G1: GroupId = GroupId(1);
+        const ROWS: i64 = 16;
+        const LIMIT: i64 = 8 << 20;
+        let dir = TestDir::new("quarantine-sorter-memory");
+        let (w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let s = series[&G1][0];
+        let conn = w.connection();
+        // One chunk of the series per hour, each its own block, in one transaction (each reason is written once).
+        conn.execute_batch("BEGIN").expect("begin");
+        for i in 0..ROWS {
+            conn.execute(
+                "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                 VALUES (?1, 'raw_chunk', ?2, printf('%.*c', ?3, 'x'), x'', 1, ?4, ?5)",
+                (
+                    BASE + i * HOUR,
+                    i,
+                    1i64 << 20,
+                    i64::from(s.0),
+                    BASE + (i + 1) * HOUR,
+                ),
+            )
+            .expect("insert");
+        }
+        conn.execute_batch("COMMIT").expect("commit");
+        let limit = crate::testutil::heap_limit(conn, LIMIT);
+        let (from, to) = (ts(BASE), ts(BASE + DAY));
+        let lengths = |reasons: Vec<&String>| -> Vec<usize> {
+            reasons.into_iter().map(|r| r.chars().count()).collect()
+        };
+        let blocks = raw_blocks_of(conn, G1, s, from, to, 4)
+            .map(|r| {
+                (
+                    lengths(r.blocks.iter().map(|b| &b.reason).collect()),
+                    r.more,
+                )
+            })
+            .map_err(|e| e.to_string());
+        let of_groups = raw_rows_of_groups(conn, &[G1], from, to, 4)
+            .map(|r| {
+                (
+                    lengths(r.rows.iter().map(|q| &q.block.reason).collect()),
+                    r.more,
+                )
+            })
+            .map_err(|e| e.to_string());
+        let all = raw_rows_in(conn, from, to)
+            .map(|r| r.len())
+            .map_err(|e| e.to_string());
+        let listed = rows_in(conn, Origin::RawChunk, from, to)
+            .map(|r| r.len())
+            .map_err(|e| e.to_string());
+        let four = vec![REASON_CHARS; 4];
+        assert_eq!(
+            (limit, blocks, of_groups, all, listed),
+            (
+                LIMIT,
+                Ok((four.clone(), true)),
+                Ok((four, true)),
+                Ok(16),
+                Ok(16)
+            ),
+            "the heap limit set; every reader returned its rows with the reasons cut"
+        );
     }
 }
