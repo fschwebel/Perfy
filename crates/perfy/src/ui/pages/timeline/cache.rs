@@ -18,6 +18,9 @@
 //!
 //! - Item 531: an answer holds the reply and the spans whose stored labels were not read ([`Answered`]), made safe
 //!   to draw when the answer is taken.
+//! - Item 618: an answer also holds the start of the end of its range that the classifier had not labelled, or the
+//!   service not stored, when it was taken ([`pending_from`], from the live labels the window receives); such an
+//!   answer is asked once more when the classifier's live labels have passed its range ([`AGAIN_AFTER_US`]).
 //!
 //! The replies are shared (`Arc`), so that a page keeps the one it shows without copying its runs at every frame.
 //! Each answer taken has a revision of its own ([`TimelineCache::revised`]): Bottlenecks keeps what it builds from
@@ -32,6 +35,7 @@ use perfy_wire::timeline::{
     EpisodeLine, MAX_NOT_READ, Name, NameSeconds, SessionLine, TimelineNotRead, TimelinePer,
     TimelineReply, TimelineRequest, TimelineRun,
 };
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -87,6 +91,10 @@ pub struct Answered {
     /// Review 531-window-2: the not-read spans left out, older than those kept: the service's count and those this
     /// window left out past its own cap. Their seconds read as gaps, so the pages say that some were left out.
     pub not_read_left_out: u32,
+    /// Item 618: the start of the end of the range that the classifier had not labelled, or the service not stored
+    /// yet, when the answer was taken ([`pending_from`]); within the range, after every run. Its seconds are not
+    /// gaps: the pages neither hatch them nor count them as not recorded.
+    pub pending: Option<Timestamp>,
 }
 
 impl Answered {
@@ -95,6 +103,95 @@ impl Answered {
         let i = self.not_read.partition_point(|s| s.1 <= t);
         self.not_read.get(i).copied().filter(|s| s.0 <= t)
     }
+
+    /// Item 618: the end of the part of the range the answer tells about: the start of its pending end, else the
+    /// range's end.
+    pub fn labelled_to(&self) -> Timestamp {
+        self.pending.map_or(self.reply.to, |p| p.min(self.reply.to))
+    }
+
+    /// Item 618: the pending end of the range, `(from, to)`, when it holds the second `t`.
+    pub fn pending_at(&self, t: Timestamp) -> Option<(Timestamp, Timestamp)> {
+        let from = self.pending?;
+        (from <= t && t < self.reply.to).then_some((from, self.reply.to))
+    }
+}
+
+/// Item 618: how far the stored labels may lag behind the live ones and still be taken as not stored yet: the writer
+/// commits its stage rows once 5 s of ticks are pending (`perfy_store::writer::StagePolicy`, a test ties the two),
+/// with a wide margin for a busy writer. A second the live labels hold farther back that the answer lacks is a gap.
+pub const STORED_WITHIN_US: i64 = 30_000_000;
+
+/// Item 618: how long after the end of a range with a pending end the classifier's latest live label must be before
+/// the range is asked once more: the stage interval (5 s) and 2 s, so that the service has stored the range's last
+/// labels when it answers (a test ties it to `perfy_store::writer::StagePolicy`).
+pub const AGAIN_AFTER_US: i64 = 7_000_000;
+
+const SECOND_US: i64 = 1_000_000;
+
+/// Item 618: the classifier's live labels as the window holds them when an answer is taken or a key is asked: the
+/// ticks of the 15-minute ring of `label.state` on `sys` (µs, ascending; [`crate::ui::model::Model::label_ring`]) and
+/// the clock. Nothing when the catalogue has no live label.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveLabels<'a> {
+    pub ring: Option<&'a VecDeque<(i64, f64)>>,
+    pub now: Timestamp,
+}
+
+impl LiveLabels<'_> {
+    /// No live label (a service without the classifier, or none received yet).
+    pub const NONE: LiveLabels<'static> = LiveLabels {
+        ring: None,
+        now: Timestamp::from_micros(0),
+    };
+
+    /// The tick of the latest live label while the classifier labels live: no older than the age at which the top
+    /// bar calls the label stale ([`crate::ui::app::LABEL_STALE_US`]).
+    fn current(&self) -> Option<i64> {
+        let (latest, _) = *self.ring?.back()?;
+        (self.now.micros().saturating_sub(latest) <= crate::ui::app::LABEL_STALE_US)
+            .then_some(latest)
+    }
+
+    /// Whether a range ending at `to` whose answer had a pending end is to be asked once more: the classifier's latest
+    /// live label is [`AGAIN_AFTER_US`] past `to`, or the classifier no longer labels live (its pending end will not
+    /// be labelled: the next answer shows it as it is stored).
+    fn passed(&self, to: Timestamp) -> bool {
+        self.current()
+            .is_none_or(|latest| latest >= to.micros().saturating_add(AGAIN_AFTER_US))
+    }
+}
+
+/// Item 618 (BC-3789): the start of the pending end of `reply` with the live labels `live`, if it has one: the part
+/// after its last run that the classifier had not labelled, or the service not stored, when the answer was taken. A
+/// label comes about 3 s after its second, and the service reads only the labels the writer has committed (every
+/// 5 s), so that a range asked at the live edge ended in seconds no run covers, counted and hatched as "Not
+/// recorded". None while the classifier does not label live (the top bar's "label stale"): those seconds are gaps.
+/// Without a workload filter, the end starts at the first second after the last run that the live labels hold, at
+/// most [`STORED_WITHIN_US`] before the latest (the seconds before it that they do not hold are a gap: the collector
+/// did not label them); under a filter, whose runs leave out the other workloads' seconds, after the latest live
+/// label. Never before the end of a not-read span (item 531): those seconds were stored.
+pub fn pending_from(answered: &Answered, live: &LiveLabels) -> Option<Timestamp> {
+    let latest = live.current()?;
+    let ring = live.ring?;
+    let reply = &answered.reply;
+    let end = reply
+        .runs
+        .iter()
+        .map(|r| r.to)
+        .chain(answered.not_read.last().map(|s| s.1))
+        .max()
+        .map_or(reply.from, |e| e.max(reply.from))
+        .micros();
+    let from = if reply.workload.is_some() || latest < end {
+        end.max(latest.saturating_add(SECOND_US))
+    } else {
+        let floor = end.max(latest.saturating_sub(STORED_WITHIN_US));
+        let i = ring.partition_point(|(t, _)| *t < floor);
+        ring.get(i).map_or(floor, |(t, _)| *t)
+    };
+    let from = from.max(reply.from.micros());
+    (from < reply.to.micros()).then(|| Timestamp::from_micros(from))
 }
 
 impl std::ops::Deref for Answered {
@@ -111,6 +208,7 @@ impl From<TimelineReply> for Answered {
             reply,
             not_read: Vec::new(),
             not_read_left_out: 0,
+            pending: None,
         }
     }
 }
@@ -140,6 +238,7 @@ impl From<TimelineNotRead> for Answered {
             not_read_left_out: t
                 .not_read_left_out
                 .saturating_add(u32::try_from(over).unwrap_or(u32::MAX)),
+            pending: None,
         }
     }
 }
@@ -153,6 +252,7 @@ pub fn answer_bytes(answer: &Answer) -> usize {
                 reply,
                 not_read,
                 not_read_left_out: _,
+                pending: _,
             } = &**a;
             reply_bytes(reply)
                 .saturating_add(list_bytes(not_read, |_| 0))
@@ -293,6 +393,12 @@ struct Entry {
     used: u64,
     /// The bytes the answer holds ([`answer_bytes`]), 0 without one.
     bytes: usize,
+    /// Item 618: the answer has a pending end ([`Answered::pending`]) and is asked once more once the classifier has
+    /// labelled it ([`LiveLabels::passed`]).
+    again: bool,
+    /// Item 618: the request in flight, or the answer, is that one more ask: its answer is not asked again for its
+    /// own pending end, so that a service whose store lags more than [`AGAIN_AFTER_US`] is not asked at every answer.
+    retried: bool,
 }
 
 impl Entry {
@@ -301,6 +407,11 @@ impl Entry {
     fn due(&self, connection: Option<Timestamp>) -> bool {
         self.request.is_none()
             && (self.answer.is_none() || self.stale || self.connection != connection)
+    }
+
+    /// Item 618: whether the key is to be sent once more for its pending end with the live labels `live`.
+    fn due_again(&self, live: &LiveLabels) -> bool {
+        self.request.is_none() && self.again && live.passed(self.key.to)
     }
 }
 
@@ -356,18 +467,25 @@ impl TimelineCache {
         self.entries.iter().find(|e| e.key == *key)
     }
 
-    /// Takes the answer of `request` over the connection `connection`; `false` if it is not a request of the cache
-    /// (a late answer of a request already superseded included).
+    /// Takes the answer of `request` over the connection `connection`, its pending end found with the live labels
+    /// `live` ([`pending_from`]); `false` if it is not a request of the cache (a late answer of a request already
+    /// superseded included).
     pub fn accept(
         &mut self,
         request: u64,
         result: Result<impl Into<Answered>, SourceError>,
         connection: Option<Timestamp>,
+        live: &LiveLabels,
     ) -> bool {
         let Some(entry) = self.entries.iter_mut().find(|e| e.request == Some(request)) else {
             return false;
         };
-        let answer = result.map(|r| Arc::new(r.into()));
+        let answer = result.map(|r| {
+            let mut answered: Answered = r.into();
+            answered.pending = pending_from(&answered, live);
+            Arc::new(answered)
+        });
+        entry.again = !entry.retried && matches!(&answer, Ok(a) if a.pending.is_some());
         entry.bytes = answer_bytes(&answer);
         entry.request = None;
         *entry.answer = Some(answer);
@@ -406,6 +524,11 @@ impl TimelineCache {
         match self.entries.iter_mut().find(|e| e.request == Some(request)) {
             Some(entry) => {
                 entry.request = None;
+                // Item 618: one more ask that was not sent is still owed.
+                if entry.retried {
+                    entry.retried = false;
+                    entry.again = true;
+                }
                 true
             }
             None => false,
@@ -419,25 +542,32 @@ impl TimelineCache {
         }
     }
 
-    /// Whether `key` is to be sent on `connection`, and counts the ask (the key is kept rather than another).
-    fn due(&mut self, key: Key, connection: Option<Timestamp>) -> bool {
+    /// Whether `key` is to be sent on `connection` with the live labels `live`, and counts the ask (the key is kept
+    /// rather than another): `Some(true)` when only its pending end makes it due ([`Entry::due_again`]).
+    fn due(&mut self, key: Key, connection: Option<Timestamp>, live: &LiveLabels) -> Option<bool> {
         self.clock = self.clock.saturating_add(1);
         let clock = self.clock;
         match self.entries.iter_mut().find(|e| e.key == key) {
             Some(e) => {
                 e.used = clock;
-                e.due(connection)
+                if e.due(connection) {
+                    Some(false)
+                } else {
+                    e.due_again(live).then_some(true)
+                }
             }
-            None => true,
+            None => Some(false),
         }
     }
 
-    /// Records `request`, sent for `key` on `connection`; a new key takes the place of the least recently asked one
-    /// without a request in flight once [`MAX_ENTRIES`] are kept.
-    fn sent(&mut self, key: Key, request: u64, connection: Option<Timestamp>) {
+    /// Records `request`, sent for `key` on `connection` (`retry`: once more for its pending end); a new key takes the
+    /// place of the least recently asked one without a request in flight once [`MAX_ENTRIES`] are kept.
+    fn sent(&mut self, key: Key, request: u64, connection: Option<Timestamp>, retry: bool) {
         if let Some(e) = self.entries.iter_mut().find(|e| e.key == key) {
             e.request = Some(request);
             e.connection = connection;
+            e.retried = retry;
+            e.again = false;
             return;
         }
         if self.entries.len() >= MAX_ENTRIES
@@ -459,19 +589,28 @@ impl TimelineCache {
             connection,
             used: self.clock,
             bytes: 0,
+            again: false,
+            retried: retry,
         });
     }
 }
 
-/// Asks the runs of `key` unless they are answered on this connection or in flight; nothing while the service is not
-/// connected (the answers kept stay readable).
+/// Asks the runs of `key` unless they are answered on this connection or in flight, or once more when its answer's
+/// pending end is labelled (item 618); nothing while the service is not connected (the answers kept stay readable).
 pub fn ask(app: &mut App, key: Key) {
     let connection = app.model.connected_at;
-    if !app.model.is_connected() || !app.timelines.due(key, connection) {
+    if !app.model.is_connected() {
         return;
     }
+    let live = LiveLabels {
+        ring: app.model.label_ring(),
+        now: app.clock.now_utc(),
+    };
+    let Some(retry) = app.timelines.due(key, connection, &live) else {
+        return;
+    };
     let request = app.request_id();
-    app.timelines.sent(key, request, connection);
+    app.timelines.sent(key, request, connection, retry);
     app.send(Command::Timeline {
         request,
         query: TimelineRequest {
@@ -526,9 +665,9 @@ mod tests {
     ) -> Vec<u64> {
         let mut sent = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            if cache.due(*k, connection) {
+            if cache.due(*k, connection, &LiveLabels::NONE).is_some() {
                 let request = first + i as u64;
-                cache.sent(*k, request, connection);
+                cache.sent(*k, request, connection, false);
                 sent.push(request);
             }
         }
@@ -542,7 +681,7 @@ mod tests {
         let on = Some(t(-5));
         assert_eq!(ask_all(&mut c, &[key(0), key(0), key(0)], on, 1), [1]);
         assert!(c.is_pending(&key(0)));
-        assert!(c.accept(1, Ok(reply(0)), on));
+        assert!(c.accept(1, Ok(reply(0)), on, &LiveLabels::NONE));
         assert!(!c.is_pending(&key(0)));
         assert_eq!(ask_all(&mut c, &[key(0)], on, 2), Vec::<u64>::new());
         assert_eq!(ask_all(&mut c, &[key(10)], on, 3), [3]);
@@ -559,7 +698,7 @@ mod tests {
         let on = Some(t(-5));
         ask_all(&mut c, &[key(0)], on, 1);
         let refused = SourceError::new(ErrorKind::Server, "refused");
-        assert!(c.accept(1, Err::<TimelineReply, _>(refused), on));
+        assert!(c.accept(1, Err::<TimelineReply, _>(refused), on, &LiveLabels::NONE));
         for i in 0..10 {
             assert!(ask_all(&mut c, &[key(0)], on, 10 + i).is_empty());
         }
@@ -578,10 +717,13 @@ mod tests {
         assert!(!c.superseded(1), "once");
         assert!(!c.is_pending(&key(0)));
         assert_eq!(ask_all(&mut c, &[key(0)], on, 2), [2]);
-        assert!(!c.accept(1, Ok(reply(0)), on), "the replaced request");
-        assert!(c.accept(2, Ok(reply(0)), on));
         assert!(
-            !c.accept(99, Ok(reply(0)), on),
+            !c.accept(1, Ok(reply(0)), on, &LiveLabels::NONE),
+            "the replaced request"
+        );
+        assert!(c.accept(2, Ok(reply(0)), on, &LiveLabels::NONE));
+        assert!(
+            !c.accept(99, Ok(reply(0)), on, &LiveLabels::NONE),
             "not a request of the cache"
         );
     }
@@ -592,17 +734,17 @@ mod tests {
         let mut c = TimelineCache::default();
         let (first, second) = (Some(t(-5)), Some(t(500)));
         ask_all(&mut c, &[key(0)], first, 1);
-        c.accept(1, Ok(reply(0)), first);
+        c.accept(1, Ok(reply(0)), first, &LiveLabels::NONE);
         c.refresh();
         assert_eq!(ask_all(&mut c, &[key(0)], first, 2), [2]);
         assert!(matches!(c.answer(&key(0)), Some(Ok(_))), "kept meanwhile");
         assert!(ask_all(&mut c, &[key(0)], first, 3).is_empty(), "in flight");
-        c.accept(2, Ok(reply(0)), first);
+        c.accept(2, Ok(reply(0)), first, &LiveLabels::NONE);
         assert!(ask_all(&mut c, &[key(0)], first, 4).is_empty());
         assert_eq!(ask_all(&mut c, &[key(0)], second, 5), [5]);
         assert!(matches!(c.answer(&key(0)), Some(Ok(_))), "kept meanwhile");
         // A request sent before a reconnection is answered over the new connection: it is current.
-        c.accept(5, Ok(reply(0)), second);
+        c.accept(5, Ok(reply(0)), second, &LiveLabels::NONE);
         assert!(ask_all(&mut c, &[key(0)], second, 6).is_empty());
     }
 
@@ -616,17 +758,17 @@ mod tests {
         assert_eq!(revision(&c, key(0)), None);
         ask_all(&mut c, &[key(0), key(10)], on, 1);
         assert_eq!(revision(&c, key(0)), None, "asked, not answered");
-        c.accept(1, Ok(reply(0)), on);
+        c.accept(1, Ok(reply(0)), on, &LiveLabels::NONE);
         let first = revision(&c, key(0)).expect("answered");
         assert!(matches!(c.revised(&key(0)), Some((_, Ok(_)))));
         assert_eq!(revision(&c, key(0)), Some(first), "a read leaves it");
-        c.accept(2, Ok(reply(10)), on);
+        c.accept(2, Ok(reply(10)), on, &LiveLabels::NONE);
         assert_eq!(revision(&c, key(0)), Some(first), "another key's answer");
         assert_ne!(revision(&c, key(10)), Some(first), "another key");
         c.refresh();
         ask_all(&mut c, &[key(0)], on, 3);
         assert_eq!(revision(&c, key(0)), Some(first), "kept while asked again");
-        c.accept(3, Ok(reply(0)), on);
+        c.accept(3, Ok(reply(0)), on, &LiveLabels::NONE);
         assert_ne!(
             revision(&c, key(0)),
             Some(first),
@@ -711,7 +853,7 @@ mod tests {
         let sent = ask_all(&mut c, &keys, on, 1);
         // The first stays in flight; the others are answered.
         for r in sent.iter().skip(1) {
-            c.accept(*r, Ok(reply(0)), on);
+            c.accept(*r, Ok(reply(0)), on, &LiveLabels::NONE);
         }
         // The second key was asked again last: the third is the least recently asked one answered.
         assert!(ask_all(&mut c, &[keys[1]], on, 100).is_empty());
@@ -721,5 +863,229 @@ mod tests {
         assert!(c.answer(&keys[1]).is_some());
         assert!(c.answer(&keys[2]).is_none(), "left");
         assert!(c.is_pending(&key(10_000)));
+    }
+
+    /// A run of `[from, to)` s, limited by nothing.
+    fn idle(from: i64, to: i64) -> TimelineRun {
+        TimelineRun {
+            from: t(from),
+            to: t(to),
+            seconds: u32::try_from(to - from).unwrap_or(0),
+            state: perfy_wire::timeline::LabelState::Idle,
+            limiter: None,
+            also_on: Vec::new(),
+            workload: None,
+            confidence: None,
+            reason: None,
+            tags: Vec::new(),
+        }
+    }
+
+    /// The live label ring of the seconds `[from, to)`.
+    fn ring(from: i64, to: i64) -> VecDeque<(i64, f64)> {
+        (from..to).map(|s| (t(s).micros(), 4.0)).collect()
+    }
+
+    fn live(ring: &VecDeque<(i64, f64)>, now: i64) -> LiveLabels<'_> {
+        LiveLabels {
+            ring: Some(ring),
+            now: t(now),
+        }
+    }
+
+    /// The reply of `key(0)` (15 minutes) with `runs`.
+    fn with_runs(runs: Vec<TimelineRun>) -> TimelineReply {
+        TimelineReply { runs, ..reply(0) }
+    }
+
+    /// Item 618 (BC-3789): the end of a range asked at the live edge that no run covers, the seconds the classifier
+    /// had not labelled yet when the answer came (runs stop 3 s before the end, the latest label 4 s before the
+    /// clock), is pending, not a gap.
+    #[test]
+    fn the_unlabelled_end_of_a_range_is_pending() {
+        let r = ring(0, 897);
+        let reply = with_runs(vec![idle(0, 897)]);
+        assert_eq!(
+            pending_from(&Answered::from(reply), &live(&r, 900)),
+            Some(t(897))
+        );
+    }
+
+    /// Item 618: the seconds the live labels hold after the last run, which the service had not stored yet (it reads
+    /// the labels the writer commits every 5 s), are pending too.
+    #[test]
+    fn labelled_seconds_not_stored_yet_are_pending() {
+        let r = ring(0, 897);
+        let reply = with_runs(vec![idle(0, 890)]);
+        assert_eq!(
+            pending_from(&Answered::from(reply), &live(&r, 900)),
+            Some(t(890))
+        );
+    }
+
+    /// Item 618: the seconds after the last run that the live labels do not hold (the collector stopped, then
+    /// started again at 880 s) stay a gap; the pending end starts at the first live label after them.
+    #[test]
+    fn unlabelled_seconds_before_the_live_labels_stay_a_gap() {
+        let r = ring(880, 897);
+        let reply = with_runs(vec![idle(0, 600)]);
+        assert_eq!(
+            pending_from(&Answered::from(reply), &live(&r, 900)),
+            Some(t(880))
+        );
+    }
+
+    /// Item 618: live labels that the answer lacks farther back than `STORED_WITHIN_US` from the latest are a gap.
+    #[test]
+    fn labels_missing_far_behind_the_live_edge_stay_a_gap() {
+        let r = ring(0, 897);
+        let reply = with_runs(vec![idle(0, 600)]);
+        let floor = 896 - STORED_WITHIN_US / SECOND_US;
+        assert_eq!(
+            pending_from(&Answered::from(reply), &live(&r, 900)),
+            Some(t(floor))
+        );
+    }
+
+    /// Item 618: while the classifier does not label live (its latest label older than the top bar's staleness),
+    /// nothing is pending: the end that no run covers is a gap.
+    #[test]
+    fn nothing_is_pending_while_the_label_is_stale() {
+        let r = ring(0, 897);
+        let reply = with_runs(vec![idle(0, 897)]);
+        let stale = 896 + crate::ui::app::LABEL_STALE_US / SECOND_US + 1;
+        assert_eq!(pending_from(&Answered::from(reply), &live(&r, stale)), None);
+    }
+
+    /// Item 618: under a workload filter, whose runs leave the other workloads out, only the seconds after the latest
+    /// live label are pending.
+    #[test]
+    fn under_a_filter_only_the_seconds_after_the_latest_label_are_pending() {
+        let r = ring(0, 897);
+        let reply = TimelineReply {
+            workload: Some(3),
+            ..with_runs(vec![idle(0, 600)])
+        };
+        assert_eq!(
+            pending_from(&Answered::from(reply), &live(&r, 900)),
+            Some(t(897))
+        );
+    }
+
+    /// Item 618: the seconds of a not-read span after the last run (item 531) were stored: the pending end starts after
+    /// it.
+    #[test]
+    fn a_not_read_span_at_the_end_is_not_pending() {
+        let r = ring(0, 897);
+        let mut answered = Answered::from(with_runs(vec![idle(0, 880)]));
+        answered.not_read = vec![(t(880), t(893))];
+        assert_eq!(pending_from(&answered, &live(&r, 900)), Some(t(893)));
+    }
+
+    /// Item 618: nothing is pending without a live label, or when the runs reach the end of the range.
+    #[test]
+    fn nothing_is_pending_without_labels_or_with_runs_to_the_end() {
+        let r = ring(0, 897);
+        let cases = [
+            pending_from(
+                &Answered::from(with_runs(vec![idle(0, 897)])),
+                &LiveLabels::NONE,
+            ),
+            pending_from(
+                &Answered::from(with_runs(vec![idle(0, 897)])),
+                &live(&VecDeque::new(), 900),
+            ),
+            pending_from(
+                &Answered::from(with_runs(vec![idle(0, 900)])),
+                &live(&r, 900),
+            ),
+        ];
+        assert_eq!(cases, [None, None, None]);
+    }
+
+    /// Item 618: an answer with a pending end is asked once more once the latest live label is `AGAIN_AFTER_US` past
+    /// its range, not before; the answer of that ask is not asked again for its own pending end; "Refresh" still
+    /// asks it.
+    #[test]
+    fn a_pending_end_is_asked_once_more_once_labelled() {
+        let mut c = TimelineCache::default();
+        let on = Some(t(-5));
+        let k = key(0);
+        let asks = |c: &mut TimelineCache, labelled: i64| {
+            let r = ring(0, labelled);
+            c.due(k, on, &live(&r, labelled + 3))
+        };
+        assert_eq!(asks(&mut c, 897), Some(false), "a new key");
+        c.sent(k, 1, on, false);
+        let r = ring(0, 897);
+        assert!(c.accept(1, Ok(with_runs(vec![idle(0, 897)])), on, &live(&r, 900)));
+        // The latest label of `ring(0, n)` is the second n - 1.
+        let after = 900 + AGAIN_AFTER_US / SECOND_US;
+        let before: Vec<Option<bool>> = (897..=after).map(|n| asks(&mut c, n)).collect();
+        assert!(before.iter().all(Option::is_none), "{before:?}");
+        assert_eq!(asks(&mut c, after + 1), Some(true), "once labelled");
+        c.sent(k, 2, on, true);
+        // The store lagged more: the answer of the ask once more is pending again.
+        let r = ring(0, after + 1);
+        assert!(c.accept(
+            2,
+            Ok(with_runs(vec![idle(0, 890)])),
+            on,
+            &live(&r, after + 4)
+        ));
+        assert!(matches!(c.answer(&k), Some(Ok(a)) if a.pending.is_some()));
+        assert_eq!(asks(&mut c, after + 600), None, "asked once more only");
+        c.refresh();
+        assert_eq!(asks(&mut c, after + 601), Some(false));
+    }
+
+    /// Item 618: a pending end is asked once more when the classifier stops labelling live (the next answer shows the
+    /// end as stored); an answer without a pending end is not.
+    #[test]
+    fn a_pending_end_is_asked_again_when_the_label_goes_stale() {
+        let mut c = TimelineCache::default();
+        let on = Some(t(-5));
+        let (pending, whole) = (key(0), key(1_000));
+        ask_all(&mut c, &[pending, whole], on, 1);
+        let r = ring(0, 897);
+        c.accept(1, Ok(with_runs(vec![idle(0, 897)])), on, &live(&r, 900));
+        let whole_reply = TimelineReply {
+            runs: vec![idle(1_000, 1_900)],
+            ..reply(1_000)
+        };
+        c.accept(2, Ok(whole_reply), on, &live(&r, 900));
+        let stale = live(&r, 896 + crate::ui::app::LABEL_STALE_US / SECOND_US + 1);
+        assert_eq!(
+            (c.due(pending, on, &stale), c.due(whole, on, &stale)),
+            (Some(true), None)
+        );
+    }
+
+    /// Item 618: an ask once more that the session replaced unsent (BC-2963) is still owed.
+    #[test]
+    fn a_superseded_ask_once_more_is_still_owed() {
+        let mut c = TimelineCache::default();
+        let on = Some(t(-5));
+        let k = key(0);
+        ask_all(&mut c, &[k], on, 1);
+        let r = ring(0, 897);
+        c.accept(1, Ok(with_runs(vec![idle(0, 897)])), on, &live(&r, 900));
+        let late = ring(0, 920);
+        assert_eq!(c.due(k, on, &live(&late, 922)), Some(true));
+        c.sent(k, 2, on, true);
+        assert!(c.superseded(2));
+        assert_eq!(c.due(k, on, &live(&late, 923)), Some(true));
+    }
+
+    /// Item 618: the stored labels lag the live ones by up to the writer's stage interval
+    /// (`perfy_store::writer::StagePolicy`): the ask once more waits longer than it, and a lag within it is taken as
+    /// not stored yet.
+    #[test]
+    fn the_waits_cover_the_stage_interval() {
+        let stage = perfy_store::writer::StagePolicy::default().interval_us;
+        assert!(
+            AGAIN_AFTER_US > stage && STORED_WITHIN_US > AGAIN_AFTER_US,
+            "{stage} {AGAIN_AFTER_US} {STORED_WITHIN_US}"
+        );
     }
 }

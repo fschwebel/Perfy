@@ -51,9 +51,10 @@ fn empty() -> TimelineReply {
 /// `key` sent as `request` and answered with `reply`, on one connection.
 fn answered(c: &mut TimelineCache, key: Key, request: u64, reply: TimelineReply) {
     let on = Some(t(-5));
-    assert!(c.due(key, on), "{key:?} is to be asked");
-    c.sent(key, request, on);
-    assert!(c.accept(request, Ok(reply), on));
+    let due = c.due(key, on, &LiveLabels::NONE).is_some();
+    assert!(due, "{key:?} is to be asked");
+    c.sent(key, request, on, false);
+    assert!(c.accept(request, Ok(reply), on, &LiveLabels::NONE));
 }
 
 /// Item 310: an answer counts the reply with the two counters of its `Arc`, the capacity of each list and the bytes
@@ -343,8 +344,8 @@ fn past_max_bytes_the_least_recently_asked_answer_leaves_first() {
     assert!(c.answer(&key(1)).is_some() && c.answer(&key(2)).is_some());
     c.refresh();
     let on = Some(t(-5));
-    assert!(c.due(key(1), on));
-    c.sent(key(1), 4, on);
+    assert!(c.due(key(1), on, &LiveLabels::NONE).is_some());
+    c.sent(key(1), 4, on, false);
     answered(&mut c, key(3), 5, big());
     assert!(c.answer(&key(2)).is_none(), "not asked again");
     assert!(
@@ -358,7 +359,7 @@ fn past_max_bytes_the_least_recently_asked_answer_leaves_first() {
     assert!(c.answer(&key(3)).is_none());
     assert!(c.answer(&key(1)).is_some(), "still in flight");
     // Key 1's answer arrives while key 4 is shown.
-    assert!(c.accept(4, Ok(sized(10)), on));
+    assert!(c.accept(4, Ok(sized(10)), on, &LiveLabels::NONE));
     assert!(c.answer(&key(4)).is_some(), "the key asked last stays");
     assert!(c.answer(&key(1)).is_some(), "the answer just taken");
     assert!(c.bytes() <= MAX_BYTES + huge_bytes, "{} bytes", c.bytes());

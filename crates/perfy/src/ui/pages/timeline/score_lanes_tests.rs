@@ -68,6 +68,7 @@ fn lanes_draw_finite_scores_in_catalogue_order() {
     let key = Key {
         from: t(0),
         to: t(4),
+        labelled_to: t(4),
         px: 4,
         refresh: 0,
         connection: None,
@@ -103,6 +104,7 @@ fn lanes_draw_finite_scores_in_catalogue_order() {
     let wide = Key {
         from: t(0),
         to: t(40),
+        labelled_to: t(40),
         px: 4,
         refresh: 0,
         connection: None,
@@ -130,6 +132,7 @@ fn lanes_name_drives_by_their_device_and_skip_drives_no_longer_connected() {
     let key = Key {
         from: t(0),
         to: t(4),
+        labelled_to: t(4),
         px: 4,
         refresh: 0,
         connection: None,
@@ -214,6 +217,7 @@ fn the_lanes_take_their_parts_and_ignore_others() {
     let key = Key {
         from: t(0),
         to: t(60),
+        labelled_to: t(60),
         px: 60,
         refresh: 0,
         connection: None,
@@ -269,6 +273,7 @@ fn a_refused_key_waits_before_it_is_asked_again() {
     let key = Key {
         from: t(0),
         to: t(60),
+        labelled_to: t(60),
         px: 60,
         refresh: 0,
         connection: None,
@@ -276,6 +281,7 @@ fn a_refused_key_waits_before_it_is_asked_again() {
     let other = Key {
         from: t(60),
         to: t(120),
+        labelled_to: t(120),
         px: 60,
         refresh: 0,
         connection: None,
@@ -332,6 +338,7 @@ fn a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again() {
     let shown = Key {
         from: t(0),
         to: t(60),
+        labelled_to: t(60),
         px: 60,
         refresh: 0,
         connection: Some(t(-5)),
@@ -369,4 +376,31 @@ fn a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again() {
         ),
         "Refresh again"
     );
+}
+
+/// Item 618 (BC-3790): the Timeline answer of the range asked once more for its pending end, which ends its labelled
+/// part later, asks the scores of the same range again, once; before, their last seconds stayed undrawn until
+/// "Refresh".
+#[test]
+fn the_answer_of_a_pending_end_asks_the_scores_again() {
+    let pending = Key {
+        from: t(0),
+        to: t(60),
+        labelled_to: t(57),
+        px: 60,
+        refresh: 0,
+        connection: Some(t(-5)),
+    };
+    let mut s = ScoreLanes::default();
+    asking(&mut s, pending, 1);
+    let none = Ok(SeriesData {
+        tier: perfy_wire::ui::Tier::Raw,
+        series: Vec::new(),
+    });
+    assert!(s.accept(1, &none, t(0)));
+    let labelled = Key {
+        labelled_to: t(60),
+        ..pending
+    };
+    assert_eq!((s.due(pending, t(0)), s.due(labelled, t(0))), (false, true));
 }

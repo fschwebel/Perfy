@@ -240,6 +240,7 @@ fn the_kept_score_lanes_follow_the_catalogue_and_the_columns() {
         let key = score_lanes::Key {
             from: t(0),
             to: t(900),
+            labelled_to: t(900),
             px: 4,
             refresh: 0,
             connection: None,

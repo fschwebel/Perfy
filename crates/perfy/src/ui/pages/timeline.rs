@@ -507,9 +507,19 @@ const MAX_RUN_BINS: i64 = 100_000;
 /// is made, also one without a recorded second (the not-recorded lane needs it); edges are clipped to the range.
 /// No bins are made for a range of more than [`MAX_RUN_BINS`] of them.
 pub fn strips(reply: &TimelineReply, bin_s: i64, zone: &crate::ui::tz::TimeZone) -> Vec<Strip> {
+    strips_to(reply, reply.to, bin_s, zone)
+}
+
+/// [`strips`] of the reply's range up to `to` (item 618: the start of its pending end).
+fn strips_to(
+    reply: &TimelineReply,
+    to: Timestamp,
+    bin_s: i64,
+    zone: &crate::ui::tz::TimeZone,
+) -> Vec<Strip> {
     type Seconds = (Vec<(Part, f64)>, Vec<(Option<u8>, f64)>);
     let bin = bin_s.max(1).saturating_mul(SECOND_US);
-    let (lo, hi) = (reply.from.micros(), reply.to.micros());
+    let (lo, hi) = (reply.from.micros(), to.min(reply.to).micros());
     if hi.saturating_sub(lo) / bin > MAX_RUN_BINS {
         return Vec::new();
     }
@@ -1494,19 +1504,22 @@ pub fn session_text(
     parts.join(FIELD_SEP)
 }
 
-/// The pieces of the reply's range: its runs and the gaps between them.
-fn pieces(reply: &TimelineReply) -> Vec<lanes::Piece> {
+/// The pieces of the reply's range up to `to`: its runs and the gaps between them.
+fn pieces(reply: &TimelineReply, to: Timestamp) -> Vec<lanes::Piece> {
     let spans: Vec<(i64, i64)> = reply
         .runs
         .iter()
         .map(|r| (r.from.micros(), r.to.micros()))
         .collect();
-    lanes::cover((reply.from.micros(), reply.to.micros()), &spans)
+    lanes::cover((reply.from.micros(), to.min(reply.to).micros()), &spans)
 }
 
 /// The gaps of a reply: the parts of its range no run covers.
 pub fn gap_count(reply: &TimelineReply) -> usize {
-    pieces(reply).iter().filter(|p| p.span.is_none()).count()
+    pieces(reply, reply.to)
+        .iter()
+        .filter(|p| p.span.is_none())
+        .count()
 }
 
 /// The share key of a run inside its workload: the text of its limit and, for a limiting resource, its code (the
@@ -1790,9 +1803,11 @@ fn label_at(
 }
 
 /// The gap of the reply's range that holds the second `t` (no run covers it): from the end of the run before to
-/// the start of the run after, or the range's edges.
-pub fn gap_at(reply: &TimelineReply, t: Timestamp) -> Option<(Timestamp, Timestamp)> {
-    if t < reply.from || t >= reply.to || run_at(reply, t).is_some() {
+/// the start of the run after, or the range's edges. Item 618: none in the pending end of the range, which ends the
+/// gap before it.
+pub fn gap_at(reply: &Answered, t: Timestamp) -> Option<(Timestamp, Timestamp)> {
+    let end = reply.labelled_to();
+    if t < reply.from || t >= end || run_at(reply, t).is_some() {
         return None;
     }
     let from = reply
@@ -1808,7 +1823,7 @@ pub fn gap_at(reply: &TimelineReply, t: Timestamp) -> Option<(Timestamp, Timesta
         .filter(|r| r.from > t)
         .map(|r| r.from)
         .min()
-        .unwrap_or(reply.to);
+        .unwrap_or(end);
     Some((from, to))
 }
 
@@ -1865,6 +1880,26 @@ pub fn uncovered_text(
     }
 }
 
+/// Item 618: the words of a second in the end of a range that the classifier had not labelled, or the service not
+/// stored, when the answer came: the page asks for the range once more after it is labelled
+/// ([`cache::AGAIN_AFTER_US`]).
+pub const NOT_LABELLED_TEXT: &str = "Not labelled yet: Perfy labels each second a few seconds after it; this page \
+     will show these seconds once they are labelled";
+
+/// Item 618: the one line of a second in the pending end `(from, to)` of a range: "Not labelled yet: ... ·
+/// 17:14:57–17:15:00 (3 s)".
+pub fn not_labelled_text(
+    p: &FormatProfile,
+    (from, to): (Timestamp, Timestamp),
+    dated: bool,
+) -> String {
+    format!(
+        "{NOT_LABELLED_TEXT}{FIELD_SEP}{} ({})",
+        span_text(p, from, to, dated),
+        p.duration(to.micros_since(from) as f64 / 1e6)
+    )
+}
+
 /// Item 531: the words of a second whose stored labels the service could not read (a block that does not decode, in
 /// place or moved to quarantine): its labels were recorded, so it is not a gap.
 pub const BLOCK_NOT_READ_TEXT: &str = "Not read: the stored labels of this block do not decode";
@@ -1879,9 +1914,9 @@ pub fn not_read_text(p: &FormatProfile, (from, to): (Timestamp, Timestamp), date
     )
 }
 
-/// The line of the second `at` when no run covers it: inside a not-read span (item 531, BC-132), [`not_read_text`] of
-/// the span's part within the gap, whatever the workload filter; else [`uncovered_text`] of its gap. `None` outside the
-/// reply's range or on a run.
+/// The line of the second `at` when no run covers it: in the pending end of the range (item 618), [`not_labelled_text`];
+/// inside a not-read span (item 531, BC-132), [`not_read_text`] of the span's part within the gap, whatever the
+/// workload filter; else [`uncovered_text`] of its gap. `None` outside the reply's range or on a run.
 pub fn uncovered_line(
     reply: &Answered,
     p: &FormatProfile,
@@ -1889,6 +1924,9 @@ pub fn uncovered_line(
     dated: bool,
     stopped: Option<Timestamp>,
 ) -> Option<String> {
+    if let Some(span) = reply.pending_at(at) {
+        return Some(not_labelled_text(p, span, dated));
+    }
     let gap = gap_at(reply, at)?;
     Some(match reply.not_read_at(at) {
         Some((a, b)) => not_read_text(p, (a.max(gap.0), b.min(gap.1)), dated),
@@ -2435,7 +2473,8 @@ fn gap_parts(reply: &Answered) -> Vec<(i64, i64, bool)> {
         .iter()
         .map(|(a, b)| (a.micros(), b.micros()))
         .collect();
-    pieces(reply)
+    // Item 618: the pending end of the range is not a gap.
+    pieces(reply, reply.labelled_to())
         .iter()
         .filter(|g| g.span.is_none())
         .flat_map(|g| {
@@ -2911,7 +2950,8 @@ fn build(
     (p, c, size): (&FormatProfile, &Colours, StripSize),
 ) -> Built {
     let strips = if size.seconds() >= 300 {
-        strips(reply, size.seconds(), &p.zone)
+        // Item 618: no bin in the pending end of the range, which is not a gap.
+        strips_to(reply, reply.labelled_to(), size.seconds(), &p.zone)
     } else {
         Vec::new()
     };
@@ -2999,6 +3039,7 @@ fn lanes_part(
         let key = score_lanes::Key {
             from: reply.from,
             to: reply.to,
+            labelled_to: reply.labelled_to(),
             px: score_lanes::columns_for(seconds, reply.per, width),
             refresh: app.history.refreshes(),
             connection: app.model.connected_at,
@@ -3721,7 +3762,8 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &Answered, lanes: Opti
         };
         let at = view.at();
         let dated = dated(&p, reply.from, reply.to);
-        let gap = gap_at(reply, at);
+        // Item 618: a second of the pending end has nothing to explain either.
+        let gap = gap_at(reply, at).or_else(|| reply.pending_at(at));
         let run = run_at(reply, at);
         let session = session_at(reply, at);
         // DEC-139: the session when one covers the second, else the run's span, on Sessions & events; no link in a
@@ -5550,6 +5592,7 @@ mod tests {
             reply: r,
             not_read: spans.iter().map(|(a, b)| (t(*a), t(*b))).collect(),
             not_read_left_out: 0,
+            pending: None,
         }
     }
 
@@ -5645,3 +5688,6 @@ mod tests {
 
 #[cfg(test)]
 mod built_tests;
+
+#[cfg(test)]
+mod live_edge_tests;

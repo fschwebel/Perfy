@@ -42,6 +42,10 @@ use std::collections::BTreeMap;
 pub struct Key {
     pub from: Timestamp,
     pub to: Timestamp,
+    /// Item 618: the end of the part of the range the Timeline answer shown tells about ([`super::cache::Answered::labelled_to`]): the
+    /// answer of the range asked once more for its pending end asks the scores again, whose last seconds the
+    /// service had not stored either.
+    pub labelled_to: Timestamp,
     pub px: u16,
     /// How many times "Refresh" or F5 asked both pages again (`HistoryState::refreshes`).
     pub refresh: u64,

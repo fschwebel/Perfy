@@ -816,9 +816,14 @@ impl App {
                 }
                 Some(Event::Timeline { request, result }) => {
                     // Item 297: one cache for Bottlenecks and Measurements' lanes item.
+                    // Item 618: with the live labels, which tell the end of the range not labelled yet.
+                    let live = crate::ui::pages::timeline::cache::LiveLabels {
+                        ring: self.model.label_ring(),
+                        now: self.clock.now_utc(),
+                    };
                     let _ = self
                         .timelines
-                        .accept(request, result, self.model.connected_at);
+                        .accept(request, result, self.model.connected_at, &live);
                 }
                 Some(Event::Explain { request, result }) => {
                     self.timeline

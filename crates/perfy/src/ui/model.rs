@@ -1895,6 +1895,17 @@ impl Model {
         })
     }
 
+    /// Item 618: the 15-minute ring of the classifier's live label (`label.state` on `sys`): the ticks of the seconds
+    /// it labelled, oldest first, since the connection (the service replays its ring at a connection). `None` when the
+    /// catalogue has no live label or none arrived. Not hidden while disconnected: the Timeline cache reads it only
+    /// with an answer or a request, over a connection.
+    pub fn label_ring(&self) -> Option<&VecDeque<(i64, f64)>> {
+        let series = self
+            .series_of("label.state")
+            .find(|s| s.desc.key.entity.as_str() == "sys")?;
+        self.live.get(&series.id).map(|l| &l.ring)
+    }
+
     /// Whether the catalogue holds the classifier's live label (`label.state` on `sys`).
     pub fn has_label_series(&self) -> bool {
         self.series_of("label.state")
