@@ -84,8 +84,8 @@ const _: () = assert!(
 /// system series, a score and a role for each resource the engine can bind (`score::resources`: 5 single ones and 16
 /// each of GPU, VRAM, disk and network, `score::MAX_INSTANCES`; each on one entity of the replay's fixed layout) and
 /// the reference clock: 146 series. Before the item a plan held a column for every label series of the catalogue,
-/// which nothing caps (`perfy_store::relabel::label_series`): a crafted store of 100 000 label series made the plan of a
-/// 4 h block hold at least 1.44 GB.
+/// which nothing caps (`perfy_store::relabel::label_series`): a crafted store of 100 000 label series made the plan of
+/// a 4 h block hold at least 1.44 GB.
 pub(crate) const LABEL_COLUMNS: usize = 7 + 2 * (5 + 4 * perfy_analyze::score::MAX_INSTANCES) + 1;
 /// The most bytes of one packed sample of a label column (`perfy_store::open_column`): an unset sample or a value
 /// that repeats takes 1 byte; a value clamped at one end of the quantum range after one clamped at the other (a
@@ -114,6 +114,14 @@ pub(crate) const fn label_columns_bytes_max(samples: usize) -> usize {
     LABEL_COLUMNS
         * (column_bytes_max(samples) + 4 * std::mem::size_of::<(SeriesId, PackedColumn)>())
 }
+/// The most ticks a label block of an honest store holds (item 613, BC-3856): the label group's ticks lie on its
+/// 1 s grid, strictly increasing (`perfy_collect::schedule`), and a block within one UTC day
+/// (`perfy_store::relabel::block_end`; a compacted day at most). A plan refuses a block with more, from a damaged or
+/// tampered store, as one that cannot be relabelled ([`PlanError::Block`]: its labels are kept), before its replay
+/// holds anything for its relabelled seconds. Before, a block could hold the tick cap of a stored blob,
+/// 2^20 ticks (`perfy_store::validity::MAX_CHUNK_SAMPLES`), and the plan's label columns up to 1 848 567 904 bytes.
+pub(crate) const LABEL_BLOCK_TICKS: usize = 86_400;
+const _: () = assert!(LABEL_PERIOD_US == SECOND_US);
 // What the label columns hold beside the 39 108 660 bytes above, from the first relabelled second to the rewrite,
 // through the replay and while an Advice evaluation reads during it (item 613, BC-3739): at most `LABEL_COLUMNS`
 // columns of one sample per relabelled second each, at `label_columns_bytes_max`. Measured on the F10d test store
@@ -122,15 +130,34 @@ pub(crate) const fn label_columns_bytes_max(samples: usize) -> usize {
 // 0.67 MB for a 4 h block of 14 400 relabelled seconds at that rate. At most 28 945 376 bytes for such a block
 // (26 999 488 measured for 146 columns with every sample at its largest size,
 // `relabel::tests::a_label_column_holds_at_most_its_stated_bytes_at_every_length`, which checks a column against
-// `column_bytes_max` at every length up to the tick cap), and 1 848 567 904 bytes at the tick cap of a damaged or
-// tampered store (2^20 relabelled seconds). Item 613 stated
-// 25 228 800 and 1 837 105 152 bytes, the samples alone: the open interval's spare capacity, the frozen intervals'
-// reference counts and the vectors' slots were left out (item 613's review, BC-3736).
+// `column_bytes_max` at every length up to the tick cap of a stored blob), and 155 182 816 bytes for a day block of
+// [`LABEL_BLOCK_TICKS`] relabelled seconds, the most a plan replays (item 613, BC-3856). That day figure is above
+// DEC-81's 100 MB: it needs most samples at 8 bytes or more, such as values clamped at alternate ends of the quantum
+// range, so label series whose stored scale is tampered with. At one byte a sample (unset or repeating values) 146
+// columns of a day hold 12 614 400 bytes of samples, about 20 MB at the 1.6 bytes measured, and about 26 MB with every
+// sample at its widest at this build's resolutions (2 bytes for a score, a role or the confidence, 3 for the
+// reference clock, 7 for the tag bitset). Item 613 stated 25 228 800 and
+// 1 837 105 152 bytes, the samples alone: the open interval's spare capacity, the frozen intervals' reference counts
+// and the vectors' slots were left out (item 613's review, BC-3736).
 const _: () = assert!(
     LABEL_COLUMNS == 146
         && label_columns_bytes_max(14_400) == 28_945_376
-        && label_columns_bytes_max(perfy_store::validity::MAX_CHUNK_SAMPLES) == 1_848_567_904
+        && label_columns_bytes_max(LABEL_BLOCK_TICKS) == 155_182_816
 );
+/// The most bytes of new label chunks a plan's rewrite holds, each chunk's slot in the rewrite counted (item 613,
+/// BC-3739): the plan patches the chunk of every label series of the catalogue, which nothing caps, and holds each
+/// changed one until the writer applies the rewrite. A plan whose new chunks exceed this is refused as a block that
+/// cannot be relabelled ([`PlanError::Block`]: its labels are kept). An honest day block's new chunks stay below
+/// about 14 MB, estimated from the chunk codec (`perfy_store::for64`) at this build's resolutions for the 146 label
+/// series at their widest (a score or the confidence 11 bits a sample at 0.001, a role 3 bits, the tag bitset 45
+/// bits, the reference clock 15 bits, and a validity bitmap each); the first block planned in the aged F10d test
+/// store takes 2 871 bytes, and 15 351 with 100 label series added that the rewrite empties
+/// (`relabel::tests::a_plan_whose_new_label_chunks_exceed_their_bound_keeps_its_labels`). Before, a crafted store of
+/// 10 000 label series, each with a chunk whose samples change at the relabelled seconds, made a plan hold about
+/// 110 MB of new chunks (the security review of 2026-12-28). What a plan holds per label series of the catalogue
+/// beside them stays uncapped: its catalogue entry, its id and its batch slot, about 250 to 300 bytes each (estimated
+/// by that review), as the catalogue itself, which every reader of the store loads whole.
+pub const REWRITE_CHUNKS_HELD: usize = 32 << 20;
 /// Seconds stepped between two pacing checks.
 const STEPS_PER_CHECK: usize = 64;
 /// The period of the label group: a run of relabelled seconds ends where the next stored label comes later
@@ -214,6 +241,8 @@ pub struct PlanStats {
     /// searches of those questions read (item 629, [`Restarts::work`]).
     pub restart_gaps: u64,
     pub restart_reads: u64,
+    /// The bytes of the rewrite's new label chunks, their slots counted (item 613: at most [`REWRITE_CHUNKS_HELD`]).
+    pub rewrite_bytes: u64,
 }
 
 /// The plan of one block.
@@ -342,17 +371,18 @@ pub(crate) fn sealed_end(
 /// Item 626's second review (BC-3850): the online classifier writes a row only when it ends, so a row it still holds
 /// open is in no stored row. Each table's earliest open start ([`OpenRows`], asked of this process's analytics thread
 /// before the plan's first view, [`Host::open_rows`]) counts as a row across every gap whose last stepped second
-/// before it is at or after that start: a drop in the last seconds of a run before a gap of the ticks, under a session or an episode still open from
-/// the block, is then no stop. Before, the replay cut the session there and the plan completed, and the live row,
-/// written when it ended, was deleted by the rewrite or stored beside the cut row.
+/// before it is at or after that start: a drop in the last seconds of a run before a gap of the ticks, under a
+/// session or an episode still open from the block, is then no stop. Before, the replay cut the session there and the
+/// plan completed, and the live row, written when it ended, was deleted by the rewrite or stored beside the cut row.
 ///
 /// Item 629 (BC-3723): each gap is answered by binary searches over arrays built once per plan, never by a scan of the
 /// rows near it, so a crafted store of dense sub-second ticks (a gap at every step) beside many rows costs at most a
 /// few hundred reads per gap ([`Restarts::work`]); the scan before it read every stored start up to the merge gap past
 /// the gap, up to 131,072 at each one. Item 629 (BC-3736): the rows are held as three arrays of 8-byte values per
-/// table, 32 bytes a row: 2 MiB per table at [`store::ROW_SPANS_MAX`], 4 MiB for both, for the whole replay (test
-/// `the_restart_rule_holds_32_bytes_a_row`); building them takes 40 more bytes a row of one table at a time (2.5 MiB
-/// at the bound), freed before the replay begins.
+/// table, 32 bytes a row, and since item 613 (BC-3857) a bit for each of a row's two nodes of the tree, which tells a
+/// node without a start from one at `i64::MIN`: 2 113 536 bytes per table at [`store::ROW_SPANS_MAX`], 4 227 072 for
+/// both, for the whole replay (test `the_restart_rule_holds_32_bytes_and_two_bits_a_row`); building them takes 40
+/// more bytes a row of one table at a time (2.5 MiB at the bound), freed before the replay begins.
 #[derive(Debug, Default)]
 pub(crate) struct Restarts {
     /// Per table (episodes, sessions).
@@ -375,10 +405,16 @@ struct RowIndex {
     /// the gap's next second and starts at or before its last one.
     earliest_start: Vec<i64>,
     /// A maximum tree over the rows (leaf `i` at `n + i`, node `j` the larger of nodes `2j` and `2j + 1`): leaf `i`
-    /// holds the latest start of a row of the same key at most the merge gap after end `i` (`i64::MIN`: none). A gap
-    /// shows a split when a row that ends in the gap's window has a later row of its key starting at the gap's next
-    /// second or after: the largest leaf of the window, read in at most two nodes per level.
+    /// holds the latest start of a row of the same key at most the merge gap after end `i`, when there is one
+    /// ([`RowIndex::present`]). A gap shows a split when a row that ends in the gap's window has a later row of its
+    /// key starting at the gap's next second or after: the largest leaf of the window, read in at most two nodes per
+    /// level.
     latest_start: Vec<i64>,
+    /// One bit per node of `latest_start` (node `j` at bit `j % 64` of word `j / 64`): set when the node holds a start,
+    /// clear for a leaf whose row has no start of its key within the merge gap and for a node above such leaves only,
+    /// so that a start at `i64::MIN` is told from none (item 613, BC-3857: with `i64::MIN` for none, a gap whose next
+    /// second is `i64::MIN` found a split at every row of its window).
+    present: Vec<u64>,
 }
 
 impl RowIndex {
@@ -390,7 +426,14 @@ impl RowIndex {
         starts.sort_unstable();
         rows.sort_unstable_by_key(|(s, e, k)| (*e, *s, *k));
         let n = rows.len();
-        let mut latest_start = vec![i64::MIN; n.saturating_mul(2)];
+        let nodes = n.saturating_mul(2);
+        let mut latest_start = vec![i64::MIN; nodes];
+        let mut present = vec![0u64; nodes.div_ceil(64)];
+        let set = |present: &mut Vec<u64>, j: usize| {
+            if let Some(word) = present.get_mut(j / 64) {
+                *word |= 1 << (j % 64);
+            }
+        };
         for (i, (_, end, key)) in rows.iter().enumerate() {
             let limit = (*key, end.saturating_add(gap));
             let p = starts.partition_point(|ks| *ks <= limit);
@@ -398,21 +441,28 @@ impl RowIndex {
                 .checked_sub(1)
                 .and_then(|p| starts.get(p))
                 .filter(|(k, _)| k == key)
-                .map_or(i64::MIN, |(_, s)| *s);
-            if let Some(leaf) = latest_start.get_mut(n.saturating_add(i)) {
-                *leaf = latest;
+                .map(|(_, s)| *s);
+            let leaf = n.saturating_add(i);
+            if let (Some(latest), Some(slot)) = (latest, latest_start.get_mut(leaf)) {
+                *slot = latest;
+                set(&mut present, leaf);
             }
         }
         drop(starts);
         for j in (1..n).rev() {
-            let children = (
-                latest_start.get(2 * j).copied(),
-                latest_start.get(2 * j + 1).copied(),
-            );
-            if let (Some(a), Some(b), Some(node)) =
-                (children.0, children.1, latest_start.get_mut(j))
-            {
-                *node = a.max(b);
+            let children = [2 * j, 2 * j + 1].map(|c| {
+                Self::bit(&present, c)
+                    .then(|| latest_start.get(c).copied())
+                    .flatten()
+            });
+            let node = match children {
+                [Some(a), Some(b)] => Some(a.max(b)),
+                [Some(s), None] | [None, Some(s)] => Some(s),
+                [None, None] => None,
+            };
+            if let (Some(s), Some(slot)) = (node, latest_start.get_mut(j)) {
+                *slot = s;
+                set(&mut present, j);
             }
         }
         let mut earliest = i64::MAX;
@@ -432,14 +482,30 @@ impl RowIndex {
             ends,
             earliest_start,
             latest_start,
+            present,
         }
+    }
+
+    /// Whether bit `j` of `present` is set.
+    fn bit(present: &[u64], j: usize) -> bool {
+        present
+            .get(j / 64)
+            .is_some_and(|word| word & (1 << (j % 64)) != 0)
+    }
+
+    /// Whether node `j` of the tree holds a start.
+    fn present(&self, j: usize) -> bool {
+        Self::bit(&self.present, j)
     }
 
     /// The bytes the index holds.
     #[cfg(test)]
     fn held_bytes(&self) -> usize {
-        (self.ends.capacity() + self.earliest_start.capacity() + self.latest_start.capacity())
-            .saturating_mul(size_of::<i64>())
+        (self.ends.capacity()
+            + self.earliest_start.capacity()
+            + self.latest_start.capacity()
+            + self.present.capacity())
+        .saturating_mul(size_of::<i64>())
     }
 
     /// The number of rows that end at or before `t`, by a binary search whose reads are added to `reads`.
@@ -467,7 +533,7 @@ impl RowIndex {
         );
         let node = |j: usize, reads: &mut u64| {
             *reads += 1;
-            self.latest_start.get(j).is_some_and(|s| *s >= next)
+            self.present(j) && self.latest_start.get(j).is_some_and(|s| *s >= next)
         };
         while l < r {
             if l % 2 == 1 {
@@ -856,29 +922,45 @@ pub fn plan_block(
     cfg: &ClassifierConfig,
     host: &mut dyn Host,
 ) -> Result<Planned, PlanError> {
-    plan_block_with(
-        db,
-        start,
-        version,
-        cfg,
-        host,
-        Some(KEPT_BLOCKS),
-        OLD_CHUNKS_READ,
-    )
+    plan_block_with(db, start, version, cfg, host, PlanLimits::default())
 }
 
-/// [`plan_block`], keeping at most `kept` bytes of decoded blocks from one slice to the next (`None`: each read
-/// decodes its blocks; the plan is the same), and reading the block's old label chunks in views of about `old_read`
-/// bytes ([`each_old_chunk`]; the plan is the same).
+/// The byte budgets of a plan ([`plan_block_with`]); by default those of a shipped build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlanLimits {
+    /// The most bytes of decoded blocks kept from one slice to the next (`None`: each read decodes its blocks; the
+    /// plan is the same): [`KEPT_BLOCKS`].
+    pub kept: Option<usize>,
+    /// The bytes of old label chunks read in one view ([`each_old_chunk`]; the plan is the same): [`OLD_CHUNKS_READ`].
+    pub old_read: usize,
+    /// The most bytes of new label chunks the rewrite holds; a plan past it is refused: [`REWRITE_CHUNKS_HELD`].
+    pub rewrite_max: usize,
+}
+
+impl Default for PlanLimits {
+    fn default() -> Self {
+        PlanLimits {
+            kept: Some(KEPT_BLOCKS),
+            old_read: OLD_CHUNKS_READ,
+            rewrite_max: REWRITE_CHUNKS_HELD,
+        }
+    }
+}
+
+/// [`plan_block`] with the budgets of `limits`.
 pub(crate) fn plan_block_with(
     db: &Path,
     start: Timestamp,
     version: u32,
     cfg: &ClassifierConfig,
     host: &mut dyn Host,
-    kept: Option<usize>,
-    old_read: usize,
+    limits: PlanLimits,
 ) -> Result<Planned, PlanError> {
+    let PlanLimits {
+        kept,
+        old_read,
+        rewrite_max,
+    } = limits;
     // Before the first view (item 626's second review, BC-3850): the rows the online classifier ended before this are
     // committed by then, and those it still holds open are these.
     let Some(open) = host.open_rows().map_err(|e| {
@@ -897,6 +979,13 @@ pub(crate) fn plan_block_with(
     let older = block.older(version);
     if !older.iter().any(|o| *o) {
         return Ok(Planned::Nothing);
+    }
+    // Item 613 (BC-3856): more ticks than a day of the 1 s grid only in a damaged or tampered store.
+    if block.ticks.len() > LABEL_BLOCK_TICKS {
+        return Err(PlanError::Block(format!(
+            "label block: {} ticks, more than the {LABEL_BLOCK_TICKS} of a day at one a second",
+            block.ticks.len()
+        )));
     }
     // The labels the plan reads (N3R-F04), from the view in which `older` was decoded (item 604, BC-3690): a rewrite
     // the writer applies to the block after this view (a rewrite of the same block it had not answered within the
@@ -1085,6 +1174,7 @@ pub(crate) fn plan_block_with(
         facts_dropped,
         restart_gaps: r.restarts.work().0,
         restart_reads: r.restarts.work().1,
+        rewrite_bytes: 0,
     };
     // Older seconds without a new label keep theirs, with their rows: only the rows that start at relabelled
     // seconds are replaced (N3R-F03).
@@ -1114,7 +1204,10 @@ pub(crate) fn plan_block_with(
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let mut chunks = Vec::new();
+    // Item 613 (BC-3739): the new chunks are held until the writer applies the rewrite, so their bytes and the slots of
+    // the rewrite's vector are counted against `rewrite_max`.
+    let mut chunks: Vec<store::NewChunk> = Vec::new();
+    let (mut blobs, mut rewrite_bytes) = (0usize, 0usize);
     let read = each_old_chunk(
         db,
         &labels,
@@ -1135,7 +1228,19 @@ pub(crate) fn plan_block_with(
                 Patch::Replace(chunk, span) => {
                     let span =
                         span.and_then(|(f, l)| Some((*block.ticks.get(f)?, *block.ticks.get(l)?)));
+                    blobs = blobs.saturating_add(chunk.as_ref().map_or(0, |c| c.blob.capacity()));
                     chunks.push((id, chunk, span));
+                    rewrite_bytes = chunks
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<store::NewChunk>())
+                        .saturating_add(blobs);
+                    if rewrite_bytes > rewrite_max {
+                        return Err(PlanError::Block(format!(
+                            "label chunks: the rewrite's new chunks take {rewrite_bytes} bytes after {} series, more \
+                             than the {rewrite_max} a plan holds",
+                            chunks.len()
+                        )));
+                    }
                 }
             }
             Ok(true)
@@ -1146,6 +1251,7 @@ pub(crate) fn plan_block_with(
         OldChunks::Changed => return Ok(Planned::Changed),
         OldChunks::Stopped => return Ok(Planned::Stopped),
     }
+    stats.rewrite_bytes = u64::try_from(rewrite_bytes).unwrap_or(u64::MAX);
     let mut rewrite = Rewrite::new(labels.group, a, block.ticks_blob.clone(), version);
     rewrite.chunks = chunks;
     rewrite.episodes = episodes;

@@ -908,17 +908,22 @@ before it runs as a service (AGENTS.md §6).
   these rows once, with one search of each table over its end index (each row that ends after W, as the rewrite's
   delete reads the rows that end after its first run's start), and keeps at most 65,536 per table
   (`relabel::ROW_SPANS_MAX`, 2 MiB each as read), those that end first in `[W, tail limit + 61 s)`. It holds them for
-  the replay as three sorted arrays of 8-byte values per table, 32 bytes a row (2 MiB per table at the bound, 4 MiB
-  for both; building them takes 40 more bytes a row of one table, 2.5 MiB at the bound, freed before the replay
-  begins; item 629, BC-3736, test `the_restart_rule_holds_32_bytes_a_row`), and answers each gap of the stepped seconds
+  the replay as three sorted arrays of 8-byte values per table, 32 bytes a row, and a bit for each of a row's two
+  nodes of the tree (item 613, BC-3857: a node without a start is told from one at `i64::MIN`, which the earlier
+  `i64::MIN` for none confused at a gap whose next second is `i64::MIN`, a case only the generated tests give):
+  2 113 536 bytes per table at the bound, 4 227 072 for both; building them takes 40 more bytes a row of one table,
+  2.5 MiB at the bound, freed before the replay begins; item 629, BC-3736, test
+  `the_restart_rule_holds_32_bytes_and_two_bits_a_row`), and answers each gap of the stepped seconds
   by binary searches over them: the latest start of each row's key within the merge gap after the row's end is
   computed once, and a gap reads the largest of those of the rows that end in its window in a maximum tree (item 629,
   BC-3723). The scan before it read every stored start up to the merge gap past each gap, so a crafted store of dense
   sub-second ticks (each a gap) beside 131,072 rows cost about 100 s of CPU per plan (estimated). Test
   `a_plan_over_dense_ticks_beside_many_rows_reads_a_bounded_number_of_values_per_gap`: 900 ticks 1 ms apart beside
   20,000 rows of each table, 92 values read per gap where the scan read 100,000; the answers are the scan's (test
-  `the_restart_rule_answers_each_gap_as_the_scan_did`, 3,000 random cases of 32 gaps). The cases the rows do not
-  show, and what each costs:
+  `the_restart_rule_answers_each_gap_as_the_scan_did`, 30,000 random cases of 32 gaps since item 613, 3,000 before,
+  and 3,000,000 run once on 2026-12-29; the generator gives gaps whose next second is `i64::MIN`, and
+  `a_row_without_a_later_start_of_its_key_is_told_from_one_at_the_earliest_time` pins the case). The cases the rows
+  do not show, and what each costs:
   - An engine restart without a gap (a caught panic, `Worker::restart`; the LE-02 rebind, `Worker::rebind`; a change
     of facts; a configuration reload): the replay continues the episodes the online engine ended there, and the
     rewrite replaces the online rows of each key that its row contains (past the block) or overlaps (in the block,
@@ -934,7 +939,8 @@ before it runs as a service (AGENTS.md §6).
     starts past the block, is not inserted, so its seconds past the replay's row were in no row while the next block's
     labels, current and never relabelled, still showed them (test
     `a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays`: a VRAM episode of 23:30 to 00:40 against
-    a replay's row of 23:30 to 23:58 lost 42 minutes before the fix). An inventory snapshot is replayed, so its restart also happens in the replay.
+    a replay's row of 23:30 to 23:58 lost 42 minutes before the fix). An inventory snapshot is replayed, so its
+    restart also happens in the replay.
     At the other restarts the online engine began a cold classifier (`LabelEngine::finish` replaces it: smoothing,
     hysteresis, the run counters, the VRAM baselines and the memory-bandwidth rules start again), where the replay's
     goes on warm: the labels after the restart can differ for up to 300 s, and the VRAM `s` and the spill and offload
@@ -1749,7 +1755,10 @@ Verification:
   crafted store of 100 000 label series made the plan of a 4 h block hold at least 1.44 GB), each one packed
   sample of 1 to 12 bytes per relabelled second, held until the rewrite is built: 65 426 bytes for the 1 397
   relabelled seconds of the F10d test store's 04:00 block (30 columns, measured), at most 28 945 376 bytes for a
-  4 h block of 14 400 relabelled seconds and 1 848 567 904 bytes at the tick cap of a damaged or tampered store
+  4 h block of 14 400 relabelled seconds and 155 182 816 bytes for a day block of 86 400, the most a plan replays
+  since item 613 (BC-3856: a block with more ticks than a day of the 1 s grid, `relabel::LABEL_BLOCK_TICKS`, comes
+  only from a damaged or tampered store and is refused as one that cannot be relabelled, its labels kept; before, a
+  block of up to 2^20 ticks was replayed and its columns could reach 1 848 567 904 bytes)
   (`relabel::label_columns_bytes_max`, computed from the caps and asserted in `relabel.rs` beside the label
   block's figure below: the samples, each column's open interval at up to twice its 12 288 bytes, its frozen
   intervals' reference counts and its vectors' slots, and the columns' map; 26 999 488 bytes measured for 146
@@ -1763,10 +1772,28 @@ Verification:
   read there (item 604): the ticks row, the decoded ticks and the per-tick versions, states, older and relabelled
   flags (19 bytes a tick), about 0.28 MB for a 4 h block of 14 400 ticks, at most 39 108 660 bytes at the caps of a
   damaged or tampered store (2^20 ticks, the ticks row and the chunk at their size caps; computed from the caps and
-  asserted in `relabel.rs`, not measured), held until the rewrite is built. The decoded blocks it keeps from one
+  asserted in `relabel.rs`, not measured), held until the rewrite is built; since item 613 a block of more than
+  86 400 ticks is refused right after that view, so the replay holds at most 1 641 600 bytes of per-tick state
+  beside the ticks row and the chunk. The decoded blocks it keeps from one
   slice to the next (§11.3 Replay, item 260, at most 32 MiB, `relabel::KEPT_BLOCKS`; 4.5 MiB over 4 h blocks and
   25.3 MiB over a compacted day of 200 series, measured) are freed before an evaluation that takes the read turn
-  during the replay reads, and dropped at the replay's end (item 563).
+  during the replay reads, and dropped at the replay's end (item 563). After the replay, the plan holds the rewrite's
+  new label chunks beside the columns (item 613, BC-3739): at most 32 MiB with their slots
+  (`relabel::REWRITE_CHUNKS_HELD`; a plan past it is refused, its labels kept), 2 871 bytes for the first block
+  planned in the aged F10d test store (measured), below about 14 MB for an honest day block of the 146 label series
+  at their widest (estimated from the chunk codec at this build's resolutions); before, nothing counted them, and a
+  crafted store of 10 000 label series whose samples change at the relabelled seconds made a plan hold about 110 MB
+  (the security review of 2026-12-28). Its entry, id and batch slot for each label series of the catalogue, about 250
+  to 300 bytes each (estimated by that review), are not capped, as the catalogue itself is not.
+  Against DEC-81's 100 MB (95.4 MiB): the label columns of a day block stay below it at the sample sizes this build
+  writes (12 614 400 bytes of samples at one byte a sample, about 20 MB at the 1.6 bytes measured, about 26 MB with
+  every sample at its widest at this build's resolutions: 2 bytes for a score, a role or the confidence, 3 for the
+  reference clock, 7 for the tag bitset) and exceed it only with most samples at 8 bytes or more, such as values
+  clamped at alternate ends of the quantum range, which needs label series whose stored scale is tampered with; the
+  worst cases of a damaged or tampered store (the columns' 155 182 816 bytes, the facts'
+  54.2 MB, the rewrite's 32 MiB, the old chunks' 25 608 248 bytes, the rows' 4 227 072 bytes) add up to about
+  2.7 times DEC-81 if they coincide; each is bounded and none grows with the store. The measured private bytes of
+  honest stores are in the next item.
 - RELABEL private bytes with Advice evaluations, before and after item 563 (2026-12-22): release console hosts of the
   commit before the item and of the item, side by side, each on its own copy of the 7-day store of
   `slow_relabel_measure_store` (604 464 s, 7 day blocks; the reference machine's series) with `--pipe` and the idle

@@ -12,7 +12,8 @@
 //! is stepped as a tail whatever follows, but not as a crash ([`Fed::crash`]): the ticks went on, so the collector
 //! did not stop there and the relabel reads no stop after it (item 626's review). Left apart: a drop in the last
 //! seconds of a run, at any gap after it, reads as a crash's tail, and the relabel reads a stop at that gap unless a
-//! stored row is across it (item 626, `relabel::Restarts`). A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
+//! row, stored or held open by the online classifier, is across it (item 626 and its second review,
+//! `relabel::Restarts`). A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
 //! as labelled, so the classifier decides between a short stall and the end of the run, as online.
 
 use perfy_analyze::pipeline::LOOKAHEAD;
@@ -20,9 +21,12 @@ use perfy_analyze::signals::SecondInput;
 use perfy_model::time::Timestamp;
 
 const SECOND_US: i64 = 1_000_000;
-/// An unlabelled run longer than this after a labelled second is a crash's tail whatever follows: the
-/// relabel's silence, after which the next second ends every open session and episode (the session and the
-/// episode merge gaps, + 1 s; analytics.md §8 d, §11.2), and the span Explain reads past its look-ahead.
+/// An unlabelled run longer than this after a labelled second is stepped as a tail whatever follows (its first
+/// [`LOOKAHEAD`] seconds as look-ahead), but is a crash's tail only when it ends its run of consecutive ticks
+/// ([`Fed::crash`]): one cut by this length inside a run of ticks was dropped by the online queue while the collector
+/// went on (item 626's review). The span is the relabel's silence, after which the next second ends every open
+/// session and episode (the session and the episode merge gaps, + 1 s; analytics.md §8 d, §11.2), and the span
+/// Explain reads past its look-ahead.
 pub(crate) const RUN_END_SECONDS: i64 = perfy_analyze::session::MERGE_GAP_SECONDS
     + perfy_analyze::pipeline::EPISODE_MERGE_GAP_SECONDS
     + 1;

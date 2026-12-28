@@ -1050,8 +1050,10 @@ fn a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read() {
                         NOW,
                         &ClassifierConfig::default(),
                         &mut host,
-                        kept,
-                        OLD_CHUNKS_READ,
+                        PlanLimits {
+                            kept,
+                            ..PlanLimits::default()
+                        },
                     )
                     .expect("plan");
                     format!("{planned:?}")
@@ -1163,8 +1165,10 @@ fn a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_
                         NOW,
                         &ClassifierConfig::default(),
                         &mut host,
-                        Some(KEPT_BLOCKS),
-                        old_read,
+                        PlanLimits {
+                            old_read,
+                            ..PlanLimits::default()
+                        },
                     )
                     .expect("plan");
                     format!("{planned:?}")
@@ -1276,6 +1280,130 @@ fn the_label_columns_of_a_plan_are_those_of_the_series_it_writes() {
         (after == before, held_after, held_after.0 <= LABEL_COLUMNS),
         (true, held_before, true),
         "{catalogue} label series in the catalogue; columns and bytes {held_before:?} before, {held_after:?} after"
+    );
+}
+
+/// Rewrites the label block at `start` of the store at `db` as one of `n` ticks 100 ms apart from its start, as a
+/// damaged or tampered store holds it: its ticks row, and each label series' chunk as `n` copies of its first sample.
+fn widen_label_block(db: &Path, start: Timestamp, n: usize) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let ticks: Vec<Timestamp> = (0..n)
+        .map(|i| Timestamp::from_micros(start.micros() + i64::try_from(i).expect("tick") * 100_000))
+        .collect();
+    let count = i64::try_from(n).expect("count");
+    conn.execute(
+        "UPDATE raw_ticks SET data = ?1, tick_count = ?2 WHERE sample_group = ?3 AND block_start = ?4",
+        (
+            perfy_store::ticks::encode_ticks(&ticks).expect("ticks"),
+            count,
+            i64::from(LABEL_GROUP.id.0),
+            start.micros(),
+        ),
+    )
+    .expect("ticks row");
+    let chunks: Vec<(i64, Vec<u8>)> = conn
+        .prepare(
+            "SELECT c.series, c.data FROM raw_chunk c JOIN series s ON s.id = c.series \
+             WHERE s.sample_group = ?1 AND c.block_start = ?2",
+        )
+        .expect("prepare")
+        .query_map((i64::from(LABEL_GROUP.id.0), start.micros()), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("chunks");
+    for (series, data) in chunks {
+        let decoded = perfy_store::chunk::decode_chunk(&data).expect("decode");
+        let first = decoded.first().copied().unwrap_or(UNSET);
+        let valid = if first.value.is_some() { count } else { 0 };
+        conn.execute(
+            "UPDATE raw_chunk SET data = ?1, valid_count = ?2, min_value = ?3, max_value = ?3 \
+             WHERE series = ?4 AND block_start = ?5",
+            (
+                perfy_store::chunk::encode_chunk(&vec![first; n]).expect("chunk"),
+                valid,
+                first.value,
+                series,
+                start.micros(),
+            ),
+        )
+        .expect("chunk row");
+    }
+}
+
+/// Item 613 (BC-3856; columns-1 of the security review of 2026-12-28): a label block with more ticks than a day of the
+/// 1 s grid ([`LABEL_BLOCK_TICKS`], a damaged or tampered store) is refused as a block that cannot be relabelled, so
+/// its labels are kept, before its replay holds a label column for its relabelled seconds; one of a day's ticks is
+/// not. Before, a block of up to 2^20 ticks was replayed, its label columns up to 1 848 567 904 bytes.
+#[test]
+fn a_label_block_with_more_ticks_than_a_day_keeps_its_labels() {
+    let refused = |n: usize| {
+        let dir = TestDir::new("relabel-wide-block");
+        let db = f10d_live(&dir, false);
+        age(&db);
+        let start = *pending_starts(&db).first().expect("a block");
+        widen_label_block(&db, start, n);
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        match plan_block(&db, start, NOW, &ClassifierConfig::default(), &mut host) {
+            Err(PlanError::Block(e)) => e.contains(&format!("more than the {LABEL_BLOCK_TICKS}")),
+            _ => false,
+        }
+    };
+    assert_eq!(
+        (refused(LABEL_BLOCK_TICKS + 1), refused(LABEL_BLOCK_TICKS)),
+        (true, false)
+    );
+}
+
+/// Item 613 (BC-3739; columns-2 of the security review of 2026-12-28): the plan holds the new label chunks of its
+/// rewrite, one for each label series of the catalogue whose chunk changes, and refuses as a block that cannot be
+/// relabelled (its labels kept) a plan whose new chunks take more than their bound ([`PlanLimits::rewrite_max`],
+/// [`REWRITE_CHUNKS_HELD`] in a shipped build). Here the first block the relabel plans in the aged F10d store, with
+/// 100 label series added whose chunks hold values at the relabelled seconds (each a new chunk without a sample, a
+/// slot of the rewrite): planned at the bytes its rewrite takes, refused one byte below; the store's own series take
+/// far less than [`REWRITE_CHUNKS_HELD`] (2 871 bytes, measured). Before, nothing counted them: a crafted store of
+/// 10 000 series whose samples change at the relabelled seconds made a plan hold about 110 MB.
+#[test]
+fn a_plan_whose_new_label_chunks_exceed_their_bound_keeps_its_labels() {
+    let dir = TestDir::new("relabel-rewrite-bound");
+    let db = f10d_live(&dir, false);
+    age(&db);
+    let start = *pending_starts(&db).first().expect("a block");
+    let plan = |rewrite_max: usize| {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        let limits = PlanLimits {
+            rewrite_max,
+            ..PlanLimits::default()
+        };
+        match plan_block_with(
+            &db,
+            start,
+            NOW,
+            &ClassifierConfig::default(),
+            &mut host,
+            limits,
+        ) {
+            Ok(Planned::Rewrite(_, stats)) => {
+                Ok(usize::try_from(stats.rewrite_bytes).expect("bytes"))
+            }
+            Err(PlanError::Block(e)) if e.starts_with("label chunks") => Err(()),
+            other => panic!("{other:?}"),
+        }
+    };
+    let own = plan(REWRITE_CHUNKS_HELD).expect("planned");
+    assert_eq!(add_label_series(&db, 100, true), 100);
+    let crafted = plan(REWRITE_CHUNKS_HELD).expect("planned");
+    assert_eq!(
+        (
+            own < REWRITE_CHUNKS_HELD / 1000 && crafted > own,
+            plan(crafted),
+            plan(crafted - 1)
+        ),
+        (true, Ok(crafted), Err(())),
+        "rewrite bytes: {own} for the store's own series, {crafted} with the 100 added"
     );
 }
 
@@ -1514,8 +1642,10 @@ fn a_label_chunk_over_its_cap_read_in_a_later_view_is_refused_as_before() {
                 NOW,
                 &ClassifierConfig::default(),
                 &mut host,
-                Some(KEPT_BLOCKS),
-                old_read,
+                PlanLimits {
+                    old_read,
+                    ..PlanLimits::default()
+                },
             ) {
                 Err(PlanError::Block(e)) => e,
                 other => format!("not a block error: {other:?}"),
@@ -1761,8 +1891,10 @@ fn plan_while_a_rewrite_applies(
             NOW,
             &ClassifierConfig::default(),
             &mut host,
-            Some(KEPT_BLOCKS),
-            old_read,
+            PlanLimits {
+                old_read,
+                ..PlanLimits::default()
+            },
         )
         .expect("plan")
     };
@@ -3093,10 +3225,11 @@ fn a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows() {
 }
 
 /// Item 627 (BC-3730): the store of [`a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`] with the
-/// seconds 04:00:06 to 04:00:08 dropped by the online queue after the restart (the load of a start), a second gap of the
-/// stepped seconds within both merge gaps of the stop. The rows the restarted classifier began after that gap are split
-/// within their merge gap from the rows the stop ended, so before the fix both gaps read as stops: the replay ended
-/// its rows again at the second one. After the relabel the store holds the live rows, each once, in the six cases.
+/// seconds 04:00:06 to 04:00:08 dropped by the online queue after the restart (the load of a start), a second gap of
+/// the stepped seconds within both merge gaps of the stop. The rows the restarted classifier began after that gap are
+/// split within their merge gap from the rows the stop ended, so before the fix both gaps read as stops: the replay
+/// ended its rows again at the second one. After the relabel the store holds the live rows, each once, in the six
+/// cases.
 #[test]
 fn a_relabel_after_a_restart_and_a_drop_within_the_merge_gap_keeps_the_live_rows() {
     let resumed = 4 * 3600 + 5;
@@ -4365,7 +4498,7 @@ fn restart_by_scan(
 #[test]
 fn the_restart_rule_answers_each_gap_as_the_scan_did() {
     let mut shown = [0usize; 3];
-    perfy_testkit::check("relabel-restarts-by-search", 3000, |rng, _| {
+    perfy_testkit::check("relabel-restarts-by-search", 30_000, |rng, _| {
         let time = |rng: &mut perfy_testkit::rng::Rng| match rng.below(16) {
             0 => rng.edgy_i64(),
             1..=3 => rng.range_i64(0, 60) * SECOND_US,
@@ -4443,11 +4576,12 @@ fn the_restart_rule_answers_each_gap_as_the_scan_did() {
     }
 }
 
-/// Item 629 (BC-3736, memory bound): the rows the restart rule holds for the whole replay take 32 bytes each, 2 MiB per
-/// table at `ROW_SPANS_MAX` (analytics.md section 11.3, TM-93); before the item they took about 10 MiB for both tables
-/// (estimated by the review of items 607 and 614: the sorted starts and a vector of ends per key in a hash map).
+/// Item 629 (BC-3736, memory bound): the rows the restart rule holds for the whole replay take 32 bytes each, and a bit
+/// for each of their two nodes of the tree since item 613 (BC-3857), 2 113 536 bytes per table at `ROW_SPANS_MAX`
+/// (analytics.md section 11.3, TM-93); before item 629 they took about 10 MiB for both tables (estimated by the review
+/// of items 607 and 614: the sorted starts and a vector of ends per key in a hash map).
 #[test]
-fn the_restart_rule_holds_32_bytes_a_row() {
+fn the_restart_rule_holds_32_bytes_and_two_bits_a_row() {
     let n = store::ROW_SPANS_MAX;
     let rows: Vec<store::RowSpan> = (0..2 * n)
         .map(|i| {
@@ -4460,7 +4594,48 @@ fn the_restart_rule_holds_32_bytes_a_row() {
             }
         })
         .collect();
-    assert_eq!(Restarts::new(&rows).held_bytes(), 2 * n * 32);
+    assert_eq!(
+        (Restarts::new(&rows).held_bytes(), n),
+        (2 * 2_113_536, 65_536)
+    );
+}
+
+/// Item 613 (BC-3857; restarts-1 of the security review of 2026-12-28): a row without a start of its key within the
+/// merge gap after its end is told from a row whose key's latest start there is `i64::MIN`, at a gap whose next second
+/// is `i64::MIN` (which only a generated gap gives: the replay's next second follows its last one). Before, both were
+/// `i64::MIN` in the tree, and the first found an engine restart where the scan found none (replay of
+/// `the_restart_rule_answers_each_gap_as_the_scan_did`: `PERFY_TEST_SEED=3972056332599807392
+/// PERFY_TEST_CASE=214599`).
+#[test]
+fn a_row_without_a_later_start_of_its_key_is_told_from_one_at_the_earliest_time() {
+    let span = |start: i64, end: i64| store::RowSpan {
+        session: false,
+        key: 0,
+        start: Timestamp::from_micros(start),
+        end: Timestamp::from_micros(end),
+    };
+    let (last, next) = (
+        Timestamp::from_micros(-SECOND_US),
+        Timestamp::from_micros(i64::MIN),
+    );
+    // A start after its end (a damaged store), alone; then beside a row of its key that starts and ends at i64::MIN.
+    let cases = [
+        vec![span(20 * SECOND_US, 0)],
+        vec![span(20 * SECOND_US, 0), span(i64::MIN, i64::MIN)],
+    ];
+    let answers = cases.map(|rows| {
+        (
+            Restarts::new(&rows).between(None, last, next, false),
+            restart_by_scan(&rows, None, last, next, false),
+        )
+    });
+    assert_eq!(
+        answers,
+        [
+            (Restart::None, Restart::None),
+            (Restart::Engine, Restart::Engine)
+        ]
+    );
 }
 
 /// Item 629 (BC-3723): a store crafted with 900 ticks 1 ms apart in one second (each a gap of the stepped seconds,
