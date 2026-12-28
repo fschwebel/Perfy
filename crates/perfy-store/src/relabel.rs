@@ -6,7 +6,8 @@
 //! a [`Rewrite`] to the writer thread, which applies it in one transaction ([`apply`], through
 //! `Writer::relabel_block`): the block's `label.*` chunks, the spans of their series, the episodes and workload
 //! sessions that start at its relabelled seconds (those of an older version, and those of the current version that
-//! a row of the rewrite replaces: [`delete_replaced_rows`]), the day's label rollups and the numeric rollups of the
+//! a row of the rewrite replaces) and those of the current version past the block that a row of the rewrite contains
+//! ([`delete_replaced_rows`]), the day's label rollups and the numeric rollups of the
 //! day's label series when the daily job already wrote them, and the `relabel/kept/*` row of a block that keeps
 //! older seconds. The block's ticks row is never rewritten: it must still be the one the worker read, so a block
 //! compacted or deleted meanwhile is left as it is ([`Applied::Stale`]) and planned again.
@@ -521,14 +522,16 @@ pub struct Rewrite {
     pub episodes: Vec<EpisodeRow>,
     pub sessions: Vec<SessionRow>,
     /// The episodes and sessions of a version below this that start in `replace_rows_in` are deleted first; those of
-    /// this version or a later one only where a row of the rewrite replaces them ([`delete_replaced_rows`], item 607).
+    /// this version or a later one only where a row of the rewrite replaces them, and past the block where a row of
+    /// the rewrite contains them ([`delete_replaced_rows`], items 607 and 626).
     pub replace_below: u32,
     /// The block keeps seconds of an older version (their inputs are gone): it is recorded as kept for this
     /// version.
     pub kept_for: Option<u32>,
     /// The runs `[first, last + 1 µs)` of the relabelled seconds ([`runs_of`]): only the rows that start in them are
     /// replaced, and every inserted row starts in one, so the rows of kept seconds, of seconds of the current version,
-    /// of later hours and of a block gone from the day stay (N3R-F03).
+    /// of later hours and of a block gone from the day stay (N3R-F03), except a row of the current version past the
+    /// block that a row of the rewrite contains (item 626).
     pub replace_rows_in: Vec<(Timestamp, Timestamp)>,
     /// The block's `label.version` series and its chunk as the plan read it ([`chunk_read`]): the rewrite applies only
     /// to those labels, so a rewrite applied a second time (after a commit timeout, the same plan queued twice) is
@@ -685,6 +688,14 @@ impl KeySpans {
             .and_then(|i| self.latest_end.get(i))
             .is_some_and(|e| *e > start)
     }
+
+    /// Whether one of the spans contains `[start, end)`: it starts at or before `start` and ends at or after `end`.
+    fn contains(&self, start: i64, end: i64) -> bool {
+        let upto = self.starts.partition_point(|s| *s <= start);
+        upto.checked_sub(1)
+            .and_then(|i| self.latest_end.get(i))
+            .is_some_and(|e| *e >= end)
+    }
 }
 
 /// The key of a stored or rewritten row as bytes (sessions: the workload; episodes: the resource and the entity), each
@@ -758,7 +769,18 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// end index from the run's start, so a rewrite read (runs) x (rows ending after each run's start): with 43,200 runs
 /// and 1,000,000 rows that end far in the future, about 4.3e10 reads in one transaction on the writer thread, which
 /// commits no frame meanwhile. A row that ends after the run's start and starts in it is read once here, as before
-/// by its run; the ids kept are those of rows that start in the block.
+/// by its run.
+///
+/// Item 626 (BC-3721): a row of that version or a later one that starts at or after `past` (the block's last tick +
+/// 1 µs) is also deleted when a row of the rewrite of the same key contains it in time (starts at or before it and
+/// ends at or after it). The replay continues an episode or session across a restart that the stored rows do not show
+/// (a restart of the analytics engine without a gap, a stop after which the restarted classifier began no row of the
+/// same key within the merge gap, the rows past `ROW_SPANS_MAX`), where the live classifier ended it and began
+/// another; when that other row starts past the block, no rule above replaces it, and its seconds were stored twice:
+/// in the rewrite's row and in it. The rewrite's row covers each of its seconds. A row that runs on past the
+/// rewrite's row is kept (its later seconds would be lost), and so is a row of an older version (the relabel of its
+/// own block replaces it). `past` is after every run (`apply` refuses a run that ends after it), so such a row ends
+/// after the first run's start and the search reads it with the others, in the same batches.
 ///
 /// Item 628 (BC-3746): the search reads the rows in batches of [`DELETE_BATCH`], in the order of the end index, and
 /// deletes each batch's rows to replace before it reads the next, from after the last row read ([`row_search_sql`]),
@@ -769,8 +791,12 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// entries are out of order (a damaged or crafted file), a batch could end before rows it had already read and the
 /// next batch read them again, without end, on the writer thread, which has no interrupt. With the check, each index
 /// entry is read at most once, so the pass ends whatever the file holds.
-fn delete_replaced_rows(conn: &Connection, rewrite: &Rewrite) -> rusqlite::Result<ReplacedRows> {
-    delete_replaced_rows_in_batches(conn, rewrite, DELETE_BATCH)
+fn delete_replaced_rows(
+    conn: &Connection,
+    rewrite: &Rewrite,
+    past: i64,
+) -> rusqlite::Result<ReplacedRows> {
+    delete_replaced_rows_in_batches(conn, rewrite, past, DELETE_BATCH)
 }
 
 /// [`delete_replaced_rows`] with batches of `batch` rows (at least 1): a test reads batches smaller than
@@ -778,6 +804,7 @@ fn delete_replaced_rows(conn: &Connection, rewrite: &Rewrite) -> rusqlite::Resul
 fn delete_replaced_rows_in_batches(
     conn: &Connection,
     rewrite: &Rewrite,
+    past: i64,
     batch: usize,
 ) -> rusqlite::Result<ReplacedRows> {
     let batch = batch.max(1);
@@ -859,18 +886,27 @@ fn delete_replaced_rows_in_batches(
                         return Err(out_of_order(table));
                     }
                     after = (end, id);
-                    if !in_runs(&runs, start) {
+                    // Outside the runs, only a row that starts past the block can be replaced (item 626).
+                    let past_block = !in_runs(&runs, start);
+                    if past_block && start < past {
                         continue;
                     }
                     let replaced = if row.get::<_, i64>(3)? < below {
-                        true
+                        !past_block
                     } else {
                         let mut values = Vec::with_capacity(key.len());
                         for i in 0..key.len() {
                             values.push(row.get_ref(4 + i)?);
                         }
                         let k = key_bytes(&values);
-                        !k.is_empty() && spans.get(&k).is_some_and(|s| s.overlap(start, end))
+                        !k.is_empty()
+                            && spans.get(&k).is_some_and(|s| {
+                                if past_block {
+                                    s.contains(start, end)
+                                } else {
+                                    s.overlap(start, end)
+                                }
+                            })
                     };
                     if replaced {
                         ids.push(id);
@@ -905,14 +941,15 @@ fn out_of_order(table: &str) -> rusqlite::Error {
 /// id, start, end, version and key of at most `?3` rows in the order of end and id: the rows of the end `?1` after
 /// the id `?2`, then the rows that end after `?1`. A batch reads the first, then the second up to its size, from
 /// after the last row read; the first batch from after (the first run's start, the largest id), that is the rows that
-/// end after the start. A row that starts in a run ends after it (CHECK `end_ts > start_ts`), so the first batch
-/// keeps every such row, and SQLite searches the end index (`episode_end`, `workload_session_end`, whose entries hold
-/// the id after the end) from each batch's first row, in its order: it never scans the whole table, which is kept
-/// forever, nor reads again the rows of an end that two batches share (N3R-F06;
-/// `the_row_delete_searches_the_end_index`). One search `(end_ts, id) > (?1, ?2)` would: SQLite seeks it by the end
-/// only (measured with 1,000,000 rows of one end: 50 ms for a batch of 10, against 0.02 ms for `end_ts = ?1 AND
-/// id > ?2`). The start is tested in memory, so that each row the search reads is counted ([`ReplacedRows::read`]);
-/// SQLite reads the row for its start either way, which the index does not hold.
+/// end after the start. A row that starts in a run, or at or after the `past` of [`delete_replaced_rows`] (after
+/// every run, item 626), ends after the first run's start (CHECK `end_ts > start_ts`), so the first batch keeps every
+/// such row, and SQLite searches the end index (`episode_end`, `workload_session_end`, whose entries hold the id after
+/// the end) from each batch's first row, in its order: it never scans the whole table, which is kept forever, nor
+/// reads again the rows of an end that two batches share (N3R-F06; `the_row_delete_searches_the_end_index`). One
+/// search `(end_ts, id) > (?1, ?2)` would: SQLite seeks it by the end only (measured with 1,000,000 rows of one end:
+/// 50 ms for a batch of 10, against 0.02 ms for `end_ts = ?1 AND id > ?2`). The start is tested in memory, so that
+/// each row the search reads is counted ([`ReplacedRows::read`]); SQLite reads the row for its start either way,
+/// which the index does not hold.
 fn row_search_sql(table: &str, key: &[&str]) -> [String; 2] {
     let key = key.join(", ");
     let select = format!("SELECT id, start_ts, end_ts, version, {key} FROM {table}");
@@ -1110,7 +1147,7 @@ pub(crate) fn apply(
     let mut rows_deleted = 0;
     let mut rows_inserted = 0;
     if rewrite.relabels() {
-        rows_deleted = delete_replaced_rows(&tx, rewrite)?.deleted;
+        rows_deleted = delete_replaced_rows(&tx, rewrite, after_last.micros())?.deleted;
         for e in &rewrite.episodes {
             labels::insert_episode(&tx, e)?;
             rows_inserted += 1;

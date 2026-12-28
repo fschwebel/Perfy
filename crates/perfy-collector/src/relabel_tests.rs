@@ -490,8 +490,13 @@ fn labels(path: &Path, from: Timestamp, to: Timestamp) -> Vec<StoredLabel> {
 type Rows = (Vec<EpisodeRow>, Vec<SessionRow>);
 
 fn rows(path: &Path) -> Rows {
+    rows_from(path, Timestamp::from_micros(0))
+}
+
+/// The episode and session rows of a store that end after `from` (a read returns a bounded number of rows).
+fn rows_from(path: &Path, from: Timestamp) -> Rows {
     let view = StoreView::open(path).expect("view");
-    let (from, to) = (Timestamp::from_micros(0), Timestamp::from_micros(i64::MAX));
+    let to = Timestamp::from_micros(i64::MAX);
     let mut e = view.episodes(from, to).expect("episodes").rows;
     e.sort_by(|a, b| (a.start, a.resource, &a.entity).cmp(&(b.start, b.resource, &b.entity)));
     let s = view.sessions(from, to).expect("sessions").rows;
@@ -2908,15 +2913,7 @@ const RESTART_CASES: [(&str, bool); 7] = [
 /// the live rows.
 fn restart_cases(name: &str, dropped: std::ops::Range<i64>) -> Vec<(&'static str, bool)> {
     let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
-    let inputs: Vec<SecondInput> = f10d(ACROSS_04)
-        .into_iter()
-        .map(|mut i| {
-            if i.t > at(stop) {
-                i.t = Timestamp::from_micros(i.t.micros() + (resumed - stop - 1) * SECOND_US);
-            }
-            i
-        })
-        .collect();
+    let inputs = f10d_resumed(stop, resumed);
     let live = restarted_live(&format!("{name}-live"), &inputs, stop, dropped);
     let live_db = live.dir.join("perfy.db");
     let live_rows = row_spans(&live_db);
@@ -2979,6 +2976,364 @@ fn restart_cases(name: &str, dropped: std::ops::Range<i64>) -> Vec<(&'static str
     found
 }
 
+/// F10d across the 04:00 block boundary ([`f10d`] from [`ACROSS_04`]) without a second between `stop` and `resumed`
+/// (seconds after T0): the inputs after `stop` come `resumed - stop - 1` s later, as after a restart of the collector.
+fn f10d_resumed(stop: i64, resumed: i64) -> Vec<SecondInput> {
+    f10d(ACROSS_04)
+        .into_iter()
+        .map(|mut i| {
+            if i.t > at(stop) {
+                i.t = Timestamp::from_micros(i.t.micros() + (resumed - stop - 1) * SECOND_US);
+            }
+            i
+        })
+        .collect()
+}
+
+/// A stored row: its table (`true`: a session), its key (sessions: the workload; episodes: the resource and the
+/// entity), its start, end and version.
+type KeyedRow = (bool, String, Timestamp, Timestamp, u32);
+
+/// The stored episodes and sessions with their keys, sorted.
+fn keyed_rows(path: &Path) -> Vec<KeyedRow> {
+    keyed_rows_from(path, Timestamp::from_micros(0))
+}
+
+/// [`keyed_rows`] of the rows that end after `from`.
+fn keyed_rows_from(path: &Path, from: Timestamp) -> Vec<KeyedRow> {
+    let (e, s) = rows_from(path, from);
+    let mut out: Vec<KeyedRow> = e
+        .iter()
+        .map(|e| {
+            (
+                false,
+                format!("{}/{}", e.resource, e.entity),
+                e.start,
+                e.end,
+                e.version,
+            )
+        })
+        .chain(
+            s.iter()
+                .map(|s| (true, s.workload.to_string(), s.start, s.end, s.version)),
+        )
+        .collect();
+    out.sort();
+    out
+}
+
+/// The rows that overlap another row of their table and key in time: an episode or a session stored twice.
+fn doubled(rows: &[KeyedRow]) -> Vec<KeyedRow> {
+    rows.iter()
+        .enumerate()
+        .filter(|(i, a)| {
+            rows.iter()
+                .enumerate()
+                .any(|(j, b)| *i != j && a.0 == b.0 && a.1 == b.1 && a.2 < b.3 && b.2 < a.3)
+        })
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
+/// The seconds the rows of each table and key cover, as spans with those that touch or overlap joined.
+fn covered(rows: &[KeyedRow]) -> BTreeMap<(bool, String), Vec<(Timestamp, Timestamp)>> {
+    let mut out: BTreeMap<(bool, String), Vec<(Timestamp, Timestamp)>> = BTreeMap::new();
+    for (session, key, start, end, _) in rows {
+        out.entry((*session, key.clone()))
+            .or_default()
+            .push((*start, *end));
+    }
+    for spans in out.values_mut() {
+        spans.sort();
+        let mut joined: Vec<(Timestamp, Timestamp)> = Vec::new();
+        for (s, e) in spans.drain(..) {
+            match joined.last_mut() {
+                Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                _ => joined.push((s, e)),
+            }
+        }
+        *spans = joined;
+    }
+    out
+}
+
+/// Relabels a copy (in `name`'s folder) of the live store `live_db` with the 00:00 block's `label.version` chunk moved
+/// to quarantine, while the 04:00 block stays current; returns whether only the 00:00 block was pending, and the rows
+/// after the relabel.
+fn relabel_with_00_moved(live_db: &Path, name: &str) -> (bool, Vec<KeyedRow>) {
+    let dir = TestDir::new(name);
+    let db = copy(live_db, &dir);
+    assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+    assert_eq!(move_spoiled(&db, at(0)), 1);
+    let pending = pending_starts(&db) == [at(0)];
+    relabel_all(&db);
+    (pending, keyed_rows(&db))
+}
+
+/// The live store of `inputs` with the collector crashed after the second `stop` (seconds after T0) and started
+/// again at the next input ([`Harness::crash`]): the two seconds waiting for their look-ahead have no label, and no
+/// row of the episodes and the session open at the crash is stored. Every block sealed.
+fn crashed_live(name: &str, inputs: &[SecondInput], stop: i64) -> Harness {
+    let mut h = Harness::new(name, true);
+    let (before, after): (Vec<SecondInput>, Vec<SecondInput>) =
+        inputs.iter().cloned().partition(|i| i.t <= at(stop));
+    for i in &before {
+        h.feed(i);
+    }
+    h.crash();
+    sealed_live(h, &after, false, |_, _| {})
+}
+
+/// Item 626 (BC-3721): F10d across the 04:00 block boundary, the collector crashed after 03:59:55 and started again
+/// at 04:00:05. The crash wrote no row of the GAME episodes and session open at 03:59:55, and left the labels of its
+/// last two seconds unwritten (a crash's tail, `label_feed`); the restarted classifier began new rows at 04:00:05.
+/// The 00:00 block's `label.version` chunk moved to quarantine, the 04:00 block current. No row is split across the
+/// gap, so before the fix the replay continued the 00:00 episodes and session across it to 04:23, and the rewrite
+/// stored the restart's 23 minutes twice: in its rows and in the live rows of 04:00, which start past the block.
+/// After the relabel every live row is kept, no row is stored twice, and the rows the relabel adds (those the crash
+/// lost) end at the crash.
+#[test]
+fn a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice() {
+    let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
+    let live = crashed_live("relabel-crash-live", &f10d_resumed(stop, resumed), stop);
+    let live_rows = keyed_rows(&live.dir.join("perfy.db"));
+    let (pending, after) = relabel_with_00_moved(&live.dir.join("perfy.db"), "relabel-crash");
+    let restarted = |session: bool| {
+        live_rows
+            .iter()
+            .any(|r| r.0 == session && r.2 >= at(resumed) && r.2 < at(resumed + 60))
+    };
+    let added: Vec<&KeyedRow> = after.iter().filter(|r| !live_rows.contains(r)).collect();
+    if !doubled(&after).is_empty() {
+        eprintln!("live {live_rows:?}\nafter {after:?}");
+    }
+    assert_eq!(
+        (
+            pending,
+            restarted(false) && restarted(true),
+            doubled(&live_rows),
+            doubled(&after),
+            live_rows.iter().all(|r| after.contains(r)),
+            added.iter().any(|r| r.0) && added.iter().all(|r| r.3 <= at(stop + 1)),
+        ),
+        (true, true, vec![], vec![], true, true),
+        "(the 00:00 block pending, live rows of both kinds begun at the restart, live rows stored twice, rows stored \
+         twice after the relabel, every live row kept, the rows added end at the crash)"
+    );
+}
+
+/// The live store of F10d across the 04:00 block boundary with the analytics engine rebound after the second `last`
+/// (seconds after T0) by the LE-02 rebind (the ADL series registered late, `Worker::rebind`): it ends the open
+/// episodes and keeps the session, without a gap. Every block sealed.
+fn rebound_live(name: &str, inputs: &[SecondInput], last: i64) -> Harness {
+    let mut h = Harness::late(name, &["adl"]);
+    let (before, after): (Vec<SecondInput>, Vec<SecondInput>) =
+        inputs.iter().cloned().partition(|i| i.t <= at(last));
+    for i in &before {
+        h.feed(i);
+    }
+    h.register_late(&["adl"]);
+    sealed_live(h, &after, false, |_, _| {})
+}
+
+/// Item 626 (BC-3721): F10d across the 04:00 block boundary, the analytics engine restarted after 04:00:02 without a
+/// gap: after a caught panic (`Worker::restart`) and by the LE-02 rebind (`Worker::rebind`). The live engine ended
+/// its episodes at 04:00:03 and began new ones there, in the 04:00 block; the session went on. The stored rows show no
+/// restart without a gap, so the replay of the 00:00 block (its `label.version` chunk moved to quarantine, the 04:00
+/// block current) continues the episodes to their end. Before the fix the rewrite replaced only the live episodes
+/// that start in the 00:00 block, so the live episodes of 04:00:03 were stored twice: in the replay's rows and in
+/// their own. After the relabel no row is stored twice, the sessions are the live ones and the episodes cover the
+/// seconds the live ones covered.
+#[test]
+fn a_relabel_after_an_engine_restart_without_a_gap_past_the_block_stores_no_row_twice() {
+    let last = 4 * 3600 + 2;
+    let inputs = f10d(ACROSS_04);
+    let mut found = Vec::new();
+    for how in ["panic", "rebind"] {
+        let name = format!("relabel-engine-past-{how}");
+        let live = if how == "panic" {
+            engine_restarted_live(&format!("{name}-live"), &inputs, last, last + 1, false)
+        } else {
+            rebound_live(&format!("{name}-live"), &inputs, last)
+        };
+        let live_rows = keyed_rows(&live.dir.join("perfy.db"));
+        let (pending, after) = relabel_with_00_moved(&live.dir.join("perfy.db"), &name);
+        // The live episodes of one key split at the restart.
+        let split = live_rows.iter().any(|a| {
+            !a.0 && a.3 == at(last + 1)
+                && live_rows
+                    .iter()
+                    .any(|b| !b.0 && b.1 == a.1 && b.2 == at(last + 1))
+        });
+        let sessions = |rows: &[KeyedRow]| rows.iter().filter(|r| r.0).cloned().collect::<Vec<_>>();
+        if !doubled(&after).is_empty() || covered(&after) != covered(&live_rows) {
+            eprintln!("{how}: live {live_rows:?}\nafter {after:?}");
+        }
+        found.push((
+            how,
+            pending,
+            split,
+            doubled(&after),
+            sessions(&after) == sessions(&live_rows),
+            covered(&after) == covered(&live_rows),
+        ));
+    }
+    assert_eq!(
+        found,
+        [
+            ("panic", true, true, vec![], true, true),
+            ("rebind", true, true, vec![], true, true)
+        ],
+        "(restart, the 00:00 block pending, the live episodes split at the restart, rows stored twice after the \
+         relabel, the sessions kept, the seconds each key covers kept)"
+    );
+}
+
+/// Item 626 (BC-3721): the store of [`a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`] (F10d
+/// stopped at 03:59:55 and started again at 04:00:05, rows split at the stop) with 65,536 episodes and 65,536 sessions
+/// of other keys stored in the hour before the 00:00 block, as a damaged or tampered store may hold: the restart rule
+/// reads at most `ROW_SPANS_MAX` rows of each table, those that end first, so it does not see the split rows and the
+/// replay of the 00:00 block (its `label.version` chunk moved to quarantine, the 04:00 block current) continues its
+/// episodes and session across the stop. Before the fix the rewrite stored the restart's 23 minutes twice (the live
+/// rows of 04:00 start past the block). After it no row is stored twice and every second of a live row is still in a
+/// row of its key: the rows of the stop and of the restart are joined into the replay's.
+#[test]
+fn a_relabel_past_the_row_bound_stores_no_row_twice() {
+    let (stop, resumed) = (4 * 3600 - 5, 4 * 3600 + 5);
+    let live = restarted_live(
+        "relabel-row-bound-live",
+        &f10d_resumed(stop, resumed),
+        stop,
+        0..0,
+    );
+    let live_db = live.dir.join("perfy.db");
+    let live_rows = keyed_rows(&live_db);
+    let dir = TestDir::new("relabel-row-bound");
+    let db = copy(&live_db, &dir);
+    {
+        let (episodes, sessions) = rows(&db);
+        let (Some(e), Some(s)) = (episodes.first(), sessions.first()) else {
+            panic!("live rows: {live_rows:?}");
+        };
+        let mut conn = open(&db, Access::ReadWrite).expect("open");
+        let tx = conn.transaction().expect("tx");
+        let n = i64::try_from(store::ROW_SPANS_MAX).expect("bound");
+        for i in 0..n {
+            let start = Timestamp::from_micros(at(-1800).micros() + i * 10);
+            let end = Timestamp::from_micros(start.micros() + 5);
+            let mut e = e.clone();
+            (e.start, e.end, e.resource) = (start, end, e.resource.wrapping_add(1));
+            perfy_store::labels::insert_episode(&tx, &e).expect("episode");
+            let mut s = s.clone();
+            (s.start, s.end, s.workload) = (start, end, s.workload.wrapping_add(1));
+            perfy_store::labels::insert_session(&tx, &s).expect("session");
+        }
+        tx.commit().expect("commit");
+    }
+    assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
+    assert_eq!(move_spoiled(&db, at(0)), 1);
+    let pending = pending_starts(&db) == [at(0)];
+    relabel_all(&db);
+    let after = keyed_rows_from(&db, at(0));
+    // Every live row within a row of its key after the relabel.
+    let kept = live_rows.iter().all(|l| {
+        after
+            .iter()
+            .any(|a| a.0 == l.0 && a.1 == l.1 && a.2 <= l.2 && a.3 >= l.3)
+    });
+    if !doubled(&after).is_empty() || !kept {
+        eprintln!("live {live_rows:?}\nafter {after:?}");
+    }
+    assert_eq!(
+        (pending, doubled(&after), kept, after.len(), live_rows.len()),
+        (true, vec![], true, 2, 4),
+        "(the 00:00 block pending, rows stored twice after the relabel, every live second kept, rows after, live rows)"
+    );
+}
+
+/// F10d across the 04:00 block boundary with the seconds of `switch` (seconds after T0) made a short compile: no
+/// frames and no Game Mode, and 30 busy `cl.exe` processes beside the game, so that the workload of those seconds is
+/// BUILD and not GAME.
+fn f10d_switched(switch: std::ops::Range<i64>) -> Vec<SecondInput> {
+    use perfy_analyze::signals::{ProcessKey, ProcessSample, ThreadSample};
+    f10d(ACROSS_04)
+        .into_iter()
+        .map(|mut i| {
+            if i.t >= at(switch.start) && i.t < at(switch.end) {
+                i.frames = None;
+                i.session.game_mode = None;
+                let procs = i.processes.get_or_insert_with(Vec::new);
+                procs.extend((0..30u32).map(|n| ProcessSample {
+                    key: ProcessKey {
+                        pid: 30_000 + n,
+                        create_time: 133_000_000_000_000_000 + i64::from(n),
+                    },
+                    image: "cl.exe".into(),
+                    cpu: 0.99,
+                    private_bytes: 300 << 20,
+                    top_thread: Some(ThreadSample { tid: 1, busy: 0.99 }),
+                    saturated_threads: 1,
+                    ..ProcessSample::default()
+                }));
+            }
+            i
+        })
+        .collect()
+}
+
+/// The live store of `inputs` with the seconds of `dropped` (seconds after T0) stored without a label: the online
+/// queue dropped them. Every block sealed.
+fn dropped_live(name: &str, inputs: &[SecondInput], dropped: std::ops::Range<i64>) -> Harness {
+    let mut h = Harness::new(name, true);
+    let (before, after): (Vec<SecondInput>, Vec<SecondInput>) =
+        inputs.iter().cloned().partition(|i| i.t < at(dropped.end));
+    for i in &before {
+        if i.t >= at(dropped.start) {
+            h.feed_unclassified(i);
+        } else {
+            h.feed(i);
+        }
+    }
+    sealed_live(h, &after, false, |_, _| {})
+}
+
+/// Item 626 (item 607's review; BC-3721): F10d with the seconds 03:50:00 to 03:50:02 dropped by the online queue and a
+/// short compile (BUILD) in the 10 s after them, inside the 00:00 block. The live session tracker ended the GAME
+/// session at the gap (another workload ends a session at once) and began a new one after the compile, within its
+/// merge gap; the live episodes went on across the gap. Every second of the 00:00 block relabelled (its
+/// `label.version` chunk moved to quarantine). Before the fix the sessions split within their merge gap read as a stop
+/// of the collector, so the replay ended its episodes at the gap and the rewrite replaced each live episode with two.
+/// After the relabel the store holds the live rows.
+#[test]
+fn a_short_switch_of_workload_after_a_gap_is_not_a_stop() {
+    let g = 4 * 3600 - 600;
+    let live = dropped_live(
+        "relabel-switch-live",
+        &f10d_switched(g + 3..g + 13),
+        g..g + 3,
+    );
+    let live_rows = keyed_rows(&live.dir.join("perfy.db"));
+    let (pending, after) = relabel_with_00_moved(&live.dir.join("perfy.db"), "relabel-switch");
+    // The live sessions split within their merge gap across the gap, and an episode across it.
+    let sessions_split = live_rows.iter().any(|a| {
+        a.0 && a.3 <= at(g)
+            && live_rows.iter().any(|b| {
+                b.0 && b.1 == a.1 && b.2 > at(g) && b.2.micros_since(a.3) <= 60 * SECOND_US
+            })
+    });
+    let episode_across = live_rows
+        .iter()
+        .any(|r| !r.0 && r.2 < at(g) && r.3 > at(g + 3));
+    if after != live_rows {
+        eprintln!("live {live_rows:?}\nafter {after:?}");
+    }
+    assert_eq!(
+        (pending, sessions_split, episode_across, after == live_rows),
+        (true, true, true, true),
+        "(the 00:00 block pending, the live sessions split at the gap, a live episode across it, the live rows kept)"
+    );
+}
+
 /// Item 607's review (BC-3721): the stored rows show a stop of the collector in a gap of the stepped seconds when a row
 /// of one key ends at most at the gap's first second and another of the same key starts after the gap, at most the
 /// table's merge gap later (sessions 60 s, episodes 15 s): the live classifier would have merged them otherwise. One
@@ -2994,7 +3349,7 @@ fn the_stored_rows_show_a_stop_where_one_key_is_split_within_its_merge_gap() {
     };
     // Seconds stepped up to 1000 s, then from 1010 s: the gap's first second is 1001 s.
     let between = |before: Option<i64>, rows: &[store::RowSpan]| {
-        Restarts::new(rows).between(before.map(at), at(1000), at(1010))
+        Restarts::new(rows).between(before.map(at), at(1000), at(1010), false)
     };
     let cases = [
         (
@@ -3069,7 +3424,7 @@ fn the_stored_rows_tell_an_engine_restart_from_a_stop_and_show_each_at_one_gap()
         end: at(end),
     };
     let between = |before: Option<i64>, rows: &[store::RowSpan]| {
-        Restarts::new(rows).between(before.map(at), at(1000), at(1010))
+        Restarts::new(rows).between(before.map(at), at(1000), at(1010), false)
     };
     let cases = [
         (
@@ -3128,6 +3483,107 @@ fn the_stored_rows_tell_an_engine_restart_from_a_stop_and_show_each_at_one_gap()
         ]
     );
 }
+
+/// Item 626 (BC-3721): a stored row across the gap (begun at or before 1000 s, ended after 1010 s) shows that the live
+/// classifier went on there: an episode across it shows no restart whatever the split rows show (a short switch of
+/// workload ends a session and begins one of the same workload), a session across it no stop. A gap after a crash's
+/// tail shows a stop unless a row is across it. A stop whose restarted classifier began no row of the same key within
+/// the merge gap shows nothing (a residual, analytics.md section 11.3).
+#[test]
+fn a_row_across_a_gap_shows_that_the_classifier_went_on_and_a_crash_tail_a_stop() {
+    let span = |session: bool, key: u64, start: i64, end: i64| store::RowSpan {
+        session,
+        key,
+        start: at(start),
+        end: at(end),
+    };
+    let between = |crash: bool, rows: &[store::RowSpan]| {
+        Restarts::new(rows).between(None, at(1000), at(1010), crash)
+    };
+    let cases = [
+        (
+            "sessions split, an episode across",
+            false,
+            vec![
+                span(true, 1, 0, 1001),
+                span(true, 1, 1030, 2000),
+                span(false, 7, 0, 2000),
+            ],
+        ),
+        (
+            "episodes split, an episode of another key across",
+            false,
+            vec![
+                span(false, 7, 0, 1001),
+                span(false, 7, 1012, 2000),
+                span(false, 8, 500, 1011),
+            ],
+        ),
+        (
+            "an episode that ends at the next second",
+            false,
+            vec![
+                span(true, 1, 0, 1001),
+                span(true, 1, 1030, 2000),
+                span(false, 7, 0, 1010),
+            ],
+        ),
+        ("crash tail, no row across", true, vec![]),
+        (
+            "crash tail, rows ended at the crash",
+            true,
+            vec![span(true, 1, 0, 999), span(false, 7, 0, 999)],
+        ),
+        (
+            "crash tail, a session across",
+            true,
+            vec![span(true, 1, 0, 2000)],
+        ),
+        (
+            "crash tail, a session across, episodes split",
+            true,
+            vec![
+                span(true, 1, 0, 2000),
+                span(false, 7, 0, 1001),
+                span(false, 7, 1012, 2000),
+            ],
+        ),
+        (
+            "a stop, the next row of the key 61 s later",
+            false,
+            vec![
+                span(true, 1, 0, 1001),
+                span(true, 1, 1062, 2000),
+                span(false, 7, 0, 1001),
+                span(false, 7, 1062, 2000),
+            ],
+        ),
+    ];
+    let found: Vec<(&str, Restart)> = cases
+        .iter()
+        .map(|(c, crash, rows)| (*c, between(*crash, rows)))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("sessions split, an episode across", Restart::None),
+            (
+                "episodes split, an episode of another key across",
+                Restart::None
+            ),
+            ("an episode that ends at the next second", Restart::Stop),
+            ("crash tail, no row across", Restart::Stop),
+            ("crash tail, rows ended at the crash", Restart::Stop),
+            ("crash tail, a session across", Restart::None),
+            (
+                "crash tail, a session across, episodes split",
+                Restart::Engine
+            ),
+            ("a stop, the next row of the key 61 s later", Restart::None),
+        ]
+    );
+}
+
 // L3 (BC-977, item 513): F10d across the 04:00 block boundary, the analysed group's stored process block of 04:00
 /// undecodable. The process rows of its seconds are unknown, not absent: the relabel keeps their labels of version 4
 /// (their block is recorded as kept) and relabels the seconds before 04:00. Before the fix the seconds of the block

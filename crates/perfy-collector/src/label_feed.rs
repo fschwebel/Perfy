@@ -10,7 +10,8 @@
 //! the online classifier wrote none); unlabelled seconds that a labelled one follows in the run were dropped and are
 //! not stepped, so the classifier sees a gap there, as online. An unlabelled run longer than [`RUN_END_SECONDS`]
 //! is a crash's tail whatever follows. Left apart: a drop in the last seconds of a run, at any gap after it, reads
-//! as a crash's tail. A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
+//! as a crash's tail, and the relabel reads a stop at that gap unless a stored row is across it (item 626,
+//! `relabel::Restarts`). A second the idle gate cannot judge (LV-03) has no label online either: the callers take it
 //! as labelled, so the classifier decides between a short stall and the end of the run, as online.
 
 use perfy_analyze::pipeline::LOOKAHEAD;

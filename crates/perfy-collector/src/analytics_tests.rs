@@ -882,6 +882,13 @@ impl Harness {
     pub fn inject_panic(&self) {
         let _ = self.sink.online().expect("online").tx.send(Msg::Panic);
     }
+
+    /// Makes the analytics worker drop its state unwritten at its next message and start again ([`Msg::Crash`]): the
+    /// store then holds what a crash of the collector and its restart leave, the seconds waiting for their look-ahead
+    /// without a label and no row of the open episodes and session.
+    pub fn crash(&self) {
+        let _ = self.sink.online().expect("online").tx.send(Msg::Crash);
+    }
 }
 
 /// The stored records of `[from, to)`, by second.

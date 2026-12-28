@@ -1214,10 +1214,46 @@ fn row_ids(conn: &Connection) -> Vec<(&'static str, i64)> {
 }
 
 /// The delete before item 614, kept as the reference of the differential test: per run, the older rows of each table
-/// that start in it, then per row of the rewrite the current rows of its key that start in the run and overlap it.
-fn per_run_delete(conn: &Connection, rewrite: &Rewrite) -> usize {
+/// that start in it, then per row of the rewrite the current rows of its key that start in the run and overlap it;
+/// and since item 626, per row of the rewrite the current rows of its key that start at or after `past` and that it
+/// contains.
+fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
     let below = i64::from(rewrite.replace_below);
     let mut deleted = 0;
+    let contained = |table: &str, key: &str| {
+        format!(
+            "DELETE FROM {table} WHERE start_ts >= ?1 AND start_ts >= ?2 AND end_ts <= ?3 AND version >= ?4 AND {key}"
+        )
+    };
+    for e in &rewrite.episodes {
+        deleted += conn
+            .execute(
+                &contained("episode", "resource = ?5 AND entity = ?6"),
+                rusqlite::params![
+                    past,
+                    e.start.micros(),
+                    e.end.micros(),
+                    below,
+                    i64::from(e.resource),
+                    e.entity,
+                ],
+            )
+            .expect("contained episodes");
+    }
+    for s in &rewrite.sessions {
+        deleted += conn
+            .execute(
+                &contained("workload_session", "workload = ?5"),
+                rusqlite::params![
+                    past,
+                    s.start.micros(),
+                    s.end.micros(),
+                    below,
+                    i64::from(s.workload),
+                ],
+            )
+            .expect("contained sessions");
+    }
     for (from, to) in &rewrite.replace_rows_in {
         let (from_us, to_us) = (from.micros(), to.micros());
         for (table, _) in ROW_TABLES {
@@ -1319,12 +1355,12 @@ fn a_rewrite_of_many_runs_reads_each_row_once() {
     );
     let expected = {
         let tx = conn.transaction().expect("tx");
-        per_run_delete(&tx, &r);
+        per_run_delete(&tx, &r, block + 4 * HOUR);
         let ids = row_ids(&tx);
         tx.rollback().expect("rollback");
         ids
     };
-    let done = delete_replaced_rows(&conn, &r).expect("delete");
+    let done = delete_replaced_rows(&conn, &r, block + 4 * HOUR).expect("delete");
     assert_eq!(
         (done.read, done.deleted, row_ids(&conn)),
         (6_004, 4, expected),
@@ -1394,7 +1430,7 @@ fn the_single_search_deletes_the_rows_of_the_per_run_delete() {
         let r = row_rewrite(runs, eps, ses);
         tx.execute("SAVEPOINT reference", [])
             .map_err(|e| e.to_string())?;
-        let reference_deleted = per_run_delete(&tx, &r);
+        let reference_deleted = per_run_delete(&tx, &r, block_end);
         let reference = row_ids(&tx);
         tx.execute("ROLLBACK TO reference", [])
             .map_err(|e| e.to_string())?;
@@ -1415,7 +1451,8 @@ fn the_single_search_deletes_the_rows_of_the_per_run_delete() {
             })?;
             to_read += usize::try_from(n).map_err(|e| e.to_string())?;
         }
-        let done = delete_replaced_rows_in_batches(&tx, &r, batch).map_err(|e| e.to_string())?;
+        let done = delete_replaced_rows_in_batches(&tx, &r, block_end, batch)
+            .map_err(|e| e.to_string())?;
         let found = row_ids(&tx);
         tx.rollback().map_err(|e| e.to_string())?;
         if (done.deleted, done.read, &found) == (reference_deleted, to_read, &reference) {
@@ -1459,7 +1496,7 @@ fn the_rows_to_replace_are_deleted_in_batches() {
     }
     tx.commit().expect("commit");
     let r = row_rewrite(vec![(ts(block), ts(block + STEP))], Vec::new(), Vec::new());
-    let done = delete_replaced_rows(&conn, &r).expect("delete");
+    let done = delete_replaced_rows(&conn, &r, block + 4 * HOUR).expect("delete");
     assert_eq!(
         (
             done.deleted,
@@ -1534,7 +1571,8 @@ fn a_damaged_end_index_ends_the_delete() {
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .expect("quick check");
     let r = row_rewrite(vec![(ts(block), ts(block + STEP))], Vec::new(), Vec::new());
-    let outcome = delete_replaced_rows_in_batches(&conn, &r, 4).map_err(|e| e.sqlite_error_code());
+    let outcome = delete_replaced_rows_in_batches(&conn, &r, block + 4 * HOUR, 4)
+        .map_err(|e| e.sqlite_error_code());
     assert_eq!(
         (check.as_str(), outcome),
         ("ok", Err(Some(rusqlite::ErrorCode::DatabaseCorrupt))),
@@ -1583,7 +1621,7 @@ fn an_oversized_entity_is_refused_without_being_read() {
         vec![current],
         Vec::new(),
     );
-    let deleted = delete_replaced_rows(&conn, &r)
+    let deleted = delete_replaced_rows(&conn, &r, block + 4 * HOUR)
         .map(|d| d.deleted)
         .map_err(|e| e.to_string());
     let left: i64 = conn
@@ -1600,6 +1638,90 @@ fn an_oversized_entity_is_refused_without_being_read() {
         (8 * 1024 * 1024, Ok((1, 1)), Ok(1), Ok(1), 1, Ok(())),
         "the heap limit set; the oversized row refused by each read, the other read; the older episode deleted; \
          its length summed unread"
+    );
+}
+
+/// Item 626 (BC-3721): a rewrite whose episode and session run from its block to 2 h past it replaces the rows of the
+/// same key past the block that they contain, at the current version (a later block's live rows begun after a restart
+/// that the replay did not see, stored twice before the fix); it keeps a row past the block that runs on after the
+/// rewrite's row, one of an older version, one of another key, and one that starts in the block outside its runs.
+#[test]
+fn a_current_row_past_the_block_that_a_rewritten_row_contains_is_replaced() {
+    let dir = TestDir::new("relabel-delete-contained");
+    let mut conn = row_store(&dir);
+    let block = BASE + DAY + 4 * HOUR;
+    let past = block + 4 * HOUR;
+    let span = |start: i64, end: i64, version: u32, key: u8| {
+        let mut e = episode(0, version);
+        (e.start, e.end, e.resource) = (ts(start), ts(end), key);
+        let mut s = session(0, version);
+        (s.start, s.end, s.workload) = (ts(start), ts(end), key);
+        (e, s)
+    };
+    let cases = [
+        (
+            "contained, current",
+            span(past + 60 * SECOND, past + HOUR, NEW, 1),
+        ),
+        (
+            "contained, later version",
+            span(past, past + 2 * HOUR, NEW + 1, 1),
+        ),
+        (
+            "runs on after it",
+            span(past + HOUR, past + 3 * HOUR, NEW, 1),
+        ),
+        (
+            "older version",
+            span(past + 60 * SECOND, past + HOUR, OLD, 1),
+        ),
+        ("another key", span(past + 60 * SECOND, past + HOUR, NEW, 2)),
+        (
+            "in the block, outside its runs",
+            span(block + 2 * HOUR, block + 3 * HOUR, NEW, 1),
+        ),
+    ];
+    let tx = conn.transaction().expect("tx");
+    for (_, (e, s)) in &cases {
+        labels::insert_episode(&tx, e).expect("episode");
+        labels::insert_session(&tx, s).expect("session");
+    }
+    tx.commit().expect("commit");
+    let (e, s) = span(block, past + 2 * HOUR, NEW, 1);
+    let r = row_rewrite(vec![(ts(block), ts(block + HOUR))], vec![e], vec![s]);
+    let done = delete_replaced_rows(&conn, &r, past).expect("delete");
+    let left: Vec<(i64, i64, u32, u8)> = {
+        let mut st = conn
+            .prepare("SELECT start_ts, end_ts, version, resource FROM episode")
+            .expect("episodes");
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("episode")
+    };
+    let kept: Vec<&str> = cases
+        .iter()
+        .filter(|(_, (e, _))| {
+            left.contains(&(e.start.micros(), e.end.micros(), e.version, e.resource))
+        })
+        .map(|(c, _)| *c)
+        .collect();
+    let sessions: i64 = conn
+        .query_row("SELECT count(*) FROM workload_session", [], |r| r.get(0))
+        .expect("sessions");
+    assert_eq!(
+        (done.deleted, kept, sessions),
+        (
+            4,
+            vec![
+                "runs on after it",
+                "older version",
+                "another key",
+                "in the block, outside its runs"
+            ],
+            4
+        ),
+        "(rows deleted, episodes kept, sessions kept)"
     );
 }
 

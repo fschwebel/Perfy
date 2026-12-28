@@ -6,8 +6,9 @@
 //! sealed data only, at most [`MAX_TAIL`]) until the episodes and the session that began in the block have ended.
 //! A change of the stored `label.version` is a restart by another build: the engine and the session end there, as
 //! the online classifier's did at its stop; so do they at a stop of the same build that the stored sessions show at a
-//! gap of the stepped seconds, and the episodes alone at a restart of the analytics engine that the stored episodes
-//! show there ([`Restarts`]). A second without a stored label was not classified online (its queue was
+//! gap of the stepped seconds or at a gap right after a crash's tail, and the episodes alone at a restart of the
+//! analytics engine that the stored episodes show there ([`Restarts`]). A second without a stored label was not
+//! classified online (its queue was
 //! full), so it is not stepped; one whose stored version does not decode is (item 528). The relabelled seconds take
 //! the labels of this build; a second of an older version without inputs (no stored tick, or a stored second whose
 //! input the store cannot give: a process block of the analysed group that does not decode, stored or moved to
@@ -252,10 +253,20 @@ pub(crate) fn sealed_end(
 /// continued (seconds it never got, a stall of the inputs) shows one row across it, or rows further apart than the
 /// merge gap, and is continued by the replay too. A split shows one restart, at the first gap after the earlier row's
 /// end: a later gap within the merge gap (seconds dropped after a restart, the load of a start) shows none.
+///
+/// Item 626 (BC-3721): a stored row across the gap (begun at or before its last second, ended after the next one)
+/// shows that the live classifier went on there: an episode across it, that its engine did not restart (whatever the
+/// sessions show: a short switch to another workload in the gap, or right after it, ends the session and begins a new
+/// one of the same workload within the merge gap, which the replay's session tracker does too); a session across it,
+/// that the collector did not stop. A crash writes no row, so no split shows it; the replay finds its tail instead
+/// (`label_feed`: unlabelled seconds that end their run), and a gap right after a crash's tail shows a stop unless a
+/// stored row is across it (a drop in the last seconds of a run reads as a crash's tail too).
 #[derive(Debug, Default)]
 pub(crate) struct Restarts {
-    /// Per table (episodes, sessions): the stored starts, sorted, with their key.
-    starts: [Vec<(i64, u64)>; 2],
+    /// Per table (episodes, sessions): the stored rows' starts, sorted, with their key and end.
+    starts: [Vec<(i64, u64, i64)>; 2],
+    /// Per table: for each row of `starts`, the latest end of the rows up to it.
+    latest_end: [Vec<i64>; 2],
     /// Per table: the stored ends of each key, sorted.
     ends: [HashMap<u64, Vec<i64>>; 2],
 }
@@ -273,12 +284,20 @@ impl Restarts {
         for row in rows {
             let k = usize::from(row.session);
             if let (Some(starts), Some(ends)) = (r.starts.get_mut(k), r.ends.get_mut(k)) {
-                starts.push((row.start.micros(), row.key));
+                starts.push((row.start.micros(), row.key, row.end.micros()));
                 ends.entry(row.key).or_default().push(row.end.micros());
             }
         }
-        for starts in &mut r.starts {
+        for (starts, latest_end) in r.starts.iter_mut().zip(&mut r.latest_end) {
             starts.sort_unstable();
+            let mut latest = i64::MIN;
+            *latest_end = starts
+                .iter()
+                .map(|(_, _, end)| {
+                    latest = latest.max(*end);
+                    latest
+                })
+                .collect();
         }
         for ends in &mut r.ends {
             for e in ends.values_mut() {
@@ -289,16 +308,22 @@ impl Restarts {
     }
 
     /// What the stored rows show between the stepped second `last` and the next one, `next`, the previous gap of the
-    /// stepped seconds being after the second `before` (`None`: none since the replay began). A table shows an end
-    /// there when a row of some key ends after `before` + 1 s and at most at `last` + 1 s, and another of that key
-    /// starts at `next` or later, at most the table's merge gap after it ends. Each stored start in
-    /// `[next, last + 1 s + merge gap]` is tested by a binary search over the ends of its key.
+    /// stepped seconds being after the second `before` (`None`: none since the replay began); `crash_tail`: the
+    /// seconds stepped last before the gap were a crash's tail (look-ahead only). A table shows an end there when a
+    /// row of some key ends after `before` + 1 s and at most at `last` + 1 s, and another of that key starts at `next`
+    /// or later, at most the table's merge gap after it ends. Each stored start in `[next, last + 1 s + merge gap]` is
+    /// tested by a binary search over the ends of its key. An episode across the gap shows nothing; a session across
+    /// it, no stop ([`Restarts`]).
     pub(crate) fn between(
         &self,
         before: Option<Timestamp>,
         last: Timestamp,
         next: Timestamp,
+        crash_tail: bool,
     ) -> Restart {
+        if self.across(0, last, next) {
+            return Restart::None;
+        }
         let stop = last.micros().saturating_add(SECOND_US);
         let after = before.map_or(i64::MIN, |b| b.micros().saturating_add(SECOND_US));
         let lo = next.micros();
@@ -311,13 +336,13 @@ impl Restarts {
                 return false;
             };
             let hi = stop.saturating_add(gap);
-            let from = starts.partition_point(|(s, _)| *s < lo);
+            let from = starts.partition_point(|(s, _, _)| *s < lo);
             starts
                 .get(from..)
                 .unwrap_or_default()
                 .iter()
-                .take_while(|(s, _)| *s <= hi)
-                .any(|(s, key)| {
+                .take_while(|(s, _, _)| *s <= hi)
+                .any(|(s, key, _)| {
                     ends.get(key).is_some_and(|e| {
                         // An end in (after, stop] and in [start - gap, stop]: the latest end at most `stop`.
                         let i = e.partition_point(|end| *end <= stop);
@@ -327,13 +352,26 @@ impl Restarts {
                     })
                 })
         };
-        if shown(1) {
+        if !self.across(1, last, next) && (crash_tail || shown(1)) {
             Restart::Stop
         } else if shown(0) {
             Restart::Engine
         } else {
             Restart::None
         }
+    }
+
+    /// Whether a stored row of `table` is across the gap between the stepped seconds `last` and `next`: it starts at
+    /// or before `last` and ends after `next` (a binary search over the starts, with the latest end up to each).
+    fn across(&self, table: usize, last: Timestamp, next: Timestamp) -> bool {
+        let (Some(starts), Some(latest_end)) = (self.starts.get(table), self.latest_end.get(table))
+        else {
+            return false;
+        };
+        let upto = starts.partition_point(|(s, _, _)| *s <= last.micros());
+        upto.checked_sub(1)
+            .and_then(|i| latest_end.get(i))
+            .is_some_and(|end| *end > next.micros())
     }
 }
 
@@ -377,6 +415,8 @@ struct Replay<'a> {
     restarts: Restarts,
     /// The last second stepped before the latest gap of the stepped seconds.
     gap_after: Option<Timestamp>,
+    /// Whether the last second stepped was look-ahead only: a crash's tail (item 626).
+    after_tail: bool,
 }
 
 impl Replay<'_> {
@@ -514,12 +554,13 @@ impl Replay<'_> {
         let upgrade = matches!((stored, self.last_version), (Some(v), Some(last)) if v != last);
         // A restart that keeps the version, or one whose versions are unknown (a `label.version` chunk moved to
         // quarantine), and a restart of the analytics engine: the stored rows can show them, read only at a gap (item
-        // 607's review, BC-3721; item 627, BC-3730; [`Restarts`]).
+        // 607's review, BC-3721; item 627, BC-3730; [`Restarts`]); a crash, by its tail (item 626).
         if let Some(last) = gap {
             let shown = if upgrade {
                 Restart::Stop
             } else {
-                self.restarts.between(self.gap_after, last, t)
+                self.restarts
+                    .between(self.gap_after, last, t, self.after_tail)
             };
             self.gap_after = Some(last);
             match shown {
@@ -532,6 +573,7 @@ impl Replay<'_> {
             self.last_version = stored;
         }
         self.last_t = Some(t);
+        self.after_tail = look_ahead;
         let mut settled = Vec::with_capacity(perfy_analyze::pipeline::LOOKAHEAD.saturating_add(1));
         self.engine.push(input, &mut settled);
         self.replayed += 1;
@@ -690,6 +732,7 @@ pub(crate) fn plan_block_with(
         look_ahead: Vec::new(),
         restarts,
         gap_after: None,
+        after_tail: false,
     };
     let mut steps = 0usize;
     let mut tail_done = false;

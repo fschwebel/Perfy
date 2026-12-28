@@ -385,6 +385,11 @@ enum Msg {
     /// The fault battery: the worker panics while handling it.
     #[cfg(test)]
     Panic,
+    /// Tests: the collector crashes and starts again (item 626): the worker drops its engine, its open session and the
+    /// labels it settled but did not write, and goes on with a new engine, writing nothing, as the process that
+    /// replaces a crashed one does.
+    #[cfg(test)]
+    Crash,
     /// The fault battery: the worker takes the second, then panics before it writes what it settled.
     #[cfg(test)]
     PanicAfterPush(Box<SecondInput>),
@@ -1521,6 +1526,8 @@ impl Worker {
                 #[cfg(test)]
                 Msg::Panic => std::panic::panic_any("injected fault: analytics"),
                 #[cfg(test)]
+                Msg::Crash => self.crash(),
+                #[cfg(test)]
                 Msg::PanicAfterPush(input) => {
                     self.push_second(*input);
                     std::panic::panic_any("injected fault: analytics after a push");
@@ -1644,6 +1651,23 @@ impl Worker {
         for e in episodes {
             self.send_episode(&e, &layout);
         }
+    }
+
+    /// Tests ([`Msg::Crash`]): a new engine with the facts in force and the pending snapshots, and a new session
+    /// tracker; the waiting seconds, the open episodes and the open session are dropped unwritten.
+    #[cfg(test)]
+    fn crash(&mut self) {
+        let mut engine = LabelEngine::new(
+            self.engine.layout().clone(),
+            self.facts.clone(),
+            self.engine.config().clone(),
+        );
+        for (at, facts) in &self.pending_facts {
+            engine.snapshot(*at, facts.clone());
+        }
+        self.engine = engine;
+        self.sessions = SessionTracker::new();
+        self.settled.clear();
     }
 
     /// Counts and logs a panic of the classifier (the first one, then every [`DROP_LOG_EVERY`]th).
