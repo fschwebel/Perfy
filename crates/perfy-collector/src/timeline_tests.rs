@@ -2001,3 +2001,28 @@ fn the_stretches_from_a_start_are_the_stretches_cut_there() {
         }
     });
 }
+
+/// Item 592 (BC-3766): the minutes of rollup buckets cut to a block: an hour bucket gives its minutes within the block
+/// (a block that starts at 00:30 keeps 00:30-00:59), a minute bucket its minute, a bucket outside the block none, and
+/// buckets at the ends of the time scale give their minutes without an overflow (the minute grid saturates at the
+/// oldest time, so the first bucket gives one minute; the last meets two minutes of the grid).
+#[test]
+fn the_minutes_of_rollup_buckets_are_cut_to_the_block() {
+    let h = 60 * MINUTE_US;
+    let hour = bucket_minutes(
+        &[(0, h), (2 * h, 2 * h + MINUTE_US), (5 * h, 6 * h)],
+        h / 2,
+        3 * h,
+    );
+    let first = bucket_minutes(&[(i64::MIN, i64::MIN + MINUTE_US)], i64::MIN, i64::MIN + h);
+    let last = bucket_minutes(&[(i64::MAX - MINUTE_US, i64::MAX)], i64::MIN, i64::MAX);
+    let want: Vec<i64> = (30..60).map(|m| m * MINUTE_US).chain([2 * h]).collect();
+    assert_eq!(
+        (
+            hour.into_iter().collect::<Vec<_>>(),
+            first.len(),
+            last.len()
+        ),
+        (want, 1, 2)
+    );
+}

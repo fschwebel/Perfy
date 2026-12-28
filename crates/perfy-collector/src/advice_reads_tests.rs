@@ -2733,35 +2733,159 @@ fn delete_raw_day(store: &Seeded, day: i64) {
     assert!(chunks > 0 && ticks > 0, "raw rows deleted");
 }
 
-/// Review 531-correctness-2 and 531-robustness-2 (BC-3577): once the raw retention has deleted the second day's raw
-/// rows, the quarantine row of its moved `label.tags` chunk and the day's label rollups staying, the block's ticks are
-/// unknown: the per-minute view over the day and the per-second view over the night give no span (before: the
-/// block's whole 12 h, "moved to quarantine", where the service did not run after 02:00).
-#[test]
-fn a_moved_label_block_whose_raw_day_was_deleted_has_no_not_read_span() {
-    use perfy_wire::timeline::TimelinePer;
-    let moved = Seeded::build_full(
-        "advice-reads-531-retention",
-        &mut Rng::new(5302),
-        &[],
-        Some("label.tags"),
-    );
-    delete_raw_day(&moved, DAY2);
+/// Deletes the numeric rollups of `levels` (seconds: 60, 3600) of the day that starts at `day` (s), as the daily job's
+/// minute and history retentions delete them; the label rollups stay.
+fn delete_rollup_day(store: &Seeded, day: i64, levels: &[i64]) {
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    for level in levels {
+        let n = conn
+            .execute(
+                "DELETE FROM rollup WHERE level = ?1 AND day = ?2",
+                (level, day * 1_000_000),
+            )
+            .expect("rollups");
+        assert!(n > 0, "rollups of level {level} deleted");
+    }
+}
+
+/// A store whose second day's `label.tags` chunk of 00:00 the daily job moved to quarantine, once `retained` deleted
+/// what the retention tiers delete (the quarantine row and the day's label rollups stay).
+fn moved_and_retained(name: &str, retained: impl FnOnce(&Seeded)) -> Seeded {
+    let moved = Seeded::build_full(name, &mut Rng::new(5302), &[], Some("label.tags"));
+    retained(&moved);
     let quarantine_rows: i64 = open(&moved.db, Access::ReadOnly)
         .expect("open")
         .query_row("SELECT count(*) FROM quarantine", [], |r| r.get(0))
         .expect("count");
+    assert!(quarantine_rows > 0, "the quarantine row stays");
+    moved
+}
+
+/// The per-minute not-read spans of `store` over the second day.
+fn day2_per_minute(store: &Seeded) -> (Vec<(i64, i64, perfy_wire::timeline::NotReadCause)>, u32) {
+    not_read_of(&timeline_not_read(
+        store,
+        (DAY2, DAY2 + DAY),
+        perfy_wire::timeline::TimelinePer::Minute,
+    ))
+}
+
+/// Item 592 (BC-3766): once the raw retention has deleted the second day's raw rows, the quarantine row of its moved
+/// `label.tags` chunk, the day's label rollups and its numeric rollups staying, the block's ticks are read from the
+/// minute rollups of the label series: the per-minute view over the day names the block's minutes with a tick
+/// (00:00-02:00, not the hours to the block's end without a tick), "moved to quarantine", as before the deletion.
+/// Before (review 531-correctness-2), it gave no span, and the window worded those minutes "Not recorded" again. The
+/// per-second view over the night gives no span, as for every block whose raw rows are deleted: no second of the range
+/// is stored, and the moved chunk's span is the stretches of its ticks without a sample (item 581), of which none is
+/// read.
+#[test]
+fn a_moved_label_block_whose_raw_day_was_deleted_is_named_from_the_minute_rollups() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let store = moved_and_retained("advice-reads-592-raw", |s| delete_raw_day(s, DAY2));
     assert_eq!(
         (
-            quarantine_rows > 0,
-            not_read_of(&timeline_not_read(
-                &moved,
-                (DAY2, DAY2 + DAY),
-                TimelinePer::Minute
-            )),
-            not_read_of(&timeline_not_read(&moved, NIGHT, TimelinePer::Second)),
+            day2_per_minute(&store),
+            not_read_of(&timeline_not_read(&store, NIGHT, TimelinePer::Second)),
         ),
-        (true, (Vec::new(), 0), (Vec::new(), 0))
+        (
+            (vec![(DAY2, DAY2 + 2 * H, NotReadCause::Quarantined)], 0),
+            (Vec::new(), 0)
+        )
+    );
+}
+
+/// Item 592 (BC-3766): once the minute retention has also deleted the second day's minute rollups, the block's ticks
+/// are read from the hour rollups: the hours with a tick (00:00 and 01:00), "moved to quarantine".
+#[test]
+fn a_moved_label_block_whose_minute_rollups_were_deleted_is_named_from_the_hour_rollups() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = moved_and_retained("advice-reads-592-l1", |s| {
+        delete_raw_day(s, DAY2);
+        delete_rollup_day(s, DAY2, &[60]);
+    });
+    assert_eq!(
+        day2_per_minute(&store),
+        (vec![(DAY2, DAY2 + 2 * H, NotReadCause::Quarantined)], 0)
+    );
+}
+
+/// Item 592 (BC-3766): with the second day's raw rows and every numeric rollup of the day deleted, nothing tells the
+/// block's ticks any more: no span, its minutes read as a gap.
+#[test]
+fn a_moved_label_block_without_raw_rows_or_rollups_has_no_not_read_span() {
+    let store = moved_and_retained("advice-reads-592-none", |s| {
+        delete_raw_day(s, DAY2);
+        delete_rollup_day(s, DAY2, &[60, 3600]);
+    });
+    assert_eq!(day2_per_minute(&store), (Vec::new(), 0));
+}
+
+/// Item 592 (BC-3766): with the second day's raw rows deleted and the minute rollup of one label series of that day
+/// spoiled (its last byte, in the checksum, flipped), the ticks that rollup held are unknown: the block is not read
+/// whole, from 00:00 to its end, "moved to quarantine".
+#[test]
+fn a_moved_label_block_with_a_spoiled_minute_rollup_is_not_read_whole() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = moved_and_retained("advice-reads-592-spoiled", |s| {
+        delete_raw_day(s, DAY2);
+        let conn = open(&s.db, Access::ReadWrite).expect("open");
+        let (id, mut data): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT r.id, r.data FROM rollup r JOIN series s ON s.id = r.series JOIN metric m ON m.id = s.metric \
+                 WHERE r.level = 60 AND r.day = ?1 AND m.name = 'label.state'",
+                [DAY2 * 1_000_000],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("rollup");
+        if let Some(last) = data.last_mut() {
+            *last ^= 0xFF;
+        }
+        conn.execute("UPDATE rollup SET data = ?1 WHERE id = ?2", (data, id))
+            .expect("spoil");
+    });
+    let end = open(&store.db, Access::ReadOnly)
+        .expect("open")
+        .query_row(
+            "SELECT block_end FROM quarantine WHERE origin = 'raw_chunk'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("block end")
+        / 1_000_000;
+    assert_eq!(
+        (end > DAY2 + 2 * H, day2_per_minute(&store)),
+        (true, (vec![(DAY2, end, NotReadCause::Quarantined)], 0))
+    );
+}
+
+/// Item 592 (BC-3767): with the second day's chunk of every label series spoiled in place while its label ticks row
+/// decodes, the per-second not-read spans over the night are the stretches the runs of the store intact cover, each
+/// "does not decode", as with one chunk spoiled. Before, no series gave a point and only a ticks row that does not
+/// decode counted as unread, so the block held no known tick and gave no span: its seconds read as a gap.
+#[test]
+fn a_label_block_whose_every_chunk_does_not_decode_is_cut_to_its_ticks_row() {
+    use perfy_wire::timeline::{NotReadCause, TimelinePer};
+    let store = Seeded::build_with("advice-reads-592-every-chunk", &mut Rng::new(5310), &[]);
+    let intact = timeline_not_read(&store, NIGHT, TimelinePer::Second);
+    let metrics: Vec<String> = store
+        .view()
+        .series()
+        .expect("catalogue")
+        .into_iter()
+        .filter(|e| e.group == LABEL_GROUP.id)
+        .map(|e| e.metric)
+        .collect();
+    let names: Vec<&str> = metrics.iter().map(String::as_str).collect();
+    let spoiled = with_spoiled(&store, &names, |s| {
+        timeline_not_read(s, NIGHT, TimelinePer::Second)
+    });
+    let expected: Vec<(i64, i64, NotReadCause)> = covered(&intact.reply)
+        .into_iter()
+        .map(|(a, b)| (a, b, NotReadCause::Undecodable))
+        .collect();
+    assert_eq!(
+        (names.len() > 1, not_read_of(&spoiled)),
+        (true, (expected, 0))
     );
 }
 

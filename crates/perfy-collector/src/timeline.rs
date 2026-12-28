@@ -59,7 +59,8 @@ impl StoredRead {
     /// block's ticks: each stretch of skipped ticks ([`stretches`]) within its span; for a span that holds no skipped
     /// tick, the stretches of the block's ticks read over its whole extent ([`block_ticks`]: none when the block holds
     /// ticks only outside the span or holds no known tick, the span whole only when the block's ticks row does not
-    /// decode or was moved to quarantine). Each keeps its span's cause and block. Item 609 (BC-3710): a span past the
+    /// decode or was moved to quarantine; item 592: the buckets of its day's numeric rollups that held a tick once its
+    /// raw rows are deleted). Each keeps its span's cause and block. Item 609 (BC-3710): a span past the
     /// bound of moved blocks ([`UnreadSpan::past_bound`]) reads nothing and is left out whole, also where it holds
     /// skipped ticks (item 625).
     ///
@@ -73,7 +74,8 @@ impl StoredRead {
     /// stretch of each span, cause included: spans times stretches with overlapping spans); a tick is visited by the
     /// stretches once, as the spans' parts are disjoint; one interrupt check per span; for each block whose span gives
     /// a part and holds no skipped tick, one read of a label series over the block (at most one UTC day), more only
-    /// while a series gives no point there, its ticks kept for the call (one entry per block).
+    /// while a series gives no point there, then at most one ticks row or two rollup rows per label series
+    /// ([`block_ticks`]), its ticks kept for the call (one entry per block).
     pub(crate) fn left_out(&self, view: &StoreView) -> Result<Vec<UnreadSpan>, String> {
         let mut ticks = BlockTickReads::new(view);
         self.left_out_with(|block| ticks.of(block))
@@ -110,6 +112,7 @@ impl StoredRead {
                 };
                 match known {
                     BlockTicks::Known(t) => stretches_from(ticks_in(t, u.from, u.to), start, u.to),
+                    BlockTicks::Buckets(b) => buckets_in(b, start, u.to),
                     BlockTicks::Unreadable => vec![(start, u.to)],
                     BlockTicks::None => Vec::new(),
                 }
@@ -145,6 +148,16 @@ fn stretches_from(ticks: &[i64], start: i64, end: i64) -> Vec<(i64, i64)> {
     out
 }
 
+/// Item 592: the stretches of `buckets` ([`BlockTicks::Buckets`]: in time order, disjoint) cut to `[start, end)`.
+/// BOUND: at most one per bucket.
+fn buckets_in(buckets: &[(i64, i64)], start: i64, end: i64) -> Vec<(i64, i64)> {
+    buckets
+        .iter()
+        .map(|&(a, b)| (a.max(start), b.min(end)))
+        .filter(|(a, b)| a < b)
+        .collect()
+}
+
 /// The ticks of `ticks` (in time order) in `[from, to)`.
 fn ticks_in(ticks: &[i64], from: i64, to: i64) -> &[i64] {
     let a = ticks.partition_point(|t| *t < from);
@@ -173,11 +186,18 @@ fn stretches(ticks: &[i64], end: i64) -> Vec<(i64, i64)> {
 pub(crate) enum BlockTicks {
     /// Its ticks (µs, in time order), from the first label series whose read gives a point in the block.
     Known(Vec<i64>),
+    /// Item 592 (BC-3766): the block's raw rows are gone (the raw retention deleted its day) and its ticks are known
+    /// only by the buckets of its day's numeric rollups of the label series ([`rollup_ticks`]): stretches (µs, in time
+    /// order, disjoint, within the block) each of which held at least one tick, a minute each while the minute
+    /// rollups are kept, an hour each once only the hour rollups are.
+    Buckets(Vec<(i64, i64)>),
     /// No series gives a point and the label group's ticks row of the block does not decode or was moved to
-    /// quarantine: its ticks are unknown, so every second of the block may have held one.
+    /// quarantine, or a rollup of a label series of its day does not decode: its ticks are unknown, so every second of
+    /// the block may have held one.
     Unreadable,
-    /// No series gives a point and no ticks row of the block is known to be unread: the block holds no known tick (the
-    /// raw retention deleted its day's rows, or it held none).
+    /// No series gives a point, no ticks row of the block is known to be unread, and no stored rollup of a label series
+    /// holds a sample in the block: the block holds no known tick (its raw rows and its day's rollups were deleted, or
+    /// it held none).
     None,
 }
 
@@ -185,9 +205,16 @@ pub(crate) enum BlockTicks {
 /// (the label group's, the state first) whose read gives a point there; a chunk moved to quarantine reads as samples
 /// without a value at its ticks, a chunk that does not decode gives none and the next series is read. When none gives
 /// one, [`BlockTicks::Unreadable`] if a read met the group's ticks row not decoding, or the ticks row of a block
-/// starting in the range was moved to quarantine ([`ticks_row_moved`]), else [`BlockTicks::None`].
+/// starting in the range was moved to quarantine ([`ticks_row_moved`]). Item 592 (BC-3767): else, when a read met a
+/// chunk that does not decode in place (every label series' chunk of the block then failed), the ticks of the group's
+/// ticks row of the block ([`ticks_of_row`]); before, such a block gave [`BlockTicks::None`] while its ticks row
+/// decoded. Item 592 (BC-3766): else the buckets of the block's day's numeric rollups of the label series
+/// ([`rollup_ticks`]), which outlive the raw rows: before, a block moved to quarantine gave [`BlockTicks::None`] once
+/// the raw retention had deleted its day, while its quarantine row and its day's label rollups stayed.
 ///
-/// BOUND: one read of a series over the block while the reads give no point, at most one per label series.
+/// BOUND: one read of a series over the block while the reads give no point, at most one per label series; then one
+/// ticks row of at most [`perfy_store::ticks::MAX_BLOB`] bytes, or at most two rollup rows per label series and UTC day
+/// of the block ([`rollup_ticks`]).
 pub(crate) fn block_ticks(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -196,6 +223,7 @@ pub(crate) fn block_ticks(
     let (a, b) = (Timestamp::from_micros(from), Timestamp::from_micros(to));
     #[cfg(test)]
     seam::WIDEST_BLOCK_READ.with(|w| w.set(w.get().max(to.saturating_sub(from))));
+    let mut chunk_unread = false;
     for e in series {
         crate::advice_cmd::checkpoint()?;
         let read = view.read_series(e.id, a, b).map_err(ctx("labels"))?;
@@ -212,12 +240,129 @@ pub(crate) fn block_ticks(
         {
             return Ok(BlockTicks::Unreadable);
         }
+        chunk_unread |= read
+            .corrupt
+            .iter()
+            .any(|c| c.origin == perfy_store::quarantine::Origin::RawChunk);
     }
-    Ok(if ticks_row_moved(view, series, (a, b))? {
-        BlockTicks::Unreadable
-    } else {
-        BlockTicks::None
+    if ticks_row_moved(view, series, (a, b))? {
+        return Ok(BlockTicks::Unreadable);
+    }
+    if chunk_unread {
+        return ticks_of_row(view, (from, to));
+    }
+    rollup_ticks(view, series, (from, to))
+}
+
+/// Item 592 (BC-3767): the ticks in `[from, to)` (µs) of the label group's ticks row of the block that starts at
+/// `from`, read when every label series' chunk of the block failed to decode in place: [`BlockTicks::Known`], or
+/// [`BlockTicks::Unreadable`] when the row is not found (the block was compacted into another), is refused by its size
+/// cap or does not decode. BOUND: one row of at most [`perfy_store::ticks::MAX_BLOB`] bytes, decoded once.
+fn ticks_of_row(view: &StoreView, (from, to): (i64, i64)) -> Result<BlockTicks, String> {
+    use perfy_store::relabel::RelabelError;
+    use perfy_store::view::ViewError;
+    let blob = match view.ticks_row(LABEL_GROUP.id, Timestamp::from_micros(from)) {
+        Ok(Some((blob, _))) => blob,
+        Ok(None) | Err(ViewError::Relabel(RelabelError::Corrupt(_))) => {
+            return Ok(BlockTicks::Unreadable);
+        }
+        Err(e) => return Err(format!("labels: {e}")),
+    };
+    Ok(match perfy_store::ticks::decode_ticks(&blob) {
+        Ok(ticks) => BlockTicks::Known(
+            ticks
+                .into_iter()
+                .map(Timestamp::micros)
+                .filter(|t| (from..to).contains(t))
+                .collect(),
+        ),
+        Err(_) => BlockTicks::Unreadable,
     })
+}
+
+/// Item 592 (BC-3766): the ticks of the label block `[from, to)` (µs) as the numeric rollups of its UTC days keep them,
+/// once the raw retention deleted its raw rows: for each day, the buckets in which a series of `series` (the label
+/// group's) holds a valid sample, from the minute rollups (L1) when the day holds one of them, else from the hour
+/// rollups (L2, once the minute retention deleted the day's L1 rows), cut to the block and merged where they touch
+/// ([`BlockTicks::Buckets`]). Every label series shares the group's ticks, so a bucket counted by any of them held a
+/// tick; a series whose chunk was moved before the day's rollups counts none there, the others do.
+/// [`BlockTicks::Unreadable`] when a rollup row of the level read does not decode (the ticks it held are unknown);
+/// [`BlockTicks::None`] without any bucket.
+///
+/// BOUND: per UTC day of the block (one: a block never crosses midnight), at most two rollup rows per label series
+/// (L1, then L2 when the day holds no L1 row), each decoded and dropped before the next, of at most
+/// [`perfy_store::rollup::MAX_BLOB`] bytes; one flag per bucket of the level (1,440 at most) for the day; out, at most
+/// one stretch per bucket of the block.
+fn rollup_ticks(
+    view: &StoreView,
+    series: &[&perfy_store::catalogue::SeriesEntry],
+    (from, to): (i64, i64),
+) -> Result<BlockTicks, String> {
+    use perfy_store::rollup::{DAY_US, day_start};
+    let mut out: Vec<(i64, i64)> = Vec::new();
+    let mut day = day_start(Timestamp::from_micros(from)).micros();
+    while day < to {
+        let next = day.saturating_add(DAY_US);
+        if next <= day {
+            break;
+        }
+        let Some((bucket, held)) = day_buckets(view, series, day, next)? else {
+            return Ok(BlockTicks::Unreadable);
+        };
+        let mut start = day;
+        for h in held {
+            let end = start.saturating_add(bucket);
+            let (a, b) = (start.max(from), end.min(to));
+            if h && a < b {
+                match out.last_mut() {
+                    Some((_, last)) if *last == a => *last = b,
+                    _ => out.push((a, b)),
+                }
+            }
+            start = end;
+        }
+        day = next;
+    }
+    Ok(if out.is_empty() {
+        BlockTicks::None
+    } else {
+        BlockTicks::Buckets(out)
+    })
+}
+
+/// [`rollup_ticks`] of one UTC day `[day, next)` (µs): the bucket length of the level read (µs) and, for each bucket of
+/// the day, whether a label series holds a valid sample there (no bucket held when the day has no rollup row of
+/// either level); `None` when a rollup row of the level read does not decode.
+fn day_buckets(
+    view: &StoreView,
+    series: &[&perfy_store::catalogue::SeriesEntry],
+    day: i64,
+    next: i64,
+) -> Result<Option<(i64, Vec<bool>)>, String> {
+    let (a, b) = (Timestamp::from_micros(day), Timestamp::from_micros(next));
+    for level in Level::ALL {
+        let mut held = vec![false; level.rows()];
+        let mut stored = false;
+        for e in series {
+            crate::advice_cmd::checkpoint()?;
+            let read = view
+                .rollups(e.id, level, a, b)
+                .map_err(ctx("label rollups"))?;
+            if !read.corrupt.is_empty() {
+                return Ok(None);
+            }
+            for (_, rollup) in &read.days {
+                stored = true;
+                for (h, row) in held.iter_mut().zip(&rollup.rows) {
+                    *h |= row.count > 0;
+                }
+            }
+        }
+        if stored {
+            return Ok(Some((level.bucket_us(), held)));
+        }
+    }
+    Ok(Some((Level::L1.bucket_us(), Vec::new())))
 }
 
 /// Test seam of [`block_ticks`] (item 609, review 609-robustness-1): the widest extent it read over on this thread.
@@ -478,13 +623,16 @@ const MINUTE_US: i64 = 60_000_000;
 /// state (`read.corrupt`). A span is one of those blocks cut to the minutes of the rollups that hold no second (a
 /// block moved after its day's rollups were written left them whole, and its minutes are read) and that hold a tick of
 /// the block read over its whole extent ([`block_ticks`], BC-3577): all of them when the block's ticks row does not
-/// decode or was moved to quarantine, none when the block holds no known tick (the raw retention deleted its day's
-/// rows), so that the time without ticks inside a block (the service stopped) stays a gap whatever the range asked.
+/// decode or was moved to quarantine, item 592 (BC-3766) those that meet a bucket of the block's day's numeric rollups
+/// of the label series that held a tick once the raw retention deleted its day's rows (a minute while the minute
+/// rollups are kept, an hour once only the hour rollups are), none when the block holds no known tick, so that the time
+/// without ticks inside a block (the service stopped) stays a gap whatever the range asked.
 /// The cause names the block (an in-place row by its group's labels, as `LabelRead::corrupt` does not name the
 /// series). In time order, without overlap.
 ///
 /// BOUND: one quarantine query per label series; for each block, one read of a label series over its whole extent (at
-/// most one UTC day), more only while a series gives no point there; each minute of the range visited at most once.
+/// most one UTC day), more only while a series gives no point there, then at most one ticks row or two rollup rows per
+/// label series ([`block_ticks`]); each minute of the range visited at most once.
 /// Item 609 (review 609-robustness-1): a range that meets more moved blocks of a series than
 /// [`crate::advice_reads::MAX_MOVED_BLOCKS`] gives one span over the range ([`UnreadSpan::past_bound`]), whose ticks
 /// are taken as unknown without a read: every minute of it that holds no second in the rollups is left out.
@@ -566,6 +714,7 @@ pub(crate) fn minute_unread(
                     .map(|p| p.div_euclid(MINUTE_US).saturating_mul(MINUTE_US))
                     .collect(),
             ),
+            BlockTicks::Buckets(b) => Some(bucket_minutes(&b, start, u.to)),
             BlockTicks::Unreadable => None,
             BlockTicks::None => continue,
         };
@@ -604,6 +753,25 @@ pub(crate) fn minute_unread(
         flush(&mut piece, &mut out);
     }
     Ok(out)
+}
+
+/// Item 592: the starts (µs) of the minutes that meet a stretch of `buckets` ([`BlockTicks::Buckets`]: in time order,
+/// disjoint) cut to `[start, end)`. BOUND: the buckets being disjoint, at most one per minute of `[start, end)` plus
+/// one per bucket.
+fn bucket_minutes(buckets: &[(i64, i64)], start: i64, end: i64) -> std::collections::BTreeSet<i64> {
+    let mut out = std::collections::BTreeSet::new();
+    for (a, b) in buckets_in(buckets, start, end) {
+        let mut m = a.div_euclid(MINUTE_US).saturating_mul(MINUTE_US);
+        while m < b {
+            out.insert(m);
+            let next = m.saturating_add(MINUTE_US);
+            if next <= m {
+                break;
+            }
+            m = next;
+        }
+    }
+    out
 }
 
 /// Seconds converted by [`stored_labels`] between two checks of the job's interrupt.

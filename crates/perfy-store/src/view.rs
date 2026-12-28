@@ -566,6 +566,20 @@ impl StoreView {
             .map_err(ViewError::Job)
     }
 
+    /// The stored numeric rollups of `series` at `level` for the UTC days in `[from_day, to_day)`, rows that do not
+    /// decode reported ([`crate::rollup::load`]; item 592, the ticks of a label block once its raw rows are deleted).
+    pub fn rollups(
+        &self,
+        series: SeriesId,
+        level: crate::rollup::Level,
+        from_day: Timestamp,
+        to_day: Timestamp,
+    ) -> Result<crate::rollup::StoredRollups, ViewError> {
+        Ok(crate::rollup::load(
+            &self.conn, series, level, from_day, to_day,
+        )?)
+    }
+
     /// The process instances of `ids` ([`proc_query::instances`]).
     pub fn instances(
         &self,

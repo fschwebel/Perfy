@@ -495,11 +495,16 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
   over its whole extent, not the range asked (`timeline::block_ticks`, from the first label series that gives a point
   there), so a range that lies in a block's tail without a tick (the service stopped before the block's end) gives
   no span. When no series gives a point, the block is not read whole if its ticks row does not decode or was moved to
-  quarantine (its ticks are unknown), and gives no span otherwise: once the raw retention has deleted the block's day
-  (30 days by default), its ticks are no longer known and its seconds read as a gap again, while the quarantine row
-  and the rollups remain. Cost: per second, a span with skipped ticks costs no other read; a block whose span holds
-  none costs one read of a label series over the block (at most one UTC day). Per minute, one quarantine query per
-  label series and one read of a label series over each block left out (at most one UTC day each), on the query pool
+  quarantine (its ticks are unknown); when every label series' chunk of the block does not decode in place, its ticks
+  are those of its ticks row (item 592). Once the raw retention has deleted the block's day (30 days by default), the
+  quarantine row and the label rollups remaining, its ticks are taken from the day's numeric rollups of the label
+  series (item 592): the buckets in which one of them holds a sample, a minute each while the minute rollups are kept
+  (365 days by default), an hour each after (the hour rollups, kept with the rest of the history), the block not read
+  whole when such a rollup does not decode, and no span once both are deleted. The per-second view of a deleted day
+  gives no span, as it reads no stored second there. Cost: per second, a span with skipped ticks costs no other read;
+  a block whose span holds none costs one read of a label series over the block (at most one UTC day). Per minute, one
+  quarantine query per label series and one read of a label series over each block left out (at most one UTC day
+  each), then for a block without a point one ticks row or at most two rollup rows per label series, on the query pool
   under its 5 s time-out; this cost was not measured on a release build. Spans that overlap or touch are merged, cut
   to the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The
   per-minute `Timeline` and `query timeline` carry the note that names the first such block, as the per-second ones
