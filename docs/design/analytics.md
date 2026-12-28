@@ -885,12 +885,19 @@ before it runs as a service (AGENTS.md §6).
   - An engine restart without a gap (a caught panic, `Worker::restart`; the LE-02 rebind, `Worker::rebind`; a change
     of facts; a configuration reload): the replay continues the episodes the online engine ended there, and the
     rewrite replaces the online rows of each key that its row overlaps (in the block) or contains (past it) with that
-    one row over the same seconds: one episode where the online store had two, nothing lost or stored twice (tests
+    one row over the same seconds: one episode where the online store had two, nothing lost (tests
     `an_engine_restart_at_a_gap_of_dropped_seconds_keeps_the_live_session` and
     `a_relabel_after_an_engine_restart_without_a_gap_past_the_block_stores_no_row_twice`; before item 626 an online
     episode begun past the block was stored twice). An online episode past the block that ends after the replay's
     (the restarted engine ending it later) stays beside it: its seconds up to the end of the replay's row are stored
     twice (read in the code, not run). An inventory snapshot is replayed, so its restart also happens in the replay.
+    At the other restarts the online engine began a cold classifier (`LabelEngine::finish` replaces it: smoothing,
+    hysteresis, the run counters, the VRAM baselines and the memory-bandwidth rules start again), where the replay's
+    goes on warm: the labels after the restart can differ for up to 300 s, and the VRAM `s` and the spill and offload
+    tags of a process that runs on for the rest of its run (labels of a warm classifier; item 627's review). The
+    same holds for an engine restart at a gap of dropped seconds where no episode was open: no split shows it, and
+    the replay resets at the gap only what the classifier resets at any gap, keeping the VRAM baselines and the
+    memory-bandwidth rules.
   - A stop that no row shows: the restarted classifier began no row of a key open at the stop within the merge gap
     (60 s for sessions, 15 s for episodes), or the split rows are past `ROW_SPANS_MAX`. The replay continues its open
     rows across the stop; its session tracker ends the session at its last second of the workload when another
@@ -1156,9 +1163,11 @@ before it runs as a service (AGENTS.md §6).
   replay's rows were derived at that version. Ending the replay's episodes and session at every gap before a
   relabelled second was not taken: a gap is also a run of seconds the online queue dropped (the online classifier
   continued through it), and a restart of the analytics thread after a caught panic (`Online::restart`) ends the live
-  episodes without a gap, so the plan cannot tell from the gap alone what the live classifier did; the stored rows
-  say it. The second review of item 607 found that the replay's continuation across that stop did harm in three more
-  cases of the same store: aged to version 4 with nothing moved (a later upgrade), the 04:00 rewrite deleted the
+  episodes without a gap, so the plan cannot tell from the gap alone what the live classifier did. The stored rows,
+  read only at a gap of the stepped seconds, show a stop or an engine restart there (items 607, 626 and 627); an
+  engine restart without a gap is not seen (section 11.3). The second review of item 607 found that the replay's
+  continuation across that stop did harm in three more cases of the same store: aged to version 4 with nothing moved
+  (a later upgrade), the 04:00 rewrite deleted the
   restart's older live rows and wrote none, and the 00:00 replay then ended its rows at the stop (a version change),
   so the restart's 23 minutes were lost; with the 00:00 block's version chunk moved, alone or with the 04:00 one, the
   00:00 rewrite carried its episode and session through the stop to 04:23:26 beside the restart's live rows, which
