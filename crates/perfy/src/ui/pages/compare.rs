@@ -877,7 +877,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let data = app.compare.data.clone();
     let notes = app.compare.result_notes(&cx, app.model.connected_at);
     widgets::card(ui, "Statistics", |ui| {
-        result(ui, app, data, pending, &notes)
+        result(ui, app, mode, data, pending, &notes)
     });
 }
 
@@ -1037,9 +1037,15 @@ fn run_text(label: &str, n: usize) -> String {
     format!("{label} ({n} {})", if n == 1 { "run" } else { "runs" })
 }
 
+/// The line before a request, in the words of the rows the mode uses (item 623, R-B-18): the Sessions row, which
+/// the runs mode disables, or its Label row.
+pub const BEFORE_REQUEST: &str = "Choose the windows and the sessions, then press Compare the windows; the statistics will show here.";
+pub const BEFORE_REQUEST_RUNS: &str = "Choose the label and the windows, then press Compare the windows; the statistics will show here.";
+
 fn result(
     ui: &mut egui::Ui,
     app: &App,
+    mode: Mode,
     data: Option<Result<CompareReply, SourceError>>,
     pending: bool,
     notes: &[&'static str],
@@ -1051,9 +1057,10 @@ fn result(
                 "Comparability",
                 if pending {
                     "Waiting for the service"
+                } else if mode == Mode::Runs {
+                    BEFORE_REQUEST_RUNS
                 } else {
-                    "Choose the windows and the sessions, then press Compare the windows; the statistics will show \
-                     here."
+                    BEFORE_REQUEST
                 },
                 false,
             );
@@ -1070,9 +1077,24 @@ fn result(
     }
 }
 
-/// "4 units".
-fn units(n: u32) -> String {
-    format!("{n} {}", if n == 1 { "unit" } else { "units" })
+/// "4 sessions", or "4 runs" for a result of the runs mode: the units the service compared, the runs of the request's
+/// label, else its workload's sessions (`compare_cmd::units`), named as the Sessions row names them (item 623,
+/// R-B-18, BC-3838).
+fn units(n: u32, runs: bool) -> String {
+    let (one, many) = if runs {
+        ("run", "runs")
+    } else {
+        ("session", "sessions")
+    };
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Whether the shown result counts runs: its request named a label.
+fn counts_runs(app: &App) -> bool {
+    app.compare
+        .answered
+        .as_ref()
+        .is_some_and(|sent| sent.query.label.is_some())
 }
 
 /// The result: what it is for, its notes, the comparability (a framed warning above the table when not
@@ -1080,13 +1102,14 @@ fn units(n: u32) -> String {
 fn statistics(ui: &mut egui::Ui, app: &App, r: &CompareReply, notes: &[&'static str]) {
     let s = |t: &str| sanitize::text(t, 512);
     let p = &app.profile;
+    let runs = counts_runs(app);
     let side = |l: &perfy_wire::advice::SideLine| {
         format!(
             "{} {} to {} ({})",
             s(l.name.as_str()),
             p.date_time(l.from),
             p.date_time(l.to),
-            units(l.units)
+            units(l.units, runs)
         )
     };
     widgets::named_value(
@@ -1200,19 +1223,24 @@ struct Row {
 fn rows(app: &App, r: &CompareReply, comparable: bool) -> Vec<Row> {
     let s = |t: &str| sanitize::text(t, 512);
     let p = &app.profile;
+    let runs = counts_runs(app);
     let mut rows = vec![Row {
         firm: false,
         cells: [
             Cell::Head("Metric".to_owned()),
-            Cell::Head(format!("A, {} (95 % CI)", units(r.a.units))),
-            Cell::Head(format!("B, {} (95 % CI)", units(r.b.units))),
+            Cell::Head(format!("A, {} (95 % CI)", units(r.a.units, runs))),
+            Cell::Head(format!("B, {} (95 % CI)", units(r.b.units, runs))),
             Cell::Head("Change (95 % CI)".to_owned()),
             Cell::Head("Better is".to_owned()),
         ],
     }];
     for m in &r.metrics {
         let raw = s(m.name.as_str());
-        let name = glossary::metric_name(&raw);
+        // Review of item 623 (R-B-18, BC-3838): the length of the compared units in the words of their count.
+        let name = match glossary::compare_metric(&raw) {
+            Some(perfy_analyze::compare::Metric::Duration) if runs => "Run length".to_owned(),
+            _ => glossary::metric_name(&raw),
+        };
         let unit = s(m.unit.as_str());
         let value = |label: &str, text: String, weak: bool| Cell::Value {
             name: format!("{name} {label}"),

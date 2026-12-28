@@ -1014,7 +1014,7 @@ pub fn metric(m: Metric) -> &'static str {
         Metric::CpuTemp => "CPU temperature (Tctl)",
         Metric::GpuTemp => "GPU temperature",
         Metric::CpuPower => "CPU package power",
-        Metric::Duration => "Unit length",
+        Metric::Duration => "Session length",
     }
 }
 

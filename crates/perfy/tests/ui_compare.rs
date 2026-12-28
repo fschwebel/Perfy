@@ -237,6 +237,59 @@ fn the_runs_mode_lists_the_labels_and_disables_the_units() {
     );
 }
 
+/// Review of item 623 (R-B-18, BC-3838): the runs mode disables the Sessions row, so its line before a request asks
+/// for the label instead of the sessions. In both themes.
+#[test]
+fn the_runs_mode_asks_for_the_label_before_a_request_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = compare_harness(look);
+        h.get_by_label("Runs of a label").click();
+        h.run();
+        assert_eq!(
+            value_of(&h, "Comparability"),
+            perfy::ui::pages::compare::BEFORE_REQUEST_RUNS
+        );
+    }
+}
+
+/// Review of item 623 (R-B-18, BC-3838): the result counted "units" (and a "Unit length") under a row captioned
+/// Sessions; it counts the runs of a label in the runs mode (and the sessions otherwise:
+/// `compare_shows_the_result_table_and_the_not_comparable_frame_above_it`). In both themes.
+#[test]
+fn a_result_of_the_runs_mode_counts_runs_in_both_themes() {
+    use perfy_wire::advice::Line;
+    for look in [DARK, LIGHT] {
+        let mut comparison = docs::comparison();
+        let mut length = comparison.metrics[0].clone();
+        length.name = Line("unit length".to_owned());
+        comparison.metrics.push(length);
+        let source = trace_source()
+            .with_advice(docs::advice())
+            .with_comparison(comparison);
+        let mut h = source_harness(source, look);
+        open(&mut h, "Compare");
+        h.run();
+        h.get_by_label("Runs of a label").click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Label:")
+            .click();
+        h.run();
+        h.get_by_label("cargo build -r (1 run)").click();
+        h.run();
+        compare(&mut h);
+        assert_eq!(
+            (
+                h.query_by_label("A, 4 runs (95 % CI)").is_some(),
+                h.query_by_label("Run length").is_some(),
+                h.query_by_label_contains("unit").is_none(),
+            ),
+            (true, true, true),
+            "{}",
+            value_of(&h, "Result for")
+        );
+    }
+}
+
 #[test]
 fn an_invalid_run_label_disables_compare() {
     let mut h = compare_harness(DARK);
@@ -531,8 +584,8 @@ fn compare_shows_the_result_table_and_the_not_comparable_frame_above_it() {
             "n is in the header, not in the cell"
         );
         assert!(
-            h.query_by_label("A, 4 units (95 % CI)").is_some(),
-            "the header carries the unit count"
+            h.query_by_label("A, 4 sessions (95 % CI)").is_some(),
+            "the header carries the session count"
         );
         assert_eq!(value_of(&h, "Wall time better is"), "Lower");
         let comparability = value_of(&h, "Comparability");
@@ -985,8 +1038,8 @@ fn table_cells(
 ) -> Vec<(String, egui::Rect)> {
     let mut names = vec![
         "Metric".to_owned(),
-        "A, 13 units (95 % CI)".to_owned(),
-        "B, 13 units (95 % CI)".to_owned(),
+        "A, 13 sessions (95 % CI)".to_owned(),
+        "B, 13 sessions (95 % CI)".to_owned(),
         "Change (95 % CI)".to_owned(),
         "Better is".to_owned(),
         "Limiter shares".to_owned(),
@@ -999,7 +1052,7 @@ fn table_cells(
         "CPU temperature (Tctl)",
         "GPU temperature",
         "CPU package power",
-        "Unit length",
+        "Session length",
     ] {
         names.push(metric.to_owned());
         for column in ["A", "B", "change", "better is"] {
@@ -1042,8 +1095,8 @@ fn the_result_table_fits_the_window_at_1024_and_1600_px_in_both_themes() {
             );
             let faults = common::layout::faults(&h);
             assert!(faults.is_empty(), "{px:?} at {ppp}: {}", faults.join("\n"));
-            let a = h.get_by_label("A, 13 units (95 % CI)").rect();
-            let b = h.get_by_label("B, 13 units (95 % CI)").rect();
+            let a = h.get_by_label("A, 13 sessions (95 % CI)").rect();
+            let b = h.get_by_label("B, 13 sessions (95 % CI)").rect();
             assert!(a.right() < b.left(), "{px:?} at {ppp}: A {a:?}, B {b:?}");
         }
     }

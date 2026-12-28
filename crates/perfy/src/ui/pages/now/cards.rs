@@ -450,13 +450,10 @@ fn and_list(parts: &[&str]) -> String {
 /// nothing is missing.
 pub fn missing_what(model: &Model, e: &Expected) -> Option<String> {
     // Item 623 (A-17, R-B-21): the Ryzen Master SDK's list is the catalogue's, as on Components and About; Tctl is
-    // left out while another source (PawnIO) gives a current one.
+    // left out while PawnIO gives it, by Components' rule (`support::Support::tctl_elsewhere`), so that both pages
+    // show one list.
     if e.source == "rmsdk" {
-        let tctl_elsewhere = model.series.values().any(|s| {
-            s.metric() == "cpu.tctl"
-                && s.desc.key.source.as_str() != "rmsdk"
-                && model.recently_valid(s.id)
-        });
+        let tctl_elsewhere = model.support().tctl_elsewhere;
         return Some(crate::ui::source_names::rmsdk_reads(tctl_elsewhere).to_owned());
     }
     let Some((_, parts)) = EXPECTED_PARTS.iter().find(|(s, _)| *s == e.source) else {

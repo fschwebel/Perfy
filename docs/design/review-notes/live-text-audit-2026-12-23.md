@@ -711,4 +711,6 @@ Decided 2026-12-28: B. Item 623 applied the renames: the components are named by
 "Whole history overview"; the source is "the Ryzen Master SDK" in every sentence (AMD's product name once, where the
 reader has to install it) with the catalogue's list of what it reads on Now and Components, Tctl left out while PawnIO
 reads it; About's cost card says "Private memory" and the health card's CPU share "of the whole CPU"; Compare's
-caption is "Sessions:" with the sentence and intro as proposed. A-06, A-08, A-19, R-B-15 and R-B-24 are open.
+caption is "Sessions:" with the sentence and intro as proposed; the runs mode, whose Sessions row is disabled, asks
+for the label instead, and the result counts sessions, or runs for a label, where it counted units. A-06, A-08, A-19,
+R-B-15 and R-B-24 are open.

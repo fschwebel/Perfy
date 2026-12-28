@@ -190,6 +190,9 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Support {
     pub rows: Vec<Row>,
+    /// Whether another source than the Ryzen Master SDK gives Tctl ([`tctl_elsewhere`]): the SDK's list of what it
+    /// reads leaves Tctl out then, on Components and on Now's CPU card alike (item 623, A-17, R-B-21).
+    pub tctl_elsewhere: bool,
 }
 
 impl Support {
@@ -956,7 +959,18 @@ pub fn assess(input: &Input) -> Support {
             .into_iter()
             .map(|c| assess_one(input, c))
             .collect(),
+        tctl_elsewhere: tctl_elsewhere(input),
     }
+}
+
+/// Whether PawnIO, the only other source of `cpu.tctl` (`perfy_model::metrics`), gives Tctl: Ok or Degraded with
+/// its series in the catalogue. The one rule of Components and Now for leaving Tctl out of the Ryzen Master SDK's
+/// list (review of item 623, BC-3838: Now judged the freshness of the series, Components PawnIO's status).
+fn tctl_elsewhere(input: &Input) -> bool {
+    matches!(
+        got(input, "pawnio", &|m| m == "cpu.tctl"),
+        Got::Delivers | Got::Degraded { .. }
+    )
 }
 
 fn assess_one(input: &Input, component: Component) -> Row {
@@ -1118,10 +1132,7 @@ fn zen(input: &Input, family: Option<u32>) -> bool {
 fn amd_cpu(b: &mut Builder<'_>, family: Option<u32>, model: Option<u32>) {
     let input = b.input;
     // Item 623 (A-17, R-B-21): the catalogue's list, Tctl left out while PawnIO reads it.
-    let tctl_elsewhere = matches!(
-        got(input, "pawnio", &|m| m == "cpu.tctl"),
-        Got::Delivers | Got::Degraded { .. }
-    );
+    let tctl_elsewhere = tctl_elsewhere(input);
     let rmsdk = b.need(
         "rmsdk",
         &|m| m == "cpu.ppt",
@@ -3523,7 +3534,11 @@ mod tests {
                 .starts_with("4 of the 8 components of this PC supported; ")
         );
         assert_eq!(
-            Support { rows: Vec::new() }.summary(),
+            Support {
+                rows: Vec::new(),
+                tctl_elsewhere: false,
+            }
+            .summary(),
             "No component checked"
         );
     }

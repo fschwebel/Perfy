@@ -1581,6 +1581,52 @@ fn the_rmsdk_line_leaves_out_the_tctl_pawnio_gives_in_both_themes() {
     }
 }
 
+/// Review of item 623 (BC-3838): Now left Tctl out of the Ryzen Master SDK's list only while PawnIO's Tctl was
+/// fresh, Components whenever PawnIO was Ok with Tctl in its catalogue; with every PawnIO Tctl sample stale the two
+/// pages gave two lists. Now follows Components' rule (`Support::tctl_elsewhere`). In both themes.
+#[test]
+fn the_rmsdk_line_follows_components_rule_while_pawnio_tctl_is_stale_in_both_themes() {
+    use perfy_model::frame::SampleFlags;
+    use perfy_model::identity::EntityKey;
+    use perfy_replay::scenario::Signal;
+    for look in [DARK, LIGHT] {
+        let source = scenario_source(vec![(
+            "cpu.tctl",
+            EntityKey::cpu_package(0),
+            "pawnio",
+            Signal::constant(55.0).dropout(0.0, 1.0e9, SampleFlags::STALE),
+        )])
+        .with_status(StatusReply {
+            state: ServiceState::Running,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: vec![
+                entry("pawnio", SourceStatus::Ok),
+                entry(
+                    "rmsdk",
+                    SourceStatus::Unavailable {
+                        reason: ReasonCode::DriverNotRunning,
+                        detail: String::new(),
+                    },
+                ),
+            ],
+        });
+        let mut h = source_harness(source, look);
+        tall(&mut h);
+        let components = h.state().model.support().tctl_elsewhere;
+        assert_eq!(
+            (
+                components,
+                h.query_all_by_label(RMSDK_LINE).count(),
+                h.query_all_by_label("PPT, TDC, EDC, the HTC limit and voltages")
+                    .count()
+                    > 0,
+            ),
+            (true, 0, true)
+        );
+    }
+}
+
 /// [`core_only_status`] with both broker sources listed as `status`.
 fn broker_listed_as(status: &SourceStatus) -> StatusReply {
     let mut reply = core_only_status();
