@@ -1586,9 +1586,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Capped state's, so Bottlenecks' State row also has the entry "Not recorded" ("hatched, in the Not recorded lane";
   "Capped" reads "hatched, in the Limited by lane") without a workload filter, and Measurements' lanes legend has the
   row "Not recorded, not counted" (§3.2); the gap's pattern itself is not changed. Many short not-read spans differ
-  between the pages on purpose: Bottlenecks draws each span as its own segment, so that spans of 1 s on a long range read
-  as fine vertical stripes that show where each unread second lies, while Measurements' lanes item merges touching
-  segments of one fill into one solid "Not read" block, which summarises. Tests: `ui_timeline`
+  between the pages on purpose: Bottlenecks, per second, draws each span as its own segment at least a point wide, so
+  that spans of 1 s on a long range read as fine vertical stripes that show where each unread second lies (with a strip
+  size, a strip is Not read only when most of its seconds without a run are not read, below), while Measurements'
+  lanes item draws its lanes in columns one point wide (`context::by_column`): a column that holds a not-read second
+  takes it, and touching columns of one fill are joined, so 1 s spans less than a point apart read as one solid "Not
+  read" block, which summarises. Tests: `ui_timeline`
   `the_legend_names_the_colours_of_the_lanes_in_both_themes`, `ui_history_lanes`
   `the_legend_names_the_hatch_of_the_not_recorded_lane_in_both_themes`. A strip of the aggregated sizes is drawn so
   when most of its seconds without a run are not read, touching strips joined only when drawn alike, and its hover
