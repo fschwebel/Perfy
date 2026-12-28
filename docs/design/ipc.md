@@ -279,9 +279,12 @@ without waiting on its queue (`Unavailable` when it is full or not started yet).
 character boundary with `…`), and every list capped (48 day-0 items, 7 workload sections of at most 12 items, 16
 cross-workload items; per item 16 evidence lines, 12 missing inputs, 8 actions, 6 sources, 8 notes; 256 events).
 In the text lists (evidence lines, missing inputs, actions, sources, notes) the last kept entry says how many were
-left out; the lists of structured entries (items, workload sections, states, limiters, metrics) keep their first
-entries, and the events their most important (every setting and device change, then the newest 32 runs, then the
-annotations, the other runs and the newest minor changes; D11, DEC-134, H3-07, `perfy_model::change`), oldest
+left out; the Inputs lines of `AdviceReply` and the notes of `TimelineReply` keep in their place the lines that
+clients take back from their text (the counts of the event rows refused and of the events the cap left out, the
+relabel's share, the note of merged runs: `perfy_wire::advice::is_read_back`) and the last Inputs line (D16 to D19),
+and leave out the others from the last one back (`perfy_wire::advice::capped_keeping`, item 597); the lists of
+structured entries (items, workload sections, states, limiters, metrics) keep their first entries, and the events
+their most important (every setting and device change, then the newest 32 runs, then the annotations, the other runs and the newest minor changes; D11, DEC-134, H3-07, `perfy_model::change`), oldest
 first; the wire has no count field for them (SG3A-F18), so the count left out is an input line of `AdviceReply`
 and a note of `TimelineReply` (H3-07; a count field waits for the next wire version). The event rows the read
 refused (a payload that does not decode or longer than its cap) are named the same way, with the newest one's

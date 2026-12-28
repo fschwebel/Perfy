@@ -652,9 +652,23 @@ fn reply(
         sessions_left_out: left_out(sessions_total, session_lines.len()),
         sessions: session_lines,
         events,
-        notes: capped(notes, MAX_TIMELINE_NOTES),
+        notes: kept_notes(notes),
     };
     Ok((reply, unread))
+}
+
+/// The reply's notes within [`MAX_TIMELINE_NOTES`]. Item 597 (BC-911): the notes the window and `perfy export` take
+/// back from their text (`perfy_wire::advice::is_read_back`: the events refused and left out by the cap, the merged
+/// runs) keep their place, the others are cut from the last back; the events notes come last, so a plain cut left
+/// them out first, and the window then took the list of changes as complete (H3-07).
+fn kept_notes(notes: Vec<String>) -> Vec<Line> {
+    perfy_wire::advice::capped_keeping(
+        notes.into_iter().map(|n| {
+            let keep = perfy_wire::advice::is_read_back(&n);
+            (n, keep)
+        }),
+        MAX_TIMELINE_NOTES,
+    )
 }
 
 /// The `Explain` reply for the second of `at`.

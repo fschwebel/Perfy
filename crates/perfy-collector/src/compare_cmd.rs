@@ -583,19 +583,40 @@ fn unread_line(side: &str, unread: &UnreadSeconds) -> Option<String> {
     ))
 }
 
-/// The event rows that a side's read of its run marks refused (item 519, BC-3329): how many, and why the newest of them
-/// (by row id) was refused.
-type RefusedMarks = (u32, Option<String>);
+/// What a side's read of its run marks left out: the event rows it refused (item 519, BC-3329), how many and why the
+/// newest of them (by row id) was refused; and the older rows past `event::MAX_EVENT_ROWS` it did not read (review
+/// 597-correctness-2, BC-911).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct MarksLeftOut {
+    refused: u32,
+    why: Option<String>,
+    older: u64,
+}
 
-/// Item 519 (BC-3329, 519-correctness-2): the "not checked" line of the event rows that the read of a side's run marks
-/// refused (`None` without one): "the runs of after: 2 stored event row(s) of the window and the day before it could
-/// not be read (the newest: invalid data: mark bits): a run they record may be missing".
-fn refused_marks_line(side: &str, (rows, why): &RefusedMarks) -> Option<String> {
-    let why = why.as_ref().filter(|_| *rows > 0)?;
-    Some(format!(
-        "the runs of {side}: {rows} stored event row(s) of the window and the day before it could not be read (the \
-         newest: {why}): a run they record may be missing"
-    ))
+/// The "not checked" lines of the event rows that the read of a side's run marks left out (none without any). Item 519
+/// (BC-3329, 519-correctness-2), the rows it refused: "the runs of after: 2 stored event row(s) of the window and the
+/// day before it could not be read (the newest: invalid data: mark bits): a run they record may be missing". Review
+/// 597-correctness-2 (BC-911), the older rows past the read's cap: "the runs of after: more than 50000 stored event
+/// rows in the window and the day before it, the newest read; 12 older one(s) not read: a run they record may be
+/// missing".
+fn marks_left_lines(side: &str, left: &MarksLeftOut) -> Vec<String> {
+    let mut lines = Vec::new();
+    if left.older > 0 {
+        lines.push(format!(
+            "the runs of {side}: more than {} stored event rows in the window and the day before it, the newest read; \
+             {} older one(s) not read: a run they record may be missing",
+            perfy_store::event::MAX_EVENT_ROWS,
+            left.older
+        ));
+    }
+    if let Some(why) = left.why.as_ref().filter(|_| left.refused > 0) {
+        lines.push(format!(
+            "the runs of {side}: {} stored event row(s) of the window and the day before it could not be read (the \
+             newest: {why}): a run they record may be missing",
+            left.refused
+        ));
+    }
+    lines
 }
 
 /// Item 530 (BC-977): the "not checked" line of the seconds of a side's units whose temperature or power samples come
@@ -609,13 +630,13 @@ fn means_unread_line(side: &str, unread: &UnreadSeconds) -> Option<String> {
     ))
 }
 
-/// The `perfy run` units of `label` stopped within `[from, to)`, and the event rows the read of their marks refused.
+/// The `perfy run` units of `label` stopped within `[from, to)`, and the event rows the read of their marks left out.
 fn runs(
     view: &StoreView,
     label: &str,
     from: Timestamp,
     to: Timestamp,
-) -> Result<(Vec<Unit>, RefusedMarks), String> {
+) -> Result<(Vec<Unit>, MarksLeftOut), String> {
     // Start marks may precede the window; read a day before it.
     let read = view
         .events_read(
@@ -624,7 +645,11 @@ fn runs(
         )
         .map_err(ctx("events"))?;
     // The disk-full rows before the read's range (`refused_before`) hold no mark.
-    let refused = (read.refused, read.reason.map(|why| why.to_string()));
+    let left = MarksLeftOut {
+        refused: read.refused,
+        why: read.reason.map(|why| why.to_string()),
+        older: read.left_out,
+    };
     let mut last_start: Option<Timestamp> = None;
     let mut out = Vec::new();
     for e in read.events {
@@ -677,7 +702,7 @@ fn runs(
             versions: Vec::new(),
         });
     }
-    Ok((out, refused))
+    Ok((out, left))
 }
 
 /// The sessions of `[from, to)` as units (of workload `w` when given), and the session rows the read left out
@@ -747,16 +772,20 @@ fn sessions_left_lines(side: &str, left: RowsLeftOut) -> Vec<String> {
 }
 
 /// Item 597 (BC-911): the "not checked" line of the units a side left out over [`MAX_UNITS`] (`None` within it): "the
-/// units of after: the newest 500 of 640 compared, the older ones left out".
+/// units of after: the newest 500 of the 640 read compared, the older ones left out". The total counts the units built
+/// from the rows read (review 597-tests-3): rows the reads left out are named by their own lines.
 fn units_cap_line(side: &str, units: usize) -> Option<String> {
     (units > MAX_UNITS).then(|| {
-        format!("the units of {side}: the newest {MAX_UNITS} of {units} compared, the older ones left out")
+        format!(
+            "the units of {side}: the newest {MAX_UNITS} of the {units} read compared, the older ones left out"
+        )
     })
 }
 
 /// The units of the window `(from, to)` of the side named `side`: the runs of the filter's label, else its workload's
 /// sessions; the most recent [`MAX_UNITS`]. With the "not checked" lines of what the reads and the cap left out: the
-/// event rows the read of the runs' marks refused, the session rows the read of the sessions left out (item 597).
+/// event rows the read of the runs' marks refused or did not read (item 519; review 597-correctness-2), the session
+/// rows the read of the sessions left out (item 597).
 fn units(
     view: &StoreView,
     side: &str,
@@ -765,11 +794,8 @@ fn units(
 ) -> Result<(Vec<Unit>, Vec<String>), String> {
     let (mut units, mut lines) = match &filter.label {
         Some(l) => {
-            let (units, refused) = runs(view, l, from, to)?;
-            (
-                units,
-                refused_marks_line(side, &refused).into_iter().collect(),
-            )
+            let (units, left) = runs(view, l, from, to)?;
+            (units, marks_left_lines(side, &left))
         }
         None => {
             let (units, left) = sessions(view, filter.workload, from, to)?;

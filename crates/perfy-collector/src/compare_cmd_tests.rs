@@ -953,7 +953,77 @@ fn the_session_rows_and_units_a_side_left_out_are_named() {
         [
             "the sessions of B: more than 10000 stored session rows in the window, the newest read; 1 older one(s) \
              not read: a unit they record may be missing",
-            "the units of B: the newest 500 of 10000 compared, the older ones left out",
+            "the units of B: the newest 500 of the 10000 read compared, the older ones left out",
+        ]
+    );
+}
+
+/// Review 597-tests-4 (BC-3329): a session row of the window that does not decode is named in the side's "not checked"
+/// lines.
+#[test]
+fn a_session_row_that_does_not_decode_is_named_in_the_side_not_checked() {
+    let dir = crate::timeline::tests::one_session_not_decoding("compare-session-corrupt");
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let (units, lines) = units(
+        &view,
+        "B",
+        (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 180)),
+        &Filter {
+            workload: Some(Workload::Build),
+            label: None,
+        },
+    )
+    .expect("units");
+    assert_eq!(
+        (units.len(), lines),
+        (
+            1,
+            vec![
+                "the sessions of B: 1 stored session row(s) of the window could not be read: a unit they record may \
+                 be missing"
+                    .to_owned()
+            ]
+        )
+    );
+}
+
+/// Review 597-correctness-2 (BC-911): over `event::MAX_EVENT_ROWS` event rows in a side's window and the day before
+/// it, the read of the run marks keeps the newest and the side's "not checked" lines say how many older ones it did
+/// not read; before, the runs path named only the rows refused.
+#[test]
+fn the_event_rows_past_the_read_cap_of_the_run_marks_are_named() {
+    let n = perfy_store::event::MAX_EVENT_ROWS + 1;
+    let dir = TestDir::new("compare-marks-cap");
+    let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    for k in 0..n {
+        perfy_store::event::insert(
+            &conn,
+            &Event::Suspend {
+                ts: Timestamp::from_secs(T0 + i64::try_from(k).expect("fits")),
+            },
+        )
+        .expect("event");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    drop(conn);
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let end = Timestamp::from_secs(T0 + i64::try_from(n).expect("fits"));
+    let (_, lines) = units(
+        &view,
+        "B",
+        (Timestamp::from_secs(T0), end),
+        &Filter {
+            workload: None,
+            label: Some("build".to_owned()),
+        },
+    )
+    .expect("units");
+    assert_eq!(
+        lines,
+        [
+            "the runs of B: more than 50000 stored event rows in the window and the day before it, the newest read; 1 \
+             older one(s) not read: a run they record may be missing"
         ]
     );
 }

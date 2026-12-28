@@ -104,6 +104,50 @@ pub fn capped(lines: impl IntoIterator<Item = String>, max: usize) -> Vec<Line> 
     out
 }
 
+/// A list cut to `max` entries as [`capped`] cuts it, except that the lines marked `true` are kept in their place:
+/// the others are left out from the last one back, and "... and n more" takes the place of the first one left out.
+/// More marked lines than `max - 1`: [`capped`] of the whole list. Item 597 (BC-911): the lines a reader takes back
+/// from their text ([`is_read_back`]) and a line kept last on purpose (the Advice reply's D16-D19 line) would
+/// otherwise be the first ones cut, as they come last.
+pub fn capped_keeping(lines: impl IntoIterator<Item = (String, bool)>, max: usize) -> Vec<Line> {
+    let all: Vec<(String, bool)> = lines.into_iter().collect();
+    let kept = all.iter().filter(|(_, keep)| *keep).count();
+    if all.len() <= max {
+        return all.iter().map(|(l, _)| Line::cut(l)).collect();
+    }
+    if kept >= max.saturating_sub(1) {
+        return capped(all.into_iter().map(|(l, _)| l), max);
+    }
+    // The unmarked lines kept, one entry left for "... and n more".
+    let mut room = max.saturating_sub(1).saturating_sub(kept);
+    let left = all.len().saturating_sub(kept).saturating_sub(room);
+    let mut out = Vec::with_capacity(max);
+    let mut said = false;
+    for (line, keep) in &all {
+        if *keep {
+            out.push(Line::cut(line));
+        } else if room > 0 {
+            room = room.saturating_sub(1);
+            out.push(Line::cut(line));
+        } else if !said {
+            said = true;
+            out.push(Line(format!("... and {left} more")));
+        }
+    }
+    out
+}
+
+/// Whether `line` is one whose text a reader takes back (BC-3526): the notes of the event rows refused
+/// ([`refused_events_in_note`]) and of the events the cap left out ([`capped_events_in_note`]), the labels line
+/// while the relabel runs ([`relabel_share_in_line`]) and the note of merged runs
+/// ([`crate::timeline::is_merged_runs_note`]). [`capped_keeping`] keeps them under a reply's cap of lines.
+pub fn is_read_back(line: &str) -> bool {
+    refused_events_in_note(line) > 0
+        || capped_events_in_note(line) > 0
+        || relabel_share_in_line(line).is_some()
+        || crate::timeline::is_merged_runs_note(line)
+}
+
 /// What follows the number in the note of the event rows that an events read refused (item 554, BC-3329): "2 event
 /// row(s) of the range could not be read (the newest: invalid data: mark bits): they are not listed". The collector
 /// writes the note with [`refused_events_note`] (among the Advice reply's inputs and the Timeline and Sessions
@@ -775,5 +819,56 @@ mod tests {
         let text: Vec<&str> = out.iter().map(Line::as_str).collect();
         assert_eq!(text, ["l0", "l1", "l2", "... and 7 more"]);
         assert_eq!(capped(["a".to_owned()], 4).len(), 1);
+    }
+
+    /// Item 597 (BC-911): over the cap, the marked lines keep their place and the unmarked ones are cut from the last
+    /// back, "... and n more" in the place of the first one cut; within the cap nothing moves.
+    #[test]
+    fn a_capped_list_keeps_its_marked_lines_in_place() {
+        let lines = (0..10).map(|i| (format!("l{i}"), i == 1 || i >= 8));
+        let out = capped_keeping(lines, 6);
+        let text: Vec<&str> = out.iter().map(Line::as_str).collect();
+        assert_eq!(text, ["l0", "l1", "l2", "... and 5 more", "l8", "l9"]);
+    }
+
+    #[test]
+    fn a_list_within_its_cap_keeps_every_line_in_order() {
+        let lines = (0..4).map(|i| (format!("l{i}"), i == 0));
+        let text: Vec<String> = capped_keeping(lines, 4)
+            .iter()
+            .map(|l| l.as_str().to_owned())
+            .collect();
+        assert_eq!(text, ["l0", "l1", "l2", "l3"]);
+    }
+
+    /// More marked lines than the cap leaves room for: the list is cut as [`capped`] cuts it, within the cap.
+    #[test]
+    fn too_many_marked_lines_are_cut_as_any_list() {
+        let lines = (0..10).map(|i| (format!("l{i}"), true));
+        let text: Vec<String> = capped_keeping(lines, 4)
+            .iter()
+            .map(|l| l.as_str().to_owned())
+            .collect();
+        assert_eq!(text, ["l0", "l1", "l2", "... and 7 more"]);
+    }
+
+    /// The lines a reader takes back are recognised, and the notes it does not read are not.
+    #[test]
+    fn the_lines_read_back_are_recognised() {
+        for line in [
+            refused_events_note(2, None),
+            capped_events_note(12),
+            relabel_share_line(70.0, 30, 6, true),
+            crate::timeline::merged_runs_note(6000, "2 s", 3050),
+        ] {
+            assert!(is_read_back(&line), "{line}");
+        }
+        for line in [
+            "the range holds more than 50000 events: the newest were read, 3 older one(s) were not",
+            relabel_share_line(98.0, 30, 6, false).as_str(),
+            "1 session row(s) could not be read",
+        ] {
+            assert!(!is_read_back(line), "{line}");
+        }
     }
 }

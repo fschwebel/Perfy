@@ -1912,30 +1912,51 @@ fn the_inputs_lines_name_the_session_and_episode_rows_left_out() {
     let text = notes_lines(&notes);
     let lines: Vec<&str> = text
         .lines()
-        .filter(|l| l.contains("stored rows in the window"))
+        .filter(|l| l.starts_with("  stored rows:"))
         .collect();
+    // One line for both tables (review 597-robustness-1).
     assert_eq!(
         lines,
         [
-            "  workload sessions: more than 10000 stored rows in the window, the newest read; 1 older left out",
-            "  limiter episodes: more than 10000 stored rows in the window, the newest read; 1 older left out",
+            "  stored rows: workload sessions: the newest 10000 of the window read, 1 older left out; limiter \
+             episodes: the newest 10000 of the window read, 1 older left out",
         ]
     );
 }
 
-/// Item 597: the rows that did not decode are named apart from those the cap left out.
+/// Item 597, review 597-tests-4: the session and episode rows of the window that do not decode reach the Inputs line
+/// from the telemetry's reads, named apart from those the cap left out.
 #[test]
-fn the_inputs_lines_name_the_session_rows_that_did_not_decode() {
+fn the_inputs_lines_name_the_session_and_episode_rows_that_did_not_decode() {
+    let dir = crate::timeline::tests::one_session_and_episode_not_decoding("workload-rows-corrupt");
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let (_, notes) = telemetry_read(
+        &view,
+        Timestamp::from_secs(T0 + 180),
+        &crate::advice_cmd::StressHours::default(),
+    )
+    .expect("telemetry");
+    assert_eq!(
+        notes_lines(&notes),
+        "  stored rows: workload sessions: 1 stored row that did not decode left out; limiter episodes: 1 stored \
+         row that did not decode left out\n"
+    );
+}
+
+/// Item 597: the older rows and those that did not decode of one table share its part of the line.
+#[test]
+fn the_inputs_line_names_the_older_rows_and_those_that_did_not_decode_together() {
     let text = notes_lines(&ReadNotes {
         sessions_left: crate::timeline::RowsLeftOut {
-            older: 0,
+            older: 12,
             corrupt: 2,
         },
         ..ReadNotes::default()
     });
     assert_eq!(
         text,
-        "  workload sessions: 2 stored rows that did not decode left out\n"
+        "  stored rows: workload sessions: the newest 10000 of the window read, 12 older left out, 2 stored rows that \
+         did not decode left out\n"
     );
 }
 

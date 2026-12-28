@@ -18,7 +18,7 @@ use perfy_store::view::StoreView;
 use perfy_wire::advice::{
     self as wa, AdviceItem, AdviceReply, CompareReply, CompareRequest, EstimateLine, EventLine,
     EvidenceLine, ItemConfidence, ItemCost, ItemSeverity, ItemState, LimiterPair, Line,
-    MAX_COMPARE_SPAN_US, MetricLine, Share, SideLine, WorkloadBlock, capped,
+    MAX_COMPARE_SPAN_US, MetricLine, Share, SideLine, WorkloadBlock, capped, capped_keeping,
 };
 use perfy_wire::ui::ErrorCode;
 use std::path::Path;
@@ -423,20 +423,37 @@ fn reply(
         from: w.from,
         to: w.to,
         versions: w.versions.iter().copied().take(wa::MAX_VERSIONS).collect(),
-        inputs: capped(
-            inputs
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty() && *l != "Inputs (read-only):")
-                .map(str::to_owned)
-                .chain(events_note),
-            wa::MAX_INPUTS,
-        ),
+        inputs: inputs_lines(inputs, events_note),
         day0: items(day0.items(), wa::MAX_DAY0_ITEMS, day0_item),
         workloads: workloads(w),
         cross: items(&w.cross, wa::MAX_CROSS_ITEMS, telemetry_item),
         events,
     })
+}
+
+/// The reply's Inputs lines within [`wa::MAX_INPUTS`]: the lines of the evaluation's `inputs` paragraph, then the
+/// notes of its events read. Item 597 (BC-911): the paragraph's last line (D16 to D19, last on purpose, item 410) and
+/// the lines the window takes back from their text (`perfy_wire::advice::is_read_back`: the events refused and left
+/// out by the cap, the labels line while the relabel runs) keep their place; the others are cut from the last back.
+pub(crate) fn inputs_lines(inputs: &str, events_note: Vec<String>) -> Vec<Line> {
+    let body: Vec<String> = inputs
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "Inputs (read-only):")
+        .map(str::to_owned)
+        .collect();
+    let last = body.len().saturating_sub(1);
+    capped_keeping(
+        body.into_iter()
+            .enumerate()
+            .map(|(i, l)| (i == last, l))
+            .chain(events_note.into_iter().map(|l| (false, l)))
+            .map(|(last, l)| {
+                let keep = last || perfy_wire::advice::is_read_back(&l);
+                (l, keep)
+            }),
+        wa::MAX_INPUTS,
+    )
 }
 
 fn estimate(e: Option<Estimate>) -> Option<EstimateLine> {
@@ -986,5 +1003,46 @@ mod tests {
         let db = dir.join("perfy.db");
         drop(perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("create"));
         compare(&db, &shared, &request(150), &crate::logging::null()).expect("answered");
+    }
+
+    /// Review 597-robustness-1: the Inputs paragraph of the replayed week (15 lines, D16 to D19 last), with the labels
+    /// line of a running relabel and the line of the stored rows left out, then the notes of an events read over both
+    /// of its caps and with refused rows: 20 lines. The reply keeps 16, among them the D16-D19 line and the lines the
+    /// window takes back (the refused events, the events the cap left out, the relabel's share). Before, the cap of 16
+    /// kept the first 15.
+    #[test]
+    fn a_full_inputs_paragraph_keeps_its_last_line_and_the_lines_read_back() {
+        let golden = include_str!("../../tests/golden/advice-replayed-week.txt");
+        let mut body: Vec<String> = golden
+            .lines()
+            .take_while(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        let last = body.pop().expect("the D16-D19 line");
+        body.push(format!("  {}", wa::relabel_share_line(70.0, 30, 20, true)));
+        body.push(
+            "  stored rows: limiter episodes: the newest 10000 of the window read, 3 older left out".to_owned(),
+        );
+        body.push(last.clone());
+        let events = vec![
+            crate::ipc::sessions_wire::events_note(5),
+            wa::refused_events_note(2, None),
+            wa::capped_events_note(12),
+        ];
+        let lines = inputs_lines(&body.join("\n"), events);
+        let texts: Vec<&str> = lines.iter().map(Line::as_str).collect();
+        let sum = |count: fn(&str) -> u64| texts.iter().map(|l| count(l)).sum::<u64>();
+        assert_eq!(
+            (
+                texts.len(),
+                texts.iter().any(|l| *l == last.trim()),
+                sum(wa::capped_events_in_note),
+                sum(wa::refused_events_in_note),
+                texts.iter().find_map(|l| wa::relabel_share_in_line(l)),
+                texts.iter().filter(|l| l.starts_with("... and ")).count(),
+            ),
+            (wa::MAX_INPUTS, true, 12, 2, Some(70), 1),
+            "{texts:#?}"
+        );
     }
 }

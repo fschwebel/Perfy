@@ -150,6 +150,20 @@ pub(crate) fn one_session_not_decoding(name: &str) -> perfy_testkit::TestDir {
     dir
 }
 
+/// Review 597-tests-4: a store of [`one_session_not_decoding`] whose newest episode's top images are not a list
+/// either.
+pub(crate) fn one_session_and_episode_not_decoding(name: &str) -> perfy_testkit::TestDir {
+    let dir = one_session_not_decoding(name);
+    let conn = perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+        .expect("open");
+    conn.execute(
+        "UPDATE episode SET top = x'ff' WHERE id = (SELECT max(id) FROM episode)",
+        [],
+    )
+    .expect("damage");
+    dir
+}
+
 /// Item 597 (BC-911): a session row that does not decode is named, as an episode row is.
 #[test]
 fn the_timeline_text_names_a_session_row_that_does_not_decode() {

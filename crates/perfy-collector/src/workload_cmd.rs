@@ -3743,33 +3743,47 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
             n.ai_offload_not_read.seconds
         ));
     }
-    for (what, left) in [
-        ("workload sessions", n.sessions_left),
-        ("limiter episodes", n.episodes_left),
-    ] {
-        out.push_str(&rows_left_lines(what, left));
-    }
+    out.push_str(&rows_left_line(n.sessions_left, n.episodes_left));
     out
 }
 
-/// Item 597 (BC-911): the Inputs lines of the session or episode rows (`what`) the window's read left out; empty when
-/// it left none out.
-fn rows_left_lines(what: &str, left: crate::timeline::RowsLeftOut) -> String {
-    let mut out = String::new();
-    if left.older > 0 {
-        out.push_str(&format!(
-            "  {what}: more than {} stored rows in the window, the newest read; {} older left out\n",
-            perfy_store::labels::MAX_ROWS,
-            left.older
-        ));
+/// Item 597 (BC-911): the Inputs line of the session and episode rows the window's reads left out, the older ones past
+/// `labels::MAX_ROWS` and those that did not decode; empty when they left none out. One line for both (review
+/// 597-robustness-1), as item 530's inputs share one: the reply carries at most 16 Inputs lines
+/// (`perfy_wire::advice::MAX_INPUTS`). "  stored rows: workload sessions: the newest 10000 of the window read, 12
+/// older left out, 1 stored row that did not decode left out; limiter episodes: the newest 10000 of the window read, 3
+/// older left out".
+fn rows_left_line(
+    sessions: crate::timeline::RowsLeftOut,
+    episodes: crate::timeline::RowsLeftOut,
+) -> String {
+    let mut parts = Vec::new();
+    for (what, left) in [
+        ("workload sessions", sessions),
+        ("limiter episodes", episodes),
+    ] {
+        let mut part = Vec::new();
+        if left.older > 0 {
+            part.push(format!(
+                "the newest {} of the window read, {} older left out",
+                perfy_store::labels::MAX_ROWS,
+                left.older
+            ));
+        }
+        if left.corrupt > 0 {
+            part.push(format!(
+                "{} that did not decode left out",
+                perfy_analyze::advice::words::count(left.corrupt, "stored row", "stored rows")
+            ));
+        }
+        if !part.is_empty() {
+            parts.push(format!("{what}: {}", part.join(", ")));
+        }
     }
-    if left.corrupt > 0 {
-        out.push_str(&format!(
-            "  {what}: {} that did not decode left out\n",
-            perfy_analyze::advice::words::count(left.corrupt, "stored row", "stored rows")
-        ));
+    if parts.is_empty() {
+        return String::new();
     }
-    out
+    format!("  stored rows: {}\n", parts.join("; "))
 }
 
 /// Item 530 (BC-977): the seconds these reads left out because a block of a series they read does not decode, one part

@@ -340,6 +340,48 @@ fn a_session_row_that_does_not_decode_is_named_in_a_note() {
     );
 }
 
+/// Review 597-correctness-1: with every source of notes at once (12 notes, per minute over a damaged store), the
+/// reply keeps the notes the window and `perfy export` take back from their text, which come last or in the middle:
+/// the events refused, the events the cap left out and the merged runs. Before, the cap of 8 kept the first 7 and the
+/// window read no event left out.
+#[test]
+fn a_full_list_of_notes_keeps_the_notes_read_back() {
+    let notes = vec![
+        "2 stored day(s) of label rollups could not be read and were recomputed".to_owned(),
+        "labels from 2026-10-01 00:00 UTC to 2026-10-01 01:00 UTC not read, left out (label.state: the block does not \
+         decode)"
+            .to_owned(),
+        other_workloads_note(2, 3_600_000_000),
+        perfy_wire::timeline::merged_runs_note(6000, "2 s", 3050),
+        crate::timeline::rows_cap_note("episodes", 3),
+        "1 episode row(s) could not be read".to_owned(),
+        crate::timeline::rows_cap_note("sessions", 4),
+        "1 session row(s) could not be read".to_owned(),
+        crate::ipc::sessions_wire::events_note(5),
+        perfy_wire::advice::refused_events_note(2, None),
+        "1 disk-full event row(s) from before the range could not be read: a disk-full episode that reaches into the \
+         range may be missing"
+            .to_owned(),
+        perfy_wire::advice::capped_events_note(12),
+    ];
+    let kept = kept_notes(notes);
+    let texts: Vec<&str> = kept.iter().map(Line::as_str).collect();
+    let sum = |count: fn(&str) -> u64| texts.iter().map(|l| count(l)).sum::<u64>();
+    assert_eq!(
+        (
+            texts.len(),
+            sum(perfy_wire::advice::capped_events_in_note),
+            sum(perfy_wire::advice::refused_events_in_note),
+            texts
+                .iter()
+                .any(|l| perfy_wire::timeline::is_merged_runs_note(l)),
+            texts.contains(&"... and 5 more"),
+        ),
+        (MAX_TIMELINE_NOTES, 12, 2, true, true),
+        "{texts:#?}"
+    );
+}
+
 fn run(from: i64, to: i64, state: LabelState, workload: Option<u8>) -> TimelineRun {
     TimelineRun {
         from: at(from),
