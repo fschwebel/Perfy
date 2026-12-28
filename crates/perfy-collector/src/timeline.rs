@@ -59,11 +59,21 @@ impl StoredRead {
     /// block's ticks: each stretch of skipped ticks ([`stretches`]) within its span; for a span that holds no skipped
     /// tick, the stretches of the block's ticks read over its whole extent ([`block_ticks`]: none when the block holds
     /// ticks only outside the span or holds no known tick, the span whole only when the block's ticks row does not
-    /// decode or was moved to quarantine). Each keeps its span's cause and block.
+    /// decode or was moved to quarantine). Each keeps its span's cause and block. Item 609 (BC-3710): a span past the
+    /// bound of moved blocks ([`UnreadSpan::past_bound`]) reads nothing and is left out whole, also where it holds
+    /// skipped ticks (item 625).
     ///
-    /// BOUND: one span per stretch, at most one per tick; for each block whose span holds no skipped tick, one read of
-    /// a label series over the block (at most one UTC day), more only while a series gives no point there. Item 609:
-    /// a span past the bound of moved blocks ([`UnreadSpan::past_bound`]) reads nothing and is left out whole.
+    /// Item 625 (BC-3710): the spans are taken in time order and each gives only its part after the spans before it
+    /// (spans of several series and blocks overlap), so the pieces are disjoint, in time order, and a second held by
+    /// several spans takes the cause and block of the first; a span inside the spans before it gives nothing, nor is
+    /// its block counted by [`unread_text`].
+    ///
+    /// BOUND: the pieces are disjoint stretches of the union of the spans, each starting at a skipped or block tick or
+    /// at the start of a span's part: at most one per tick of the union plus one per span (before item 625, one per
+    /// stretch of each span, cause included: spans times stretches with overlapping spans); a tick is visited by the
+    /// stretches once, as the spans' parts are disjoint; one interrupt check per span; for each block whose span gives
+    /// a part and holds no skipped tick, one read of a label series over the block (at most one UTC day), more only
+    /// while a series gives no point there, its ticks kept for the call (one entry per block).
     pub(crate) fn left_out(&self, view: &StoreView) -> Result<Vec<UnreadSpan>, String> {
         let mut ticks = BlockTickReads::new(view);
         self.left_out_with(|block| ticks.of(block))
@@ -74,24 +84,37 @@ impl StoredRead {
         &self,
         mut ticks_of: impl FnMut((i64, i64)) -> Result<BlockTicks, String>,
     ) -> Result<Vec<UnreadSpan>, String> {
+        let mut spans: Vec<&UnreadSpan> = self.unread.iter().collect();
+        spans.sort_by_key(|u| (u.from, u.to));
         let mut out = Vec::new();
-        for u in &self.unread {
+        // The ticks of each block read, asked once per block.
+        let mut known: BTreeMap<(i64, i64), BlockTicks> = BTreeMap::new();
+        // The end of the spans taken so far: a span gives only its part from there.
+        let mut done = i64::MIN;
+        for u in spans {
+            crate::advice_cmd::checkpoint()?;
+            let start = u.from.max(done);
+            if start >= u.to {
+                continue;
+            }
+            done = u.to;
             let skipped = ticks_in(&self.skipped, u.from, u.to);
-            let pieces = if skipped.is_empty() {
-                // Item 609 (review 609-robustness-1): a span past the bound of moved blocks stands for the whole range,
-                // not a block: its ticks are unknown, without a read over it.
-                let known = if u.past_bound {
-                    BlockTicks::Unreadable
-                } else {
-                    ticks_of(u.block)?
+            // Item 609 (review 609-robustness-1), item 625: a span past the bound of moved blocks stands for the whole
+            // range, not a block: its ticks are unknown, without a read over it, whatever ticks the read skipped.
+            let pieces = if u.past_bound {
+                vec![(start, u.to)]
+            } else if skipped.is_empty() {
+                let known = match known.entry(u.block) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => e.insert(ticks_of(u.block)?),
                 };
                 match known {
-                    BlockTicks::Known(t) => stretches(ticks_in(&t, u.from, u.to), u.to),
-                    BlockTicks::Unreadable => vec![(u.from, u.to)],
+                    BlockTicks::Known(t) => stretches_from(ticks_in(t, u.from, u.to), start, u.to),
+                    BlockTicks::Unreadable => vec![(start, u.to)],
                     BlockTicks::None => Vec::new(),
                 }
             } else {
-                stretches(skipped, u.to)
+                stretches_from(skipped, start, u.to)
             };
             out.extend(pieces.into_iter().map(|(a, b)| UnreadSpan {
                 from: a,
@@ -99,9 +122,27 @@ impl StoredRead {
                 ..u.clone()
             }));
         }
-        out.sort_by_key(|u| (u.from, u.to));
         Ok(out)
     }
+}
+
+/// Item 625: the stretches of `ticks` (in time order, all before `end`) cut to `[start, end)`: the stretches of the
+/// ticks from `start` on, the first of them starting at `start` when the tick before `start` joins it ([`stretches`]),
+/// or a stretch from `start` to that tick's second's end when it ends after `start`. The same seconds as
+/// [`stretches`] of all of `ticks` cut to `[start, end)`, visiting only the ticks from `start` on.
+fn stretches_from(ticks: &[i64], start: i64, end: i64) -> Vec<(i64, i64)> {
+    let from = ticks.partition_point(|t| *t < start);
+    let mut out = stretches(ticks.get(from..).unwrap_or_default(), end);
+    let before = from.checked_sub(1).and_then(|i| ticks.get(i));
+    if let Some(&t) = before {
+        let to = t.saturating_add(1_000_000).min(end);
+        match out.first_mut() {
+            Some((a, _)) if a.saturating_sub(to) < TICK_JOIN_US => *a = start,
+            _ if to > start => out.insert(0, (start, to)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The ticks of `ticks` (in time order) in `[from, to)`.
@@ -243,13 +284,12 @@ fn label_series(
     out
 }
 
-/// Item 531: the ticks of the blocks of a per-second read ([`block_ticks`]), each block read once. BOUND: one entry per
-/// block of an unread span of the read (a per-second range covers at most 6 h, so a few blocks, each holding at most one
-/// tick per second of its extent).
+/// Item 531: the ticks of the blocks of a per-second read ([`block_ticks`]), the catalogue read once;
+/// [`StoredRead::left_out_with`] asks each block once (item 625: it keeps them, one entry per block of an unread span
+/// of the read, instead of a copy of a block's ticks per span).
 struct BlockTickReads<'v> {
     view: &'v StoreView,
     entries: Option<Vec<perfy_store::catalogue::SeriesEntry>>,
-    known: BTreeMap<(i64, i64), BlockTicks>,
 }
 
 impl<'v> BlockTickReads<'v> {
@@ -257,21 +297,15 @@ impl<'v> BlockTickReads<'v> {
         BlockTickReads {
             view,
             entries: None,
-            known: BTreeMap::new(),
         }
     }
 
     fn of(&mut self, block: (i64, i64)) -> Result<BlockTicks, String> {
-        if let Some(k) = self.known.get(&block) {
-            return Ok(k.clone());
-        }
         if self.entries.is_none() {
             self.entries = Some(self.view.series().map_err(ctx("catalogue"))?);
         }
         let series = label_series(self.entries.as_deref().unwrap_or_default());
-        let k = block_ticks(self.view, &series, block)?;
-        self.known.insert(block, k.clone());
-        Ok(k)
+        block_ticks(self.view, &series, block)
     }
 }
 

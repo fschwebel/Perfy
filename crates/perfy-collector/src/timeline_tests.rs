@@ -1970,3 +1970,34 @@ fn explain_names_frame_timing_without_any_series_in_the_store() {
         ]
     );
 }
+
+/// Item 625: `stretches_from` gives the same seconds as `stretches` of all the ticks cut to `[start, end)`, while it
+/// visits only the ticks from `start` on: a tick before `start` that joins the first stretch, or whose second ends after
+/// `start`, gives the stretch from `start` (ticks up to 3 s apart, so that both cases and neither come up).
+#[test]
+fn the_stretches_from_a_start_are_the_stretches_cut_there() {
+    perfy_testkit::check("timeline-stretches-from", 2000, |rng, _| {
+        let mut ticks = Vec::new();
+        let mut t = rng.range_i64(0, 3_000_000);
+        for _ in 0..rng.below(12) {
+            ticks.push(t);
+            t = t.saturating_add(rng.range_i64(1, 3_000_000));
+        }
+        let end = rng.range_i64(1, 40_000_000);
+        ticks.retain(|t| *t < end);
+        let start = rng.range_i64(0, end - 1);
+        let cut: Vec<(i64, i64)> = stretches(&ticks, end)
+            .into_iter()
+            .map(|(a, b)| (a.max(start), b))
+            .filter(|(a, b)| a < b)
+            .collect();
+        let got = stretches_from(&ticks, start, end);
+        if got == cut {
+            Ok(())
+        } else {
+            Err(format!(
+                "ticks {ticks:?}, start {start}, end {end}: {got:?}, want {cut:?}"
+            ))
+        }
+    });
+}

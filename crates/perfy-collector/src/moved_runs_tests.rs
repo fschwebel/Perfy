@@ -454,6 +454,77 @@ fn the_per_second_timeline_leaves_a_span_past_the_bound_out_whole_without_readin
     assert_eq!((extents(&out), asked), (vec![(T0, T0 + 6 * H)], 0));
 }
 
+/// A label span of the read's six hours past the bound of moved blocks, with the stored ticks every 2 s that the read's
+/// series skipped (`StoredRead::skipped`).
+fn past_bound_read(skipped: Vec<i64>) -> crate::timeline::StoredRead {
+    crate::timeline::StoredRead {
+        unread: vec![UnreadSpan {
+            from: T0 * US,
+            to: (T0 + 6 * H) * US,
+            cause: "label.state: more than 1024 stored rows of the range do not decode".to_owned(),
+            quarantined: true,
+            block: (T0 * US, (T0 + 6 * H) * US),
+            past_bound: true,
+        }],
+        skipped,
+        ..crate::timeline::StoredRead::default()
+    }
+}
+
+/// Item 625 (review timeline-1): a span past the bound that holds ticks a series read gave is left out whole: its
+/// moved blocks were not read, so any second of it may hold a label. Before, it was cut to the stretches of those ticks
+/// (two seconds here) and the rest of the six hours read as time without labels.
+#[test]
+fn a_span_past_the_bound_holding_read_ticks_is_left_out_whole() {
+    let read = past_bound_read(vec![(T0 + 10) * US, (T0 + 11) * US]);
+    let out = read
+        .left_out_with(|_| Ok(crate::timeline::BlockTicks::None))
+        .expect("left out");
+    assert_eq!(extents(&out), vec![(T0, T0 + 6 * H)]);
+}
+
+/// Item 625 (review timeline-2, BC-3710): 64 spans that overlap (six hours each, one second apart, as the moved rows of
+/// a tampered store give) over ticks 2 s apart leave out one piece per tick of their union (10,832), each that tick's
+/// second, disjoint and in time order. Before, each span was cut into its own stretches: 64 times as many pieces, each
+/// with a copy of its cause (about 11 million for 1,024 spans, which aborted the service at the failed allocation).
+#[test]
+fn overlapping_spans_leave_out_the_stretches_of_their_union_once() {
+    let spans: Vec<UnreadSpan> = (0..64)
+        .map(|k| UnreadSpan {
+            from: (T0 + k) * US,
+            to: (T0 + 6 * H + k) * US,
+            cause: format!("label.state: the block of row {k} was moved to quarantine"),
+            quarantined: true,
+            block: ((T0 + k) * US, (T0 + 6 * H + k) * US),
+            past_bound: false,
+        })
+        .collect();
+    let ticks: Vec<i64> = (0..6 * H + 63).step_by(2).map(|s| T0 + s).collect();
+    let read = crate::timeline::StoredRead {
+        unread: spans,
+        skipped: ticks.iter().map(|s| s * US).collect(),
+        ..crate::timeline::StoredRead::default()
+    };
+    let out = read
+        .left_out_with(|_| Ok(crate::timeline::BlockTicks::None))
+        .expect("left out");
+    let want: Vec<(i64, i64)> = ticks.iter().map(|s| (*s, s + 1)).collect();
+    assert_eq!((out.len(), extents(&out)), (10_832, want));
+}
+
+/// Item 625: the cut of the seconds left out stops at the job's interrupt (the pipe's timeout), as it runs no SQL a
+/// statement interrupt could stop. Before, it ran to its end.
+#[test]
+fn the_seconds_left_out_stop_at_the_jobs_interrupt() {
+    let read = past_bound_read(Vec::new());
+    let interrupt = perfy_store::interrupt::Interrupt::new();
+    interrupt.interrupt();
+    let out = perfy_store::interrupt::scope(&interrupt, || {
+        read.left_out_with(|_| Ok(crate::timeline::BlockTicks::None))
+    });
+    assert!(out.is_err_and(|e| e.contains("interrupted")));
+}
+
 /// The newest sample at a tick held by more moved chunks than `MAX_MOVED_BLOCKS` reads as moved though a read gives a
 /// value there: one of the rows not read may be the group's ticks row. With exactly the bound, the value is read
 /// (review 609-tests-2: the `!more` of `advice_reads::quarantined_at` had no test).

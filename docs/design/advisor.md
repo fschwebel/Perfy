@@ -3276,7 +3276,14 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       entries keep). The read sorts its ticks once, finds each chunk's ticks by binary search, adds its spans through
       a set of those held and checks the job's interrupt at each moved block; `NotReadSeries` and the per-second
       timeline's labels (`timeline::stored_labels`, through `advice_reads::SpanUnion`) find a span in a set or by
-      binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. Before,
+      binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. The
+      per-second timeline's left-out seconds (`timeline::StoredRead::left_out`, item 625, BC-3710) take the spans in
+      time order, each from the end of those before it, and check the job's interrupt at each span: at most one piece
+      per tick of the spans' union plus one per span, a second held by several spans named by the first; a past-bound
+      span is left out whole even where the read gave ticks in it. Before, each span was cut into its own stretches,
+      cause copied into each: 1,024 overlapping spans over six hours of ticks 2 s apart gave about 11 million pieces
+      per label series read, which aborted the service at the failed allocation (test
+      `moved_runs_tests::overlapping_spans_leave_out_the_stretches_of_their_union_once`). Before item 609,
       a sealed label block of 2^20 ticks a microsecond apart whose chunk alternated a value and none, named by one
       quarantine row with a reason of 1 MiB, gave about 524,288 spans (about 1.4e11 comparisons, about 512 GiB of
       causes), and 100,000 copies of one quarantine row computed the block's spans 100,000 times at each request

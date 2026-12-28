@@ -486,7 +486,9 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
 - The spans are the seconds those reads leave out, each cut to the ticks of its block (BC-3577): per second, the
   blocks of the runs' label series that do not decode, in place or moved to quarantine (item 514, item 529), cut to
   their skipped ticks (`timeline::StoredRead::left_out`: each stretch of ticks less than 2 s apart, to the second
-  after its last tick); per minute, the minutes the label rollups left out for a block of a series that places a
+  after its last tick; spans that overlap give each second once, with the cause of the first span that holds it, so
+  the pieces stay within the stretches of their union plus one per span, item 625; a span past the bound of moved
+  blocks is left out whole); per minute, the minutes the label rollups left out for a block of a series that places a
   second in them (`timeline::minute_unread`: moved to quarantine, or not decoding in place on a day computed from raw
   data), only those that hold a tick of the block and no second in the rollups, so that a block moved after its day's
   rollups were written and the time without ticks inside a block stay as they were. The ticks of a block are read
