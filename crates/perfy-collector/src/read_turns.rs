@@ -148,12 +148,19 @@ pub struct AdviceTurn<'a> {
     /// The bytes of the relabel plan's kept blocks freed for the evaluation before it reads (item 563): those it
     /// freed when it took its turn, and those the relabel freed as it ended its step for the waiting evaluation.
     pub freed: usize,
+    /// The ticket the evaluation took as it asked: the tests compare the order of the turns taken with the order of
+    /// the requests (review 612-tests-1).
+    #[cfg(test)]
+    ticket: u64,
 }
 
 /// An `Explain`'s turn (item 572), held until it is dropped.
 #[derive(Debug)]
 pub struct ExplainTurn<'a> {
     turns: &'a ReadTurns,
+    /// As [`AdviceTurn`]'s.
+    #[cfg(test)]
+    ticket: u64,
 }
 
 impl ReadTurns {
@@ -258,6 +265,8 @@ impl ReadTurns {
             after_explain,
             late_explain,
             freed,
+            #[cfg(test)]
+            ticket,
         }
     }
 
@@ -276,7 +285,11 @@ impl ReadTurns {
         }
         // The bytes freed count for the Advice evaluation's timing line only.
         self.take_turn(s, ticket, true);
-        Some(ExplainTurn { turns: self })
+        Some(ExplainTurn {
+            turns: self,
+            #[cfg(test)]
+            ticket,
+        })
     }
 
     /// Ends the wait of the Advice evaluation or the Explain holding `ticket` that does not take its turn, past its

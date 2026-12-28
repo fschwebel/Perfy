@@ -457,20 +457,22 @@ fn an_advice_turn_with_a_deadline_is_taken_only_before_it() {
 /// Two callers that each ask an Explain again as soon as theirs ends (each turn spinning 2 ms, so that the caller
 /// that ends a turn is still running when it asks again and finds the mutex first, as a query thread above normal
 /// priority does beside a below-normal evaluation), then an Advice evaluation (on the query pool when `pool`) asked
-/// with a 3 s bound once both loop: the number of Explain turns taken while the evaluation waited, and whether it read
-/// beside an Explain.
-fn evaluation_beside_two_callers_that_explain_again_at_once(pool: bool) -> (u32, bool) {
+/// with a 3 s bound once both loop: the Explains asked after the evaluation (by their tickets) that took their turn
+/// before it, and whether it read beside an Explain. Review 612-tests-1: the turns are compared by the tickets of the
+/// requests, recorded as each turn is taken (one turn at a time, so the record's order is the turns' order), not by a
+/// count read before the evaluation asks, which also counted the turns taken while the test's thread was descheduled
+/// before its request.
+fn evaluation_beside_two_callers_that_explain_again_at_once(pool: bool) -> (usize, bool) {
     let turns = Arc::new(ReadTurns::default());
     let done = Arc::new(AtomicBool::new(false));
-    let explains = Arc::new(AtomicU32::new(0));
+    let taken: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
     let callers: Vec<_> = (0..2)
         .map(|_| {
-            let (turns, done, explains) =
-                (Arc::clone(&turns), Arc::clone(&done), Arc::clone(&explains));
+            let (turns, done, taken) = (Arc::clone(&turns), Arc::clone(&done), Arc::clone(&taken));
             std::thread::spawn(move || {
                 while !done.load(Ordering::SeqCst) {
                     if let Some(turn) = turns.explain(Instant::now() + Duration::from_secs(30)) {
-                        explains.fetch_add(1, Ordering::SeqCst);
+                        record(&taken, turn.ticket);
                         let t = Instant::now();
                         while t.elapsed() < Duration::from_millis(2) {
                             std::hint::spin_loop();
@@ -481,44 +483,60 @@ fn evaluation_beside_two_callers_that_explain_again_at_once(pool: bool) -> (u32,
             })
         })
         .collect();
-    while explains.load(Ordering::SeqCst) < 4 {
+    while recorded(&taken).len() < 4 {
         std::thread::sleep(Duration::from_millis(5));
     }
     let wait = Duration::from_secs(3);
-    let before = explains.load(Ordering::SeqCst);
     let turn = if pool {
         turns.advice_by(wait, Instant::now() + Duration::from_secs(30))
     } else {
         Some(turns.advice(wait))
     };
-    let during = explains.load(Ordering::SeqCst).saturating_sub(before);
-    let late_explain = turn.as_ref().is_none_or(|t| t.late_explain);
+    let (ahead, late_explain) = match &turn {
+        Some(t) => {
+            let explains = recorded(&taken);
+            (
+                explains.iter().filter(|&&e| e > t.ticket).count(),
+                t.late_explain,
+            )
+        }
+        None => (0, true),
+    };
     drop(turn);
     done.store(true, Ordering::SeqCst);
     for caller in callers {
         caller.join().expect("caller thread");
     }
-    (during, late_explain)
+    (ahead, late_explain)
+}
+
+/// Records the ticket of a turn taken, while the turn is held.
+fn record(taken: &Mutex<Vec<u64>>, ticket: u64) {
+    taken
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(ticket);
+}
+
+/// The tickets of the turns taken so far, in the order taken.
+fn recorded(taken: &Mutex<Vec<u64>>) -> Vec<u64> {
+    taken.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Item 603 (BC-3683): an Advice evaluation of the worker that asks while two callers' Explains follow each other
-/// takes its turn after the Explains asked before it (item 612: at most one per caller), before any Explain asked
-/// after it. Before item 603 the callers took the
-/// turn ahead of the waiting evaluation again and again (20 to 191 Explain turns in measured runs, a delay of tens to
-/// hundreds of milliseconds, within its 3 s bound), after which it read alone: it reads beside an Explain only when
-/// such a stream outlasts its bound, the case
+/// takes its turn after the Explains asked before it (item 612), before any Explain asked after it. Before item 603
+/// the callers took the turn ahead of the waiting evaluation again and again (20 to 191 Explain turns in measured
+/// runs, a delay of tens to hundreds of milliseconds, within its 3 s bound), after which it read alone: it reads beside
+/// an Explain only when such a stream outlasts its bound, the case
 /// `a_waiting_evaluation_never_reads_beside_an_explain_asked_again_as_the_turn_is_handed_over` shows.
 #[test]
 fn a_waiting_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_that_ask_again_at_once()
  {
-    let (during, late_explain) = evaluation_beside_two_callers_that_explain_again_at_once(false);
-    // At most the Explains asked before the evaluation (item 612), counted when they take their turn: the other
-    // caller's, waiting as the evaluation asks, and one that the caller whose Explain read asked again between the
-    // count's read and the evaluation's request.
+    let (ahead, late_explain) = evaluation_beside_two_callers_that_explain_again_at_once(false);
     assert_eq!(
-        (during <= 2, late_explain),
-        (true, false),
-        "{during} Explain turns taken while the evaluation waited"
+        (ahead, late_explain),
+        (0, false),
+        "Explains asked after the evaluation that took their turn before it, and whether it read beside one"
     );
 }
 
@@ -526,11 +544,11 @@ fn a_waiting_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_t
 #[test]
 fn a_waiting_pool_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_that_ask_again_at_once()
  {
-    let (during, late_explain) = evaluation_beside_two_callers_that_explain_again_at_once(true);
+    let (ahead, late_explain) = evaluation_beside_two_callers_that_explain_again_at_once(true);
     assert_eq!(
-        (during <= 2, late_explain),
-        (true, false),
-        "{during} Explain turns taken while the evaluation waited"
+        (ahead, late_explain),
+        (0, false),
+        "Explains asked after the evaluation that took their turn before it, and whether it read beside one"
     );
 }
 
@@ -687,13 +705,13 @@ fn an_evaluation_that_stopped_waiting_holds_no_explain_back() {
 /// An Advice evaluator (the worker's when `!pool`, else the query pool's) that asks again as soon as its evaluation
 /// ends, each reading 50 ms, as the worker does with a reader keeping its four timed slots busy; then three Explains
 /// of another reader, one after the other, each with a 2 s deadline: for each, whether it took its turn and how many
-/// evaluations started while it waited.
-fn explains_beside_back_to_back_evaluations(pool: bool) -> Vec<(bool, u32)> {
+/// evaluations asked after it (by their tickets, review 612-tests-1) took their turn before it.
+fn explains_beside_back_to_back_evaluations(pool: bool) -> Vec<(bool, usize)> {
     let turns = Arc::new(ReadTurns::default());
     let done = Arc::new(AtomicBool::new(false));
-    let started = Arc::new(AtomicU32::new(0));
+    let taken: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
     let evaluator = {
-        let (turns, done, started) = (Arc::clone(&turns), Arc::clone(&done), Arc::clone(&started));
+        let (turns, done, taken) = (Arc::clone(&turns), Arc::clone(&done), Arc::clone(&taken));
         std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 let turn = if pool {
@@ -701,24 +719,27 @@ fn explains_beside_back_to_back_evaluations(pool: bool) -> Vec<(bool, u32)> {
                 } else {
                     Some(turns.advice(ADVICE_WAIT))
                 };
-                if turn.is_some() {
-                    started.fetch_add(1, Ordering::SeqCst);
+                if let Some(t) = &turn {
+                    record(&taken, t.ticket);
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 drop(turn);
             }
         })
     };
-    while started.load(Ordering::SeqCst) < 2 {
+    while recorded(&taken).len() < 2 {
         std::thread::sleep(Duration::from_millis(5));
     }
     let rounds = (0..3)
-        .map(|_| {
-            let before = started.load(Ordering::SeqCst);
-            let turn = turns.explain(Instant::now() + Duration::from_secs(2));
-            let during = started.load(Ordering::SeqCst).saturating_sub(before);
-            (turn.is_some(), during)
-        })
+        .map(
+            |_| match turns.explain(Instant::now() + Duration::from_secs(2)) {
+                Some(t) => (
+                    true,
+                    recorded(&taken).iter().filter(|&&e| e > t.ticket).count(),
+                ),
+                None => (false, 0),
+            },
+        )
         .collect();
     done.store(true, Ordering::SeqCst);
     evaluator.join().expect("evaluator thread");
@@ -727,19 +748,19 @@ fn explains_beside_back_to_back_evaluations(pool: bool) -> Vec<(bool, u32)> {
 
 /// Item 612 (BC-3683): an evaluator that asks again as soon as its evaluation ends (the worker evaluating the timed
 /// requests of a reader that keeps its four slots busy, or callers asking the query pool's Advice again) does not
-/// keep another reader's Explain waiting beyond one evaluation: the Explain takes its turn when the evaluation that
-/// reads, or one asked between the count's read and the Explain's request, ends. With item 603's precedence every
-/// waiting evaluation went first, so the evaluator, asking again before the woken Explain ran, kept it waiting until
-/// its deadline (`Timeout`).
+/// keep another reader's Explain waiting beyond one evaluation: no evaluation asked after the Explain takes its turn
+/// before it, so with one evaluator the Explain waits at most for the evaluation that reads or waits as it asks. With
+/// item 603's precedence every waiting evaluation went first, so the evaluator, asking again before the woken Explain
+/// ran, kept it waiting until its deadline (`Timeout`).
 #[test]
 fn an_evaluator_asking_again_at_once_keeps_an_explain_waiting_for_one_evaluation_at_most() {
     let worker = explains_beside_back_to_back_evaluations(false);
     let pool = explains_beside_back_to_back_evaluations(true);
-    let bounded = |rounds: &[(bool, u32)]| rounds.iter().all(|&(took, during)| took && during <= 1);
+    let bounded = |rounds: &[(bool, usize)]| rounds.iter().all(|&(took, ahead)| took && ahead == 0);
     assert_eq!(
         (bounded(&worker), bounded(&pool)),
         (true, true),
-        "worker {worker:?}, pool {pool:?} (took the turn, evaluations started while waiting)"
+        "worker {worker:?}, pool {pool:?} (took the turn, evaluations asked after it that went first)"
     );
 }
 
