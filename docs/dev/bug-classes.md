@@ -2449,6 +2449,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     gap was worded with the whole gap's extent and length, not-read seconds included, while the lane and the visible
     period count them apart. Fixed: `recorded_gap` cuts the gap at the spans around the second. Test: `ui_timeline`
     `a_second_beside_a_not_read_span_names_only_the_gap_part_in_both_themes`.
+  - item 592 (9afd4e88), 2026-12-28: the minutes of a moved label block whose raw day the retention had deleted read as
+    a gap with no note, so the window worded them "Not recorded: no data from the Perfy service (...)" again. Fixed:
+    `timeline::block_ticks` takes the block's ticks from its day's numeric rollups (BC-3766), so those minutes keep
+    their not-read span.
 
 ### BC-133 Action button not disabled while its request is in flight
 
@@ -22071,9 +22075,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the block's ticks read over the whole block. It follows the class's rules: the blocks of every series that
     `label_rollup::leaves_seconds_out` names, only the minutes with no second in the rollups, and a read of a label
     series over each block (at most one UTC day; not measured, next step 591).
-  - Open (next step 592): once the raw retention (30 days by default) has deleted the day of a moved
-    block, `minute_unread` no longer knows the block's ticks and gives no span and no note, so those minutes read as a
-    gap with no note again (documented in ipc.md and storage.md).
+  - item 592 (9afd4e88), 2026-12-28, fixed: once the raw retention (30 days by default) has deleted the day of a moved
+    block, `minute_unread` names the minutes that meet a bucket of the day's numeric rollups holding a sample of a label
+    series (`timeline::block_ticks`, `rollup_ticks`: minute rollups, then hour rollups past the minute retention)
+    instead of giving no span and no note.
 
 ### BC-3493 A read that collects every row of a table with uncapped blobs before it processes them
 
@@ -22159,6 +22164,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     retention deletes it. A moved block of another `mem.*` series (`mem.commit.limit`, `mem.pagefile.usage`) is not read
     and withholds nothing. Leaving out only the days with a span could understate the need from the other days' peaks;
     that choice is open (advisor.md sections 12.2b and 12.5a; next step 611).
+  - item 617 (82dd7ff7), 2026-12-28, tests and documents, behaviour unchanged: H1-01's RAM need is also withheld by a
+    moved ticks row of the memory group, which every read of a series of the group lists (`quarantine::raw_blocks_of`),
+    where its block reads as not read (from raw data, or where its day's rollup holds no sample over it); a ticks row of
+    a day rolled up while it decoded, a ticks row of another group and a `mem.total` chunk of a day without `mem.commit`
+    minutes withhold nothing. `advice_points_tests::h1_01_withholds_the_need_for_a_moved_*` and
+    `h1_01_sizes_the_need_with_a_moved_*` pin each case (next step 611 holds the decision).
 
 ### BC-3496 A read that holds every row of its range before it decodes them
 
@@ -22565,18 +22576,32 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   covers. A store of a few minutes then reads as fully read.
 - **Seen in**: the live window audit of 2026-12-22, on a new console host's store. Advice's empty list of changes,
   annotations and runs read "None from" the date 30 days earlier.
-- **Search**: `rg -n "None from|in the last 30 days|from \{\} to \{\}" crates/perfy/src/ui`. For each hit, ask whether
-  the text claims a reading range. If it does, check whether the span is known (`HistorySpan`) and later than the
-  range's start.
+- **Search**: `rg -n "None (from|on|in)\b|[Nn]o [a-z ]+ in (this|the) (period|range|window)|in the last [0-9]+ days|from
+  \{\} to \{\}|in this period" crates/perfy/src/ui` (widened by item 623: the first pattern missed Sessions & events'
+  "No event in this period" and "No workload session in this period"). For each hit, ask whether the text claims a
+  reading range. If it does, check whether the span is known (`HistorySpan`) and later than the range's start.
 - **Prevention**: `advice::events_period_start` moves the start to the store's first data when that data starts later
   than the period. `ask_span` requests the span once per connection.
 - **Regression test**: default tier. perfy `ui_advice`
   `an_empty_event_list_starts_at_the_stores_first_data_in_both_themes` (fails without the fix) and
-  `an_empty_event_list_keeps_the_periods_start_without_a_shorter_store_in_both_themes`.
+  `an_empty_event_list_keeps_the_periods_start_without_a_shorter_store_in_both_themes`; item 623: `ui_sessions`
+  `empty_lists_start_at_the_stores_first_data_in_both_themes` (fails without the fix) and `ui_advice`
+  `details_without_workload_data_start_at_the_stores_first_data_in_both_themes`.
 - **Instances**:
   - item 570 (37f02afc), 2026-12-22: Advice's empty event sentence (fixed).
   - Checked and left: Compare's "No change/run/annotation in the last 30 days" texts are literally true on a young store
     and name no reading range. Advice Details' "Period read: ..." states the period the advice read.
+  - item 623 (85132962), 2026-12-28: Sessions & events' "No event in this period" (R-B-10) and "No workload session in
+    this period" (fixed: "... since Perfy started recording, <date and time>" when the store began inside the range, the
+    span asked through `advice::ask_span`); Advice Details' "No labelled workload data from ... to ...", found by the
+    widened search (fixed with `events_period_start`).
+  - item 623's review (3c95cef1), 2026-12-28: the Visible period heading's "<n> labelled" (A-07), which under a workload
+    filter called the other workloads' seconds unlabelled above "Filtered out" and left out the seconds whose labels
+    were not read (fixed: "<n> of <workload>", "<n> labelled and read"); tests: the heading assertions of `ui_timeline`
+    `a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes` and
+    `a_second_not_read_is_worded_not_read_in_both_themes`.
+  - Checked and left by item 623: Measurements' "No labelled second in the range", "No estimate in this range" and the
+    legend's "no data in this range" describe the chart shown, where gaps read "Not recorded".
 
 ### BC-3531 A widget taken for a side-bar entry because it carries a page's name
 
@@ -22989,11 +23014,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   ticks over it, label.state first. `StoredRead::left_out` keeps the skipped ticks, or else the stretches of the
   block's ticks inside the span. `minute_unread` keeps only the minutes with a tick of the block. A span stays whole
   only when the label ticks row does not decode or was moved to quarantine (`ticks_row_moved`); with no known tick and
-  neither of those, the block gives no span.
+  neither of those, the block gives no span, unless the day's numeric rollups name buckets with a tick (item 592).
 - **Regression test**: default tier. perfy-collector
   `advice_reads_tests::a_per_second_range_in_a_block_tail_without_a_tick_has_no_not_read_span`,
   `a_per_minute_range_in_a_block_tail_without_a_tick_has_no_not_read_span`,
-  `a_moved_label_block_whose_raw_day_was_deleted_has_no_not_read_span`,
+  `a_moved_label_block_whose_raw_day_was_deleted_is_named_from_the_minute_rollups`,
   `the_per_second_note_names_the_seconds_left_out`, `a_label_block_whose_ticks_row_is_unread_is_not_read_whole`,
   `the_per_minute_view_names_the_minutes_the_rollups_left_out_as_not_read`,
   `the_not_read_spans_of_a_label_block_that_does_not_decode_are_its_seconds_with_a_tick`,
@@ -23005,6 +23030,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     moved block whose raw day was deleted by retention; the per-second note naming the block's extent cut to the range
     (fixed).
   - Checked and left: the cross scan's `quarantined_label_hours` already reads the block's ticks.
+  - item 608 (d33b7062), 2026-12-28: `ticks_row_moved` took another group's moved ticks row, together with the moved
+    label chunks at its start, as the label ticks row moved (root cause BC-3763), fixed.
 
 ### BC-3578 A per-bin share recomputed from the whole answer for each bin
 
@@ -23572,20 +23599,36 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   scan of the results held, or each consumer checks every tick against every span. A damaged or tampered row then costs
   S^2 comparisons with no interrupt check, plus one copy of the row's text per piece. A related case: when a read is cut
   at a bound, the result that stands for the rest of the range (its `block` the whole range) must not be read over as if
-  it were one stored block.
+  it were one stored block, and such a span must be taken before any other span of the read (a shorter span sorted first
+  cuts it to the ticks read); overlapping spans give the union of their own pieces, not the first span's pieces over
+  their overlap.
 - **Seen in**: security review of the advice track (finding advice-1), 2026-12-23, in perfy-collector
   `advice_reads::spans` and `moved_chunk_runs` (item 581, 31d2c053). The same review found `NotReadSeries::add`
   (`contains`) and `timeline::stored_labels` (`unread.iter().any`). A block of 2^20 ticks alternating a value and none
   gave about 524,288 spans and about 1.4e11 comparisons. Review 609-robustness-1, 2026-12-23: the whole-range span that
   item 609 adds (d3b43cb8) was read over by `timeline::minute_unread` (`block_ticks`, up to 31 days) and
-  `workload_cmd::quarantined_label_hours` (the rollup window).
+  `workload_cmd::quarantined_label_hours` (the rollup window). Security review of the fixes of items 609 and 610,
+  2026-12-23, findings timeline-2 (present since item 531) and timeline-1: `StoredRead::left_out_with` cut each of
+  overlapping spans into its own stretches (spans times stretches: about 11 million pieces for 1,024 rows over 6 h of
+  ticks 2 s apart), and tested `past_bound` only for a span without skipped ticks. Review of item 625, 2026-12-28
+  (625-correctness-1, 625-correctness-2, 625-tests-1, 625-robustness-1): the fix's single cursor (spans by (from, to),
+  each from the end of those before) cut a past-bound span after a shorter span at the same start, and dropped the
+  seconds a later span leaves out inside an earlier span that did not leave them out (21,600 s became 18,000 s; 47 s
+  became 27 s). It also kept every block's ticks for the whole call, as `BlockTickReads` did before.
 - **Search**: `rg -n "\.iter\(\)\.any\(|\.contains\(" crates/perfy-collector/src --glob '!*tests*'` in loops over spans
   or ticks, and `rg -n "for run in|runs\b" crates/perfy-collector/src`. For each split of a stored row, check that the
   count is capped and that the duplicate check is a set or binary search. Also `rg -n "u\.block|\.block\)"
   crates/perfy-collector/src --glob '!*tests*'`: each read over a span's block must skip `past_bound` spans.
+  Also `rg -n "\.\.u\.clone\(\)|\.\.s\.clone\(\)|done = " crates/perfy-collector/src --glob '!*tests*'`: each loop that
+  cuts several overlapping spans must give the union of their own pieces (group the spans that share their ticks, keep
+  one cursor per group and fill only the gaps of the union so far), since a single "first span wins" cursor is correct
+  only when every span leaves out its whole part.
 - **Prevention**: cap the pieces per row and per read, and past the cap give the row whole. Dedupe through a set, and
   look ticks up in a merged union (`advice_reads::SpanUnion`). Mark a span that stands for rows past a bound
-  (`UnreadSpan::past_bound`), and take its ticks as unknown without reading over it.
+  (`UnreadSpan::past_bound`), and take its ticks as unknown without reading over it. For overlapping spans cut to ticks
+  (item 625): group them by the ticks they are cut to (past-bound first, skipped ticks, each block), cut each group once
+  over its spans, fill only the gaps of the union so far, cap the pieces (the rest whole, as unknown), hold one block's
+  ticks at a time, and check the interrupt per group, per span and every few thousand stretches.
 - **Regression test**: default tier, perfy-collector
   `moved_runs_tests::a_moved_chunk_with_more_stretches_than_the_bound_is_unknown_over_its_cut_whole`,
   `the_stretches_of_one_read_stop_at_their_bound_in_all_and_each_cause_is_short`,
@@ -23593,14 +23636,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `the_cross_scan_takes_every_hour_of_a_label_window_past_the_bound_as_left_out` and
   `the_per_second_timeline_leaves_a_span_past_the_bound_out_whole_without_reading_its_ticks`;
   `advice_reads::tests::a_moved_chunk_with_more_stretches_than_its_bound_gives_none` and
-  `the_union_of_spans_holds_a_tick_when_a_span_holds_it`.
+  `the_union_of_spans_holds_a_tick_when_a_span_holds_it`. Item 625:
+  `moved_runs_tests::a_span_past_the_bound_holding_read_ticks_is_left_out_whole`,
+  `overlapping_spans_leave_out_the_stretches_of_their_union_once`, `the_seconds_left_out_stop_at_the_jobs_interrupt`,
+  `a_span_past_the_bound_is_left_out_whole_past_a_shorter_span_at_its_start`,
+  `overlapping_spans_of_different_ticks_leave_out_the_union_of_their_pieces`,
+  `a_span_cut_to_its_block_ticks_leaves_out_its_ticks_inside_an_earlier_span`,
+  `overlapping_spans_of_distinct_blocks_stay_within_the_bound_of_pieces`,
+  `the_ticks_of_each_block_are_asked_once_per_read` and
+  `timeline::tests::the_stretches_from_a_start_are_the_stretches_cut_there`.
 - **Instances**:
   - item 609 (d3b43cb8), 2026-12-23, fixed: `advice_reads::spans`, `NotReadSeries::add`, `timeline::stored_labels`.
   - item 609 (b4f425ad), 2026-12-23, fixed: `timeline::minute_unread`, `StoredRead::left_out_with` and
     `workload_cmd::quarantined_label_hours` no longer read over the past-bound span.
-  - Checked and left: `StoredRead::left_out` (one piece per stretch of skipped ticks, the existing bound of item 531;
-    each piece now clones a cause of about 1 KB at most), the per-hour `meets` checks of `workload_cmd` (hours times
-    spans, both bounded), and `timeline::unread_text` (it counts the span as one block and reads nothing).
+  - item 625 (cf1c448f, then c5aef3e6), 2026-12-28, fixed: `StoredRead::left_out_with` (groups by ticks with one cursor
+    each, past-bound first, gap filling through `Cover`, 16,384-piece cap, one block's ticks at a time, interrupt per
+    group, span and 4,096 stretches).
+  - Checked and left: the per-hour `meets` checks of `workload_cmd` (hours times spans, both bounded), and
+    `timeline::unread_text` (it counts the span as one block and reads nothing).
+  - Open (next step 636): `timeline::minute_unread` keeps the single first-block cursor so that each
+    minute is visited once; its doc comment states the minutes it misses where blocks of different extents overlap (a
+    damaged store).
   - Open (next step 615): the recompute's per-second checks against every unread block of its read
     (`recompute::Labelled::steps`, `StoredReferences::at`, the version step of `relabel::plan_block_with`), up to 8,192
     rows moved to quarantine per read, were not changed (item 609's report).
@@ -23912,3 +23968,399 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 597 (7ed63db0), 2026-12-28, fixed: `labels::episodes`, `labels::sessions`.
   - Checked and left: `longest_sessions` ranks inside its statement; `event::load_range_capped` already reads the
     newest.
+
+### BC-3763 A group's moved ticks row inferred from rows of other groups or of chunks
+
+- **Class**: a reader decides that a sample group's ticks row was moved to quarantine without reading that row itself.
+  It intersects other listings instead: the moved ticks rows of all groups (`StoreView::quarantined`, which names no
+  group) and the blocks that each series of the group lists, chunks included. A block whose chunks all moved at the same
+  start as another group's moved ticks row then reads as having no known ticks.
+- **Seen in**: item 581's report, 2026-12-23, found by reading the code: perfy-collector `timeline::ticks_row_moved`.
+  Its effect is BC-3577's symptom: the whole extent of a label block was named as not read, including time without
+  ticks.
+- **Search**: `rg -n "quarantined\(|quarantined_blocks\(" crates/perfy-collector/src crates/perfy/src`. For each caller
+  that tells a chunk from a ticks row, check that it reads `QuarantinedBlock::chunk`, or a listing filtered by group,
+  rather than intersecting starts.
+- **Prevention**: use `QuarantinedBlock::chunk` (item 581). A raw_ticks row is listed only for its own `sample_group`.
+- **Regression test**: default tier, perfy-collector
+  `moved_runs_tests::moved_label_chunks_at_another_groups_moved_ticks_row_leave_the_label_ticks_known`.
+- **Instances**:
+  - item 608 (d33b7062), 2026-12-28, fixed: `timeline::ticks_row_moved`.
+  - Checked and left: `advice_reads::unread_spans` and `advice_reads::quarantined_at` already use `chunk`; `recompute`
+    reads by group.
+
+### BC-3766 A fact about stored data known only from the tier that is deleted first
+
+- **Class**: a reader learns something it needs about a stored block (its ticks, its extent with data) only from raw
+  rows. Other records about the block (a quarantine row in the history tier, label or numeric rollups) outlive those
+  rows. Once the raw retention deletes them, the reader takes "unknown" as "nothing there" and drops a note or span that
+  the records still back.
+- **Seen in**: item 531's review (531-correctness-2, 531-robustness-2), recorded as next step 592, 2026-12-22.
+  perfy-collector `timeline::block_ticks` gave `BlockTicks::None` for a moved label block whose day the raw retention
+  (30 days by default) deleted. `minute_unread` then gave no span or note, and the window worded the minutes "Not
+  recorded". Review of item 592, 2026-12-28 (592-robustness-1, 592-tests-1): its documents said the per-second view of a
+  deleted day gives no span, which holds only for a moved chunk.
+- **Search**: `rg -n "read_series\(|ticks_row\(|block_end\(" crates/perfy-collector/src`. For each result that decides
+  "no data" from the raw tier alone, check whether a longer-lived tier knows more (rollups L1 kept 365 days; L2 and
+  quarantine kept with the history). State each claim about a deleted day per kind of quarantine row (chunk or ticks
+  row).
+- **Prevention**: fall back to the longest-lived tier that holds the fact, at its precision (minute, then hour). Take a
+  tier row that does not decode as unknown. State which tier answers at each age.
+- **Regression test**: default tier, perfy-collector
+  `advice_reads_tests::a_moved_label_block_whose_raw_day_was_deleted_is_named_from_the_minute_rollups`,
+  `a_moved_label_block_whose_minute_rollups_were_deleted_is_named_from_the_hour_rollups`,
+  `a_moved_label_block_with_a_spoiled_minute_rollup_is_not_read_whole`,
+  `a_moved_label_block_without_raw_rows_or_rollups_has_no_not_read_span`,
+  `a_moved_label_ticks_row_whose_raw_day_was_deleted_keeps_its_block_not_read_whole` and
+  `timeline::tests::the_minutes_of_rollup_buckets_are_cut_to_the_block`.
+- **Instances**:
+  - item 592 (9afd4e88, wording 6c4e0787), 2026-12-28, fixed: `timeline::block_ticks` (`rollup_ticks`).
+  - Checked and left: the per-second `StoredRead::left_out` for a moved chunk, which reads no stored second of a deleted
+    day, so its gap matches every other block of that day. A moved label ticks row keeps its whole block unknown at
+    every age, per second and per minute.
+
+### BC-3767 A read that gives no point taken as no data while one of its inputs did not decode
+
+- **Class**: a reader tries several inputs in turn and stops at the first that gives a point. When none does, it
+  concludes "nothing there" and treats only one kind of decode failure as "unknown". The failures of the other inputs
+  (each chunk that does not decode in place) are ignored, though another stored row could still answer.
+- **Seen in**: item 531's review, read in the code while drafting item 531's record (row 592), 2026-12-22.
+  `timeline::block_ticks` returned `None` for a block whose every label chunk does not decode in place while its ticks
+  row decodes.
+- **Search**: `rg -n "corrupt\.iter\(\)\.any\(" crates/perfy-collector/src`. For each loop over inputs with a fallback
+  to "none", check that every failure kind is either answered from another row or taken as unknown.
+- **Prevention**: track every failure kind met in the loop. When no input gave data, read the authoritative row directly
+  (here the group's ticks row), or return unknown.
+- **Regression test**: default tier, perfy-collector
+  `advice_reads_tests::a_label_block_whose_every_chunk_does_not_decode_is_cut_to_its_ticks_row`.
+- **Instances**:
+  - item 592 (9afd4e88), 2026-12-28, fixed: `timeline::block_ticks` (`ticks_of_row`).
+
+### BC-3769 A text copied into each result of its row instead of shared
+
+- **Class**: a reader formats one cause per stored row, then copies it (`to_owned`) into every result the row gives, and
+  into every copy of a result. Memory then grows as results times text length, not rows times text length. BC-3711 caps
+  the length of such a text; this class is about the number of its copies.
+- **Seen in**: item 616, 2026-12-28. perfy-collector `advice_reads::spans` (`cause.to_owned()` per stretch: up to 5,120
+  copies of about 1 KB per read) and `NotReadSeries` (each span held twice, each with its own cause).
+- **Search**: `rg -n "cause: .*to_owned\(\)|cause\.clone\(\)" crates/perfy-collector/src --glob '!*tests*'`. For each,
+  check whether the text is per row and the copy is per result.
+- **Prevention**: share the text (`Arc<str>`). A holder that reads only the first cause keeps only that one.
+- **Regression test**: default tier, perfy-collector
+  `eval_spans_tests::under_the_bound_a_holder_keeps_each_extent_once_and_the_first_cause`.
+- **Instances**:
+  - item 616 (a39f03d7), 2026-12-28, fixed: `advice_reads::spans`, `NotReadSeries`.
+  - Checked and left: `UnreadSlots`, `UnreadSeconds`, `LeftOutHour` and `workload_cmd`'s `not_read_cause` each keep one
+    cause.
+
+### BC-3770 A holder of per-read-bounded results with no bound on their sum
+
+- **Class**: each read is bounded (item 609: corrupt rows plus 5,120 spans), but a value kept across many reads adds up
+  their results. The reads are one per day, series or entity, and the catalogue can hold any number of series, so the
+  total has no bound. Once a bound is added, the way it coarsens must not misreport: it must not widen a series to a
+  hull that counts read seconds as not read, and it must not coarsen and relabel a series other than the one that filled
+  the holder.
+- **Seen in**: item 616 (item 609's report), 2026-12-28, perfy-collector `advice_reads::NotReadSeries`. Review
+  616-correctness-1 and 616-correctness-2, 2026-12-28: the first bound left out whole the series that brought the next
+  extent, as a hull under the cause "more than 4096 stretches". That gave 2,585,205 s for 30,000 s of spans, and a
+  series with two spans got the bound's cause.
+- **Search**: `rg -n "NotReadSeries::default\(\)|\.add\(&e\.metric" crates/perfy-collector/src --glob '!*tests*'`. For
+  each holder or accumulator kept across a loop of reads, check for a stated total bound. For each bound, check what it
+  reports past the bound: seconds, cause, and which entry it coarsens.
+- **Prevention**: state a total bound per holder. Past it, coarsen the largest contributor, merge its smallest gaps
+  first, and keep exact counts of what the merges added. Count the holders an evaluation keeps.
+- **Regression test**: default tier, perfy-collector
+  `eval_spans_tests::the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound`,
+  `past_the_bound_an_evaluation_reader_counts_the_seconds_of_its_spans`,
+  `a_full_holder_makes_room_in_the_series_that_filled_it`,
+  `past_the_bound_a_holder_keeps_the_seconds_and_the_windows_of_its_spans`,
+  `a_holder_of_more_series_than_its_bound_keeps_about_one_extent_each` and `absorbed_holders_stay_within_the_bound`.
+- **Instances**:
+  - item 616 (a39f03d7, ec74d162), 2026-12-28, fixed: `NotReadSeries`. An evaluation keeps 85 holders: 16 until the
+    rules run, one per drive up to 64, one per VRAM session, and in `telemetry_read` one each for H1-01, the AI
+    sessions, the NVMe episodes and the NVMe temperature peaks.
+
+### BC-3771 Spans of many reads gathered before reaching the bounded holder
+
+- **Class**: a reader extends a local `Vec<UnreadSpan>` over a loop of reads (days, GPUs, a drive's reads), then hands
+  the whole Vec to a bounded holder or reduces it to seconds. The Vec bypasses the holder's bound.
+- **Seen in**: item 616, 2026-12-28: `advice_cmd::memory_with`, `advice_drive::read_drives_with`, `vram_history`. Review
+  616-robustness-1: `workload_cmd::memory_need` (3 series over 31 days, about 476,000 spans, computed), `ai_vram_peak`,
+  `nvme_throttle`, `nvme_temp_peaks`.
+- **Search**: `rg -n "Vec<UnreadSpan>|unread\.extend|\.extend\(read\.unread" crates/perfy-collector/src --glob
+  '!*tests*'`.
+- **Prevention**: add each read's spans to a `NotReadSeries` as they are read.
+- **Regression test**: default tier, perfy-collector: the existing VRAM history, drive, `h1_01_*`, AI VRAM and NVMe
+  tests (behaviour unchanged). The bound itself is covered by the BC-3770 tests.
+- **Instances**:
+  - Fixed: item 616 (a39f03d7): the three readers above; item 616 (ec74d162): `memory_need`, `ai_vram_peak`,
+    `nvme_throttle`, `nvme_temp_peaks`.
+  - Open (next step 637): `workload_cmd::cool_start_clock` and `ClockSeries::read_kept` keep one day's spans of their
+    CPU series, with a cause per span, and the cross scan's `ClockSeries::read` those of a 4 h 15 min range; the
+    number of CPU series comes from the catalogue, without a cap (finding spans-1 of the security review of items
+    625, 608, 592, 616 and 617, confirmed Medium). Outside the Advice evaluation: `compare_cmd::mean_of`,
+    `doctor::self_cost`, `timeline::stored_labels`.
+
+### BC-3780 A source's health judged by one kind of output when the source delivers another
+
+- **Class**: a status check that asks "does the source have a series in the catalogue?" of every Ok source treats a
+  source that stores something else (events in `system_event`) as delivering nothing, and warns on every installation. A
+  rule that decides health from one kind of output needs an exemption or a second criterion for each other kind.
+- **Seen in**: the live text audit of 2026-12-23 (R-B-01), item 621. `sensors::silent` flagged `eventlog` (Ok, with
+  reads) with "Listed as working, but Perfy has stored no reading from it." and the attention dot on About, and the same
+  check feeds Components' reason line. Present since item 409 (2026-11-23).
+- **Search**: `rg -n "fed_sources|fed\.contains|sensors::silent" crates/perfy/src`. For each new source whose output is
+  not a catalogue series, check that it is in `EVENT_SOURCES` or exempted where `silent` is decided.
+- **Prevention**: a source that stores no series is declared in `perfy_model::source_names::EVENT_SOURCES`. `silent`
+  reads that list, so one declaration covers every page that calls it.
+- **Regression test**: default tier, `crates/perfy/tests/ui_sensors.rs`
+  `an_ok_event_source_is_not_flagged_for_having_no_series` (loops over every `EVENT_SOURCES` id in both themes, so a new
+  event source is covered; fails with the fix reverted).
+- **Instances**:
+  - item 621 (7668f301), 2026-12-28, fixed: `sensors::silent`, used by About's Sources table, its dot (`source_colour`)
+    and Components' reason line.
+  - Checked and left: `fed_sources` has no other caller. Components lists only the sources of a component rule, and no
+    rule names `eventlog`. No other collector source stores events without series.
+
+### BC-3783 A status listed by source id in several places lacks a source of the same kind
+
+- **Class**: lists of source ids that classify a status (`support::DEVICE_SOURCES`, `support::NO_HARDWARE_SOURCES`,
+  `source_names::EVENT_SOURCES`, the vendor GPU exemption in `sensors::silent`) are written by hand. A source of the
+  same kind added later is missing from them, so it is counted in the wrong state.
+- **Seen in**: the live text audit of 2026-12-23 (R-B-02), item 622. `pdh-tz` (item 241) reports NotPresent on a PC
+  without an ACPI thermal zone, like the other optional-hardware sources, but was missing from `NO_HARDWARE_SOURCES`
+  (DEC-167). About's summary and the hardware report therefore counted it as not ok.
+- **Search**: `rg -n "NotPresent" crates/*/src`. Check each source that can report NotPresent against `DEVICE_SOURCES`
+  and `NO_HARDWARE_SOURCES` in `crates/perfy/src/ui/support.rs`, and against the source ids in
+  `perfy_model::source_names::SOURCES`.
+- **Prevention**: add a new source to the list in the same commit as the source, with its DEC-167 test.
+- **Regression test**: default tier, perfy `support::tests::only_a_missing_device_counts_as_no_device` (lists every
+  source of the two lists) and `crates/perfy/tests/hwreport.rs` `a_desktop_without_a_thermal_zone_has_no_device_for_it`
+  (fails without the fix: "1 not ok: pdh-tz").
+- **Instances**:
+  - item 622 (64796b75), 2026-12-28, fixed: `pdh-tz` added to `NO_HARDWARE_SOURCES`. DEC-167 and ui.md, which had also
+    fallen behind for `rmsdk`, were updated in 6e42585f.
+  - Checked and left: `volume` (NotPresent only with no fixed volume), `eventlog` (channel absent), and `presentmon` and
+    `pawnio` (software that is not installed, kept not ok on purpose).
+
+### BC-3784 A summary of counts has no clause for one of the states, so a state stays unexplained
+
+- **Class**: an "N of M" summary names some of the states that keep a source out of N but not others. The reader then
+  sees sources counted in M that no clause explains.
+- **Seen in**: the live text audit of 2026-12-23 (R-B-02), item 622. `sensors::sources_summary` had clauses for no
+  device and for needs the agent but none for Off, so Frame timing (Off) was in the total and unexplained. Degraded, the
+  other passing states and the faults still have no clause by design (DEC-167): they stay in the total as not Ok, and
+  the documents now say so.
+- **Search**: functions that format "N of M" summaries (`sensors::sources_summary`, `cli/hwreport.rs` `render`). For
+  each, compare the clause set with the `tone::Standing` variants and check that each state is counted, named, or
+  documented as left in the total.
+- **Prevention**: document next to the summary which states have a clause and which stay in the total, and test the
+  singular and the plural of each clause.
+- **Regression test**: default tier, `crates/perfy/tests/ui_sensors.rs`
+  `a_missing_thermal_zone_and_an_off_source_are_named_in_the_summary` and
+  `two_off_sources_are_counted_in_the_plural_and_the_summary_wraps` (plural, an Unavailable reason that reads Off, wrap
+  at the minimum width, both themes; fails with the verb a constant "is").
+- **Instances**:
+  - item 622 (64796b75, tests and wording in 6e42585f), 2026-12-28, fixed: `sources_summary`.
+  - Checked and left: the hardware report names Off sources among its not-ok sources, so none is unexplained there.
+
+### BC-3786 A missing status entry read as one cause while the producer leaves it out for several
+
+- **Class**: a producer leaves a known source out of its status for more than one cause: an optional part not installed,
+  a host started without the option that connects it, or a query that failed. A consumer then states one cause from the
+  missing entry alone ("not installed"). The text is false whenever another cause applies.
+- **Seen in**: the live text audit of 2026-12-23 (A-02, R-B-04), item 619. perfy-collector `main.rs` added the broker's
+  sources to a console host only with `--broker-pipe`. `broker_client::service_providers` returned Err, and so listed
+  nothing, both for the service manager's not-installed answer and for a failed query. perfy `ui/source_names.rs`
+  `unlisted` turned any missing broker entry into `BrokerNotInstalled`. Present since 2026-11-09.
+- **Search**: `rg -n "skipped.push" crates/perfy-collector/src`. For each pushed line, check that the source still gets
+  a status entry (an `Unstarted` provider) or that omission is the one documented cause. In the window: `rg -n
+  "unlisted\(|statuses.get\(|source_status\(" crates/perfy/src`. Check that a `None` entry is worded only for the cause
+  that omission means.
+- **Prevention**: a producer lists every source it knows. When it does not run one, it gives an `Unstarted` provider
+  with a reason and a detail, as #181 does for PresentMon and `runtime::from_factories` does for factories. Omission
+  stays reserved for one documented cause, stated in the doc comment of the producing function and of `Unlisted`. One
+  exception (item 619's review): a console host started with a `--source` other than native (synthetic, none, replay)
+  runs no hardware provider and lists neither broker source, since listing them would put a provider into a replay's
+  runtime and, with `--source none`, add an empty sample group to the store ("0 series in 1 sample group(s)"). The
+  window reads a missing broker entry on a console host's window (`AgentSession::ConsoleHost`) as
+  `Unlisted::NotReadByConsoleHost`.
+- **Regression test**: default tier. perfy-collector
+  `broker_client::tests::a_failed_query_of_the_service_manager_lists_both_sources_as_not_queried` and
+  `a_console_host_without_a_broker_pipe_lists_both_sources_with_its_own_reason`; perfy
+  `ui::source_names::tests::a_console_host_s_missing_broker_entry_is_not_read_by_it`; end to end (os_): perfy
+  `ui_console_host` `os_a_console_host_without_a_broker_pipe_is_never_called_a_service_not_installed` (22 "not
+  installed" texts without the fix) and `os_a_console_host_of_another_source_is_never_called_a_service_not_installed`.
+- **Instances**:
+  - item 619 (7b3d5741), 2026-12-28, fixed: the console host started without `--broker-pipe` and the service's failed
+    service-manager query; Explain's line for a CPU limit source without broker series (perfy-analyze `explain.rs`),
+    whose "Perfy could not reach it" was false for a console host that does not try, now reads "was not installed, or
+    Perfy was not connected to it".
+  - item 619's review (a74d9e64), 2026-12-28, fixed: console hosts of `--source` synthetic, none and replay (8 "not
+    installed" texts on Now for the synthetic host).
+  - Checked and left:
+    - `runtime::from_factories` lists an `Unstarted` source for every factory that fails.
+    - `service.rs` and `main.rs` list PresentMon with a reason in every case (#181).
+    - The agent sources of a console host without `--pipe`: no window can connect to it.
+    - `Unlisted::NoAgent` is said only with the status's `no_agent_in_session` flag.
+  - Open (next step 640), from item 619's review: `perfy report` and `perfy report --hardware` choose
+    their session with `ui::local::agent_session_now()`, never `AgentSession::ConsoleHost`, so against a console host of
+    another source their support rows still read a missing broker entry as not installed.
+
+### BC-3787 A reason code worded with one producer's meaning while another state sends the same code
+
+- **Class**: the window words a (source, reason) pair with the meaning of one producer or state while another producer
+  or state sends the same pair with a different meaning: `DisabledByConfig` for the broker's sources means config.toml's
+  switch on the service, and "started without `--broker-pipe`" on a console host; `BrokerNotRunning` means a broker that
+  does not answer, and a failed service-manager query. The text then names a file, a setting or a remedy (Services,
+  config.toml, Settings > Apps) that does not apply.
+- **Seen in**: item 619, 2026-12-28. Before the fix, the console host's state would have shown
+  `source_names::turned_off_sentence` (edit config.toml as administrator). A failed query would have shown
+  `generic_sentence(BrokerNotRunning)`, "start Perfy hardware sensors in Services", and `support::BROKER_FOR_*`, "not
+  installed or not running". #181 avoided this for PresentMon only because the service never sends DisabledByConfig for
+  that source.
+- **Search**: for each reason produced by more than one path, `rg -n "ReasonCode::<Reason>" crates/perfy-collector/src
+  crates/perfy-broker/src crates/perfy-agent/src --glob '!*tests*'`. List the (source, reason) pairs and their meanings.
+  Then check every window wording of that pair: `source_names::source_reason_sentence_in`, `reason_short_in`,
+  `support::classify` and `got`, `cards::reason_phrase`, `off::history_text`, and the reports: `rg -n
+  "status_text\(|reason.describe\(\)" crates/perfy/src/cli`.
+- **Prevention**: when a new state has to reuse an existing code (a new code is a wire change), the producer gives it a
+  detail constant shared through perfy-model. The window reads that state first (`source_names::broker_link`) in every
+  surface that words the pair, the reports included. A test shows that the other state with the same reason keeps its
+  own words.
+- **Regression test**: default tier, perfy:
+  - `ui::source_names::tests::a_broker_link_is_read_from_its_own_detail_only` (the config.toml switch, a broker that
+    does not answer, another source and the Disabled state keep None);
+  - `ui::support::tests::the_broker_switch_of_the_settings_file_keeps_its_sentence`;
+  - `ui::pages::sensors::tests::the_sources_table_words_a_broker_not_connected_or_not_queried`;
+  - `ui::off::tests::the_history_line_of_a_broker_not_connected_names_the_console_host`;
+  - `ui_now::broker_sources_not_connected_or_not_queried_are_not_called_not_installed`;
+  - `cli::hwreport::tests::the_status_cell_words_a_broker_not_connected_or_not_queried` and
+    `report::the_report_words_a_broker_not_connected_or_not_queried_as_the_window_does` (item 619's review; both fail
+    with the `broker_link` check removed).
+- **Instances**:
+  - item 619 (7b3d5741), 2026-12-28, fixed: About's Sources table, Components, the hardware report's rows, Now's cards
+    and Measurements' off line, for both states.
+  - item 619's review (a74d9e64), 2026-12-28, fixed: the hardware report's Sources cell (`hwreport::status_cell`) and
+    the stored report's Sources lines (`cli/report.rs`), which printed "off: disabled in the configuration" and
+    "unavailable: the Perfy broker service is not running" for the two states.
+  - Checked and left: `presentmon` DisabledByConfig is sent only by the console host.
+
+### BC-3789 Time not labelled or stored yet at the live edge read as missing data
+
+- **Class**: a page treats the part of a range ending at now that the service has not produced or stored yet as a gap or
+  as missing data, hatching it and blaming the service. The classifier labels a second about 3 s after it, and stored
+  rows lag up to the writer's 5 s stage interval, so the end also holds seconds that are labelled but not stored yet;
+  the window words that end "Not stored yet".
+- **Seen in**: the live text audit of 2026-12-23 (A-01), item 618. perfy `ui/pages/timeline.rs` `period_block`,
+  `gap_parts` and `gap_text` counted every second of the reply's range without a run: a 15-minute range read "Not
+  recorded: 2 gaps (3 min 30 s)", 4 s more than the real gap. Present since 2026-10-10.
+- **Search**: `rg -n "reply\.to|lanes::cover|unrecorded" crates/perfy/src/ui`. For each count of seconds without data
+  over a range that can end at now, check that the end not produced yet is set apart.
+- **Prevention**: bound the counted range by what the producer has reached (the live label ring), never by the range
+  asked; only a stale producer turns the end into a gap. A pending end promises one more ask only while one is still
+  owed: the answer of that ask has none, and the seconds it still lacks read as gaps.
+- **Regression test**: default tier, perfy `timeline::live_edge_tests` ("1 gap (3 s)" in three of them without the fix)
+  and the `pending_from` cases in `timeline::cache::tests`.
+- **Instances**:
+  - item 618 (e51e5ed5), 2026-12-28, fixed on Bottlenecks and in Measurements' lanes item.
+  - item 618's review (914a0cfb), 2026-12-28, fixed: the answer of the extra ask kept a pending end and the promise
+    "this page will show these seconds once they are labelled" for good, and seconds labelled but not stored were called
+    not labelled.
+  - Checked and left:
+    - Measurements' charts: their own gap logic already left the last seconds out (the audit read 3 min 26 s).
+    - The score lanes draw no column where a value is missing, so nothing is hatched.
+    - Sessions & events and Compare have no live-edge gap count.
+
+### BC-3790 An answer asked at the live edge kept as final
+
+- **Class**: a cache that asks a key once per connection (or per Refresh) keeps an answer whose range reached past what
+  the service had when it answered, so the missing end stays until Refresh.
+- **Seen in**: the live text audit of 2026-12-23 (A-01), item 618. `ui/pages/timeline/cache.rs` asked an answered key
+  again only when it was stale or on a new connection. The score lanes' key had the same shape.
+- **Search**: `rg -n "fn due" crates/perfy/src/ui`. For each answer cache whose key can end at now, check whether an
+  answer that ended past the producer is asked again, and that this ask is bounded.
+- **Prevention**: record at answer time whether the answer ended past the producer. Ask once more after the producer
+  passed the end plus the storage lag, at most once per answer. Carry the answer's labelled end in dependent keys. An
+  automatic extra ask that fails keeps the answer it would have replaced, without its pending end.
+- **Regression test**: default tier, perfy `timeline::cache::tests::a_pending_end_is_asked_once_more_once_labelled`
+  (since item 618's review, the extra ask's answer has no pending end), `a_superseded_ask_once_more_is_still_owed` and
+  `a_failed_ask_once_more_keeps_the_answer_without_its_pending_end`;
+  `timeline::score_lanes_tests::the_answer_of_a_pending_end_asks_the_scores_again`.
+- **Instances**:
+  - item 618 (e51e5ed5), 2026-12-28, fixed in the Timeline cache and in the score lanes' key.
+  - item 618's review (914a0cfb), 2026-12-28, fixed: a failed extra ask replaced a good answer with its error until
+    Refresh.
+
+### BC-3792 A source state counted or worded without a check another view of the same state applies
+
+- **Class**: two views of one source's state (About's Sources table and summary, the hardware and advice reports) decide
+  it with different checks. One view applies a fact the other ignores, so the same source reads "no device" in one place
+  and "needs the agent" or "Ok" in the other.
+- **Seen in**: the live text audit of 2026-12-23 (R-B-22), item 623. On a PC without an NVIDIA GPU, About counted
+  NVIDIA's library (`nvml`, NoAgentInSession) among "5 need the agent". The reports already applied
+  `support::unused_gpu_library` (DEC-248), but only for Ok or no-device states.
+- **Search**: `rg -n "unused_gpu_library|no_device\(|NoAgentInSession" crates/perfy/src`. For each place that counts or
+  words a source's state, check that it applies the same vendor and no-device checks as the other views.
+- **Prevention**: the vendor check (`unused_gpu_library`) comes before the agent's absence (`NO_AGENT_TO_RUN`). About's
+  summary and table apply it to every library that is not Ok. An Ok library keeps its Ok and merged parts (item 338).
+- **Regression test**: default tier. perfy `ui_sensors`
+  `a_gpu_library_of_another_vendor_has_no_device_without_the_agent_in_both_themes`;
+  `support::tests::a_gpu_library_without_a_gpu_of_its_vendor_is_not_used` (new no-agent case).
+- **Instances**:
+  - item 623 (85132962), 2026-12-28, fixed: About's summary and Sources rows; the reports' not-Ok no-agent case, by the
+    same function.
+  - Left: an Ok library without its GPU stays Ok in About, as item 338 wants; the reports call it "not used".
+
+### BC-3793 A console host's window worded as the installed service
+
+- **Class**: a text of the window states a fact about the installed service, its agent or its process check whatever the
+  endpoint. On a console host (debug builds) the fact is false: the Start button starts the installed agent, which
+  serves the installed service, and the console host's pipe gets no process check.
+- **Seen in**: the live text audit of 2026-12-23 (A-05, A-12, R-B-12, R-B-13, A-11, R-B-23), item 623: "Service running
+  ... the service's process were checked", "Start Perfy agent" on Now and About, "Perfy service, build ...", "the Perfy
+  service" in Settings' History intro, and a Frame timing sentence that named the collector twice without a step.
+- **Search**: `rg -n "Service \{|Perfy service|service's process|START_AGENT|counts_agent_started_here|frame-target"
+  crates/perfy/src/ui`. For each text, ask whether it holds on a console endpoint (`app::is_console_host`,
+  `AgentSession::ConsoleHost`).
+- **Prevention**: `AgentSession::ConsoleHost`, chosen from the endpoint (`app::for_endpoint`), carries the console
+  host's agent texts and refuses the Start buttons. `app::server_name` and `server_check_sentence` name the server and
+  its check from the endpoint.
+- **Regression test**: default tier. perfy `ui_agent_autostart`
+  `a_console_host_s_window_gives_the_agent_command_and_names_the_console_host_in_both_themes`;
+  `agent_session::tests::a_console_host_s_texts_name_it_and_give_the_command`; `ui_console_host`
+  `os_now_shows_the_replayed_trace_last_values_over_the_pipe` (top bar);
+  `sensors::tests::frame_timing_without_a_target_is_one_sentence_with_its_step`.
+- **Instances**:
+  - item 623 (85132962), 2026-12-28, fixed: the top bar, Now's banner, About's Agent card, Sources rows and Service row,
+    Settings' History intro, the Frame timing sentence.
+  - Checked and left: generic "the service" texts (waiting for the service's status, older-service sentences), where the
+    console host stands in for the service's collector.
+  - Open (next step 640), from item 619's review: the CLI reports run against a console host's pipe
+    take the session from `ui::local::agent_session_now()`, so their no-agent line gives the installed agent's words,
+    not the console host's command.
+
+### BC-3794 An accessible name that differs from what the screen shows, or names nothing
+
+- **Class**: a node's accessible name carries something the page never shows (a rule id), names a different thing than
+  its value (a settings-file state named "Health window"; one live line named "Workload" in one place and "Limiter" in
+  the other), leaves out what its value means (a cell of two numbers), or is empty (egui's scroll bars, a text box
+  without `labelled_by`). A screen-reader user then cannot match the node to the screen.
+- **Seen in**: the live text audit of 2026-12-23, item 623: R-B-07 ("D15 state" on Advice), A-18 (unnamed scroll bars;
+  "Workload" and "Limiter"), R-B-20 (unnamed developer pipe box; "Health window"), A-15 (the CCD clock cell).
+- **Search**: `rg -n "format!\(\"\{id\} |ScrollArea::|text_field\(|TextEdit::|named_value\(ui, \"" crates/perfy/src/ui`.
+  For each node, check that its name says what the screen shows, that a scroll area calls `widgets::name_scroll_bars`,
+  and that a text box calls `.labelled_by(caption.id)`.
+- **Prevention**: `advice::row::ItemNames` (title for the name, id as AutomationId); `widgets::name_scroll_bars`;
+  `labelled_by` on every text box (UIR-36).
+- **Regression test**: default tier. perfy `ui_advice`
+  `item_nodes_are_named_by_the_title_not_the_rule_id_in_both_themes`; `ui_timeline`
+  `the_explain_trace_and_the_page_name_their_scroll_bars_in_both_themes`; `ui_history_chart`
+  `a_legend_table_that_scrolls_names_its_scroll_bar_in_both_themes` and `ui_history`
+  `the_series_list_names_its_scroll_bar_in_both_themes` (item 623's review: their names depend on egui's bar ids);
+  `ui_pages_other` `the_developer_pipe_box_carries_its_caption_s_name`; `ui_now_cpu` (the CCD cell names).
+- **Instances**:
+  - item 623 (85132962), 2026-12-28, fixed: Advice's item nodes, the page, Explain trace, legend and picker scroll bars,
+    the live line's two nodes, the developer pipe box, the settings-file node, the CCD clock cell.
+  - item 623's review (3c95cef1), 2026-12-28: tests added for the legend and picker scroll bars, whose names
+    `widgets::name_scroll_bars` finds through egui 0.37's bar ids.
