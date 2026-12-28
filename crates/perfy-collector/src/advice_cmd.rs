@@ -31,7 +31,9 @@
 //! ([`crate::workload_cmd`]). The platform facts are the built-in ones. Every string printed goes through
 //! `perfy_model::sanitize`.
 
-use crate::advice_reads::{NotReadSeries, SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
+use crate::advice_reads::{
+    NotReadSeries, SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan, said,
+};
 use crate::advice_timing::mark;
 use perfy_analyze::advice::cause::Runs;
 use perfy_analyze::advice::date::Date;
@@ -2073,11 +2075,15 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
 /// new one; a read error wins (review 575-tests-4).
 fn labels_line(error: Option<&str>, left_out_cause: Option<&str>, days_left_out: usize) -> String {
     if let Some(e) = error {
-        format!("  workload labels of the high-commit seconds: read error ({e})\n")
+        format!(
+            "  workload labels of the high-commit seconds: read error ({e})\n",
+            e = said(&e)
+        )
     } else if let Some(e) = left_out_cause {
         format!(
             "  workload labels of the high-commit seconds: {} left out, a block of the labels did not read ({e})\n",
-            perfy_analyze::advice::words::count(days_left_out, "day", "days")
+            perfy_analyze::advice::words::count(days_left_out, "day", "days"),
+            e = said(&e)
         )
     } else {
         String::new()
@@ -2819,7 +2825,11 @@ pub(crate) fn wired_links(
 /// (power.ac: the block of ... does not decode (...))"; `None` when nothing was left out.
 fn not_read_part(what: &str, unread: &UnreadSeconds) -> Option<String> {
     let cause = unread.cause.as_ref().filter(|_| unread.seconds > 0)?;
-    Some(format!("{what}: {} s ({cause})", unread.seconds))
+    Some(format!(
+        "{what}: {} s ({cause})",
+        unread.seconds,
+        cause = said(&cause)
+    ))
 }
 
 /// Item 530 (BC-3443): the entry of D19's links when their optional read failed (`error`): every adapter's link is not
@@ -3300,7 +3310,7 @@ pub(crate) fn evaluate_bounded(
                 not_read.all.seconds().suffix()
             )
         }
-        Err(e) => format!("read error ({e})"),
+        Err(e) => format!("read error ({e})", e = said(&e)),
     };
     let power_line = match &power_read {
         Ok((Some(p), unread)) => format!(
@@ -3312,7 +3322,7 @@ pub(crate) fn evaluate_bounded(
             unread.seconds().suffix()
         ),
         Ok((None, _)) => "no data".to_owned(),
-        Err(e) => format!("read error ({e})"),
+        Err(e) => format!("read error ({e})", e = said(&e)),
     };
     let links_line = match &links_read {
         Ok((l, unread)) => format!(
@@ -3321,7 +3331,7 @@ pub(crate) fn evaluate_bounded(
             if l.len() == 1 { "adapter" } else { "adapters" },
             unread.seconds().suffix()
         ),
-        Err(e) => format!("read error ({e})"),
+        Err(e) => format!("read error ({e})", e = said(&e)),
     };
     let free_line = match &free_read {
         Ok((f, unread)) => format!(
@@ -3330,7 +3340,7 @@ pub(crate) fn evaluate_bounded(
             if f.len() == 1 { "drive" } else { "drives" },
             unread.seconds().suffix()
         ),
-        Err(e) => format!("read error ({e})"),
+        Err(e) => format!("read error ({e})", e = said(&e)),
     };
     // G-01: the System log as the collector's reader stored it; a read that fails passes none and is named below.
     // Item 504: read in the part that names it (BC-3301).
@@ -3427,7 +3437,10 @@ pub(crate) fn evaluate_bounded(
                     crate::format::utc(*at)
                 ),
                 Some(Err(why)) => {
-                    format!("; the facts a user fixes were not read again ({why})")
+                    format!(
+                        "; the facts a user fixes were not read again ({why})",
+                        why = said(&why)
+                    )
                 }
             }
         ),
@@ -3462,7 +3475,7 @@ pub(crate) fn evaluate_bounded(
         optional.push_str(&format!(
             "  stress tools: {} high-commit seconds unknown, their process rows did not read ({e})\n",
             memory_read.unreadable
-        ));
+        , e = said(&e)));
     }
     optional.push_str(&labels_line(
         memory_read.labels_error.as_deref(),
@@ -3498,7 +3511,7 @@ pub(crate) fn evaluate_bounded(
         "  drives with a stored write rate: {}; {}\n",
         telemetry.drive_writes.len(),
         match &drive_read {
-            Err(e) => format!("fill level and long writes: read error ({e})"),
+            Err(e) => format!("fill level and long writes: read error ({e})", e = said(&e)),
             // Item 557 (BC-977): the data its envelopes could not read, last.
             Ok(r) => format!(
                 "fill level on {} drive-days of the last {} days, long writes read on {} of them (at most {}){}{}{}{}{}",
@@ -3524,24 +3537,24 @@ pub(crate) fn evaluate_bounded(
                 // FILL-HARDEN (I3): a drive whose history a store error stopped, the first one named.
                 match r.errors.as_slice() {
                     [] => String::new(),
-                    [one] => format!("; read error on one drive, left without days ({one})"),
+                    [one] => format!("; read error on one drive, left without days ({one})", one = said(&one)),
                     [first, rest @ ..] => format!(
                         "; read error on {} drives, left without days ({first}; {} more)",
                         rest.len().saturating_add(1),
                         rest.len()
-                    ),
+                    , first = said(&first)),
                 },
                 // Item 375 (review F02 of 370): a drive whose latest level a store error stopped keeps its days.
                 match r.latest_errors.as_slice() {
                     [] => String::new(),
                     [one] => format!(
                         "; latest level not read on one drive, its newest day's highest used ({one})"
-                    ),
+                    , one = said(&one)),
                     [first, rest @ ..] => format!(
                         "; latest level not read on {} drives, their newest day's highest used ({first}; {} more)",
                         rest.len().saturating_add(1),
                         rest.len()
-                    ),
+                    , first = said(&first)),
                 },
                 r.unread.seconds().suffix()
             ),
@@ -3614,7 +3627,8 @@ pub(crate) fn evaluate_bounded(
         ] {
             if let Some(e) = error {
                 not_read_parts.push(format!(
-                    "{what} over the last {cpu_days} days: read error ({e})"
+                    "{what} over the last {cpu_days} days: read error ({e})",
+                    e = said(&e)
                 ));
             }
         }
@@ -3642,7 +3656,7 @@ pub(crate) fn evaluate_bounded(
         "  peak VRAM per main process (gaming sessions) and per AI process (local AI sessions): {}
 ",
         match vram.as_ref() {
-            Err(e) => format!("read error ({e})"),
+            Err(e) => format!("read error ({e})", e = said(&e)),
             // Item 514 (BC-977): the GAME seconds left out, a block of their VRAM series not decoding.
             Ok(v) => format!(
                 "{}{}",
@@ -3659,7 +3673,7 @@ pub(crate) fn evaluate_bounded(
         out.push_str(&format!(
             "  parked flags of the CCD without V-Cache during gaming sessions: {}\n",
             match &x3d {
-                Err(e) => format!("read error ({e})"),
+                Err(e) => format!("read error ({e})", e = said(&e)),
                 Ok(Some(x)) => format!("{}, {} s", x.other_ccd, x.seconds),
                 Ok(None) => "no data".to_owned(),
             }
@@ -3667,7 +3681,7 @@ pub(crate) fn evaluate_bounded(
         out.push_str(&format!(
             "  Windows game list for the misplaced games, while each had the foreground: {}\n",
             match &listed {
-                Err(e) => format!("read error ({e})"),
+                Err(e) => format!("read error ({e})", e = said(&e)),
                 // Item 514 (BC-977): the seconds whose list flag did not read, left out; item 575: also those whose
                 // foreground did not read.
                 Ok(Some(l)) => format!(
@@ -3695,7 +3709,7 @@ pub(crate) fn evaluate_bounded(
     }
     // G-01: what the System-log reader covered of the last 30 days.
     out.push_str(&match &log_read {
-        Err(e) => format!("  System log: read error ({e})\n"),
+        Err(e) => format!("  System log: read error ({e})\n", e = said(&e)),
         Ok(None) => format!(
             "  System log: not read in the last {SYSTEM_LOG_DAYS} days (no reader, or nothing stored yet)\n"
         ),

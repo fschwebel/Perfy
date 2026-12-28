@@ -104,30 +104,47 @@ pub fn capped(lines: impl IntoIterator<Item = String>, max: usize) -> Vec<Line> 
     out
 }
 
-/// A list cut to `max` entries as [`capped`] cuts it, except that the lines marked `true` are kept in their place:
-/// the others are left out from the last one back, and "... and n more" takes the place of the first one left out.
-/// More marked lines than `max - 1`: [`capped`] of the whole list. Item 597 (BC-911): the lines a reader takes back
-/// from their text ([`is_read_back`]) and a line kept last on purpose (the Advice reply's D16-D19 line) would
-/// otherwise be the first ones cut, as they come last.
-pub fn capped_keeping(lines: impl IntoIterator<Item = (String, bool)>, max: usize) -> Vec<Line> {
-    let all: Vec<(String, bool)> = lines.into_iter().collect();
-    let kept = all.iter().filter(|(_, keep)| *keep).count();
+/// How [`capped_keeping`] keeps a line of a list over its cap: the lines of a higher rank first, and within a rank the
+/// earlier ones (a rank is cut from its last line back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Keep {
+    /// Left out first.
+    No,
+    /// Kept in its place while room is left after the [`Keep::First`] lines (the Advice reply's platform facts line).
+    Place,
+    /// Kept in its place before any other line: the lines a reader takes back from their text ([`is_read_back`]) and
+    /// a line kept last on purpose (the Advice reply's D16-D19 line).
+    First,
+}
+
+/// A list cut to `max` entries as [`capped`] cuts it, except that the lines are kept by their [`Keep`] rank in their
+/// place: `max - 1` lines are kept, the higher ranks first and within a rank the earlier lines, and "... and n more"
+/// takes the place of the first line left out. Item 597 (BC-911): the lines a reader takes back from their text and a
+/// line kept last on purpose would otherwise be the first ones cut, as they come last. Item 559 (finding inputs-2,
+/// BC-3822): more marked lines than the room are cut by rank too, the [`Keep::First`] lines kept before the others;
+/// before, such a list was cut as [`capped`] cuts it, its first lines kept and its last line and the lines read back
+/// left out.
+pub fn capped_keeping(lines: impl IntoIterator<Item = (String, Keep)>, max: usize) -> Vec<Line> {
+    let all: Vec<(String, Keep)> = lines.into_iter().collect();
     if all.len() <= max {
         return all.iter().map(|(l, _)| Line::cut(l)).collect();
     }
-    if kept >= max.saturating_sub(1) {
-        return capped(all.into_iter().map(|(l, _)| l), max);
+    // One entry left for "... and n more".
+    let room = max.saturating_sub(1);
+    let mut ranked: Vec<(Keep, usize)> =
+        all.iter().enumerate().map(|(i, (_, k))| (*k, i)).collect();
+    ranked.sort_by_key(|&(k, i)| (std::cmp::Reverse(k), i));
+    let mut kept = vec![false; all.len()];
+    for (_, i) in ranked.into_iter().take(room) {
+        if let Some(k) = kept.get_mut(i) {
+            *k = true;
+        }
     }
-    // The unmarked lines kept, one entry left for "... and n more".
-    let mut room = max.saturating_sub(1).saturating_sub(kept);
-    let left = all.len().saturating_sub(kept).saturating_sub(room);
+    let left = all.len().saturating_sub(room);
     let mut out = Vec::with_capacity(max);
     let mut said = false;
-    for (line, keep) in &all {
-        if *keep {
-            out.push(Line::cut(line));
-        } else if room > 0 {
-            room = room.saturating_sub(1);
+    for ((line, _), keep) in all.iter().zip(kept) {
+        if keep {
             out.push(Line::cut(line));
         } else if !said {
             said = true;
@@ -825,7 +842,16 @@ mod tests {
     /// back, "... and n more" in the place of the first one cut; within the cap nothing moves.
     #[test]
     fn a_capped_list_keeps_its_marked_lines_in_place() {
-        let lines = (0..10).map(|i| (format!("l{i}"), i == 1 || i >= 8));
+        let lines = (0..10).map(|i| {
+            (
+                format!("l{i}"),
+                if i == 1 || i >= 8 {
+                    Keep::Place
+                } else {
+                    Keep::No
+                },
+            )
+        });
         let out = capped_keeping(lines, 6);
         let text: Vec<&str> = out.iter().map(Line::as_str).collect();
         assert_eq!(text, ["l0", "l1", "l2", "... and 5 more", "l8", "l9"]);
@@ -833,7 +859,7 @@ mod tests {
 
     #[test]
     fn a_list_within_its_cap_keeps_every_line_in_order() {
-        let lines = (0..4).map(|i| (format!("l{i}"), i == 0));
+        let lines = (0..4).map(|i| (format!("l{i}"), if i == 0 { Keep::First } else { Keep::No }));
         let text: Vec<String> = capped_keeping(lines, 4)
             .iter()
             .map(|l| l.as_str().to_owned())
@@ -841,15 +867,33 @@ mod tests {
         assert_eq!(text, ["l0", "l1", "l2", "l3"]);
     }
 
-    /// More marked lines than the cap leaves room for: the list is cut as [`capped`] cuts it, within the cap.
+    /// More lines of one rank than the cap leaves room for: they are cut from the last one back, within the cap.
     #[test]
     fn too_many_marked_lines_are_cut_as_any_list() {
-        let lines = (0..10).map(|i| (format!("l{i}"), true));
+        let lines = (0..10).map(|i| (format!("l{i}"), Keep::First));
         let text: Vec<String> = capped_keeping(lines, 4)
             .iter()
             .map(|l| l.as_str().to_owned())
             .collect();
         assert_eq!(text, ["l0", "l1", "l2", "... and 7 more"]);
+    }
+
+    /// Item 559 (finding inputs-2, BC-3822): more marked lines than the cap leaves room for keep the lines of the
+    /// higher rank, in their place. Before, such a list was cut as [`capped`] cuts it: its first lines kept, its
+    /// `Keep::First` lines, which come last, left out.
+    #[test]
+    fn too_many_marked_lines_keep_the_higher_rank() {
+        let rank = |i: usize| match i {
+            6 | 9 => Keep::First,
+            1 | 3 | 5 => Keep::Place,
+            _ => Keep::No,
+        };
+        let lines = (0..10).map(|i| (format!("l{i}"), rank(i)));
+        let text: Vec<String> = capped_keeping(lines, 4)
+            .iter()
+            .map(|l| l.as_str().to_owned())
+            .collect();
+        assert_eq!(text, ["... and 7 more", "l1", "l6", "l9"]);
     }
 
     /// The lines a reader takes back are recognised, and the notes it does not read are not.

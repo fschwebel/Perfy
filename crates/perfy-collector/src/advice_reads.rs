@@ -273,12 +273,13 @@ fn spans(
         }
     };
     // Item 616 (BC-3769): formatted once per row and shared by the spans it gives.
+    // Item 559 (finding inputs-2, BC-3821): the reason and the metric are stored text, escaped ([`said`]).
     let cause_of = |what: &str, start: Timestamp, how: &str, reason: &str| -> Arc<str> {
-        format!(
+        said(&format!(
             "{}: {what} of {} {how} ({reason})",
             e.metric,
             crate::format::utc(start)
-        )
+        ))
         .into()
     };
     for c in corrupt {
@@ -303,10 +304,10 @@ fn spans(
     let rows = view.quarantined_blocks(e.group, e.id, from, to, MAX_MOVED_BLOCKS)?;
     if rows.more {
         // Item 609 (BC-3570): the blocks past the bound were not read, so the whole range may hold their samples.
-        let cause = format!(
+        let cause = said(&format!(
             "{}: more than {MAX_MOVED_BLOCKS} stored rows of the range do not decode and were moved to quarantine",
             e.metric
-        );
+        ));
         let (a, b) = (from.micros(), to.micros());
         if a < b {
             out.push(UnreadSpan {
@@ -995,6 +996,22 @@ impl SpanUnion {
     }
 }
 
+/// Bytes of a cause or an error text written into the Advice evaluation's Inputs paragraph at most ([`said`]): the
+/// about 1 KB of a span's cause (a reason read cut at `perfy_store::quarantine::REASON_CHARS` characters) and the
+/// wire's 1024 B of a line.
+pub(crate) const SAID_BYTES: usize = 1024;
+
+/// Item 559 (finding inputs-2, BC-3821): stored text (a quarantine reason, a metric's name) or a read error (an SQLite
+/// message can quote the store's schema), escaped by `perfy_model::sanitize::text` (line breaks included) and cut to
+/// [`SAID_BYTES`], as the Advice evaluation writes it into its Inputs paragraph and as a span's cause holds it.
+/// `ipc::advice_wire::inputs_lines` splits the paragraph at its line breaks, so a line break in such a text started
+/// Inputs lines of its own: copies of the platform facts line or of a line the window reads back, which the cap keeps
+/// in place. Escaping twice gives the same text, so a cause escaped where it is made is escaped again where it is
+/// written without change.
+pub(crate) fn said(text: &(impl std::fmt::Display + ?Sized)) -> String {
+    perfy_model::sanitize::text(&text.to_string(), SAID_BYTES)
+}
+
 /// Item 514 (BC-977): the seconds a reader left out because a block of a series it reads does not decode, and the
 /// first cause, for the Inputs paragraph.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1011,7 +1028,8 @@ impl UnreadSeconds {
         }
         self.seconds = self.seconds.saturating_add(seconds);
         if self.cause.is_none() {
-            self.cause = cause.map(str::to_owned);
+            // Item 559 (BC-3821): escaped, as [`UnreadSeconds::suffix`] writes it into an Inputs line.
+            self.cause = cause.map(said);
         }
     }
 

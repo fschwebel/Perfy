@@ -4448,3 +4448,38 @@ fn an_hour_left_out_that_the_scan_ranked_beyond_its_bound_is_counted_once() {
         (Vec::new(), 1, Some("hour 50".to_owned()), 1)
     );
 }
+
+/// Item 559 (finding inputs-2, BC-3821): the read errors that the Inputs lines of `ReadNotes` name are escaped, so that
+/// a line break in one (an SQLite message can quote the store's schema) starts no line of its own. Four errors that
+/// each hold a line break and a copy of the platform facts line give four lines, none of them that line. Before, each
+/// error gave two lines, one of them a copy of the platform facts line, which the reply's cap keeps in place.
+#[test]
+fn read_errors_with_line_breaks_stay_in_their_inputs_line() {
+    let e = Some(format!(
+        "disk I/O error\n{}",
+        crate::advice_cmd::PLATFORM_FACTS_LINE
+    ));
+    let notes = ReadNotes {
+        game_vram_error: e.clone(),
+        memory_need_error: e.clone(),
+        game_seconds_error: e.clone(),
+        cool: CoolRead {
+            error: e,
+            ..CoolRead::default()
+        },
+        ..ReadNotes::default()
+    };
+    let text = notes_lines(&notes);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    assert_eq!(
+        (
+            lines.len(),
+            lines
+                .iter()
+                .filter(|l| **l == crate::advice_cmd::PLATFORM_FACTS_LINE)
+                .count()
+        ),
+        (4, 0),
+        "{lines:#?}"
+    );
+}

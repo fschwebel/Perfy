@@ -28,7 +28,9 @@
 //! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
 //! series.
 
-use crate::advice_reads::{NotReadSeries, SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
+use crate::advice_reads::{
+    NotReadSeries, SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan, said,
+};
 use crate::advice_timing::mark;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
@@ -3633,7 +3635,8 @@ pub(crate) fn cool_line(k: &CoolRead) -> String {
     let not_read = match &k.not_read_cause {
         Some(cause) if k.not_read > 0 => format!(
             "; {} not read, left out ({cause})",
-            perfy_analyze::advice::words::count(k.not_read, "run", "runs")
+            perfy_analyze::advice::words::count(k.not_read, "run", "runs"),
+            cause = said(&cause)
         ),
         _ => String::new(),
     };
@@ -3655,7 +3658,8 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
     let mut out = String::new();
     if let Some(e) = &n.cool.error {
         out.push_str(&format!(
-            "  cool-start clock of the CPU: read error ({e})\n"
+            "  cool-start clock of the CPU: read error ({e})\n",
+            e = said(&e)
         ));
     }
     let c = &n.scan;
@@ -3674,7 +3678,7 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
             "  stress tools, thermal and power limits: {} h left out, their labels or process rows did not read \
              ({e})\n",
             c.unreadable
-        ));
+        , e = said(&e)));
     }
     if let Some(e) = &c.clock_error {
         // Item 514 (BC-132): what the errors left out; "the item gives no clocks" held only when every block failed.
@@ -3693,7 +3697,8 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         }
         let left: String = left.iter().map(|l| format!("; {l}")).collect();
         out.push_str(&format!(
-            "  CPU clocks at the thermal limit: read error ({e}){left}\n"
+            "  CPU clocks at the thermal limit: read error ({e}){left}\n",
+            e = said(&e)
         ));
     }
     if c.power_held > 0 {
@@ -3712,7 +3717,10 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         ));
     }
     if let Some(e) = &n.memory_need_error {
-        out.push_str(&format!("  daily memory peaks: read error ({e})\n"));
+        out.push_str(&format!(
+            "  daily memory peaks: read error ({e})\n",
+            e = said(&e)
+        ));
     }
     let m = &n.minutes;
     // N4-COL-01: a peak minute not checked leaves the need unsized (the bound of the evaluation's block reads is
@@ -3730,12 +3738,12 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
         out.push_str(&format!(
             "  daily memory peaks: {} peak-candidate minutes unknown, their process rows did not read ({e})\n",
             m.unreadable
-        ));
+        , e = said(&e)));
     }
     if let Some(e) = &n.game_seconds_error {
         out.push_str(&format!(
             "  GAME seconds (refresh rate Windows ran, power source, headroom per game): read error ({e})\n"
-        ));
+        , e = said(&e)));
     }
     let d = &n.game_displays;
     // Item 529 (review 529-robustness-1): the days whose GAME seconds a block whose samples are unknown left out.
@@ -3744,14 +3752,14 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
             "  GAME seconds (refresh rate Windows ran, power source, headroom per game): {} left out, a block of their \
              labels or readings did not read ({e})\n",
             perfy_analyze::advice::words::count(d.days_left_out, "day", "days")
-        ));
+        , e = said(&e)));
     }
     // Item 483 (R483-F3): why the monitor of a game's display is not known, so its EDID facts are not read.
     if let Some(e) = &d.error {
         out.push_str(&format!(
             "  monitors of the games' displays (inventory history): read error ({e}); no display's EDID facts are read \
              for the games\n"
-        ));
+        , e = said(&e)));
     }
     if let Some(at) = d.cut_before {
         out.push_str(&format!(
@@ -3779,26 +3787,28 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
     let g = &n.game_vram;
     if let Some(e) = &n.game_vram_error {
         out.push_str(&format!(
-            "  GPU memory of the games' main processes: read error ({e})\n"
+            "  GPU memory of the games' main processes: read error ({e})\n",
+            e = said(&e)
         ));
     }
     if let Some(e) = &g.error {
         out.push_str(&format!(
             "  GPU memory of the games' main processes: {} peak seconds whose process did not read ({e})\n",
             g.unreadable
-        ));
+        , e = said(&e)));
     }
     // Item 514 (BC-977): seconds left out because a block of a series read does not decode.
     if let Some(e) = &g.not_read.cause {
         out.push_str(&format!(
             "  GPU memory of the games' main processes: {} s of their sessions not read, left out ({e})\n",
             g.not_read.seconds
-        ));
+        , e = said(&e)));
     }
     if let Some(e) = &n.ai_not_read.cause {
         out.push_str(&format!(
             "  GPU memory of the AI processes: {} s of the AI sessions not read, left out ({e})\n",
-            n.ai_not_read.seconds
+            n.ai_not_read.seconds,
+            e = said(&e)
         ));
     }
     if let Some(e) = &n.ai_offload_not_read.cause {
@@ -3806,7 +3816,7 @@ pub(crate) fn notes_lines(n: &ReadNotes) -> String {
             "  GPU memory of the AI processes while offloaded: {} s of the AI sessions whose tags were not read, left \
              out ({e})\n",
             n.ai_offload_not_read.seconds
-        ));
+        , e = said(&e)));
     }
     out.push_str(&rows_left_line(n.sessions_left, n.episodes_left));
     out
@@ -3882,19 +3892,22 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
         };
         out.push(format!(
             "daily memory peaks over the last {WORKLOAD_DAYS} days: {} s{days}{need} ({e})",
-            m.not_read.seconds
+            m.not_read.seconds,
+            e = said(&e)
         ));
     }
     if let Some(e) = &n.ai_vram_not_read.cause {
         out.push(format!(
             "dedicated GPU memory during the AI sessions: {} s ({e})",
-            n.ai_vram_not_read.seconds
+            n.ai_vram_not_read.seconds,
+            e = said(&e)
         ));
     }
     if let Some(e) = &n.nvme_temp_not_read.cause {
         out.push(format!(
             "temperature of the NVMe drives in their thermal episodes: {} s ({e})",
-            n.nvme_temp_not_read.seconds
+            n.nvme_temp_not_read.seconds,
+            e = said(&e)
         ));
     }
     if let Some(e) = &n.nvme_throttle_not_read.cause {
@@ -3902,7 +3915,7 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
             "thermal-management time of the NVMe drives: {} s of their thermal episodes, those episodes counted by \
              their length ({e})",
             n.nvme_throttle_not_read.seconds
-        ));
+        , e = said(&e)));
     }
     out
 }

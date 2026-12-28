@@ -664,7 +664,11 @@ fn reply(
 fn kept_notes(notes: Vec<String>) -> Vec<Line> {
     perfy_wire::advice::capped_keeping(
         notes.into_iter().map(|n| {
-            let keep = perfy_wire::advice::is_read_back(&n);
+            let keep = if perfy_wire::advice::is_read_back(&n) {
+                perfy_wire::advice::Keep::First
+            } else {
+                perfy_wire::advice::Keep::No
+            };
             (n, keep)
         }),
         MAX_TIMELINE_NOTES,

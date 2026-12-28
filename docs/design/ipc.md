@@ -287,8 +287,14 @@ platform facts line before it (item 559), and leave out the others from the last
 the paragraph, then the optional lines (the samples not read, the stress hours and the like), which the evaluation writes
 just before the platform facts line (item 559); a caveat that changes an item's conclusion is therefore stated in the
 item as well, never only in an optional line: the days left out of X.memory's daily memory peaks and of D4's workload
-labels are evidence lines of those items (items 611 and 575, BC-820, [advisor.md](advisor.md) §3 D4 and §12.2b); the lists of
-structured entries (items, workload sections, states, limiters, metrics) keep their first entries, and the events
+labels are evidence lines of those items (items 611 and 575, BC-820, [advisor.md](advisor.md) §3 D4 and §12.2b). The
+reply holds at most 16 Inputs lines in every case: with more than 15 lines to keep, the last Inputs line and the lines
+read back are kept first, then the platform facts line, each group cut from its last line back, and "... and n more"
+counts the rest (`perfy_wire::advice::Keep`, item 559, BC-3822; before, such a list was cut as any list, its first 15
+lines kept). Only a damaged store could give that many, as the stored texts and read errors that the evaluation writes
+into its Inputs lines (a quarantine reason, a series' name, an SQLite message) are escaped (`perfy_model::sanitize::text`,
+line breaks included) and so start no Inputs line of their own, and a line counts as read back only from its first
+words (BC-3821, BC-3823). The lists of structured entries (items, workload sections, states, limiters, metrics) keep their first entries, and the events
 their most important (every setting and device change, then the newest 32 runs, then the annotations, the other runs and the newest minor changes; D11, DEC-134, H3-07, `perfy_model::change`), oldest
 first; the wire has no count field for them (SG3A-F18), so the count left out is an input line of `AdviceReply`
 and a note of `TimelineReply` (H3-07; a count field waits for the next wire version). The event rows the read

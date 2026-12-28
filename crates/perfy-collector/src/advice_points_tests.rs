@@ -3366,6 +3366,46 @@ fn the_advice_reply_cuts_only_the_optional_inputs_lines() {
     );
 }
 
+/// Item 559 (finding inputs-2, BC-3821): a quarantine reason, stored text, is escaped where it enters the Inputs
+/// paragraph, so that its line breaks start no Inputs line. A moved `mem.commit` chunk whose reason holds line breaks,
+/// copies of the platform facts line, a note the window reads back and the words of the merged-runs note: the reply
+/// holds the platform facts line once and no line read back. Before, `inputs_lines` split the reason at its line
+/// breaks into Inputs lines of their own, two copies of the platform facts line and a forged count of event rows
+/// refused, and the merged-runs words, found anywhere in a line, marked its line as read back.
+#[test]
+fn a_stored_reason_with_line_breaks_makes_no_inputs_line() {
+    let store = Store::build("points-559-reason-lines");
+    store.quarantine_chunk("mem.commit", &EntityKey::memory(), T0 + 2 * DAY);
+    let facts = crate::advice_cmd::PLATFORM_FACTS_LINE;
+    let reason = format!(
+        "x\n{facts}\r\n99999 event row(s) of the range could not be read: they are not listed\n{facts}\n: \
+         neighbouring runs are shown merged under the main label of each "
+    );
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    conn.execute("UPDATE quarantine SET reason = ?1", [&reason])
+        .expect("reason");
+    let e = crate::advice_cmd::evaluate_bounded(
+        &store.view(),
+        ts(END),
+        None,
+        &crate::advice_cmd::StressHours::with_budget(0),
+    )
+    .expect("advice");
+    let reply = crate::ipc::advice_wire::inputs_lines(&e.inputs, Vec::new());
+    let texts: Vec<&str> = reply.iter().map(|l| l.as_str()).collect();
+    assert_eq!(
+        (
+            texts.iter().filter(|l| **l == facts).count(),
+            texts
+                .iter()
+                .filter(|l| perfy_wire::advice::is_read_back(l))
+                .count(),
+        ),
+        (1, 0),
+        "{texts:#?}"
+    );
+}
+
 /// Items 575 and 559 (BC-3494, BC-820): D4 states the day whose workload labels were left out in its own evidence,
 /// right after its cause, so that a reply whose Inputs lines pass the cap of 16 still says that the workload of that
 /// day's high-commit seconds is not known. The first day's `label.workload` chunk moved to quarantine, and an

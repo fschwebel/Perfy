@@ -17,7 +17,7 @@ use perfy_store::shared_open::SharedOpenBlock;
 use perfy_store::view::StoreView;
 use perfy_wire::advice::{
     self as wa, AdviceItem, AdviceReply, CompareReply, CompareRequest, EstimateLine, EventLine,
-    EvidenceLine, ItemConfidence, ItemCost, ItemSeverity, ItemState, LimiterPair, Line,
+    EvidenceLine, ItemConfidence, ItemCost, ItemSeverity, ItemState, Keep, LimiterPair, Line,
     MAX_COMPARE_SPAN_US, MetricLine, Share, SideLine, WorkloadBlock, capped, capped_keeping,
 };
 use perfy_wire::ui::ErrorCode;
@@ -439,7 +439,10 @@ fn reply(
 /// keeps its place too. The evaluation writes its optional lines (the samples not read, the stress hours and the like)
 /// just before the platform facts line, so that the cut takes the notes of the events read that are not read back,
 /// then those optional lines, before any other line of the paragraph (review 559-tests-1); a paragraph still over the
-/// cap without them loses its last other lines.
+/// cap without them loses its last other lines. Finding inputs-2 (BC-3821, BC-3822): the evaluation escapes the stored
+/// texts and read errors it writes (`advice_reads::said`), so none of them starts a line here; and past the room of 15
+/// kept lines, the last line and the lines read back ([`Keep::First`]) are kept before the platform facts line
+/// ([`Keep::Place`]), never the paragraph's first lines in their stead.
 pub(crate) fn inputs_lines(inputs: &str, events_note: Vec<String>) -> Vec<Line> {
     let body: Vec<String> = inputs
         .lines()
@@ -454,9 +457,13 @@ pub(crate) fn inputs_lines(inputs: &str, events_note: Vec<String>) -> Vec<Line> 
             .map(|(i, l)| (i == last, l))
             .chain(events_note.into_iter().map(|l| (false, l)))
             .map(|(last, l)| {
-                let keep = last
-                    || l == crate::advice_cmd::PLATFORM_FACTS_LINE
-                    || perfy_wire::advice::is_read_back(&l);
+                let keep = if last || perfy_wire::advice::is_read_back(&l) {
+                    Keep::First
+                } else if l == crate::advice_cmd::PLATFORM_FACTS_LINE {
+                    Keep::Place
+                } else {
+                    Keep::No
+                };
                 (l, keep)
             }),
         wa::MAX_INPUTS,
@@ -1101,6 +1108,46 @@ mod tests {
                 texts.iter().filter(|l| l.starts_with("... and ")).count(),
             ),
             (wa::MAX_INPUTS, true, true, 12, 2, true, 1),
+            "{texts:#?}"
+        );
+    }
+
+    /// Item 559 (finding inputs-2, BC-3822): a paragraph with more kept lines than the reply's room, here 16 copies of
+    /// the platform facts line before the real one (what an unescaped stored reason with line breaks gave before
+    /// BC-3821), and the notes of an events read. The reply keeps 16 lines, among them the D16-D19 line and the lines
+    /// the window reads back. Before, past 14 kept lines the paragraph was cut as any list: its first 15 lines kept,
+    /// the D16-D19 line and the events notes left out.
+    #[test]
+    fn more_kept_inputs_lines_than_the_room_keep_the_last_line_and_the_lines_read_back() {
+        let golden = include_str!("../../tests/golden/advice-replayed-week.txt");
+        let mut body: Vec<String> = golden
+            .lines()
+            .take_while(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        let facts_at = body
+            .iter()
+            .position(|l| l.trim() == crate::advice_cmd::PLATFORM_FACTS_LINE)
+            .expect("the platform facts line");
+        for _ in 0..16 {
+            body.insert(
+                facts_at,
+                format!("  {}", crate::advice_cmd::PLATFORM_FACTS_LINE),
+            );
+        }
+        let last = body.last().expect("the D16-D19 line").trim().to_owned();
+        let events = vec![wa::refused_events_note(2, None), wa::capped_events_note(12)];
+        let lines = inputs_lines(&body.join("\n"), events);
+        let texts: Vec<&str> = lines.iter().map(Line::as_str).collect();
+        let sum = |count: fn(&str) -> u64| texts.iter().map(|l| count(l)).sum::<u64>();
+        assert_eq!(
+            (
+                texts.len(),
+                texts.contains(&last.as_str()),
+                sum(wa::capped_events_in_note),
+                sum(wa::refused_events_in_note),
+            ),
+            (wa::MAX_INPUTS, true, 12, 2),
             "{texts:#?}"
         );
     }

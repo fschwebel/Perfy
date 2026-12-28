@@ -45,17 +45,31 @@ pub const MAX_WORKLOAD: u8 = 8;
 const MERGED_RUNS_WORDS: &str =
     ": neighbouring runs are shown merged under the main label of each ";
 
+/// The words between the two numbers of that note.
+const MERGED_RUNS_BETWEEN: &str = " runs in the range, more than ";
+
 /// The note of `total` runs merged into `shown` runs of `width` each (a span in words, such as "2 s").
 pub fn merged_runs_note(total: usize, width: &str, shown: usize) -> String {
     format!(
-        "{total} runs in the range, more than {MAX_RUNS}{MERGED_RUNS_WORDS}{width} ({shown} shown); choose a \
-         shorter range to see every change"
+        "{total}{MERGED_RUNS_BETWEEN}{MAX_RUNS}{MERGED_RUNS_WORDS}{width} ({shown} shown); choose a shorter range to \
+         see every change"
     )
 }
 
-/// Whether `line` is the note of merged runs ([`merged_runs_note`]), whole or cut with the line's ellipsis.
+/// Whether `line` is the note of merged runs ([`merged_runs_note`]), whole or cut with the line's ellipsis: from the
+/// start of the line, a number, the words between, a number (a service of another version may merge past another
+/// bound) and the note's words. Item 559 (finding inputs-2, BC-3823): the note's words found anywhere in a line marked
+/// as this note a line that quotes them, such as an Advice Inputs line holding a stored reason, which the cap of lines
+/// then kept in place.
 pub fn is_merged_runs_note(line: &str) -> bool {
-    line.contains(MERGED_RUNS_WORDS)
+    fn after_number(s: &str) -> Option<&str> {
+        let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        s.get(digits..).filter(|_| digits > 0)
+    }
+    after_number(line)
+        .and_then(|rest| rest.strip_prefix(MERGED_RUNS_BETWEEN))
+        .and_then(after_number)
+        .is_some_and(|rest| rest.starts_with(MERGED_RUNS_WORDS))
 }
 
 /// A name of 1 to [`MAX_NAME`] bytes (a resource such as `GPU 1002:7550`, a reason, a tag).
@@ -579,6 +593,23 @@ mod tests {
         ] {
             assert!(!is_merged_runs_note(other), "{other:?}");
         }
+    }
+
+    /// Item 559 (finding inputs-2, BC-3823): a line that quotes the note's words is not the note, and the note of a
+    /// service that merges past another bound still is. Before, the words found anywhere in a line made it the note.
+    #[test]
+    fn a_line_quoting_the_merged_runs_words_is_not_the_note() {
+        let words = ": neighbouring runs are shown merged under the main label of each ";
+        let found: Vec<bool> = [
+            format!("memory over the last 7 days: 6240 s; 14400 s not read, left out (x{words})"),
+            format!("x 6000 runs in the range, more than 4096{words}2 s"),
+            format!("6000 runs in the range, more than {words}2 s"),
+            format!("6000 runs in the range, more than 8192{words}2 s (3050 shown)"),
+        ]
+        .iter()
+        .map(|l| is_merged_runs_note(l))
+        .collect();
+        assert_eq!(found, [false, false, false, true]);
     }
 
     fn t(s: i64) -> Timestamp {
