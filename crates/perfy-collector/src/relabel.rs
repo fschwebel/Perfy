@@ -139,6 +139,10 @@ pub struct PlanStats {
     /// The inventory snapshots read with the facts that no stepped second applied (taken at or after the last one),
     /// whose facts the plan drops at the replay's end, before it patches the block's chunks (item 563).
     pub facts_dropped: u64,
+    /// The gaps of the stepped seconds at which the replay asked what the stored rows show, and the values the
+    /// searches of those questions read (item 629, [`Restarts::work`]).
+    pub restart_gaps: u64,
+    pub restart_reads: u64,
 }
 
 /// The plan of one block.
@@ -263,14 +267,145 @@ pub(crate) fn sealed_end(
 /// unless a stored row is across it (a drop in the last seconds of a run reads as a crash's tail too). An unlabelled
 /// run cut by its length inside a run of ticks is no crash's tail (item 626's review, BC-3730): the ticks show that
 /// the collector went on, and its online classifier only saw a gap.
+///
+/// Item 629 (BC-3723): each gap is answered by binary searches over arrays built once per plan, never by a scan of the
+/// rows near it, so a crafted store of dense sub-second ticks (a gap at every step) beside many rows costs at most a
+/// few hundred reads per gap ([`Restarts::work`]); the scan before it read every stored start up to the merge gap past
+/// the gap, up to 131,072 at each one. Item 629 (BC-3736): the rows are held as three arrays of 8-byte values per
+/// table, 32 bytes a row: 2 MiB per table at [`store::ROW_SPANS_MAX`], 4 MiB for both, for the whole replay (test
+/// `the_restart_rule_holds_32_bytes_a_row`); building them takes 40 more bytes a row of one table at a time (2.5 MiB
+/// at the bound), freed before the replay begins.
 #[derive(Debug, Default)]
 pub(crate) struct Restarts {
-    /// Per table (episodes, sessions): the stored rows' starts, sorted, with their key and end.
-    starts: [Vec<(i64, u64, i64)>; 2],
-    /// Per table: for each row of `starts`, the latest end of the rows up to it.
-    latest_end: [Vec<i64>; 2],
-    /// Per table: the stored ends of each key, sorted.
-    ends: [HashMap<u64, Vec<i64>>; 2],
+    /// Per table (episodes, sessions).
+    tables: [RowIndex; 2],
+    /// The gaps [`Restarts::between`] was asked about, for the plan's statistics (item 629).
+    gaps: std::cell::Cell<u64>,
+    /// The values its searches read.
+    reads: std::cell::Cell<u64>,
+}
+
+/// The stored rows of one table, in the order of their ends ([`Restarts`]).
+#[derive(Debug, Default)]
+struct RowIndex {
+    /// The rows' ends, sorted.
+    ends: Vec<i64>,
+    /// For each row, the earliest start of the rows from it to the last: a row across a gap is one that ends after
+    /// the gap's next second and starts at or before its last one.
+    earliest_start: Vec<i64>,
+    /// A maximum tree over the rows (leaf `i` at `n + i`, node `j` the larger of nodes `2j` and `2j + 1`): leaf `i`
+    /// holds the latest start of a row of the same key at most the merge gap after end `i` (`i64::MIN`: none). A gap
+    /// shows a split when a row that ends in the gap's window has a later row of its key starting at the gap's next
+    /// second or after: the largest leaf of the window, read in at most two nodes per level.
+    latest_start: Vec<i64>,
+}
+
+impl RowIndex {
+    /// From the rows of one table, as (start, end, key), and its merge gap in µs.
+    fn new(mut rows: Vec<(i64, i64, u64)>, gap: i64) -> RowIndex {
+        // The starts of each key, sorted: the latest start of the key at most the merge gap after an end is one
+        // binary search.
+        let mut starts: Vec<(u64, i64)> = rows.iter().map(|(s, _, k)| (*k, *s)).collect();
+        starts.sort_unstable();
+        rows.sort_unstable_by_key(|(s, e, k)| (*e, *s, *k));
+        let n = rows.len();
+        let mut latest_start = vec![i64::MIN; n.saturating_mul(2)];
+        for (i, (_, end, key)) in rows.iter().enumerate() {
+            let limit = (*key, end.saturating_add(gap));
+            let p = starts.partition_point(|ks| *ks <= limit);
+            let latest = p
+                .checked_sub(1)
+                .and_then(|p| starts.get(p))
+                .filter(|(k, _)| k == key)
+                .map_or(i64::MIN, |(_, s)| *s);
+            if let Some(leaf) = latest_start.get_mut(n.saturating_add(i)) {
+                *leaf = latest;
+            }
+        }
+        drop(starts);
+        for j in (1..n).rev() {
+            let children = (
+                latest_start.get(2 * j).copied(),
+                latest_start.get(2 * j + 1).copied(),
+            );
+            if let (Some(a), Some(b), Some(node)) =
+                (children.0, children.1, latest_start.get_mut(j))
+            {
+                *node = a.max(b);
+            }
+        }
+        let mut earliest = i64::MAX;
+        let mut earliest_start: Vec<i64> = rows
+            .iter()
+            .rev()
+            .map(|(s, _, _)| {
+                earliest = earliest.min(*s);
+                earliest
+            })
+            .collect();
+        earliest_start.reverse();
+        // A new allocation of `n` ends (a collect from `rows` itself could keep its buffer, three times larger).
+        let mut ends = Vec::with_capacity(n);
+        ends.extend(rows.iter().map(|(_, e, _)| *e));
+        RowIndex {
+            ends,
+            earliest_start,
+            latest_start,
+        }
+    }
+
+    /// The bytes the index holds.
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        (self.ends.capacity() + self.earliest_start.capacity() + self.latest_start.capacity())
+            .saturating_mul(size_of::<i64>())
+    }
+
+    /// The number of rows that end at or before `t`, by a binary search whose reads are added to `reads`.
+    fn ending_by(&self, t: i64, reads: &mut u64) -> usize {
+        self.ends.partition_point(|e| {
+            *reads += 1;
+            *e <= t
+        })
+    }
+
+    /// Whether a row starts at or before `last` and ends after `next` (µs).
+    fn across(&self, last: i64, next: i64, reads: &mut u64) -> bool {
+        let i = self.ending_by(next, reads);
+        *reads += 1;
+        self.earliest_start.get(i).is_some_and(|s| *s <= last)
+    }
+
+    /// Whether a row ends after `after` and at most at `stop` with a row of its key starting at `next` or later, at
+    /// most the merge gap after that end (µs).
+    fn split(&self, after: i64, stop: i64, next: i64, reads: &mut u64) -> bool {
+        let n = self.ends.len();
+        let (mut l, mut r) = (
+            self.ending_by(after, reads).saturating_add(n),
+            self.ending_by(stop, reads).saturating_add(n),
+        );
+        let node = |j: usize, reads: &mut u64| {
+            *reads += 1;
+            self.latest_start.get(j).is_some_and(|s| *s >= next)
+        };
+        while l < r {
+            if l % 2 == 1 {
+                if node(l, reads) {
+                    return true;
+                }
+                l += 1;
+            }
+            if r % 2 == 1 {
+                r -= 1;
+                if node(r, reads) {
+                    return true;
+                }
+            }
+            l /= 2;
+            r /= 2;
+        }
+        false
+    }
 }
 
 impl Restarts {
@@ -283,39 +418,35 @@ impl Restarts {
     /// From the stored rows of the replay's range ([`StoreView::row_spans`]).
     pub(crate) fn new(rows: &[store::RowSpan]) -> Restarts {
         let mut r = Restarts::default();
-        for row in rows {
-            let k = usize::from(row.session);
-            if let (Some(starts), Some(ends)) = (r.starts.get_mut(k), r.ends.get_mut(k)) {
-                starts.push((row.start.micros(), row.key, row.end.micros()));
-                ends.entry(row.key).or_default().push(row.end.micros());
-            }
-        }
-        for (starts, latest_end) in r.starts.iter_mut().zip(&mut r.latest_end) {
-            starts.sort_unstable();
-            let mut latest = i64::MIN;
-            *latest_end = starts
+        for (k, (index, gap)) in r.tables.iter_mut().zip(Self::MERGE_GAP_US).enumerate() {
+            let table: Vec<(i64, i64, u64)> = rows
                 .iter()
-                .map(|(_, _, end)| {
-                    latest = latest.max(*end);
-                    latest
-                })
+                .filter(|row| usize::from(row.session) == k)
+                .map(|row| (row.start.micros(), row.end.micros(), row.key))
                 .collect();
-        }
-        for ends in &mut r.ends {
-            for e in ends.values_mut() {
-                e.sort_unstable();
-            }
+            *index = RowIndex::new(table, gap);
         }
         r
+    }
+
+    /// The bytes the rows held for the replay take (item 629: 32 a row).
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.tables.iter().map(RowIndex::held_bytes).sum()
+    }
+
+    /// The gaps [`Restarts::between`] was asked about so far, and the values its searches read.
+    pub(crate) fn work(&self) -> (u64, u64) {
+        (self.gaps.get(), self.reads.get())
     }
 
     /// What the stored rows show between the stepped second `last` and the next one, `next`, the previous gap of the
     /// stepped seconds being after the second `before` (`None`: none since the replay began); `crash_tail`: the
     /// seconds stepped last before the gap were a crash's tail (look-ahead only). A table shows an end there when a
     /// row of some key ends after `before` + 1 s and at most at `last` + 1 s, and another of that key starts at `next`
-    /// or later, at most the table's merge gap after it ends. Each stored start in `[next, last + 1 s + merge gap]` is
-    /// tested by a binary search over the ends of its key. An episode across the gap shows nothing; a session across
-    /// it, no stop ([`Restarts`]).
+    /// or later, at most the table's merge gap after it ends: the latest start of the key at most the merge gap after
+    /// each end is computed once ([`RowIndex`]), and the gap reads the largest of those of the ends in its window
+    /// (item 629). An episode across the gap shows nothing; a session across it, no stop ([`Restarts`]).
     pub(crate) fn between(
         &self,
         before: Option<Timestamp>,
@@ -323,57 +454,37 @@ impl Restarts {
         next: Timestamp,
         crash_tail: bool,
     ) -> Restart {
-        if self.across(0, last, next) {
+        let mut reads = 0u64;
+        let shown = self.shown(before, last, next, crash_tail, &mut reads);
+        self.gaps.set(self.gaps.get().saturating_add(1));
+        self.reads.set(self.reads.get().saturating_add(reads));
+        shown
+    }
+
+    fn shown(
+        &self,
+        before: Option<Timestamp>,
+        last: Timestamp,
+        next: Timestamp,
+        crash_tail: bool,
+        reads: &mut u64,
+    ) -> Restart {
+        let [episodes, sessions] = &self.tables;
+        let (last, next) = (last.micros(), next.micros());
+        if episodes.across(last, next, reads) {
             return Restart::None;
         }
-        let stop = last.micros().saturating_add(SECOND_US);
+        let stop = last.saturating_add(SECOND_US);
         let after = before.map_or(i64::MIN, |b| b.micros().saturating_add(SECOND_US));
-        let lo = next.micros();
-        let shown = |table: usize| {
-            let (Some(starts), Some(ends), Some(gap)) = (
-                self.starts.get(table),
-                self.ends.get(table),
-                Self::MERGE_GAP_US.get(table).copied(),
-            ) else {
-                return false;
-            };
-            let hi = stop.saturating_add(gap);
-            let from = starts.partition_point(|(s, _, _)| *s < lo);
-            starts
-                .get(from..)
-                .unwrap_or_default()
-                .iter()
-                .take_while(|(s, _, _)| *s <= hi)
-                .any(|(s, key, _)| {
-                    ends.get(key).is_some_and(|e| {
-                        // An end in (after, stop] and in [start - gap, stop]: the latest end at most `stop`.
-                        let i = e.partition_point(|end| *end <= stop);
-                        i.checked_sub(1)
-                            .and_then(|i| e.get(i))
-                            .is_some_and(|end| *end > after && s.saturating_sub(*end) <= gap)
-                    })
-                })
-        };
-        if !self.across(1, last, next) && (crash_tail || shown(1)) {
+        if !sessions.across(last, next, reads)
+            && (crash_tail || sessions.split(after, stop, next, reads))
+        {
             Restart::Stop
-        } else if shown(0) {
+        } else if episodes.split(after, stop, next, reads) {
             Restart::Engine
         } else {
             Restart::None
         }
-    }
-
-    /// Whether a stored row of `table` is across the gap between the stepped seconds `last` and `next`: it starts at
-    /// or before `last` and ends after `next` (a binary search over the starts, with the latest end up to each).
-    fn across(&self, table: usize, last: Timestamp, next: Timestamp) -> bool {
-        let (Some(starts), Some(latest_end)) = (self.starts.get(table), self.latest_end.get(table))
-        else {
-            return false;
-        };
-        let upto = starts.partition_point(|(s, _, _)| *s <= last.micros());
-        upto.checked_sub(1)
-            .and_then(|i| latest_end.get(i))
-            .is_some_and(|end| *end > next.micros())
     }
 }
 
@@ -854,6 +965,8 @@ pub(crate) fn plan_block_with(
         // The facts were read up to `limit`, 24 h past the block at most; the replay stepped less (517-correctness-1).
         facts_left_out: facts.left_out.stepped_until(r.last_t),
         facts_dropped,
+        restart_gaps: r.restarts.work().0,
+        restart_reads: r.restarts.work().1,
     };
     // Older seconds without a new label keep theirs, with their rows: only the rows that start at relabelled
     // seconds are replaced (N3R-F03).

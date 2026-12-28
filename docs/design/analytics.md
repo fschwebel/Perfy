@@ -880,7 +880,17 @@ before it runs as a service (AGENTS.md §6).
   twice before. A row that runs on past the replay's row stays, so that none of its seconds is lost. A plan reads
   these rows once, with one search of each table over its end index (each row that ends after W, as the rewrite's
   delete reads the rows that end after its first run's start), and keeps at most 65,536 per table
-  (`relabel::ROW_SPANS_MAX`, 2 MiB each), those that end first in `[W, tail limit + 61 s)`. The cases the rows do not
+  (`relabel::ROW_SPANS_MAX`, 2 MiB each as read), those that end first in `[W, tail limit + 61 s)`. It holds them for
+  the replay as three sorted arrays of 8-byte values per table, 32 bytes a row (2 MiB per table at the bound, 4 MiB
+  for both; building them takes 40 more bytes a row of one table, 2.5 MiB at the bound, freed before the replay
+  begins; item 629, BC-3736, test `the_restart_rule_holds_32_bytes_a_row`), and answers each gap of the stepped seconds
+  by binary searches over them: the latest start of each row's key within the merge gap after the row's end is
+  computed once, and a gap reads the largest of those of the rows that end in its window in a maximum tree (item 629,
+  BC-3723). The scan before it read every stored start up to the merge gap past each gap, so a crafted store of dense
+  sub-second ticks (each a gap) beside 131,072 rows cost about 100 s of CPU per plan (estimated). Test
+  `a_plan_over_dense_ticks_beside_many_rows_reads_a_bounded_number_of_values_per_gap`: 900 ticks 1 ms apart beside
+  20,000 rows of each table, 92 values read per gap where the scan read 100,000; the answers are the scan's (test
+  `the_restart_rule_answers_each_gap_as_the_scan_did`, 3,000 random cases of 32 gaps). The cases the rows do not
   show, and what each costs:
   - An engine restart without a gap (a caught panic, `Worker::restart`; the LE-02 rebind, `Worker::rebind`; a change
     of facts; a configuration reload): the replay continues the episodes the online engine ended there, and the

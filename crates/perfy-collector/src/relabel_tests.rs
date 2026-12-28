@@ -3862,3 +3862,232 @@ fn another_groups_undecodable_process_block_changes_no_relabelled_label() {
         "every second as the live classifier labelled it"
     );
 }
+
+/// What [`Restarts::between`] answered before item 629, by its scan: each stored start in `[next, last + 1 s + merge
+/// gap]` tested by a binary search over the sorted ends of its key. The reference of
+/// [`the_restart_rule_answers_each_gap_as_the_scan_did`].
+fn restart_by_scan(
+    rows: &[store::RowSpan],
+    before: Option<Timestamp>,
+    last: Timestamp,
+    next: Timestamp,
+    crash_tail: bool,
+) -> Restart {
+    let gaps = [
+        perfy_analyze::pipeline::EPISODE_MERGE_GAP_SECONDS * SECOND_US,
+        perfy_analyze::session::MERGE_GAP_SECONDS * SECOND_US,
+    ];
+    let of = |table: usize| rows.iter().filter(move |r| usize::from(r.session) == table);
+    let across = |table: usize| {
+        of(table).any(|r| r.start.micros() <= last.micros() && r.end.micros() > next.micros())
+    };
+    if across(0) {
+        return Restart::None;
+    }
+    let stop = last.micros().saturating_add(SECOND_US);
+    let after = before.map_or(i64::MIN, |b| b.micros().saturating_add(SECOND_US));
+    let shown = |table: usize| {
+        let gap = gaps[table];
+        let mut ends: HashMap<u64, Vec<i64>> = HashMap::new();
+        for r in of(table) {
+            ends.entry(r.key).or_default().push(r.end.micros());
+        }
+        for e in ends.values_mut() {
+            e.sort_unstable();
+        }
+        let hi = stop.saturating_add(gap);
+        of(table)
+            .filter(|r| r.start.micros() >= next.micros() && r.start.micros() <= hi)
+            .any(|r| {
+                ends.get(&r.key).is_some_and(|e| {
+                    let i = e.partition_point(|end| *end <= stop);
+                    i.checked_sub(1).and_then(|i| e.get(i)).is_some_and(|end| {
+                        *end > after && r.start.micros().saturating_sub(*end) <= gap
+                    })
+                })
+            })
+    };
+    if !across(1) && (crash_tail || shown(1)) {
+        Restart::Stop
+    } else if shown(0) {
+        Restart::Engine
+    } else {
+        Restart::None
+    }
+}
+
+/// Item 629 (BC-3723): the restart rule answers each gap by binary searches over arrays built once (the latest start
+/// of each row's key within the merge gap after its end, the earliest start from each end on) with the answer of the
+/// scan it replaced, over random rows (a few keys, so that rows of one key split, cross and nest; starts after their
+/// ends and the ends of the time range among them, as in a damaged or tampered store) and random gaps (sub-second, of
+/// whole seconds, around the merge gaps; with and without a previous gap and a crash's tail).
+#[test]
+fn the_restart_rule_answers_each_gap_as_the_scan_did() {
+    let mut shown = [0usize; 3];
+    perfy_testkit::check("relabel-restarts-by-search", 3000, |rng, _| {
+        let time = |rng: &mut perfy_testkit::rng::Rng| match rng.below(16) {
+            0 => rng.edgy_i64(),
+            1..=3 => rng.range_i64(0, 60) * SECOND_US,
+            _ => rng.range_i64(0, 60 * SECOND_US),
+        };
+        let n = rng.below(16);
+        let rows: Vec<store::RowSpan> = (0..n)
+            .map(|_| {
+                let start = time(rng);
+                let end = if rng.chance(0.9) {
+                    let longest = [2, 20, 90][usize::try_from(rng.below(3)).expect("index")];
+                    start.saturating_add(rng.range_i64(0, longest * SECOND_US))
+                } else {
+                    time(rng)
+                };
+                store::RowSpan {
+                    session: rng.chance(0.5),
+                    key: rng.below(4),
+                    start: Timestamp::from_micros(start),
+                    end: Timestamp::from_micros(end),
+                }
+            })
+            .collect();
+        let restarts = Restarts::new(&rows);
+        for _ in 0..32 {
+            // Half the gaps begin within 2 s of a row's end, where splits show.
+            let near = usize::try_from(rng.below(n.max(1)))
+                .ok()
+                .and_then(|i| rows.get(i));
+            let last = match near {
+                Some(r) if rng.chance(0.5) => r
+                    .end
+                    .micros()
+                    .saturating_sub(rng.range_i64(0, 2 * SECOND_US)),
+                _ => time(rng),
+            };
+            let step = match rng.below(4) {
+                0 => rng.range_i64(1, SECOND_US),
+                1 => rng.range_i64(2, 17) * SECOND_US,
+                2 => rng.range_i64(1, 80 * SECOND_US),
+                _ => time(rng).saturating_sub(last),
+            };
+            let next = last.saturating_add(step);
+            let before = rng
+                .chance(0.5)
+                .then(|| last.saturating_sub(rng.range_i64(1, 90 * SECOND_US)));
+            let crash = rng.chance(0.1);
+            let (before, last, next) = (
+                before.map(Timestamp::from_micros),
+                Timestamp::from_micros(last),
+                Timestamp::from_micros(next),
+            );
+            let found = restarts.between(before, last, next, crash);
+            let expected = restart_by_scan(&rows, before, last, next, crash);
+            if found != expected {
+                return Err(format!(
+                    "{found:?} where the scan gives {expected:?}: before {before:?}, last {last:?}, next {next:?}, \
+                     crash tail {crash}, rows {rows:?}"
+                ));
+            }
+            shown[match found {
+                Restart::None => 0,
+                Restart::Engine => 1,
+                Restart::Stop => 2,
+            }] += 1;
+        }
+        Ok(())
+    });
+    // Each answer came up often enough for the comparison to test it.
+    if perfy_testkit::prop::whole_campaigns() {
+        assert!(
+            shown.iter().all(|n| *n >= 500),
+            "answers (none, engine, stop): {shown:?}"
+        );
+    }
+}
+
+/// Item 629 (BC-3736, memory bound): the rows the restart rule holds for the whole replay take 32 bytes each, 2 MiB per
+/// table at `ROW_SPANS_MAX` (analytics.md section 11.3, TM-93); before the item they took about 10 MiB for both tables
+/// (estimated by the review of items 607 and 614: the sorted starts and a vector of ends per key in a hash map).
+#[test]
+fn the_restart_rule_holds_32_bytes_a_row() {
+    let n = store::ROW_SPANS_MAX;
+    let rows: Vec<store::RowSpan> = (0..2 * n)
+        .map(|i| {
+            let t = i64::try_from(i / 2).expect("index") * SECOND_US;
+            store::RowSpan {
+                session: i % 2 == 1,
+                key: u64::try_from(i).expect("index"),
+                start: Timestamp::from_micros(t),
+                end: Timestamp::from_micros(t + SECOND_US),
+            }
+        })
+        .collect();
+    assert_eq!(Restarts::new(&rows).held_bytes(), 2 * n * 32);
+}
+
+/// Item 629 (BC-3723): a store crafted with 900 ticks 1 ms apart in one second (each a gap of the stepped seconds,
+/// labelled by the live classifier, in the idle part of F10d where no stored row is across them) and 20,000 episodes
+/// (each of its own entity) and 20,000 sessions (of 255 workloads) starting 1 s after them, within the merge gaps of
+/// every one of those gaps. The plan of the 00:00 block asks the restart rule at each dense tick; each answer may read
+/// at most 12 values per level of a binary search over a table's rows (180 at 20,000 rows), counted by the plan
+/// ([`PlanStats::restart_reads`]): 901 gaps and 92 values a gap, measured. The scan before the item read every stored
+/// start up to the merge gap past each gap, with the binary search of its key's ends: 100,000 values a gap, 9.0e7 for
+/// the plan (measured with the scan instrumented the same way).
+#[test]
+fn a_plan_over_dense_ticks_beside_many_rows_reads_a_bounded_number_of_values_per_gap() {
+    const DENSE: i64 = 900;
+    const ROWS: i64 = 20_000;
+    let mut inputs: Vec<SecondInput> = f10d(0).into_iter().take(360).collect();
+    let dense: Vec<SecondInput> = (1..=DENSE)
+        .filter_map(|k| {
+            let mut i = inputs.get(200)?.clone();
+            i.t = Timestamp::from_micros(at(200).micros() + k * 1000);
+            Some(i)
+        })
+        .collect();
+    let at_201 = inputs.partition_point(|i| i.t <= at(200));
+    inputs.splice(at_201..at_201, dense);
+    let h = live("relabel-dense-ticks", &inputs, false);
+    let db = h.dir.join("perfy.db");
+    {
+        let (episodes, _) = rows(&db);
+        let Some(e) = episodes.first() else {
+            panic!("no live episode");
+        };
+        let mut conn = open(&db, Access::ReadWrite).expect("open");
+        let tx = conn.transaction().expect("tx");
+        for i in 0..ROWS {
+            let start = Timestamp::from_micros(at(202).micros() + i * 10);
+            let end = Timestamp::from_micros(start.micros() + 5);
+            let mut e = e.clone();
+            (e.start, e.end, e.entity) = (start, end, format!("crafted/{i}"));
+            perfy_store::labels::insert_episode(&tx, &e).expect("episode");
+            let s = SessionRow {
+                workload: u8::try_from(i % 255 + 1).expect("workload"),
+                start,
+                end,
+                seconds: 1,
+                version: e.version,
+                states: Vec::new(),
+                limiters: Vec::new(),
+                peaks: Vec::new(),
+                means: Vec::new(),
+                top: Vec::new(),
+                fps_p50: None,
+                fps_p1: None,
+                game: None,
+                fps_capped: None,
+            };
+            perfy_store::labels::insert_session(&tx, &s).expect("session");
+        }
+        tx.commit().expect("commit");
+    }
+    age(&db);
+    let stats = relabel_one(&db, at(0));
+    let per_level = 12 * (u64::from((ROWS as u64).ilog2()) + 1);
+    let per_gap = stats.restart_reads / stats.restart_gaps.max(1);
+    assert_eq!(
+        (stats.restart_gaps >= DENSE as u64, per_gap <= per_level),
+        (true, true),
+        "{} gaps, {} reads ({per_gap} a gap, bound {per_level})",
+        stats.restart_gaps,
+        stats.restart_reads
+    );
+}
