@@ -3289,19 +3289,38 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       and the 3 of the drive health with one read per disk series, the network's 2 reads per interface and one more,
       the power settings, the wired links, the free space, the drive writes, and the CPU telemetry's 3), one per drive
       (at most `advice_drive::DRIVES_MAX`, 64) during the drive-writes read with its up to 180 write-day reads, and
-      one per session at a time in the VRAM history (one read per GPU series). Their reads add up: the memory
-      holder's 40 reads alone could hold about 205,000 spans, each twice with its own copy of a cause. A holder now
-      keeps each series' extents once (a set) and the cause of its first span, which is all its readers use (the
-      seconds, the first cause, whether a window meets a span), and at most 4,096 extents in all
-      (`advice_reads::MAX_HELD_SPANS`); a series whose next extent finds the holder full is left out whole, one extent
-      from the start of its first span to the end of its last, named "more than 4096 stretches of the stored data read
-      do not decode or were moved to quarantine" (never fewer seconds than its spans hold). So an evaluation holds at
-      most 81 holders of 4,096 extents plus one per series, 16 bytes each plus the set's nodes; a span's cause is
-      shared (`Arc<str>`) by the spans of one row of a read and by every copy of a span; and the readers that gathered
-      the spans of many reads before adding them (the RAM's days, a drive's reads, the VRAM history's GPUs) add each
-      read's spans to a holder as they read (test
-      `eval_spans_tests::the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound`: 6,000 spans of 30
-      day reads, held as one extent where all 6,000 were held before). The
+      one per session at a time in the VRAM history (one read per GPU series), and in `workload_cmd::telemetry_read`
+      one for H1-01's RAM need (`memory_need`: `mem.commit`, `mem.total` and `mem.available` over each UTC day of its
+      window), one per AI session at a time (`ai_vram_peak`: one read per GPU series), one per NVMe episode at a time
+      (`nvme_throttle`) and one for the NVMe temperature peaks (`nvme_temp_peaks`: one read per episode and drive
+      series). Their reads add up: the memory holder's 40 reads alone could hold about 205,000 spans, each twice with
+      its own copy of a cause. A holder now keeps each series' extents once (a set) and the cause of its first span,
+      which is all its readers use (the seconds, the first cause, whether a window meets a span), and at most 4,096
+      extents in all (`advice_reads::MAX_HELD_SPANS`), or one per series when it holds more series, plus the one being
+      added. An extent that finds the holder full first halves the extents of the series that holds the most, the one
+      that filled it: its overlapping or touching extents are merged, then the smallest gaps between neighbouring
+      extents. A merged gap's seconds were read: they are recorded and left out of the series' seconds, so a series
+      still counts the seconds of its spans and keeps its own cause; a window that meets only a merged gap reads as
+      meeting a span (the SoC voltage's recent peak is then unknown, as next to a span). Two residuals remain past the
+      bound: a span added later inside a merged gap is taken as counted already, and the Inputs line's union of every
+      series leaves a merged gap out also where another series' span covers it (never fewer seconds than the series
+      with the most, never more than the union of the extents). So an evaluation holds at most 85 holders of 4,096
+      extents, or one per series, 16 bytes each plus the set's nodes; a span's cause is shared (`Arc<str>`) by the
+      spans of one row of a read and by every copy of a span; and the readers that gathered the spans of many reads
+      before adding them (the RAM's days, a drive's reads, the VRAM history's GPUs, and H1-01's days, an AI session's
+      GPUs and an NVMe episode's drives) add each read's spans to a holder as they read. Outside the holders,
+      `workload_cmd::cool_start_clock` keeps one UTC day's spans of the CPU series it reads in a list (a run left out
+      is named by the cause of the span that meets it), at most each read's bound times the series read that day, and
+      drops them at the day's end. Tests:
+      `eval_spans_tests::the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound` (6,000 spans of
+      30 day reads held within the bound, all 6,000 held before),
+      `past_the_bound_an_evaluation_reader_counts_the_seconds_of_its_spans` (their 30,000 s, where the series left out
+      whole from its first span to its last counted 2,585,205 s),
+      `a_full_holder_makes_room_in_the_series_that_filled_it` (a series of two spans keeps its 10 s and its cause,
+      where it was named "more than 4096 stretches" and counted 1,000,005 s),
+      `past_the_bound_a_holder_keeps_the_seconds_and_the_windows_of_its_spans`,
+      `a_holder_of_more_series_than_its_bound_keeps_about_one_extent_each` and `absorbed_holders_stay_within_the_bound`.
+      The
       per-second timeline's left-out seconds (`timeline::StoredRead::left_out`, item 625, BC-3710) give the union of
       the spans' pieces: the spans are taken in groups that share their ticks (past-bound spans first, then the spans
       holding skipped ticks and the spans of each block), each group cut once over each second of its spans, each

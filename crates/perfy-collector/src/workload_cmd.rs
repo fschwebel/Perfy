@@ -28,7 +28,7 @@
 //! interface; a disk's medium comes from the inventory's `disk.N.class` (by model), else from its NVMe health
 //! series.
 
-use crate::advice_reads::{SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
+use crate::advice_reads::{NotReadSeries, SeriesReads, UnreadSeconds, UnreadSlots, UnreadSpan};
 use crate::advice_timing::mark;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::workload_rules::{
@@ -1792,8 +1792,10 @@ fn memory_need(
         find(entries, "mem.total", "mem"),
         find(entries, "mem.available", "mem"),
     );
-    // Item 557 (BC-977): the spans of the days read whose data could not be read.
-    let mut unread: Vec<UnreadSpan> = Vec::new();
+    // Item 557 (BC-977): the spans of the days read whose data could not be read. Item 616 (review
+    // 616-robustness-1, BC-3771): added to a bounded holder as each day's read gives them, not gathered first (3
+    // series over the 31 days of the window).
+    let mut unread = NotReadSeries::default();
     let mut minutes = |e: &SeriesEntry, day: i64, pick: fn(&perfy_store::m4::Column) -> f64| {
         crate::advice_reads::query_known(
             view,
@@ -1806,7 +1808,7 @@ fn memory_need(
         )
         .map_err(ctx("memory"))
         .map(|(r, spans)| {
-            unread.extend(spans);
+            unread.add(&e.metric, &e.entity, &spans);
             r.columns
                 .iter()
                 .filter(|c| pick(c).is_finite())
@@ -1850,10 +1852,8 @@ fn memory_need(
         days.push((day, v));
     }
     if !unread.is_empty() {
-        stress.read.not_read.add(
-            crate::advice_reads::span_seconds(&unread),
-            unread.first().map(|u| &*u.cause),
-        );
+        let s = unread.seconds();
+        stress.read.not_read.add(s.seconds, s.cause.as_deref());
         return Ok((None, stress.read));
     }
     let full = days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
@@ -2837,18 +2837,17 @@ fn ai_vram_peak(
     let mut not_read = UnreadSeconds::default();
     for s in sessions.iter().filter(|s| s.workload == Workload::Ai) {
         let mut peak: Option<f64> = None;
-        let mut unread: Vec<UnreadSpan> = Vec::new();
+        // Item 616 (review 616-robustness-1, BC-3771): one bounded holder per session, each GPU's read added to it.
+        let mut unread = NotReadSeries::default();
         for e in &gpus {
             let (v, spans) = values(view, e, s.start, s.end)?;
-            unread.extend(spans);
+            unread.add(&e.metric, &e.entity, &spans);
             for v in v.into_values() {
                 peak = Some(peak.map_or(v, |p| p.max(v)));
             }
         }
-        not_read.add(
-            crate::advice_reads::span_seconds(&unread),
-            unread.first().map(|u| &*u.cause),
-        );
+        let u = unread.seconds();
+        not_read.add(u.seconds, u.cause.as_deref());
         if let Some(p) = peak.filter(|p| p.is_finite() && *p > 0.0) {
             peaks.push((s.start, p as u64));
         }
@@ -4166,7 +4165,8 @@ pub(crate) fn nvme_throttle(
         let (from, to) = throttle_window(ep, &thermal);
         let bound = throttle_bound(from, to);
         let mut counted: Option<u64> = None;
-        let mut unread: Vec<UnreadSpan> = Vec::new();
+        // Item 616 (review 616-robustness-1, BC-3771): one bounded holder per episode.
+        let mut unread = NotReadSeries::default();
         for (series, _) in counters.iter().filter(|(_, m)| *m == ep.resource.name) {
             crate::advice_cmd::checkpoint()?;
             let read = crate::advice_reads::read_known(
@@ -4176,16 +4176,14 @@ pub(crate) fn nvme_throttle(
                 Timestamp::from_micros(to.saturating_add(1)),
             )
             .map_err(|e| format!("disk.throttle.time: {e}"))?;
-            unread.extend(read.unread);
+            unread.add(&series.metric, &series.entity, &read.unread);
             let seconds =
                 throttle_seconds(read.points.iter().filter_map(|p| p.usable())).min(bound);
             counted = Some(counted.map_or(seconds, |c| c.max(seconds)));
         }
         if !unread.is_empty() {
-            not_read.add(
-                crate::advice_reads::span_seconds(&unread),
-                unread.first().map(|u| &*u.cause),
-            );
+            let u = unread.seconds();
+            not_read.add(u.seconds, u.cause.as_deref());
             continue;
         }
         if let Some(seconds) = counted {
@@ -4207,8 +4205,8 @@ pub(crate) fn nvme_temp_peaks(
 ) -> Result<(Vec<(String, f64)>, UnreadSeconds), String> {
     let mut peaks: BTreeMap<String, f64> = BTreeMap::new();
     // Item 530: the spans of every read, counted once at the end (two drives of one model, or two episodes, may read
-    // the same block). BOUND: one per block read that does not decode.
-    let mut unread: Vec<UnreadSpan> = Vec::new();
+    // the same block). Item 616 (review 616-robustness-1, BC-3771): BOUND: a holder's, `MAX_HELD_SPANS` extents.
+    let mut unread = NotReadSeries::default();
     let temps: Vec<(&SeriesEntry, String)> = entries
         .iter()
         .filter(|e| e.metric == "disk.temp")
@@ -4232,7 +4230,7 @@ pub(crate) fn nvme_temp_peaks(
                 Timestamp::from_micros(end.saturating_add(1)),
             )
             .map_err(|e| format!("disk.temp: {e}"))?;
-            unread.extend(read.unread);
+            unread.add(&series.metric, &series.entity, &read.unread);
             for v in read
                 .points
                 .iter()
@@ -4246,10 +4244,5 @@ pub(crate) fn nvme_temp_peaks(
             }
         }
     }
-    let mut not_read = UnreadSeconds::default();
-    not_read.add(
-        crate::advice_reads::span_seconds(&unread),
-        unread.first().map(|u| &*u.cause),
-    );
-    Ok((peaks.into_iter().collect(), not_read))
+    Ok((peaks.into_iter().collect(), unread.seconds()))
 }

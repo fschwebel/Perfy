@@ -1,6 +1,7 @@
 //! Item 616 (EVAL-SPANS-BOUND, BC-3770, BC-3771): the spans an Advice evaluation's readers hold across their reads
 //! (`advice_reads::NotReadSeries`) are bounded whatever the store holds: at most `MAX_HELD_SPANS` extents per holder,
-//! plus one per series left out whole. The bound is checked by counts (extents held), never by timings.
+//! or one per series with more series, and past the bound a holder still counts the seconds of its spans. The bound is
+//! checked by counts (extents held), never by timings.
 
 use crate::advice_reads::{MAX_HELD_SPANS, NotReadSeries, UnreadSpan};
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
@@ -45,10 +46,8 @@ fn spans(start: i64, n: i64, cause: &str) -> Vec<UnreadSpan> {
 /// 31 UTC days by `advice_cmd::soc_voltage`) has 200 moved ticks rows of its group in each of the 30 days after the
 /// first, each over 5 s: each of those days' reads gives 200 spans, 6,000 in all, more than `MAX_HELD_SPANS`. Before
 /// item 616 its holder kept all 6,000 (measured), each twice with its own cause; 1,024 such rows a day (each read's
-/// bound) would give 30,720.
-#[test]
-fn the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound() {
-    let dir = TestDir::new("eval-spans-616-soc");
+/// bound) would give 30,720. The SoC voltage read of that store.
+fn soc_read_of_6000_spans(dir: &TestDir) -> crate::advice_cmd::SocRead {
     let db = dir.join("perfy.db");
     let mut w = Writer::new(
         open(&db, Access::ReadWrite).expect("open"),
@@ -92,26 +91,48 @@ fn the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound() {
     let view = StoreView::open(&db).expect("view");
     let entries = view.series().expect("catalogue");
     let now = ts(T0 + 30 * DAY + 23 * 3_600);
-    let read = crate::advice_cmd::soc_voltage(&view, &entries, now).expect("read");
+    crate::advice_cmd::soc_voltage(&view, &entries, now).expect("read")
+}
+
+/// The store above: its 6,000 spans are held within the bound.
+#[test]
+fn the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound() {
+    let dir = TestDir::new("eval-spans-616-soc");
+    let read = soc_read_of_6000_spans(&dir);
+    assert!(
+        read.not_read.extents() <= MAX_HELD_SPANS,
+        "{}",
+        read.not_read.extents()
+    );
+}
+
+/// Review 616-correctness-1: past the bound, the SoC voltage's 6,000 spans of 5 s of the store above still count
+/// their own 30,000 s, not the about 2,585,000 s from the first span's start to the last span's end that the series
+/// left out whole counted (D2's note then said that the readings of about 30 days could not be read, and those
+/// seconds are read and folded into the peak), and keep the cause of the first span.
+#[test]
+fn past_the_bound_an_evaluation_reader_counts_the_seconds_of_its_spans() {
+    let dir = TestDir::new("eval-spans-616-soc-seconds");
+    let read = soc_read_of_6000_spans(&dir);
     let entry = read.not_read.entries();
     assert_eq!(
-        (
-            read.not_read.extents(),
-            entry.len(),
-            entry.first().is_some_and(|n| n.cause.starts_with(&format!(
-                "cpu.voltage.soc: more than {MAX_HELD_SPANS} stretches"
-            )) && n.seconds >= 6_000 * 5),
-        ),
-        (1, 1, true),
+        entry
+            .iter()
+            .map(|n| (
+                n.seconds,
+                n.cause.contains("cpu.voltage.soc") && !n.cause.contains("more than")
+            ))
+            .collect::<Vec<_>>(),
+        vec![(30_000, true)],
         "{entry:?}"
     );
 }
 
-/// A holder full of one series' extents leaves the next series out whole: one extent from the start of its first span
-/// to the end of its last, named by the bound, while the first series keeps its extents and an extent it already holds
-/// adds nothing.
+/// Review 616-correctness-2: a holder full of one series' extents makes room in that series, not in the next one: a
+/// series with two spans keeps their 10 s and its own cause, and the series that filled the holder keeps its seconds
+/// and its cause, within the bound.
 #[test]
-fn a_series_past_the_bound_is_held_as_one_extent_over_its_spans() {
+fn a_full_holder_makes_room_in_the_series_that_filled_it() {
     let mut held = NotReadSeries::default();
     let first = spans(
         0,
@@ -131,24 +152,61 @@ fn a_series_past_the_bound_is_held_as_one_extent_over_its_spans() {
         &[span(2_000_000, 2_000_005, "mem.available: another block")],
     );
     let entries = held.entries();
-    let available = entries.get(1).map(|n| (n.seconds, n.cause.clone()));
     assert_eq!(
-        (held.extents(), available),
         (
-            MAX_HELD_SPANS + 1,
-            Some((
-                1_000_005,
-                format!(
-                    "mem.available: more than {MAX_HELD_SPANS} stretches of the stored data read do not decode or \
-                     were moved to quarantine"
-                )
-            ))
+            held.extents() <= MAX_HELD_SPANS,
+            entries
+                .iter()
+                .map(|n| (n.seconds, n.cause.as_str()))
+                .collect::<Vec<_>>()
+        ),
+        (
+            true,
+            vec![
+                (5 * 4_096, "mem.commit: the block"),
+                (10, "mem.available: the block")
+            ]
         )
     );
 }
 
-/// Absorbing holders keeps the bound: the series of many holders, each under the bound, are held within it, and a
-/// series over it is held whole.
+/// Review 616-tests-2: past the bound the Inputs line's seconds of a holder are those of its spans (every series'
+/// union), and a window that meets a span still meets the holder: halving never loses a span.
+#[test]
+fn past_the_bound_a_holder_keeps_the_seconds_and_the_windows_of_its_spans() {
+    let mut held = NotReadSeries::default();
+    let added = spans(0, 3 * 4_096, "mem.commit: the block");
+    held.add("mem.commit", "mem", &added);
+    held.add(
+        "mem.available",
+        "mem",
+        &[span(1_000_000, 1_000_005, "mem.available: the block")],
+    );
+    assert_eq!(
+        (
+            held.seconds().seconds,
+            added
+                .iter()
+                .all(|s| held.meets(s.from, s.from.saturating_add(1)))
+        ),
+        (5 * 3 * 4_096 + 5, true)
+    );
+}
+
+/// A holder of more series than the bound keeps one extent per series at most, plus the one being added.
+#[test]
+fn a_holder_of_more_series_than_its_bound_keeps_about_one_extent_each() {
+    let mut held = NotReadSeries::default();
+    let series = MAX_HELD_SPANS + 4;
+    for k in 0..series {
+        let start = i64::try_from(k).expect("k") * 100;
+        held.add(&format!("m{k}"), "", &spans(start, 2, "the block"));
+    }
+    assert!(held.extents() <= series + 1, "{}", held.extents());
+}
+
+/// Absorbing holders keeps the bound and the seconds: the series of many holders, each under the bound, are held
+/// within it, with the seconds of their spans.
 #[test]
 fn absorbed_holders_stay_within_the_bound() {
     let mut all = NotReadSeries::default();
@@ -161,7 +219,10 @@ fn absorbed_holders_stay_within_the_bound() {
         );
         all.absorb(&own);
     }
-    assert_eq!(all.extents(), 1);
+    assert_eq!(
+        (all.extents() <= MAX_HELD_SPANS, all.seconds().seconds),
+        (true, 8 * 1_000 * 5)
+    );
 }
 
 /// Under the bound a holder keeps each extent once and the cause of each series' first span, as before item 616.

@@ -85,8 +85,10 @@
 //! Item 616 (EVAL-SPANS-BOUND, BC-3769, BC-3770, BC-3771): what an evaluation holds across its reads is bounded too.
 //! A span's cause is shared (`Arc<str>`) by the spans of one row of a read and by every copy of a span; a
 //! [`NotReadSeries`] keeps each series' extents once and its first cause, at most [`MAX_HELD_SPANS`] extents in all,
-//! a series past them left out whole (one extent over its spans, named by the bound); and the readers that gathered
-//! the spans of many reads before adding them (the RAM's days, a drive's reads, the VRAM history's GPUs) add each
+//! a full holder halving the extents of the series that holds the most (merging its smallest gaps, whose seconds it
+//! leaves out of the series' seconds: review 616-correctness-1 and 616-correctness-2); and the readers that gathered
+//! the spans of many reads before adding them (the RAM's days, a drive's reads, the VRAM history's GPUs, and H1-01's
+//! days, the AI sessions' GPUs and the NVMe episodes' drives of `workload_cmd`: review 616-robustness-1) add each
 //! read's spans to a holder as they read.
 
 use std::collections::BTreeSet;
@@ -622,28 +624,30 @@ pub(crate) fn unread_after(unread: &[UnreadSpan], t: i64) -> Vec<UnreadSpan> {
         .collect()
 }
 
-/// Item 616 (BC-3770): the extents that one [`NotReadSeries`] holds at most, all its series together, besides one per
-/// series held whole. A series whose next extent finds the holder full is left out whole from then on: one extent from
-/// the start of its first span to the end of its last ("more than 4096 stretches of the stored data read do not decode
-/// or were moved to quarantine"), never fewer seconds than its spans hold. One read gives at most its corrupt rows plus
-/// 5,120 spans (item 609), and the readers of an evaluation add many reads to one holder (the memory reader 5 series
-/// over 8 UTC days, the SoC voltage 31 days per series, a read per disk, interface, adapter or drive series of the
-/// catalogue, up to 180 day reads of drive writes), so the sum had no bound: the memory reader's 40 reads could hold
-/// about 205,000 spans, each twice and with its own copy of a cause of up to about 1 KB. A stored block reads as one
-/// span per window, so an ordinary store holds a few spans per series; a holder reaches the bound only with thousands
-/// of damaged or moved blocks in its windows. The holders of one evaluation (advisor.md §12.5a): 16 kept until the
-/// rules run, one per drive (at most `advice_drive::DRIVES_MAX`) during the drive-writes read, and one per session at
-/// a time in the VRAM history.
+/// Item 616 (BC-3770): the extents that one [`NotReadSeries`] holds at most, all its series together, or one per
+/// series when it holds more series (plus the one being added). An extent that finds the holder full first makes room
+/// in the series that holds the most extents, the one that filled it (review 616-correctness-2): its overlapping or
+/// touching extents are merged, then the smallest gaps between its neighbouring extents, until it holds half as many.
+/// The seconds of a gap merged are recorded and left out of the series' seconds, so its seconds stay those of its spans
+/// (review 616-correctness-1), its cause stays that of its first span, and a window that meets a merged gap reads as
+/// meeting a span ([`NotReadSeries::meets`]). One read gives at most its corrupt rows plus 5,120 spans (item 609), and
+/// the readers of an evaluation add many reads to one holder (the memory reader 5 series over 8 UTC days, the SoC
+/// voltage 31 days per series, a read per disk, interface, adapter or drive series of the catalogue, up to 180 day
+/// reads of drive writes, H1-01's 3 series over 31 days), so the sum had no bound: the memory reader's 40 reads could
+/// hold about 205,000 spans, each twice and with its own copy of a cause of up to about 1 KB. A stored block reads as
+/// one span per window, so an ordinary store holds a few spans per series; a holder reaches the bound only with
+/// thousands of damaged or moved blocks in its windows. The holders of one evaluation: advisor.md §12.5a.
 pub(crate) const MAX_HELD_SPANS: usize = 4_096;
 
 /// Item 530 (BC-977): the series of a reader whose samples did not all read, each with the spans of its blocks that do
 /// not decode within the windows it read, for the day-0 rules ([`perfy_analyze::advice::inputs::NotRead`]) and for the
 /// reader's Inputs line.
 ///
-/// Item 616 (BC-3770): BOUND: at most [`MAX_HELD_SPANS`] extents, every series together, plus one per series left out
-/// whole; a series keeps its extents (`[from, to)` µs, each once: a block read for two ranges is held once) and the
-/// cause of its first span, which is all its readers use (the seconds, the first cause, whether a window meets a
-/// span), not the spans with a cause each: 16 bytes per extent and the set's nodes, and one cause per series.
+/// Item 616 (BC-3770): BOUND: at most [`MAX_HELD_SPANS`] extents, every series together, or one per series with more
+/// series, plus the one being added; a series keeps its extents (`[from, to)` µs, each once: a block read for two
+/// ranges is held once), the seconds of the gaps merged into them and the cause of its first span, which is all its
+/// readers use (the seconds, the first cause, whether a window meets a span), not the spans with a cause each: 16
+/// bytes per extent and the set's nodes, and one cause per series.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct NotReadSeries {
     series: Vec<NotReadOf>,
@@ -657,13 +661,68 @@ struct NotReadOf {
     metric: String,
     /// As the rules name it: a disk's model (never its serial), `mem`, `sys`, `cpu/pkg0`, or empty.
     entity: String,
-    /// The cause of the first span added; once `whole`, that of the bound.
+    /// The cause of the first span added.
     cause: Arc<str>,
     /// The extents of the spans added, µs `[from, to)`, each once, in time order (a set, so that one already held is
     /// found without checking every extent: item 609, BC-3710).
     extents: BTreeSet<(i64, i64)>,
-    /// Past [`MAX_HELD_SPANS`]: one extent, from the start of the first span added to the end of the last.
-    whole: bool,
+    /// µs of the gaps between spans that [`NotReadOf::halve`] merged into one extent (none below
+    /// [`MAX_HELD_SPANS`]): seconds that were read, left out of the series' seconds. Residual: a span added later that
+    /// falls in such a gap is taken as counted already.
+    gaps: i64,
+}
+
+impl NotReadOf {
+    /// µs that the series' spans hold: the union of its extents less the gaps merged into them.
+    fn micros(&self) -> i64 {
+        extent_micros(self.extents.iter().copied())
+            .saturating_sub(self.gaps)
+            .max(0)
+    }
+
+    /// Merges the extents until at most `target` (at least one) are left: first those that overlap or touch, which
+    /// counts no second more, then the smallest gaps between neighbours (the earliest first among equal gaps), whose
+    /// seconds are added to [`NotReadOf::gaps`].
+    fn halve(&mut self, target: usize) {
+        let mut union: Vec<(i64, i64)> = Vec::with_capacity(self.extents.len());
+        for &(a, b) in &self.extents {
+            match union.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => union.push((a, b)),
+            }
+        }
+        let excess = union.len().saturating_sub(target.max(1));
+        if excess > 0 {
+            let mut gaps: Vec<(i64, usize)> = union
+                .windows(2)
+                .enumerate()
+                .filter_map(|(k, w)| match w {
+                    [x, y] => Some((y.0.saturating_sub(x.1), k)),
+                    _ => None,
+                })
+                .collect();
+            gaps.sort_unstable();
+            // `join[k]`: the extent `k` is merged with the next one.
+            let mut join = vec![false; union.len()];
+            for &(gap, k) in gaps.iter().take(excess) {
+                if let Some(j) = join.get_mut(k) {
+                    *j = true;
+                    self.gaps = self.gaps.saturating_add(gap.max(0));
+                }
+            }
+            let mut merged: Vec<(i64, i64)> = Vec::with_capacity(target);
+            let mut joining = false;
+            for (k, &(a, b)) in union.iter().enumerate() {
+                match merged.last_mut() {
+                    Some(last) if joining => last.1 = last.1.max(b),
+                    _ => merged.push((a, b)),
+                }
+                joining = join.get(k).copied().unwrap_or(false);
+            }
+            union = merged;
+        }
+        self.extents = union.into_iter().collect();
+    }
 }
 
 impl NotReadSeries {
@@ -678,12 +737,16 @@ impl NotReadSeries {
         }
     }
 
-    /// Adds every series of `other` with its extents and its cause (a drive's own reads to those of every drive).
+    /// Adds every series of `other` with its extents, its merged gaps and its cause (a drive's own reads to those of
+    /// every drive).
     pub(crate) fn absorb(&mut self, other: &NotReadSeries) {
         for s in &other.series {
             let i = self.series_of(&s.metric, &s.entity, &s.cause);
             for &x in &s.extents {
                 self.hold(i, x);
+            }
+            if let Some(own) = self.series.get_mut(i) {
+                own.gaps = own.gaps.saturating_add(s.gaps);
             }
         }
     }
@@ -702,40 +765,50 @@ impl NotReadSeries {
             entity: entity.to_owned(),
             cause: Arc::clone(cause),
             extents: BTreeSet::new(),
-            whole: false,
+            gaps: 0,
         });
         self.series.len().saturating_sub(1)
     }
 
-    /// Holds the extent `[a, b)` (µs) of the series of index `i`: once, or (the series left out whole, or the holder
-    /// full) by widening the series' one extent over it.
-    fn hold(&mut self, i: usize, (a, b): (i64, i64)) {
-        let full = self.held >= MAX_HELD_SPANS;
-        let Some(s) = self.series.get_mut(i) else {
+    /// Holds the extent `x` (µs `[from, to)`) of the series of index `i`, once; a holder full first makes room
+    /// ([`NotReadSeries::make_room`]).
+    fn hold(&mut self, i: usize, x: (i64, i64)) {
+        if self.series.get(i).is_none_or(|s| s.extents.contains(&x)) {
+            return;
+        }
+        if self.held >= MAX_HELD_SPANS {
+            self.make_room();
+        }
+        if let Some(s) = self.series.get_mut(i)
+            && s.extents.insert(x)
+        {
+            self.held = self.held.saturating_add(1);
+        }
+    }
+
+    /// Halves the extents of the series that holds the most (the first of those), the one that filled the holder
+    /// (review 616-correctness-2: a series with one or two spans stays exact). Nothing when every series holds one.
+    /// A halving frees half the extents of that series, so while one series holds most of the bound, a span added
+    /// moves few extents on average.
+    fn make_room(&mut self) {
+        let Some(s) = self.series.iter_mut().reduce(|a, b| {
+            if b.extents.len() > a.extents.len() {
+                b
+            } else {
+                a
+            }
+        }) else {
             return;
         };
-        if !s.whole && (!full || s.extents.contains(&(a, b))) {
-            if s.extents.insert((a, b)) {
-                self.held = self.held.saturating_add(1);
-            }
+        let before = s.extents.len();
+        if before < 2 {
             return;
         }
-        // The first extent starts first (the set is in order of start); the last end is looked for once, as the
-        // series is left out whole, and then among one extent.
-        let from = s.extents.first().map_or(a, |x| x.0.min(a));
-        let to = s.extents.iter().map(|x| x.1).fold(b, i64::max);
-        self.held = self.held.saturating_sub(s.extents.len()).saturating_add(1);
-        s.extents.clear();
-        s.extents.insert((from, to));
-        if !s.whole {
-            s.whole = true;
-            s.cause = format!(
-                "{}: more than {MAX_HELD_SPANS} stretches of the stored data read do not decode or were moved to \
-                 quarantine",
-                s.metric
-            )
-            .into();
-        }
+        s.halve(before / 2);
+        self.held = self
+            .held
+            .saturating_sub(before)
+            .saturating_add(s.extents.len());
     }
 
     /// Whether every series read.
@@ -743,7 +816,8 @@ impl NotReadSeries {
         self.series.is_empty()
     }
 
-    /// Whether a span of a series meets `[from, to)` (µs).
+    /// Whether a span of a series meets `[from, to)` (µs); past [`MAX_HELD_SPANS`], also a window that meets only a gap
+    /// merged between two spans ([`NotReadOf::halve`]), never less than the spans meet.
     pub(crate) fn meets(&self, from: i64, to: i64) -> bool {
         self.series
             .iter()
@@ -768,7 +842,7 @@ impl NotReadSeries {
             .map(|s| perfy_analyze::advice::inputs::NotRead {
                 metric: s.metric.clone(),
                 entity: s.entity.clone(),
-                seconds: extent_seconds(s.extents.iter().copied()),
+                seconds: micros_to_seconds(s.micros()),
                 cause: perfy_model::sanitize::text(&s.cause, 240),
                 oldest: false,
             })
@@ -776,11 +850,19 @@ impl NotReadSeries {
     }
 
     /// The seconds of the windows read that some series did not read (the union of every series' spans) and the
-    /// first cause, for an Inputs line ([`UnreadSeconds::suffix`]).
+    /// first cause, for an Inputs line ([`UnreadSeconds::suffix`]). Past [`MAX_HELD_SPANS`], the gaps merged into a
+    /// series' extents are left out, also where another series' span covers them; never fewer seconds than the series
+    /// with the most hold, never more than the union of the extents.
     pub(crate) fn seconds(&self) -> UnreadSeconds {
+        let union = extent_micros(self.series.iter().flat_map(|s| s.extents.iter().copied()));
+        let gaps = self
+            .series
+            .iter()
+            .fold(0_i64, |sum, s| sum.saturating_add(s.gaps));
+        let most = self.series.iter().map(NotReadOf::micros).max().unwrap_or(0);
         let mut out = UnreadSeconds::default();
         out.add(
-            extent_seconds(self.series.iter().flat_map(|s| s.extents.iter().copied())),
+            micros_to_seconds(union.saturating_sub(gaps).max(most).min(union)),
             self.series.first().map(|s| &*s.cause),
         );
         out
@@ -850,11 +932,16 @@ impl UnreadSlots {
 
 /// The seconds of the union of `spans`, the last one counted whole.
 pub(crate) fn span_seconds(spans: &[UnreadSpan]) -> u64 {
-    extent_seconds(spans.iter().map(|s| (s.from, s.to)))
+    micros_to_seconds(extent_micros(spans.iter().map(|s| (s.from, s.to))))
 }
 
-/// [`span_seconds`] of extents `[from, to)` (µs).
-fn extent_seconds(extents: impl Iterator<Item = (i64, i64)>) -> u64 {
+/// µs rounded up to whole seconds (none below zero).
+fn micros_to_seconds(us: i64) -> u64 {
+    u64::try_from(us.saturating_add(999_999).div_euclid(1_000_000)).unwrap_or(0)
+}
+
+/// The µs of the union of extents `[from, to)` (µs).
+fn extent_micros(extents: impl Iterator<Item = (i64, i64)>) -> i64 {
     let mut sorted: Vec<(i64, i64)> = extents.collect();
     sorted.sort_unstable();
     let mut total: i64 = 0;
@@ -866,7 +953,7 @@ fn extent_seconds(extents: impl Iterator<Item = (i64, i64)>) -> u64 {
             reached = b;
         }
     }
-    u64::try_from(total.saturating_add(999_999).div_euclid(1_000_000)).unwrap_or(0)
+    total
 }
 
 /// Item 609 (BC-3710): the union of some spans as disjoint stretches in time order, so that a reader that walks many
