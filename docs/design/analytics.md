@@ -873,14 +873,24 @@ before it runs as a service (AGENTS.md §6).
   still holds open is in no stored row: after each message, its thread notes the start of its open session and the
   earliest start of its open episodes in two atomics shared with the relabel worker (`relabel_worker::LiveLoad`,
   `note_open`; it never waits for the relabel), and each plan reads that note, then has the writer commit what its
-  queue holds (a flush, at most 30 s; a writer that does not answer makes the plan a transient error), and only then
-  opens its first read view. A row that the note no longer shows open was queued before the note, so the flush commits
-  it and the plan reads it; a row open since a second at or before a gap's last one is across that gap (item 626's
-  second review, BC-3850; tests `a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait`: before the fix a
-  GAME session open across two dropped seconds and a stall of the ticks past the block was cut at the gap and the plan
-  completed, so the live row written when it ended was deleted by the rewrite or stored beside the cut row, where the
-  plan now waits for it; `a_row_held_open_since_the_gaps_last_second_is_across_it`;
-  `a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient`). A rule on the gap's length was not used
+  queue holds, and only then opens its first read view. The plan gives the read turn back for that commit (no view is
+  open yet) and takes it again before the view, so a slow writer never holds an Explain or an Advice evaluation behind
+  the relabel; the flush is queued without waiting for room in the writer's queue (`try_flush`, asked again every
+  100 ms while the queue is full, BC-2203), and the wait for room and for the commit is at most 30 s in all, after
+  which the plan is a transient error. A row that the note no longer shows open was queued before the note, so the
+  flush commits it and the plan reads it; a row open since the last stepped second before a gap, or earlier, is across
+  that gap (a row opened during the gap is not; item 626's second review, BC-3850). On the service the case arises
+  under a session that does not pause the relabel (VM, MEDIA, AI or BUILD; a GAME or VR second pauses it for 70 s);
+  its tests drive the plan directly, with a GAME session from the F10d fixture, the rule being the same for every
+  workload: `a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait` (before the fix the session open
+  across two dropped seconds and a stall of the ticks past the block was cut at the gap and the plan completed, so the
+  live row written when it ended was deleted by the rewrite or stored beside the cut row, where the plan now waits for
+  it), `a_row_held_open_since_the_last_second_before_the_gap_is_across_it`,
+  `the_worker_reads_the_rows_held_open_before_it_flushes_the_writer` (the worker over the same store: the block stays
+  pending with the note, and is rewritten without it, or when the note is read after the flush),
+  `a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn`,
+  `the_flush_for_the_live_rows_is_bounded_on_a_full_queue` and
+  `a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient`. A rule on the gap's length was not used
   instead: the service's first restart after a failure waits 5 s, but a stall of the inputs can last longer, so such a
   rule would still read a long stall as a crash. At a crash's stop, the rewrite also stores the episodes and the
   session that the crash lost: the session ended at its last labelled second,

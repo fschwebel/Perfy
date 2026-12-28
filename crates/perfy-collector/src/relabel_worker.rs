@@ -43,7 +43,7 @@ use perfy_model::log::Logger;
 use perfy_model::time::Timestamp;
 use perfy_store::kept_blocks::DecodedBlocks;
 use perfy_store::relabel::{Applied, ChunkRead, PendingBlock, Rewrite};
-use perfy_store::writer_thread::{FrameSender, RelabelRefusal};
+use perfy_store::writer_thread::{FrameSender, QUEUE_FULL, RelabelRefusal};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -62,9 +62,11 @@ const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the full-disk check may wait for the writer's counters.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a plan waits for the writer to commit the rows the online classifier ended ([`Host::open_rows`]): as long
-/// as a registration.
+/// How long a plan waits for the writer to commit the rows the online classifier ended ([`Host::open_rows`]), the
+/// wait for room in its queue included: as long as a registration.
 const FLUSH_TIMEOUT: Duration = REGISTER_TIMEOUT;
+/// How often that flush is asked again while the writer's queue is full ([`flush_within`]).
+const QUEUE_RETRY: Duration = Duration::from_millis(100);
 /// A rewrite the store refuses this many times for a reason that may last records its block as failed (N3R-F05).
 pub const REFUSALS: u32 = 3;
 /// A block whose plans meet this many transient errors in a row is skipped until the process restarts (N3R-F19).
@@ -432,6 +434,18 @@ impl<'a> Pacer<'a> {
         self.end_step_keeping(kept)
     }
 
+    /// Gives the read turn back while `wait` waits for the writer thread (the writer's work is no read phase of the
+    /// relabel; read_turns.rs), then takes it again, after an Advice evaluation or an Explain that asked meanwhile;
+    /// `None` once stopped. The wait is not busy time. Called only between read views (no view open, no kept
+    /// blocks).
+    fn without_turn<T>(&mut self, wait: impl FnOnce(&AtomicBool) -> T) -> Option<T> {
+        self.turn.release();
+        let out = wait(self.stop);
+        let taken = self.turn.take(self.stop);
+        self.step_started = Instant::now();
+        (taken && !self.stop.load(Ordering::Relaxed)).then_some(out)
+    }
+
     /// Ends the current step whatever its length: sleeps for the budget, then waits while paused.
     pub fn end_step(&mut self) -> bool {
         self.end_step_keeping(&mut None)
@@ -463,8 +477,36 @@ pub trait Committer: Send + Sync {
     fn disk_full(&self) -> bool;
     /// Registers a series in the label group.
     fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String>;
-    /// Commits everything queued before the call and waits for the commit ([`Host::open_rows`]).
-    fn flush(&self) -> Result<(), String>;
+    /// Commits everything queued before the call and waits for the commit ([`Host::open_rows`]), at most
+    /// [`FLUSH_TIMEOUT`] in all, and less once `stop` is set ([`flush_within`]).
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String>;
+}
+
+/// Has the writer commit what was queued before, through `try_flush` (the request queued without waiting for room in
+/// the queue, BC-2203; its argument is the longest wait for the commit): while the queue is full, asks again every
+/// [`QUEUE_RETRY`]. Gives up at `timeout` in all (the queue still full, or the commit not answered in the time left),
+/// and at once when `stop` is set during a wait for room. A flush queued but not answered in time stays queued and is
+/// applied when the writer reads it.
+fn flush_within(
+    try_flush: impl Fn(Duration) -> Result<(), String>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        match try_flush(left) {
+            Err(e) if e == QUEUE_FULL => {
+                if left.is_zero() {
+                    return Err(format!("{e} for {} s", timeout.as_secs()));
+                }
+                if !wait(stop, left.min(QUEUE_RETRY)) {
+                    return Err("the relabel stops".to_owned());
+                }
+            }
+            other => return other,
+        }
+    }
 }
 
 impl Committer for FrameSender {
@@ -485,8 +527,8 @@ impl Committer for FrameSender {
         )
     }
 
-    fn flush(&self) -> Result<(), String> {
-        FrameSender::flush(self, FLUSH_TIMEOUT).map(|_| ())
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        flush_within(|left| self.try_flush(left).map(|_| ()), stop, FLUSH_TIMEOUT)
     }
 }
 
@@ -525,11 +567,16 @@ impl Host for WorkerHost<'_, '_> {
     }
 
     /// The note first, then the commit: a row that the note no longer shows open was handed to the writer's queue
-    /// before the note ([`LiveLoad::note_open`]), so before this flush, which commits it.
-    fn open_rows(&mut self) -> Result<OpenRows, String> {
+    /// before the note ([`LiveLoad::note_open`]), so before this flush, which commits it. The read turn is given back
+    /// for the flush (no view is open yet) and taken again before the plan's first view: a writer slow to commit, or
+    /// a full queue, never holds an Explain or an Advice evaluation behind the relabel.
+    fn open_rows(&mut self) -> Result<Option<OpenRows>, String> {
         let open = self.live.open_rows();
-        self.sender.flush()?;
-        Ok(open)
+        let sender = self.sender;
+        match self.pacer.without_turn(|stop| sender.flush(stop)) {
+            None => Ok(None),
+            Some(flushed) => flushed.map(|()| Some(open)),
+        }
     }
 }
 

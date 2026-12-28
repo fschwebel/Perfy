@@ -551,8 +551,8 @@ impl Committer for Refusing {
     fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
         Committer::register(&self.inner, desc)
     }
-    fn flush(&self) -> Result<(), String> {
-        Committer::flush(&self.inner)
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        Committer::flush(&self.inner, stop)
     }
 }
 
@@ -784,8 +784,8 @@ impl Committer for Discarding {
     fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
         Committer::register(&self.0, desc)
     }
-    fn flush(&self) -> Result<(), String> {
-        Committer::flush(&self.0)
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        Committer::flush(&self.0, stop)
     }
 }
 
@@ -917,8 +917,8 @@ impl Committer for NoRegistration {
         Err("injected fault: the registration is refused".to_owned())
     }
 
-    fn flush(&self) -> Result<(), String> {
-        Committer::flush(&self.0)
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        Committer::flush(&self.0, stop)
     }
 }
 
@@ -983,7 +983,7 @@ impl Committer for NoFlush {
         Committer::register(&self.0, desc)
     }
 
-    fn flush(&self) -> Result<(), String> {
+    fn flush(&self, _stop: &AtomicBool) -> Result<(), String> {
         Err("injected fault: the writer thread did not answer in time".to_owned())
     }
 }
@@ -1020,6 +1020,178 @@ fn a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient() {
             blocks
         ),
         "{status:?}"
+    );
+}
+
+/// The writer thread slow to commit a flush (a long daily job, a disk stall): `flush` waits until `release` is set or
+/// the worker stops, then commits.
+struct SlowFlush {
+    inner: FrameSender,
+    /// Set when a flush begins.
+    entered: AtomicBool,
+    release: AtomicBool,
+}
+
+impl Committer for SlowFlush {
+    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        Committer::relabel(&self.inner, rewrite)
+    }
+
+    fn disk_full(&self) -> bool {
+        false
+    }
+
+    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
+        Committer::register(&self.inner, desc)
+    }
+
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        self.entered.store(true, Ordering::Release);
+        let deadline = Instant::now() + STATE_WAIT;
+        while !self.release.load(Ordering::Acquire)
+            && !stop.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Committer::flush(&self.inner, stop)
+    }
+}
+
+/// Item 626's third review (626-correctness-1, BC-2203): the plan gives the read turn back while it waits for the writer
+/// to commit the rows the online classifier ended (`WorkerHost::open_rows`), so an Explain asked during that wait takes
+/// its turn before its deadline. Before, the flush ran with the turn held, and the Explain waited until its deadline
+/// for as long as the writer took to commit.
+#[test]
+fn a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn() {
+    let mut rig = Rig::new("relabel-slow-flush");
+    let turns = Arc::new(crate::read_turns::ReadTurns::default());
+    rig.turns = Some(Arc::clone(&turns));
+    let slow = Arc::new(SlowFlush {
+        inner: rig.sender(),
+        entered: AtomicBool::new(false),
+        release: AtomicBool::new(false),
+    });
+    let mut worker = rig.worker(Arc::clone(&slow) as Arc<dyn Committer>);
+    let deadline = Instant::now() + STATE_WAIT;
+    while !slow.entered.load(Ordering::Acquire) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let entered = slow.entered.load(Ordering::Acquire);
+    let took = turns
+        .explain(Instant::now() + Duration::from_secs(3))
+        .is_some();
+    slow.release.store(true, Ordering::Release);
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (entered, took),
+        (true, true),
+        "(a flush began, an Explain asked during it took its turn)\n{status:?}"
+    );
+}
+
+/// Item 626's third review (626-robustness-1, BC-2203): the flush for the live rows never waits for room in the
+/// writer's queue unbounded: while the queue is full it asks again every [`QUEUE_RETRY`] and gives up at its timeout
+/// with the queue's error, and at once when the worker stops.
+#[test]
+fn the_flush_for_the_live_rows_is_bounded_on_a_full_queue() {
+    let timeout = Duration::from_millis(400);
+    let asked = AtomicU32::new(0);
+    let full = |_left: Duration| {
+        asked.fetch_add(1, Ordering::Relaxed);
+        Err(QUEUE_FULL.to_owned())
+    };
+    let start = Instant::now();
+    let answer = flush_within(full, &AtomicBool::new(false), timeout);
+    let took = start.elapsed();
+    let stopped_at = Instant::now();
+    let stopped = flush_within(full, &AtomicBool::new(true), timeout);
+    let stopped_took = stopped_at.elapsed();
+    assert_eq!(
+        (
+            answer.is_err_and(|e| e.starts_with(QUEUE_FULL)),
+            took >= timeout && took < timeout + Duration::from_secs(5),
+            asked.load(Ordering::Relaxed) >= 3,
+            stopped.is_err(),
+            stopped_took < timeout,
+        ),
+        (true, true, true, true, true),
+        "(the queue's error, given up at the timeout, asked again, an error on a stop, at once) took {took:?}, asked \
+         {asked:?}, stopped after {stopped_took:?}"
+    );
+}
+
+/// The writer thread over which the online classifier ends its open rows right after each flush: the note it leaves
+/// shows none open. A host that read the note after the flush would read none open and miss them (neither committed by
+/// that flush nor open in the note it read).
+struct NotingFlush {
+    inner: FrameSender,
+    live: Arc<LiveLoad>,
+}
+
+impl Committer for NotingFlush {
+    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        Committer::relabel(&self.inner, rewrite)
+    }
+
+    fn disk_full(&self) -> bool {
+        false
+    }
+
+    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
+        Committer::register(&self.inner, desc)
+    }
+
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        let flushed = Committer::flush(&self.inner, stop);
+        self.live.note_open(crate::relabel::OpenRows::default());
+        flushed
+    }
+}
+
+/// Item 626's third review (626-tests-1, BC-3850): the worker's host reads the rows the online classifier holds open
+/// from the live load the worker was given, before it has the writer commit (`WorkerHost::open_rows`). Over the store of
+/// `relabel::tests::a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait`, the session noted open keeps
+/// the 00:00 block pending (not ready), and without the note the block is rewritten. A host that dropped the note, or
+/// read it after the flush (the note then shows none open), rewrites the block in both cases.
+#[test]
+fn the_worker_reads_the_rows_held_open_before_it_flushes_the_writer() {
+    let outcome = |name: &str, noted: bool| {
+        let crate::relabel::tests::HeldAcross { dir, db, held, .. } =
+            crate::relabel::tests::held_open_across(name);
+        let mut rig = Rig::open(dir, db);
+        let live = Arc::new(LiveLoad::default());
+        if noted {
+            live.note_open(held);
+        }
+        let committer = Arc::new(NotingFlush {
+            inner: rig.sender(),
+            live: Arc::clone(&live),
+        });
+        let mut worker = rig.worker_with(committer, live, Arc::new(|| false));
+        let deadline = Instant::now() + STATE_WAIT;
+        let mut status = worker.status();
+        while status.totals.blocks + status.totals.not_ready == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            status = worker.status();
+        }
+        worker.stop();
+        rig.shutdown();
+        (
+            held.session.is_some(),
+            status.totals.blocks,
+            status.totals.not_ready,
+        )
+    };
+    assert_eq!(
+        (
+            outcome("relabel-worker-open-noted", true),
+            outcome("relabel-worker-open-none", false),
+        ),
+        ((true, 0, 1), (true, 1, 0)),
+        "((a session held open, blocks rewritten, blocks not ready) with the note, without it)"
     );
 }
 

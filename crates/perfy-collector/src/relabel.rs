@@ -173,15 +173,16 @@ pub trait Host {
     /// The rows the online classifier of this process holds open ([`OpenRows`]), asked before the plan opens its first
     /// read view: every row it ended before must then be committed, so that the plan reads each row of the live
     /// classifier, as stored or as open (item 626's second review, BC-3850). `Err`: they cannot be told (the writer
-    /// did not commit in time), and the plan stops as at a read error. By default none (no online classifier runs).
-    fn open_rows(&mut self) -> Result<OpenRows, String> {
-        Ok(OpenRows::default())
+    /// did not commit in time), and the plan stops as at a read error; `Ok(None)`: the host stops, as when
+    /// [`Host::pace`] returns false. By default none (no online classifier runs).
+    fn open_rows(&mut self) -> Result<Option<OpenRows>, String> {
+        Ok(Some(OpenRows::default()))
     }
 }
 
 /// The starts of the rows the online classifier holds open (item 626's second review, BC-3850): it writes an episode
-/// or a session only when it ends (`analytics::Worker::emit`), so these are in no stored row yet. A row open since a
-/// second at or before a gap's last one is across that gap ([`Restarts`]).
+/// or a session only when it ends (`analytics::Worker::emit`), so these are in no stored row yet. A row open since the
+/// last stepped second before a gap, or earlier, is across that gap; one opened during the gap is not ([`Restarts`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpenRows {
     /// The earliest start of an open episode run (a run under way, or one waiting for its merge gap).
@@ -340,8 +341,8 @@ pub(crate) fn sealed_end(
 ///
 /// Item 626's second review (BC-3850): the online classifier writes a row only when it ends, so a row it still holds
 /// open is in no stored row. Each table's earliest open start ([`OpenRows`], asked of this process's analytics thread
-/// before the plan's first view, [`Host::open_rows`]) counts as a row across every gap whose last second is at or after
-/// it: a drop in the last seconds of a run before a gap of the ticks, under a session or an episode still open from
+/// before the plan's first view, [`Host::open_rows`]) counts as a row across every gap whose last stepped second
+/// before it is at or after that start: a drop in the last seconds of a run before a gap of the ticks, under a session or an episode still open from
 /// the block, is then no stop. Before, the replay cut the session there and the plan completed, and the live row,
 /// written when it ended, was deleted by the rewrite or stored beside the cut row.
 ///
@@ -516,7 +517,8 @@ impl Restarts {
     }
 
     /// Whether a row of table `k` (episodes 0, sessions 1), stored or held open by the online classifier, is across
-    /// the gap from `last` to `next` (µs).
+    /// the gap from `last` to `next` (µs): a row held open is across it when it opened at `last`, the stepped second
+    /// before the gap, or earlier.
     fn across(&self, k: usize, last: i64, next: i64, reads: &mut u64) -> bool {
         self.open
             .get(k)
@@ -879,9 +881,12 @@ pub(crate) fn plan_block_with(
 ) -> Result<Planned, PlanError> {
     // Before the first view (item 626's second review, BC-3850): the rows the online classifier ended before this are
     // committed by then, and those it still holds open are these.
-    let open = host.open_rows().map_err(|e| {
+    let Some(open) = host.open_rows().map_err(|e| {
         PlanError::Transient(format!("the rows the online classifier holds open: {e}"))
-    })?;
+    })?
+    else {
+        return Ok(Planned::Stopped);
+    };
     let view = sealed(db)?;
     let Some(labels) = view.label_series().map_err(ctx("label series"))? else {
         return Ok(Planned::Nothing);

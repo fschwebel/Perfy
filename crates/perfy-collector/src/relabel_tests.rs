@@ -396,8 +396,8 @@ impl Host for TestHost<'_> {
         self.progress.push(ticks);
     }
 
-    fn open_rows(&mut self) -> Result<OpenRows, String> {
-        Ok(self.open)
+    fn open_rows(&mut self) -> Result<Option<OpenRows>, String> {
+        Ok(Some(self.open))
     }
 }
 
@@ -3641,12 +3641,12 @@ fn a_long_drop_inside_a_run_of_ticks_is_not_a_stop() {
     );
 }
 
-/// Item 626's second review (BC-3850): a row the online classifier holds open since a second at or before the gap's
-/// last one (1000 s) is across the gap, as a stored row is: after a crash's tail, an open session shows no stop, and an
-/// open episode no restart, whatever the stored rows split there show. A row open since a later second (begun after
-/// the gap) is not across it.
+/// Item 626's second review (BC-3850): a row the online classifier holds open since the last stepped second before the
+/// gap (1000 s; the gap's first second is 1001 s) or earlier is across the gap, as a stored row is: after a crash's
+/// tail, an open session shows no stop, and an open episode no restart, whatever the stored rows split there show. A
+/// row open since a later second (begun during the gap or after it) is not across it.
 #[test]
-fn a_row_held_open_since_the_gaps_last_second_is_across_it() {
+fn a_row_held_open_since_the_last_second_before_the_gap_is_across_it() {
     let split_sessions = [
         store::RowSpan {
             session: true,
@@ -3767,12 +3767,76 @@ fn the_online_classifier_notes_the_rows_it_holds_open_until_it_stores_them() {
 /// fix the gap after them showed a stop: the replay cut its session and episodes at 04:05:00 and the plan completed,
 /// so the live rows, written when they end, were deleted by the rewrite or stored beside the cut ones. With the rows
 /// the online classifier holds open, the gap shows no stop, the replay's session runs on to the end of the sealed
-/// data and the plan waits (NotReady); with none open (a real crash) it still reads the stop.
+/// data and the plan waits (NotReady); with none open (a real crash) it still reads the stop. The test drives the plan
+/// directly: on the service a GAME second pauses the relabel for 70 s (`relabel_worker::LOAD_WINDOW`), so the case
+/// arises under a session that does not pause it (VM, MEDIA, AI or BUILD); the rule does not depend on the workload.
 #[test]
 fn a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait() {
+    let HeldAcross {
+        dir: _dir,
+        db,
+        held,
+        stored_across,
+        set_back,
+        gap: g,
+    } = held_open_across("relabel-open-across");
+    let plan = |rows: OpenRows| {
+        let mut w = writer(&db);
+        let mut host = TestHost::new(&mut w);
+        host.open = rows;
+        match plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host) {
+            Ok(Planned::Rewrite(r, _)) => {
+                format!(
+                    "a rewrite, its sessions ending at {:?}",
+                    r.sessions.iter().map(|s| s.end).collect::<Vec<_>>()
+                )
+            }
+            other => format!("{other:?}"),
+        }
+    };
+    assert_eq!(
+        (
+            held.session.is_some_and(|s| s < at(4 * 3600)),
+            stored_across,
+            set_back >= 2,
+            plan(held),
+            plan(OpenRows::default()),
+        ),
+        (
+            true,
+            false,
+            true,
+            "Ok(NotReady)".to_owned(),
+            format!("a rewrite, its sessions ending at {:?}", [at(g)]),
+        ),
+        "(a session open from the 00:00 block, a stored row across the gap, the seal marks set back, the plan with the \
+         open rows, the plan without)"
+    );
+}
+
+/// The store of [`a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait`] (item 626's second review,
+/// restarts-1), for a plan or a worker.
+pub(crate) struct HeldAcross {
+    pub dir: TestDir,
+    pub db: PathBuf,
+    /// The rows the online classifier held open when the collector crashed.
+    pub held: OpenRows,
+    /// Whether a stored row of the live store is across the gap.
+    pub stored_across: bool,
+    /// The seal marks set back to 04:15.
+    pub set_back: usize,
+    /// The last stepped second before the gap (seconds after T0).
+    pub gap: i64,
+}
+
+/// Builds [`HeldAcross`] in a directory named `name`: F10d across 04:00, 04:05:00 and 04:05:01 fed without the
+/// classifier seeing them, no tick for 04:05:02 to 04:05:04, the open rows read, then a crash (the open rows are never
+/// stored) and a seal; in a copy, the 00:00 block's `label.version` chunk spoiled and moved, and the seal marks set
+/// back to 04:15.
+pub(crate) fn held_open_across(name: &str) -> HeldAcross {
     let g = 4 * 3600 + 300;
     let inputs = f10d_resumed(g + 1, g + 5);
-    let mut h = Harness::new("relabel-open-across-live", true);
+    let mut h = Harness::new(&format!("{name}-live"), true);
     for i in &inputs {
         if i.t >= at(g) && i.t < at(g + 2) {
             h.feed_unclassified(i);
@@ -3788,7 +3852,7 @@ fn a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait() {
     writer(&live_db)
         .seal_due(Timestamp::from_secs((last / DAY_S + 1) * DAY_S + 3600))
         .expect("seal");
-    let dir = TestDir::new("relabel-open-across");
+    let dir = TestDir::new(name);
     let db = copy(&live_db, &dir);
     assert_eq!(spoil_chunks(&db, "label.version", at(0)), 1);
     assert_eq!(move_spoiled(&db, at(0)), 1);
@@ -3799,41 +3863,17 @@ fn a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait() {
             [at(g + 600).micros()],
         )
         .expect("seal marks");
-    let plan = |rows: OpenRows| {
-        let mut w = writer(&db);
-        let mut host = TestHost::new(&mut w);
-        host.open = rows;
-        match plan_block(&db, at(0), NOW, &ClassifierConfig::default(), &mut host) {
-            Ok(Planned::Rewrite(r, _)) => {
-                format!(
-                    "a rewrite, its sessions ending at {:?}",
-                    r.sessions.iter().map(|s| s.end).collect::<Vec<_>>()
-                )
-            }
-            other => format!("{other:?}"),
-        }
-    };
-    let crash_rows_across = keyed_rows(&live_db)
+    let stored_across = keyed_rows(&live_db)
         .iter()
         .any(|r| r.2 <= at(g + 1) && r.3 > at(g + 5));
-    assert_eq!(
-        (
-            held.session.is_some_and(|s| s < at(4 * 3600)),
-            crash_rows_across,
-            set_back >= 2,
-            plan(held),
-            plan(OpenRows::default()),
-        ),
-        (
-            true,
-            false,
-            true,
-            "Ok(NotReady)".to_owned(),
-            format!("a rewrite, its sessions ending at {:?}", [at(g)]),
-        ),
-        "(a session open from the 00:00 block, a stored row across the gap, the seal marks set back, the plan with the \
-         open rows, the plan without)"
-    );
+    HeldAcross {
+        dir,
+        db,
+        held,
+        stored_across,
+        set_back,
+        gap: g,
+    }
 }
 
 /// Item 607's review (BC-3721): the stored rows show a stop of the collector in a gap of the stepped seconds when a row
