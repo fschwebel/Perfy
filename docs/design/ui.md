@@ -1265,7 +1265,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the millivolt, clocks are written to 10 MHz in GHz). Automatic bounds that would hold fewer than two marks of the
   least step reach its multiples around the drawn values (`axis::least_reach`, `chart::value_bounds`): a SoC voltage
   that moves between 1.1004 and 1.1006 V is drawn between "1.100 V" and "1.101 V", nearly flat, and a clock that
-  moves by 3 MHz between "4.60 GHz" and "4.61 GHz". A flat line keeps egui_plot's widening by the time span. Without
+  moves by 3 MHz between "4.60 GHz" and "4.61 GHz". A flat line on an axis that does not start at zero reaches one
+  least step either side of its value (item 525): a flat 1.2 V over 15 minutes is drawn between 1.199 and 1.201 V with
+  the marks "1.199 V", "1.200 V" and "1.201 V", where egui_plot's widening by the time span drew it between about
+  -449 and 451 V with the marks -250, 0 and 250 V; a flat value off the multiples gets the two around it, and units
+  that start at zero, ratios, temperatures and charts of two units keep their bounds. Without
   the 2.5 step at the least step's decade, the steps there go from 2 to 5 units of the last decimal; a step that gives
   fewer than two marks gives way to a finer one wherever egui_plot labels its marks (more than 20 points apart,
   `axis::VALUE_LABEL_SHOWN`), not only from 24 points as for a third mark, so on a plot of 100 points or more any

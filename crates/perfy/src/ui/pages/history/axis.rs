@@ -549,11 +549,11 @@ pub(super) fn least_marks(lo: f64, hi: f64, decimals: usize) -> usize {
 
 /// The values the automatic bounds of an axis whose unit is written with `decimals` reach for drawn values from `lo`
 /// to `hi` (item 314): the multiple of its least step ([`least_step`]) at or below `lo` and the one at or above `hi`,
-/// so that two marks frame the values. `None` when the two are one multiple (`lo` and `hi` one value on a multiple),
-/// or for values that are not finite or not in order. A flat value off the multiples, a stored 1.1 V for one
-/// (1.100 000 023 8 as an `f32`), gets the two around it: the caller keeps flat lines, which egui_plot widens by the
-/// time span, out of the reach (`chart::value_bounds` asks for it only when the bounds egui_plot would show hold fewer
-/// than two marks of the step).
+/// so that two marks frame the values. Values that are one multiple (a flat 1.2 V) get the multiple one step either
+/// side, so that a flat line is drawn between 1.199 and 1.201 V, not over egui_plot's widening by the time span
+/// (item 525). A flat value off the multiples, a stored 1.1 V for one (1.100 000 023 8 as an `f32`), gets the two
+/// around it. `None` for values that are not finite or not in order, and for a magnitude so large that a step either
+/// side is lost in its rounding (an absurd 1e30, which `chart::value_bounds` bounds as BC-2962 does).
 pub(super) fn least_reach(lo: f64, hi: f64, decimals: usize) -> Option<(f64, f64)> {
     if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
         return None;
@@ -569,7 +569,10 @@ pub(super) fn least_reach(lo: f64, hi: f64, decimals: usize) -> Option<(f64, f64
         }
     };
     let (a, b) = (lo / least, hi / least);
-    let (below, above) = (on_grid(a, a.floor()) * least, on_grid(b, b.ceil()) * least);
+    let (mut below, mut above) = (on_grid(a, a.floor()) * least, on_grid(b, b.ceil()) * least);
+    if below == above {
+        (below, above) = (below - least, above + least);
+    }
     (below.is_finite() && above.is_finite() && below < above).then_some((below, above))
 }
 
@@ -1273,11 +1276,11 @@ mod tests {
     }
 
     /// Item 314: the reach of automatic bounds is the multiple of the least step at or below the values and the one at
-    /// or above them, also for a flat value off the multiples (a stored 1.1 V is 1.100 000 023 8 as an `f32`), and
-    /// none only for one value on a multiple, or values that are not finite or not in order: the caller keeps flat
-    /// lines out (`chart::value_bounds`).
+    /// or above them, also for a flat value off the multiples (a stored 1.1 V is 1.100 000 023 8 as an `f32`). Item
+    /// 525: one value on a multiple gets the multiple one step either side. None for values that are not finite or
+    /// not in order, and for a magnitude where a step is lost in rounding (1e30).
     #[test]
-    fn the_reach_is_the_multiples_around_the_values_unless_they_are_one_multiple() {
+    fn the_reach_is_the_multiples_around_the_values_and_a_step_either_side_of_one_multiple() {
         let close = |got: Option<(f64, f64)>, want: (f64, f64)| matches!(got, Some((a, b)) if (a - want.0).abs() < 1e-12 && (b - want.1).abs() < 1e-12);
         let stored = f64::from(1.1f32);
         for (lo, hi, want) in [
@@ -1286,13 +1289,15 @@ mod tests {
             (1.1004, 1.1004, (1.100, 1.101)),
             (stored, stored, (1.100, 1.101)),
             (1.1, 1.1013, (1.100, 1.102)),
+            (1.2, 1.2, (1.199, 1.201)),
+            (0.0, 0.0, (-0.001, 0.001)),
+            (-1.2, -1.2, (-1.201, -1.199)),
         ] {
             let got = least_reach(lo, hi, 3);
             assert!(close(got, want), "{lo}..{hi}: {got:?}");
         }
         for (lo, hi) in [
-            (1.1, 1.1),
-            (0.0, 0.0),
+            (1e30, 1e30),
             (1.2, 1.1),
             (f64::NAN, 1.1),
             (1.1, f64::INFINITY),

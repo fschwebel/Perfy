@@ -842,7 +842,9 @@ pub(super) struct ValueBounds {
 /// default symmetric one around 0 ("-250 fps" for a frame rate). Automatic bounds that would hold fewer than two marks
 /// of the axis's least step reach the step's multiples around the drawn values (`axis::least_reach`, item 314): the
 /// axis marks no step finer than its unit's last decimal (`axis::value_grid`), and a voltage that moves by 0.4 mV is
-/// drawn between "1,100 V" and "1,101 V", not over the whole plot with no mark. Bounds of no height at their magnitude
+/// drawn between "1,100 V" and "1,101 V", not over the whole plot with no mark. A flat line on an axis that does not
+/// start at zero reaches a step either side of its value (a flat 1.2 V between 1.199 and 1.201 V, item 525), where
+/// egui_plot widens it by the time span (about -449 to 451 V over 15 minutes). Bounds of no height at their magnitude
 /// (an absurd reading of 1e30 in every column, where egui_plot's widening by the time span is lost) are fixed a
 /// millionth of their magnitude either side instead: egui_plot takes them for invalid and its debug build asserts
 /// (BC-2962).
@@ -876,7 +878,10 @@ pub(super) fn value_bounds(
     let drawn = tails.map_or((min, max), |(a, b)| (min.min(a), max.max(b)));
     if fixed.is_none() {
         let (lo, hi) = shown_bounds(&bounds, drawn, span);
-        if least_marks(lo, hi, decimals) < 2
+        // A flat line on an axis that does not start at zero is widened by egui_plot to the time span, far from its
+        // value: it reaches a step either side instead (item 525).
+        let flat = !zero && drawn.0 == drawn.1;
+        if (flat || least_marks(lo, hi, decimals) < 2)
             && let Some((below, above)) = least_reach(drawn.0, drawn.1, decimals)
         {
             bounds.include[2] = Some(below);
@@ -3098,8 +3103,8 @@ mod tests {
 
     /// BC-2962 (item 293): values of no height at their magnitude (an absurd reading of 1e30 in every column, on a
     /// temperature chart's fixed bounds or on automatic ones) get bounds of a height, fixed a millionth of their
-    /// magnitude either side, which egui_plot takes as valid; values with a height, and a flat line that the time
-    /// span widens, keep their bounds. Before, egui_plot's debug build asserted on the bounds 1e30 to 1e30.
+    /// magnitude either side, which egui_plot takes as valid; values with a height keep their bounds, and so does
+    /// the flat 1e30 of item 525's rule. Before, egui_plot's debug build asserted on the bounds 1e30 to 1e30.
     #[test]
     fn bounds_of_no_height_at_their_magnitude_get_one() {
         let valid = |b: &ValueBounds, drawn: (f64, f64)| {
@@ -3138,12 +3143,9 @@ mod tests {
             }
         );
         assert_eq!(
-            value_bounds(Unit::Volt, 1.0, 3, None, (1.2, 1.2), None, 900.0),
-            ValueBounds {
-                fixed: None,
-                include: [None; 4]
-            },
-            "a flat line keeps egui_plot's widening by the time span"
+            value_bounds(Unit::Volt, 1.0, 3, None, (1e30, 1e30), None, 900.0).include,
+            [None; 4],
+            "item 525: a step either side of 1e30 is lost in rounding: the fixed bounds above stand"
         );
         assert_eq!(
             value_bounds(
@@ -3169,8 +3171,7 @@ mod tests {
     /// between 1.1004 and 1.1006 V reaches 1.100 and 1.101 V; a clock between 4.601 and 4.604 GHz reaches 4.60 and
     /// 4.61 GHz; a fractional count near zero reaches 0.01, and so does a power of 1e-38 W (BC-3380: within a whole
     /// number's tolerance with an absolute floor, it was taken for zero and reached nothing); with live samples too.
-    /// Bounds that hold two marks of the step already, and a flat line, which the time span widens, keep egui_plot's
-    /// automatic bounds.
+    /// Bounds that hold two marks of the step already keep egui_plot's automatic bounds.
     #[test]
     fn automatic_bounds_reach_two_marks_of_the_least_step() {
         let reach = |unit: Unit, decimals: usize, drawn: (f64, f64), tails: Option<(f64, f64)>| {
@@ -3197,7 +3198,6 @@ mod tests {
             (Unit::Volt, 3, (1.100, 1.101)),
             (Unit::Volt, 3, (1.1, 1.3)),
             (Unit::Hertz, 2, (4.61, 5.52)),
-            (Unit::Volt, 3, (1.1004, 1.1004)),
             (Unit::Watt, 1, (0.0, 0.0)),
         ] {
             assert_eq!(
@@ -3205,6 +3205,66 @@ mod tests {
                 (None, None),
                 "{unit:?} {drawn:?}"
             );
+        }
+    }
+
+    /// Item 525: a flat line on a chart of one unit that does not start at zero, with automatic bounds, reaches the
+    /// least step's multiples one step either side of a value on a multiple (a flat 1.2 V over 15 minutes, 1.199 to
+    /// 1.201 V; a flat 0 V, -0.001 to 0.001 V), and the two around a value off the multiples (a stored 1.1 V),
+    /// where egui_plot widens it by the time span (about -449 to 451 V). A 0-based unit's flat line keeps its bounds.
+    #[test]
+    fn a_flat_line_reaches_a_step_either_side_of_its_value() {
+        let reach = |unit: Unit, drawn: (f64, f64)| {
+            let b = value_bounds(unit, 1.0, 3, None, drawn, None, 900.0);
+            assert_eq!(b.fixed, None, "{unit:?} {drawn:?}");
+            b.include
+        };
+        let close = |got: [Option<f64>; 4], want: (f64, f64)| matches!(got, [None, None, Some(a), Some(b)] if (a - want.0).abs() < 1e-12 && (b - want.1).abs() < 1e-12);
+        let flat = reach(Unit::Volt, (1.2, 1.2));
+        assert!(close(flat, (1.199, 1.201)), "{flat:?}");
+        let stored = f64::from(1.1f32);
+        let off = reach(Unit::Volt, (stored, stored));
+        assert!(close(off, (1.100, 1.101)), "{off:?}");
+        let zero = reach(Unit::Volt, (0.0, 0.0));
+        assert!(close(zero, (-0.001, 0.001)), "{zero:?}");
+        let live = value_bounds(
+            Unit::Volt,
+            1.0,
+            3,
+            None,
+            (1.2, 1.2),
+            Some((1.2, 1.2)),
+            900.0,
+        );
+        assert!(close(live.include, (1.199, 1.201)), "{live:?}");
+        // A unit that starts at zero keeps its flat line's widening.
+        assert_eq!(reach(Unit::Watt, (0.0, 0.0)), [Some(0.0), None, None, None]);
+        assert_eq!(
+            reach(Unit::Watt, (90.0, 90.0)),
+            [Some(0.0), None, None, None]
+        );
+    }
+
+    /// Item 525: a flat 1.2 V over 15 minutes on a chart of one voltage axis is marked "1.199", "1.200" and "1.201 V"
+    /// on each plot height of the three chart sizes, between bounds a few millivolts wide. Before, egui_plot's
+    /// widening drew it between about -449 and 451 V, with the marks -250, 0 and 250 V.
+    #[test]
+    fn a_flat_voltage_is_marked_at_its_own_value() {
+        let volts = display_scale(Unit::Volt, "cpu.voltage.soc", 1.1);
+        let heights: Vec<f32> = super::super::compose::ChartSize::ALL
+            .iter()
+            .flat_map(|size| [15.0, 17.0].map(|label| plot_heights(size.height(), label)))
+            .flatten()
+            .collect();
+        for height in heights {
+            let (marks, range) = left_marks(Unit::Volt, &volts, (1.2, 1.2), height);
+            assert!(range.0 > 1.198 && range.1 < 1.202, "in {height}: {range:?}");
+            let values: Vec<f64> = marks.iter().map(|m| m.0).collect();
+            assert!(
+                values.iter().any(|v| (v - 1.2).abs() < 1e-9),
+                "in {height}: {marks:?}"
+            );
+            assert!(marks.len() >= 2, "in {height}: {marks:?}");
         }
     }
 
@@ -3412,7 +3472,7 @@ mod tests {
     /// egui's label of 15 points and the window's of 17: 103 to 106, 153 to 156 and 243 to 246 points): a SoC voltage
     /// over 1 mV, within it (minute averages), over 1.2 mV, over 8 to 8.3 mV off the round values and over 10 mV; a
     /// clock over 1 and 3 MHz and over 80 to 83 MHz; power within 4 mW and over 87 W; a fractional count; a Wi-Fi
-    /// signal over 1 dBm and over 0.08 dBm; flat series, which egui_plot widens by the time span; a load and a
+    /// signal over 1 dBm and over 0.08 dBm; flat series (item 525); a load and a
     /// temperature (fixed bounds); huge ranges. Before, a voltage over 1 mV read "1,100 V", "1,101 V", "1,101 V", a
     /// clock over 3 MHz "4,60 GHz" four times and the fractional count "0,00" four times; then, on a Small chart's
     /// plot (103 to 106 points), the voltage over 8.3 mV read "1,105 V" alone and the clock over 83 MHz "4,55 GHz"
