@@ -1698,10 +1698,16 @@ pub(crate) struct MinutesRead {
     /// need is then not sized.
     pub days_not_checked: usize,
     /// Item 557 (BC-977): the minutes of the window whose memory data could not be read (a stored rollup row or block of
-    /// `mem.commit`, `mem.total` or `mem.available` that does not decode, whose data the envelope returns as a gap), and
-    /// the first cause: a day's peak may lie in them, so the peaks of the other days would understate the need, and the
-    /// RAM need is not sized (as for a day not checked).
+    /// `mem.commit`, `mem.total` or `mem.available` that does not decode or was moved to quarantine, whose data the
+    /// envelope returns as a gap), and the first cause. Item 611 (BC-3494): the days that hold them are left out
+    /// ([`MinutesRead::days_left_out`]); the other days give the peaks.
     pub not_read: UnreadSeconds,
+    /// Item 611 (BC-3494): the UTC days of the window left out because a read of theirs gave a span not read, oldest
+    /// first. BOUND: at most one per day of the window (`WORKLOAD_DAYS` + 1).
+    pub days_left_out: Vec<Date>,
+    /// Item 611: whether the need was sized from the days not left out; false when every day with memory data was
+    /// left out, or when the need is not sized for another reason (a day not checked).
+    pub sized_without_left_out: bool,
 }
 
 /// The minutes (µs of their start) in which a stress tool ran, from the shared stress-tool hours
@@ -1764,20 +1770,22 @@ impl StressMinutes<'_> {
 /// are skipped (the day's next-highest minute counts). Days with fewer than [`DAY_MIN_MINUTES`] minutes of data are
 /// left out when another day has that many. N4-COL-01 (BC-2686): a peak-candidate minute that a bound of process-row
 /// reads left unchecked gives no peaks at all (`None`, counted in [`MinutesRead::days_not_checked`]): the peaks of
-/// the other days would understate the need, and the reads left go to the cross scan. Item 557 (BC-977): so does a
-/// minute whose data could not be read ([`MinutesRead::not_read`]); before, such a day read as a day without memory data
-/// (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it. Item 610: one
-/// span not read on any day of the window gives no peaks for the whole window, the days without a span included; so
-/// one block moved to quarantine that reads as not read (item 584, [`crate::advice_reads::query_known`]) withholds the
-/// need for as long as it lies in the window, its quarantine row staying until the history retention deletes it
-/// (advisor.md §12.2b). Only the rows this function reads count: a `mem.commit` block, or a `mem.total` or
+/// the other days would understate the need, and the reads left go to the cross scan. Item 557 (BC-977): a minute
+/// whose data could not be read is not read ([`MinutesRead::not_read`]); before, such a day read as a day without
+/// memory data (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it.
+/// Item 611 (BC-3494, as D4's labels since item 575): a day whose reads give a span not read is left out and named
+/// ([`MinutesRead::days_left_out`]), and the other days give the peaks; with every day that holds memory data left out
+/// there are no peaks. Before, one span on any day gave no peaks for the whole window, so one block moved to
+/// quarantine (item 584, [`crate::advice_reads::query_known`]) withheld the need for as long as its quarantine row lay
+/// in the window. Cost (advisor.md §12.2b): the need may be understated when the peak fell on a day left out; the
+/// Inputs paragraph says so. Only the rows this function reads count: a `mem.commit` block, or a `mem.total` or
 /// `mem.available` block of a day that holds `mem.commit` minutes (the other two are read only on such days); a
 /// ticks row of the memory group, which every read of a series of the group lists (`quarantine::raw_blocks_of`),
 /// whichever series' data it held; a moved block of another `mem.*` series (`mem.commit.limit`,
-/// `mem.pagefile.usage`), or a ticks row of another sample group, withholds nothing. A moved row counts only where
+/// `mem.pagefile.usage`), or a ticks row of another sample group, leaves out nothing. A moved row counts only where
 /// its block reads as not read: from raw data, or where the rollup of its day holds no sample over it; a day rolled
-/// up while the row decoded reads its rollup, and the moved row changes nothing. Tests (item 617):
-/// `advice_points_tests::h1_01_withholds_the_need_for_a_moved_*` and `h1_01_sizes_the_need_with_a_moved_*`.
+/// up while the row decoded reads its rollup, and the moved row changes nothing. Tests (items 617 and 611):
+/// `advice_points_tests::h1_01_leaves_out_the_day_of_a_moved_*` and `h1_01_sizes_the_need_with_a_moved_*`.
 fn memory_need(
     view: &StoreView,
     entries: &[SeriesEntry],
@@ -1809,11 +1817,13 @@ fn memory_need(
         .map_err(ctx("memory"))
         .map(|(r, spans)| {
             unread.add(&e.metric, &e.entity, &spans);
-            r.columns
+            let values = r
+                .columns
                 .iter()
                 .filter(|c| pick(c).is_finite())
                 .map(|c| (c.index, pick(c)))
-                .collect::<BTreeMap<u32, f64>>()
+                .collect::<BTreeMap<u32, f64>>();
+            (values, !spans.is_empty())
         })
     };
     let mut stress = StressMinutes {
@@ -1825,20 +1835,27 @@ fn memory_need(
     let first = from.micros().div_euclid(DAY_US);
     let last = to.micros().saturating_sub(1).div_euclid(DAY_US);
     let mut days: Vec<(i64, Vec<(i64, f64)>)> = Vec::new();
+    let mut left_out: Vec<Date> = Vec::new();
     for d in first..=last {
         let day = d.saturating_mul(DAY_US);
-        let c = minutes(commit, day, |c| c.max)?;
-        if c.is_empty() {
+        let (c, c_unread) = minutes(commit, day, |c| c.max)?;
+        if c.is_empty() && !c_unread {
             continue;
         }
-        let t = match total {
-            Some(e) => minutes(e, day, |c| c.max)?,
-            None => BTreeMap::new(),
+        // `mem.total` and `mem.available` only on a day with `mem.commit` minutes (item 617 pins it).
+        let (t, t_unread) = match total {
+            Some(e) if !c.is_empty() => minutes(e, day, |c| c.max)?,
+            _ => (BTreeMap::new(), false),
         };
-        let a = match available {
-            Some(e) => minutes(e, day, |c| c.min)?,
-            None => BTreeMap::new(),
+        let (a, a_unread) = match available {
+            Some(e) if !c.is_empty() => minutes(e, day, |c| c.min)?,
+            _ => (BTreeMap::new(), false),
         };
+        // Item 611 (BC-3494): a day with a span not read is left out; its peak is not known.
+        if c_unread || t_unread || a_unread {
+            left_out.push(Date::of(Timestamp::from_micros(day)));
+            continue;
+        }
         let mut v: Vec<(i64, f64)> = c
             .iter()
             .map(|(i, commit)| {
@@ -1854,6 +1871,10 @@ fn memory_need(
     if !unread.is_empty() {
         let s = unread.seconds();
         stress.read.not_read.add(s.seconds, s.cause.as_deref());
+    }
+    stress.read.days_left_out = left_out;
+    // Item 611: with every day that holds memory data left out, no peaks (as before item 611 for any span).
+    if days.is_empty() {
         return Ok((None, stress.read));
     }
     let full = days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
@@ -1876,7 +1897,9 @@ fn memory_need(
             }
         }
     }
-    Ok((Peaks::of(&peaks), stress.read))
+    let peaks = Peaks::of(&peaks);
+    stress.read.sized_without_left_out = peaks.is_some() && !stress.read.days_left_out.is_empty();
+    Ok((peaks, stress.read))
 }
 
 /// The valid samples of a series over `[from, to)`, by tick, and the spans of the range whose samples are not known
@@ -3797,11 +3820,31 @@ fn rows_left_line(
 /// (gpu.vram.dedicated: the block of ... does not decode (...))".
 pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
     let mut out = Vec::new();
-    // Item 557 (BC-977): H1-01's daily memory peaks, read as per-minute envelopes.
+    // Item 557 (BC-977): H1-01's daily memory peaks, read as per-minute envelopes. Item 611 (BC-3494): the days left out,
+    // and what that does to the need.
     if let Some(e) = &n.minutes.not_read.cause {
+        let m = &n.minutes;
+        let k = m.days_left_out.len();
+        let need = if m.sized_without_left_out {
+            format!(
+                "so the RAM need is sized from the other days and may be too low if the peak fell on {}",
+                if k == 1 { "that day" } else { "those days" }
+            )
+        } else {
+            "so the RAM need is not sized".to_owned()
+        };
+        let days = if k == 0 {
+            String::new()
+        } else {
+            format!(
+                ", {} left out ({})",
+                perfy_analyze::advice::words::count(k, "day", "days"),
+                dates_list(&m.days_left_out)
+            )
+        };
         out.push(format!(
-            "daily memory peaks over the last {WORKLOAD_DAYS} days: {} s, so the RAM need is not sized ({e})",
-            n.minutes.not_read.seconds
+            "daily memory peaks over the last {WORKLOAD_DAYS} days: {} s{days}, {need} ({e})",
+            m.not_read.seconds
         ));
     }
     if let Some(e) = &n.ai_vram_not_read.cause {
@@ -3825,6 +3868,26 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
     }
     out
 }
+
+/// Item 611: the dates of an Inputs line, at most [`DATES_SHOWN`] of them and how many more: "2026-10-03, 2026-10-04,
+/// 2026-10-05 and 2 more".
+fn dates_list(dates: &[Date]) -> String {
+    let shown: Vec<String> = dates
+        .iter()
+        .take(DATES_SHOWN)
+        .map(Date::to_string)
+        .collect();
+    let more = dates.len().saturating_sub(DATES_SHOWN);
+    match shown.split_last() {
+        None => String::new(),
+        Some((last, [])) if more == 0 => last.clone(),
+        Some((last, rest)) if more == 0 => format!("{} and {last}", rest.join(", ")),
+        Some(_) => format!("{} and {more} more", shown.join(", ")),
+    }
+}
+
+/// The dates an Inputs line names before "and N more" (BC-820: the line shares the reply's caps).
+const DATES_SHOWN: usize = 3;
 
 /// The telemetry summary over `[now − WORKLOAD_DAYS, now]` (the tests' entry; the Advice reads [`telemetry_read`]).
 #[cfg(test)]

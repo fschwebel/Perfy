@@ -1984,7 +1984,7 @@ fn the_inputs_lines_name_the_read_errors_of_the_optional_reads() {
             unreadable: 0,
             error: None,
             days_not_checked: 7,
-            not_read: Default::default(),
+            ..MinutesRead::default()
         },
         memory_need_error: None,
         scan: ScanRead {
@@ -2239,7 +2239,7 @@ fn the_stress_minute_check_reads_at_most_the_bound_of_hours() {
             unreadable: 0,
             error: None,
             days_not_checked: 0,
-            not_read: Default::default(),
+            ..MinutesRead::default()
         }
     );
 }
@@ -2359,6 +2359,26 @@ fn d4_and_the_memory_need_keep_their_reads_when_the_cross_scan_could_spend_the_b
             .contains("were not checked for a running stress test"),
         "{}",
         starved.1
+    );
+}
+
+/// Item 611 (BC-820): the days H1-01 left out are named up to three, then counted, so that the part stays short in
+/// the one line of samples not read.
+#[test]
+fn the_days_left_out_of_the_memory_need_are_named_up_to_three() {
+    let day = |n: i64| Date::of(Timestamp::from_secs(T0 + n * 86_400));
+    let text = |n: i64| dates_list(&(0..n).map(day).collect::<Vec<_>>());
+    let named = [text(0), text(1), text(2), text(3), text(5)];
+    let (d0, d1, d2) = (day(0), day(1), day(2));
+    assert_eq!(
+        named,
+        [
+            String::new(),
+            format!("{d0}"),
+            format!("{d0} and {d1}"),
+            format!("{d0}, {d1} and {d2}"),
+            format!("{d0}, {d1}, {d2} and 2 more"),
+        ]
     );
 }
 

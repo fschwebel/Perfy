@@ -545,11 +545,12 @@ const DAY_US: i64 = 86_400_000_000;
 /// rollup row of the day that does not decode) is not added again (review 584-tests-1). A rollup row moved to
 /// quarantine reads as a gap on every tier: it keeps no series (advisor.md §12.5a).
 ///
-/// What a span costs depends on the reader. Item 610: H1-01's memory need (`workload_cmd::memory_need`) gives no
-/// result for its whole 30-day window as soon as one span exists, so one moved block of a series it reads (a
+/// What a span costs depends on the reader. Item 611 (BC-3494): H1-01's memory need (`workload_cmd::memory_need`)
+/// leaves out the UTC day of a span, names it in the Inputs paragraph, and sizes the need from the other days (no need
+/// when every day with memory data is left out); a span counts there when it comes from a series it reads (a
 /// `mem.commit` block, or a `mem.total` or `mem.available` block of a day with `mem.commit` minutes; or a ticks row of
-/// the memory group, which this function lists for each series of the group) that reads as not read withholds the need
-/// while it lies in the window, not only on its own day.
+/// the memory group, which this function lists for each series of the group). Before item 611, one such span withheld
+/// the need for the whole 30-day window.
 pub(crate) fn query_known(
     view: &StoreView,
     e: &SeriesEntry,

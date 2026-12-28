@@ -2338,12 +2338,17 @@ fn rollup_cause(metric: &str, day: i64) -> String {
     )
 }
 
-/// H1-01 (item 557): with the first day's `mem.commit` rollups spoiled, that day's memory peak is not known, so the
-/// peaks of the other days would understate the need: no peaks are passed (X.memory names the daily peaks as missing),
-/// and the line of samples not read names the day, the reply keeping its lines. Before, the day read as a day without
-/// memory data, and the peaks of the other two days sized the need.
+/// The UTC date of the day that starts at `day` (s), as the Inputs paragraph writes it.
+fn date_of(day: i64) -> String {
+    perfy_analyze::advice::date::Date::of(ts(day)).to_string()
+}
+
+/// H1-01 (items 557 and 611): with the first day's `mem.commit` rollups spoiled, that day's memory peak is not known:
+/// the day is left out, the other two days size the need, and the line of samples not read names the day and says the
+/// need may be too low, the reply keeping its lines. Before item 557 the day read as a day without memory data; from
+/// item 557 to item 611 no need was sized for the whole window.
 #[test]
-fn h1_01_sizes_no_ram_need_from_a_day_whose_memory_rollup_does_not_decode() {
+fn h1_01_leaves_out_the_day_whose_memory_rollup_does_not_decode() {
     let store = Store::build("rollups-h1-01");
     let read = |s: &Store| {
         crate::workload_cmd::telemetry_read(
@@ -2358,8 +2363,12 @@ fn h1_01_sizes_no_ram_need_from_a_day_whose_memory_rollup_does_not_decode() {
     assert!(notes.minutes.not_read.cause.is_none());
     let mem = EntityKey::memory();
     let (spoiled, notes) = store.rollups_spoiled(("mem.commit", &mem, T0), read);
-    assert_eq!(spoiled.memory_need, None);
+    assert_eq!(spoiled.memory_need.map(|p| p.n), Some(2));
     assert_eq!(notes.minutes.not_read.seconds, 86_400);
+    assert_eq!(
+        notes.minutes.days_left_out,
+        [perfy_analyze::advice::date::Date::of(ts(T0))]
+    );
     assert!(
         notes
             .minutes
@@ -2384,10 +2393,17 @@ fn h1_01_sizes_no_ram_need_from_a_day_whose_memory_rollup_does_not_decode() {
             && !lines.iter().any(|l| l.starts_with("... and ")),
         "{lines:#?}"
     );
+    let part = format!(
+        "daily memory peaks over the last 30 days: 86400 s, 1 day left out ({}), so the RAM need is sized from the \
+         other days and may be too low if the peak fell on that day ({}",
+        date_of(T0),
+        rollup_cause("mem.commit", T0)
+    );
     assert!(
-        lines.iter().any(|l| l.starts_with("samples not read, left out:")
-            && l.contains("daily memory peaks over the last 30 days: 86400 s, so the RAM need is not sized")),
-        "{lines:#?}"
+        lines
+            .iter()
+            .any(|l| l.starts_with("samples not read, left out:") && l.contains(&part)),
+        "{part}\n{lines:#?}"
     );
     assert!(
         lines
@@ -2574,7 +2590,8 @@ fn h1_01_counts_a_chunk_moved_from_a_day_whose_rollup_does_not_decode_once() {
 /// Item 584: a `mem.commit` chunk of the third day spoiled in place, then the next day's daily job: its rollup step
 /// meets the chunk, so the day's rollups leave its 4 h out, and the job moves the chunk to quarantine. H1-01 reads the
 /// day from those rollups, whose buckets over the block hold no sample: the block is not read (14400 s, named as moved
-/// to quarantine) and no RAM need is sized, where the same store with the chunk intact sizes it.
+/// to quarantine), and its day is left out of the RAM need (item 611): the other two days size it, where the same
+/// store with the chunk intact sizes it from three.
 #[test]
 fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
     let now = T0 + 3 * DAY + H;
@@ -2600,7 +2617,7 @@ fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
         .blocks;
     assert_eq!(
         (
-            intact.0.is_some(),
+            intact.0,
             moved.len(),
             need,
             not_read.seconds,
@@ -2609,79 +2626,104 @@ fn h1_01_reads_a_block_its_days_rollup_left_out_after_the_move_as_not_read() {
                 .as_deref()
                 .is_some_and(|c| c.contains("was moved to quarantine")),
         ),
-        (true, 1, None, 4 * H as u64, true),
+        (Some(3), 1, Some(2), 4 * H as u64, true),
         "{not_read:?}"
     );
 }
 
-// Item 617 (MEMORY-NEED-SERIES, BC-3494): which raw rows moved to quarantine withhold H1-01's RAM need. H1-01 reads
+// Item 617 (MEMORY-NEED-SERIES, BC-3494): which raw rows moved to quarantine count for H1-01's RAM need. H1-01 reads
 // `mem.commit` on every day of its 30 days, and `mem.total` and `mem.available` only on a day with `mem.commit`
-// minutes, as per-minute envelopes; a moved row that reads as not read (item 584) on one of those reads withholds the
-// need for the whole window (advisor.md §12.2b, item 610). The third day lies on the raw tier, where the moved row's
-// block reads as not read: each test moves one row of that day in a store of its own and reads the need.
+// minutes, as per-minute envelopes; a moved row that reads as not read (item 584) on one of those reads leaves out its
+// day, which the Inputs paragraph names, and the other days size the need (item 611, advisor.md §12.2b; from item 610
+// to item 611 such a row withheld the need for the whole window). The third day lies on the raw tier, where the moved
+// row's block reads as not read: each test moves one row of that day in a store of its own and reads the need.
 
-/// What H1-01 reads from `store` at [`END`]: whether the RAM need is sized, and the seconds of its minutes not read.
-fn h1_01_need(store: &Store) -> (bool, u64) {
-    let (peaks, not_read) = h1_01(store, END);
-    (peaks.is_some(), not_read.seconds)
+/// What H1-01 reads from `store` at [`END`]: the number of daily peaks that size the RAM need, the seconds of its
+/// minutes not read, and the days it left out.
+fn h1_01_need(store: &Store) -> (Option<u32>, u64, Vec<String>) {
+    let (telemetry, notes) = crate::workload_cmd::telemetry_read(
+        &store.view(),
+        ts(END),
+        &crate::advice_cmd::StressHours::default(),
+    )
+    .expect("telemetry");
+    let m = notes.minutes;
+    (
+        telemetry.memory_need.map(|p| p.n),
+        m.not_read.seconds,
+        m.days_left_out.iter().map(|d| d.to_string()).collect(),
+    )
 }
 
 /// The third day's 00:00 block, the one the item 584 tests move a chunk of, lasts 4 h.
 const THIRD_DAY_BLOCK_SECONDS: u64 = 4 * H as u64;
 
+/// The need of a store whose memory rows are all intact: the peaks of its three days.
+fn sized_from_three_days() -> (Option<u32>, u64, Vec<String>) {
+    (Some(3), 0, Vec::new())
+}
+
+/// The need with the third day left out: the peaks of the other two days, the moved block's seconds, the day named.
+fn third_day_left_out() -> (Option<u32>, u64, Vec<String>) {
+    (
+        Some(2),
+        THIRD_DAY_BLOCK_SECONDS,
+        vec![date_of(T0 + 2 * DAY)],
+    )
+}
+
 /// A store whose memory rows are all intact sizes the need: the baseline of the tests of item 617.
 #[test]
 fn h1_01_sizes_the_ram_need_of_an_intact_store() {
     let store = Store::build("points-617-intact");
-    assert_eq!(h1_01_need(&store), (true, 0));
+    assert_eq!(h1_01_need(&store), sized_from_three_days());
 }
 
-/// Item 617: a `mem.commit` chunk moved to quarantine withholds the need.
+/// Items 617 and 611: a `mem.commit` chunk moved to quarantine leaves out its day.
 #[test]
-fn h1_01_withholds_the_need_for_a_moved_commit_chunk() {
+fn h1_01_leaves_out_the_day_of_a_moved_commit_chunk() {
     let store = Store::build("points-617-commit");
     store.quarantine_chunk("mem.commit", &EntityKey::memory(), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+    assert_eq!(h1_01_need(&store), third_day_left_out());
 }
 
-/// Item 617: a `mem.total` chunk of a day that holds `mem.commit` minutes, moved to quarantine, withholds the need.
+/// Items 617 and 611: a `mem.total` chunk of a day that holds `mem.commit` minutes, moved to quarantine, leaves out its
+/// day.
 #[test]
-fn h1_01_withholds_the_need_for_a_moved_total_chunk_of_a_day_with_commit_minutes() {
+fn h1_01_leaves_out_the_day_of_a_moved_total_chunk_of_a_day_with_commit_minutes() {
     let store = Store::build("points-617-total");
     store.quarantine_chunk("mem.total", &EntityKey::memory(), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+    assert_eq!(h1_01_need(&store), third_day_left_out());
 }
 
-/// Item 617: a `mem.available` chunk of a day that holds `mem.commit` minutes, moved to quarantine, withholds the need.
+/// Items 617 and 611: a `mem.available` chunk of a day that holds `mem.commit` minutes, moved to quarantine, leaves out
+/// its day.
 #[test]
-fn h1_01_withholds_the_need_for_a_moved_available_chunk_of_a_day_with_commit_minutes() {
+fn h1_01_leaves_out_the_day_of_a_moved_available_chunk_of_a_day_with_commit_minutes() {
     let store = Store::build("points-617-available");
     store.quarantine_chunk("mem.available", &EntityKey::memory(), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+    assert_eq!(h1_01_need(&store), third_day_left_out());
 }
 
-/// Item 617: a `mem.commit.limit` chunk moved to quarantine withholds nothing: H1-01 does not read that series.
+/// Item 617: a `mem.commit.limit` chunk moved to quarantine leaves out nothing: H1-01 does not read that series.
 #[test]
 fn h1_01_sizes_the_need_with_a_moved_commit_limit_chunk() {
     let store = Store::build("points-617-limit");
     store.quarantine_chunk("mem.commit.limit", &EntityKey::memory(), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (true, 0));
+    assert_eq!(h1_01_need(&store), sized_from_three_days());
 }
 
-/// Item 617: a `mem.pagefile.usage` chunk moved to quarantine withholds nothing: H1-01 does not read that series.
+/// Item 617: a `mem.pagefile.usage` chunk moved to quarantine leaves out nothing: H1-01 does not read that series.
 #[test]
 fn h1_01_sizes_the_need_with_a_moved_pagefile_usage_chunk() {
     let store = Store::build("points-617-pagefile");
     store.quarantine_chunk("mem.pagefile.usage", &EntityKey::memory(), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (true, 0));
+    assert_eq!(h1_01_need(&store), sized_from_three_days());
 }
 
-/// Item 617: a `mem.total` chunk of a day without `mem.commit` minutes, moved to quarantine, withholds nothing: H1-01
-/// reads `mem.total` only on a day that has such minutes. The third day's `mem.commit` chunks are deleted, so that day
-/// reads no commit minute, and the need is sized from the other two days.
-#[test]
-fn h1_01_sizes_the_need_with_a_moved_total_chunk_of_a_day_without_commit_minutes() {
-    let store = Store::build("points-617-total-no-commit");
+/// The store `name` with the third day's `mem.commit` chunks deleted, so that day reads no commit minute.
+fn without_third_day_commit(name: &str) -> Store {
+    let store = Store::build(name);
     let commit = store.entry("mem.commit", &EntityKey::memory());
     let conn = open(&store.db, Access::ReadWrite).expect("open");
     let deleted = conn
@@ -2692,21 +2734,31 @@ fn h1_01_sizes_the_need_with_a_moved_total_chunk_of_a_day_without_commit_minutes
         .expect("delete");
     drop(conn);
     assert_eq!(deleted, 2, "the third day's two sealed commit chunks");
-    assert_eq!(h1_01_need(&store), (true, 0), "without the move");
-    store.quarantine_chunk("mem.total", &EntityKey::memory(), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (true, 0));
+    store
 }
 
-/// Item 617: the memory group's ticks row of the third day, moved to quarantine, withholds the need: the read of
-/// `mem.commit` lists the group's moved ticks rows too, whichever series' data the row held.
+/// Item 617: a `mem.total` chunk of a day without `mem.commit` minutes, moved to quarantine, leaves out nothing: H1-01
+/// reads `mem.total` only on a day that has such minutes. The third day's `mem.commit` chunks are deleted, so that day
+/// reads no commit minute, and the need is sized from the other two days.
 #[test]
-fn h1_01_withholds_the_need_for_a_moved_ticks_row_of_the_memory_group() {
+fn h1_01_sizes_the_need_with_a_moved_total_chunk_of_a_day_without_commit_minutes() {
+    let store = without_third_day_commit("points-617-total-no-commit");
+    let two_days = (Some(2), 0, Vec::new());
+    assert_eq!(h1_01_need(&store), two_days, "without the move");
+    store.quarantine_chunk("mem.total", &EntityKey::memory(), T0 + 2 * DAY);
+    assert_eq!(h1_01_need(&store), two_days);
+}
+
+/// Items 617 and 611: the memory group's ticks row of the third day, moved to quarantine, leaves out its day: the read
+/// of `mem.commit` lists the group's moved ticks rows too, whichever series' data the row held.
+#[test]
+fn h1_01_leaves_out_the_day_of_a_moved_ticks_row_of_the_memory_group() {
     let store = Store::build("points-617-ticks");
     store.quarantine_ticks(FAST, ("mem.commit", &EntityKey::memory()), T0 + 2 * DAY);
-    assert_eq!(h1_01_need(&store), (false, THIRD_DAY_BLOCK_SECONDS));
+    assert_eq!(h1_01_need(&store), third_day_left_out());
 }
 
-/// Item 617: a ticks row of another sample group (the label group's) moved to quarantine withholds nothing: only the
+/// Item 617: a ticks row of another sample group (the label group's) moved to quarantine leaves out nothing: only the
 /// memory group's rows are listed for the memory series.
 #[test]
 fn h1_01_sizes_the_need_with_a_moved_ticks_row_of_another_group() {
@@ -2716,18 +2768,89 @@ fn h1_01_sizes_the_need_with_a_moved_ticks_row_of_another_group() {
         ("label.state", &EntityKey::system()),
         T0 + 2 * DAY,
     );
-    assert_eq!(h1_01_need(&store), (true, 0));
+    assert_eq!(h1_01_need(&store), sized_from_three_days());
 }
 
-/// Item 617: the memory group's ticks row of a rolled-up day, moved to quarantine, withholds nothing: the day reads its
+/// Item 617: the memory group's ticks row of a rolled-up day, moved to quarantine, leaves out nothing: the day reads its
 /// stored rollup, written while the row decoded, as it does for a moved chunk of that day (item 584's test of the chunk).
-/// So a moved ticks row withholds the need where its block is read from raw data, or where the rollup of its day holds
-/// no sample over the block, not on any day.
+/// So a moved ticks row counts where its block is read from raw data, or where the rollup of its day holds no sample
+/// over the block, not on any day.
 #[test]
 fn h1_01_sizes_the_need_with_a_moved_ticks_row_of_a_rolled_up_day() {
     let store = Store::build("points-617-ticks-rolled");
     store.quarantine_ticks(FAST, ("mem.commit", &EntityKey::memory()), DAY1);
-    assert_eq!(h1_01_need(&store), (true, 0));
+    assert_eq!(h1_01_need(&store), sized_from_three_days());
+}
+
+/// Item 611 (BC-3494): a `mem.commit` chunk of the third day moved to quarantine gives the peaks of the other two days,
+/// the same as a store without the third day's memory data, and the line of samples not read names the day, its
+/// seconds and the moved block, and says that the need may be too low. From item 610 to item 611 no need was sized.
+#[test]
+fn h1_01_sizes_the_need_from_the_other_days_and_names_the_day_of_a_moved_commit_chunk() {
+    let read = |s: &Store| {
+        crate::workload_cmd::telemetry_read(
+            &s.view(),
+            ts(END),
+            &crate::advice_cmd::StressHours::default(),
+        )
+        .expect("telemetry")
+    };
+    let (two_days, _) = read(&without_third_day_commit("points-611-two-days"));
+    let store = Store::build("points-611-moved");
+    store.quarantine_chunk("mem.commit", &EntityKey::memory(), T0 + 2 * DAY);
+    let (moved, notes) = read(&store);
+    let parts = crate::workload_cmd::not_read_parts(&notes);
+    let named = format!(
+        "daily memory peaks over the last 30 days: {THIRD_DAY_BLOCK_SECONDS} s, 1 day left out ({}), so the RAM need \
+         is sized from the other days and may be too low if the peak fell on that day (mem.commit: ",
+        date_of(T0 + 2 * DAY)
+    );
+    assert_eq!(
+        (
+            moved.memory_need,
+            parts
+                .iter()
+                .any(|p| p.starts_with(&named) && p.contains("was moved to quarantine")),
+        ),
+        (two_days.memory_need, true),
+        "{parts:#?}"
+    );
+}
+
+/// Item 611: with every day that holds memory data left out (the first two days' `mem.commit` rollups spoiled, a
+/// `mem.commit` chunk of the third day moved to quarantine), no need is sized, and the line names the three days.
+#[test]
+fn h1_01_sizes_no_need_when_every_day_is_left_out() {
+    let store = Store::build("points-611-every-day");
+    let mem = EntityKey::memory();
+    store.quarantine_chunk("mem.commit", &mem, T0 + 2 * DAY);
+    let (telemetry, notes) = store.rollups_spoiled(("mem.commit", &mem, T0), |s| {
+        s.rollups_spoiled(("mem.commit", &mem, DAY1), |s| {
+            crate::workload_cmd::telemetry_read(
+                &s.view(),
+                ts(END),
+                &crate::advice_cmd::StressHours::default(),
+            )
+            .expect("telemetry")
+        })
+    });
+    let parts = crate::workload_cmd::not_read_parts(&notes);
+    let named = format!(
+        "daily memory peaks over the last 30 days: {} s, 3 days left out ({}, {} and {}), so the RAM need is not \
+         sized (",
+        2 * DAY as u64 + THIRD_DAY_BLOCK_SECONDS,
+        date_of(T0),
+        date_of(DAY1),
+        date_of(T0 + 2 * DAY)
+    );
+    assert_eq!(
+        (
+            telemetry.memory_need,
+            parts.iter().any(|p| p.starts_with(&named))
+        ),
+        (None, true),
+        "{named}\n{parts:#?}"
+    );
 }
 
 /// A store with one SATA disk's `disk.reallocated` read every hour over 40 days (from [`HISTORY_T0`] to

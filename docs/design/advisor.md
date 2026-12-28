@@ -2947,22 +2947,29 @@ request).
   within the evaluation's bound of 48 block reads, read after D4 and before H1-04, N4-COL-01);
   a minute of an hour that did not read is not a peak candidate, and the Inputs paragraph counts them. A peak
   minute that a bound leaves unchecked leaves the need unsized (no kit, the daily peaks named as missing; N4-COL-01,
-  BC-2686): the peaks of the other days would understate it, and the Inputs paragraph says so. So does a minute whose
-  memory data could not be read (item 557, BC-977: a stored rollup row or block of `mem.commit`, `mem.total` or
+  BC-2686): the peaks of the other days would understate it, and the Inputs paragraph says so. A minute whose memory
+  data could not be read (item 557, BC-977: a stored rollup row or block of `mem.commit`, `mem.total` or
   `mem.available` that does not decode; before, a `mem.commit` day that did not decode read as a day without memory
-  data), named in the line of samples not read ("daily memory peaks over the last 30 days: 86400 s, so the RAM need is
-  not sized (...)"). That holds for the whole 30-day window: one span not read on any day, such as a `mem.commit`
-  block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit` minutes, or a ticks row of the
-  memory group (the sample group of those series; each read of one of its series lists the group's moved ticks rows,
-  whichever series' data the row held), moved to quarantine and read as not read (item 584, §12.5a), withholds the
-  need, and the peaks of the other days are not used, for as long as the row lies in the window (its quarantine row
-  stays until the history retention deletes it, [storage.md](storage.md) §10; items 610 and 617). A row reads as not
-  read where its block is read from raw data, or where its day's rollup holds no sample over the block; a day rolled
-  up while the row decoded reads that rollup and the moved row changes nothing. A moved block of another `mem.*`
-  series, such as `mem.commit.limit` or `mem.pagefile.usage`, a moved `mem.total` or `mem.available` block of a day
-  without `mem.commit` minutes, and a ticks row of another sample group are not read by H1-01 and withhold nothing.
-  The tests `advice_points_tests::h1_01_withholds_the_need_for_a_moved_*` and `h1_01_sizes_the_need_with_a_moved_*`
-  pin each case. The kit is the smallest
+  data) is not read, and its UTC day is left out (item 611, BC-3494, as D4's labels since item 575): the other days
+  give the peaks, and the line of samples not read names the days ("daily memory peaks over the last 30 days: 14400 s,
+  1 day left out (2026-10-05), so the RAM need is sized from the other days and may be too low if the peak fell on
+  that day (...)"; at most three dates, then "and N more"). With every day that holds memory data left out, no need
+  is sized ("..., 3 days left out (...), so the RAM need is not sized (...)"). The reason: one damaged or moved block
+  would otherwise withhold the advice for up to a month (from items 557 and 610 to item 611, one span on any day of
+  the 30 withheld the need for the whole window, and a block moved to quarantine keeps its row until the history
+  retention deletes it, [storage.md](storage.md) §10). The cost: the need is understated when the highest or
+  second-highest peak fell on a day left out; the Inputs line says so. A span counts where it comes from a row H1-01
+  reads: a `mem.commit` block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit` minutes, or
+  a ticks row of the memory group (the sample group of those series; each read of one of its series lists the
+  group's moved ticks rows, whichever series' data the row held), that does not decode or was moved to quarantine and
+  reads as not read (item 584, §12.5a; items 610 and 617). A row reads as not read where its block is read from raw
+  data, or where its day's rollup holds no sample over the block; a day rolled up while the row decoded reads that
+  rollup and the moved row changes nothing. A moved block of another `mem.*` series, such as `mem.commit.limit` or
+  `mem.pagefile.usage`, a moved `mem.total` or `mem.available` block of a day without `mem.commit` minutes, and a
+  ticks row of another sample group are not read by H1-01 and leave out nothing. The tests
+  `advice_points_tests::h1_01_leaves_out_the_day_of_a_moved_*`, `h1_01_sizes_the_need_with_a_moved_*`,
+  `h1_01_sizes_the_need_from_the_other_days_and_names_the_day_of_a_moved_commit_chunk` and
+  `h1_01_sizes_no_need_when_every_day_is_left_out` pin each case. The kit is the smallest
   two-module kit of the installed type (`memory.N.type`; DDR5 modules up to 64 GB, DDR4 up to 32 GB) that holds the
   need, else the smallest four-module kit on a board with four slots (`memory.slots`), replacing the installed
   modules (`memory.count`, `memory.N.size`). No purchase, with a note, when the need fits in the installed RAM, the
@@ -3470,7 +3477,7 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   UTC day, or a sealed block read for a day without a rollup). Each reader takes those spans as not read
   (`advice_reads::query_known`, `unread_spans`), names them and passes them to the rules as item 530's readers do:
   D11's fill levels, latest level and long writes (§3 D11), D17's free space (§3 D17), D16's envelope before its 30
-  days (§3 D16), H1-01's daily memory peaks (§12.2b: the need is not sized), and `perfy-collector doctor`'s gap list
+  days (§3 D16), H1-01's daily memory peaks (§12.2b: the day is left out), and `perfy-collector doctor`'s gap list
   ([sensors.md](sensors.md) §16: "not read" lines apart from the gaps, and a problem line). Before, each read those
   days or minutes as time without data: D11 advised a full drive with "no day at most 65 % full was recorded" while
   ten such days were stored, D17 said that the free space was not recorded, D16 said a count was "unchanged since the
@@ -3498,12 +3505,13 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   moved raw row read as time without data where the query read raw data, and H1-01 sized the need without its seconds
   (tests `advice_points_tests::the_doctor_reads_a_quarantined_chunk_on_the_raw_tier_as_not_read`,
   `h1_01_reads_a_*`). A rollup row moved to quarantine still reads as a gap on every tier, since it keeps no series
-  ([storage.md](storage.md) §4). Each reader leaves out what its spans cover, except H1-01: one span anywhere in its 30
-  days withholds the RAM need for the whole window (§12.2b), so one moved `mem.commit` block, `mem.total` or
-  `mem.available` block of a day with `mem.commit` minutes, or ticks row of the memory group, that reads as not read
-  withholds it until the block leaves the window or the history retention deletes its quarantine row (item 610;
-  whether H1-01 should leave out only the days that hold a span, at the risk of a need understated by the other days'
-  peaks, is an open point).
+  ([storage.md](storage.md) §4). Each reader leaves out what its spans cover; H1-01 leaves out the UTC day of a span
+  and sizes the RAM need from the other days, naming the days in the Inputs paragraph, and sizes none when every day
+  with memory data is left out (item 611, BC-3494, §12.2b; the need may be understated when the peak fell on a day
+  left out). From item 610 to item 611, one span anywhere in its 30 days withheld the need for the whole window, so
+  one moved `mem.commit` block, `mem.total` or `mem.available` block of a day with `mem.commit` minutes, or ticks row
+  of the memory group, that read as not read withheld it until the block left the window or the history retention
+  deleted its quarantine row.
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000
