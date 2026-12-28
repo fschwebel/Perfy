@@ -110,6 +110,10 @@ fn system_log(view: &StoreView, now: Timestamp) -> Result<Option<SystemLog>, Str
     }))
 }
 
+/// The Inputs line of the built-in platform facts. A reply cut at its cap of Inputs lines keeps it in place
+/// ([`crate::ipc::advice_wire::inputs_lines`], item 559), as every rule that reads the facts depends on their date.
+pub(crate) const PLATFORM_FACTS_LINE: &str = "platform facts: built in, as of 2026-10-03";
+
 const HOUR_US: i64 = 3_600_000_000;
 const DAY_US: i64 = 24 * HOUR_US;
 
@@ -3694,9 +3698,11 @@ pub(crate) fn evaluate_bounded(
                 .fold(0u64, u64::saturating_add)
         ),
     });
-    out.push_str("  platform facts: built in, as of 2026-10-03\n");
-    // Item 410: D16, D18 and D19 by their titles (T5-30), in one line and last: the reply carries at most 16 Inputs
-    // lines (`perfy_wire::advice::MAX_INPUTS`), so the lines above keep their place under that cap. Item 419: D17's
+    out.push_str(&format!("  {PLATFORM_FACTS_LINE}\n"));
+    // Item 410: D16, D18 and D19 by their titles (T5-30), in one line and last. The reply carries at most 16 Inputs
+    // lines (`perfy_wire::advice::MAX_INPUTS`): `ipc::advice_wire::inputs_lines` keeps this line and the platform
+    // facts line before it in place and cuts the optional lines (the samples not read, the stress hours and the
+    // like) from the last one back (item 559, BC-820). Item 419: D17's
     // free space at the end of the same line.
     out.push_str(&format!(
         "  {} over the last {D16_RISE_DAYS} days: {health_line}; {} (power mode and Energy saver over the last \

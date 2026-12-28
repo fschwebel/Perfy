@@ -435,6 +435,8 @@ fn reply(
 /// notes of its events read. Item 597 (BC-911): the paragraph's last line (D16 to D19, last on purpose, item 410) and
 /// the lines the window takes back from their text (`perfy_wire::advice::is_read_back`: the events refused and left
 /// out by the cap, the labels line while the relabel runs) keep their place; the others are cut from the last back.
+/// Item 559 (BC-820): the platform facts line ([`crate::advice_cmd::PLATFORM_FACTS_LINE`], before the D16-D19 line)
+/// keeps its place too, so that only the optional lines (the samples not read, the stress hours and the like) are cut.
 pub(crate) fn inputs_lines(inputs: &str, events_note: Vec<String>) -> Vec<Line> {
     let body: Vec<String> = inputs
         .lines()
@@ -449,7 +451,9 @@ pub(crate) fn inputs_lines(inputs: &str, events_note: Vec<String>) -> Vec<Line> 
             .map(|(i, l)| (i == last, l))
             .chain(events_note.into_iter().map(|l| (false, l)))
             .map(|(last, l)| {
-                let keep = last || perfy_wire::advice::is_read_back(&l);
+                let keep = last
+                    || l == crate::advice_cmd::PLATFORM_FACTS_LINE
+                    || perfy_wire::advice::is_read_back(&l);
                 (l, keep)
             }),
         wa::MAX_INPUTS,
@@ -1042,6 +1046,57 @@ mod tests {
                 texts.iter().filter(|l| l.starts_with("... and ")).count(),
             ),
             (wa::MAX_INPUTS, true, 12, 2, Some(70), 1),
+            "{texts:#?}"
+        );
+    }
+
+    /// Item 559 (BC-820): the replayed week's paragraph (15 lines, the platform facts line and the D16-D19 line last)
+    /// with enough optional lines before the platform facts line to pass the cap, and the notes of an events read.
+    /// The reply keeps 16 lines: the platform facts line, the D16-D19 line and the lines read back all stay, the
+    /// optional lines are cut from the last one back and one "... and n more" counts them. Before, the platform facts
+    /// line was the first one cut.
+    #[test]
+    fn a_full_inputs_paragraph_keeps_its_platform_facts_and_only_optional_lines_are_cut() {
+        let golden = include_str!("../../tests/golden/advice-replayed-week.txt");
+        let mut body: Vec<String> = golden
+            .lines()
+            .take_while(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        let facts_at = body
+            .iter()
+            .position(|l| l.trim() == crate::advice_cmd::PLATFORM_FACTS_LINE)
+            .expect("the platform facts line");
+        let optional: Vec<String> = (0..6)
+            .map(|n| format!("  samples not read, left out: optional input {n}"))
+            .collect();
+        for (n, line) in optional.iter().enumerate() {
+            body.insert(facts_at + n, line.clone());
+        }
+        let last = body.last().expect("the D16-D19 line").trim().to_owned();
+        let events = vec![
+            crate::ipc::sessions_wire::events_note(5),
+            wa::refused_events_note(2, None),
+            wa::capped_events_note(12),
+        ];
+        let lines = inputs_lines(&body.join("\n"), events);
+        let texts: Vec<&str> = lines.iter().map(Line::as_str).collect();
+        let kept_optional = texts
+            .iter()
+            .filter(|l| l.starts_with("samples not read, left out: optional input"))
+            .count();
+        let sum = |count: fn(&str) -> u64| texts.iter().map(|l| count(l)).sum::<u64>();
+        assert_eq!(
+            (
+                texts.len(),
+                texts.contains(&crate::advice_cmd::PLATFORM_FACTS_LINE),
+                texts.contains(&last.as_str()),
+                sum(wa::capped_events_in_note),
+                sum(wa::refused_events_in_note),
+                kept_optional < optional.len(),
+                texts.iter().filter(|l| l.starts_with("... and ")).count(),
+            ),
+            (wa::MAX_INPUTS, true, true, 12, 2, true, 1),
             "{texts:#?}"
         );
     }
