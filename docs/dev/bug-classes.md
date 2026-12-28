@@ -6501,7 +6501,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     pushed the reply's last lines ("platform facts", and D16 to D19 with the blocks they could not read) past
     `MAX_INPUTS` (16). Fixed: one "samples not read, left out:" line for all of them; test
     `advice_points_tests::the_inputs_lines_of_samples_not_read_leave_the_replys_last_line_in_place`. Open (next step
-    559): the reply still cuts its last lines when other conditional lines fill it (item 410's order).
+    559): since item 597's review (7ff83d6c) the reply keeps in place its last line (D16 to D19) and the lines the
+    window reads back (`advice_wire::inputs_lines`, BC-3526) and leaves the others out from the last one back, the
+    platform facts line first among the paragraph's; whether to keep this cut or raise `MAX_INPUTS` (a wire change) is
+    left to decide.
 
 ### BC-821 A string literal whose line continuation was lost, leaving a run of spaces in the text
 
@@ -6798,16 +6801,35 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: Sessions review Info items, 2026-10-13: `sessions_wire` ranked the longest sessions among the first
   10 000 of the range by start; `event::load_range` had no row cap at all (also read by Advice and Timeline).
 - **Search**: `rg -n "MAX_ROWS|load_range|\.sessions\(|\.episodes\(" crates` and what each caller does with the rows.
-  Not instances: Timeline keeps sessions and episodes by start, its own order. Open (Low, follow-up):
-  `compare_cmd::sessions` reads the first 10 000 sessions of a window of at most 30 days without saying so.
+  Not instances: Timeline keeps sessions and episodes by start, its own order. Fixed by item 597: `labels::episodes` and
+  `labels::sessions` read the newest `MAX_ROWS` and count the rest in `labels::Read::left_out`; their callers are
+  `timeline.rs` (`episodes_text`, `sessions_text`), `ipc/timeline_wire.rs`, `compare_cmd::sessions` and
+  `workload_cmd::telemetry_read`. Compare's runs path (`compare_cmd::runs`, over `event::load_range_capped`) names
+  `EventRead::left_out` since item 597's review (597-correctness-2).
 - **Prevention**: rank in the store's statement, not after a capped read (`labels::longest_sessions`, with
-  `count(*) OVER ()`); every capped read returns what it left out (`event::load_range_capped`, newest
-  `MAX_EVENT_ROWS` = 50 000, with a note in the Sessions and Timeline replies and an Advice input line).
+  `count(*) OVER ()`); every capped read returns what it left out (`event::load_range_capped`, newest `MAX_EVENT_ROWS` =
+  50 000, with a note in the Sessions and Timeline replies and an Advice input line). Since item 597 the rows that the
+  episode and session reads leave out (`labels::Read::left_out`) and those that Compare's read of the run marks leaves
+  out (`EventRead::left_out`) are named in a note of the Timeline reply and of `query timeline`
+  (`timeline::rows_cap_note`), in Compare's not-checked lines (`compare_cmd::sessions_left_lines`, `marks_left_lines`,
+  and `units_cap_line` for its own cap of 500 units) and in one Advice Inputs line (`workload_cmd::rows_left_line`). A
+  line that names a cut must survive the reply's own cap of lines (`perfy_wire::advice::capped_keeping`, BC-3526).
 - **Regression test**: `sessions_wire` `the_ranking_covers_every_session_of_the_range_not_the_first_rows`,
   `an_event_read_over_its_row_cap_keeps_the_newest_and_says_so`; `event`
-  `a_capped_read_keeps_the_newest_rows_and_counts_the_rest`.
+  `a_capped_read_keeps_the_newest_rows_and_counts_the_rest`; item 597: perfy-store
+  `labels::tests::an_episode_read_over_its_row_cap_keeps_the_newest_and_counts_the_rest` and
+  `a_session_read_over_its_row_cap_keeps_the_newest_and_counts_the_rest`; perfy-collector
+  `timeline::tests::the_timeline_text_names_the_rows_past_the_stores_read_cap`,
+  `ipc::timeline_wire::tests::rows_past_the_stores_read_cap_are_named_in_a_note`,
+  `compare_cmd::tests::the_session_rows_and_units_a_side_left_out_are_named`,
+  `compare_cmd::tests::the_event_rows_past_the_read_cap_of_the_run_marks_are_named` and
+  `workload_cmd::tests::the_inputs_lines_name_the_session_and_episode_rows_left_out`.
 - **Instances**:
   - 2026-10-13: Sessions review Info items (fixed on `wt/n2-b`).
+  - item 597 (7ed63db0), 2026-12-28, fixed: the episode and session reads (store cap of 10,000, the oldest rows kept, no
+    count) with their four callers, and Compare's own cap of 500 units per side (`MAX_UNITS`), which was also silent.
+  - item 597's review (7ff83d6c), 2026-12-28, fixed: Compare's runs path ignored `EventRead::left_out`
+    (`MAX_EVENT_ROWS`, 50,000 rows over the window and the day before it); older than item 597 (597-correctness-2).
 
 ### BC-930 A grouped name that keeps the subjects and drops what changed
 
@@ -19196,6 +19218,17 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (`labels::Read::corrupt`: episodes, sessions, longest sessions), and their callers show a count only
     (`ipc::sessions_wire`, `ipc::timeline_wire`, `timeline.rs`, `query.rs`, the Advice reads); the format statistics
     count undecodable blobs without a reason (`format_stats::FormatStats::undecodable`, item 518's path).
+  - item 597 (7ed63db0, then 7ff83d6c after its review), 2026-12-28, fixed: the Timeline reply, `query timeline`,
+    Compare and Advice left out the session rows that do not decode (`labels::Read::corrupt` of the session read)
+    without a word, where the Timeline reply and `query timeline` already named episode rows. They now name them: the
+    notes "1 session row(s) could not be read"; Compare "the sessions of B: N stored session row(s) of the window could
+    not be read: a unit they record may be missing"; Advice, in one line since 7ff83d6c, "stored rows: workload
+    sessions: N stored rows that did not decode left out; limiter episodes: ...". Tests:
+    `timeline::tests::the_timeline_text_names_a_session_row_that_does_not_decode`,
+    `ipc::timeline_wire::tests::a_session_row_that_does_not_decode_is_named_in_a_note`,
+    `compare_cmd::tests::a_session_row_that_does_not_decode_is_named_in_the_side_not_checked` and
+    `workload_cmd::tests::the_inputs_lines_name_the_session_and_episode_rows_that_did_not_decode` (through
+    `telemetry_read`).
 
 ### BC-3330 A store workload counted from the samples of a window instead of the series the code walks
 
@@ -22466,17 +22499,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 ### BC-3526 A note that the window parses is worded twice, once by the collector and once by the window
 
 - **Class**: a note's text is written by the collector and matched by the window, and only the collector's own test pins
-  it. A reworded note then turns the window's notice off with no failing test.
+  it. A reworded note then turns the window's notice off with no failing test. A note that the window parses can also be
+  cut by the reply's cap of lines (`perfy_wire::advice::capped` keeps the first ones). The events notes come last, so
+  they go first. The window then reads 0 events left out or refused and shows a list as complete (H3-07).
 - **Seen in**: item 554 (79b22165), 2026-12-22, for the refused-event-rows note.
 - **Search**: `rg -n "starts_with\(.*NOTE|_NOTE: &str|_WORDS: &str" crates/perfy/src/ui/glossary.rs`.
   The window's and the CLI's readers of reply notes and inputs: `rg -n
   "\.(notes|inputs)\b.*(contains|starts_with|find)\(" crates/perfy/src` (item 577's hunt found perfy export's
   `contains("merged")` with it).
+  For each reply list capped with `capped`, check whether a client parses any of its lines (`rg -n
+  "_in_note|_in_line|is_merged_runs_note" crates/perfy/src`), and where those lines sit in the list.
 - **Prevention**: since item 577, perfy-wire holds one builder and one reader for each note the window or the CLI reads:
   `advice::refused_events_note` and `refused_events_in_note`, `advice::capped_events_note` and `capped_events_in_note`,
   `advice::relabel_share_line` and `relabel_share_in_line`, `timeline::merged_runs_note` and `is_merged_runs_note`. The
   collector's tests read the count or the share back from the real note, or find the note in the real output
   (`sessions_wire::tests::refused_event_rows_are_named_in_the_notes` and the item 577 tests below).
+  `perfy_wire::advice::is_read_back` names the lines that clients parse. `capped_keeping` keeps them in place under the
+  cap: the Timeline notes in `timeline_wire::kept_notes`, and the Advice Inputs in `advice_wire::inputs_lines`, which
+  also keeps its last line, D16-D19 (item 597's review).
 - **Regression test**: default tier. perfy-wire `the_refused_events_note_is_read_back_to_its_count`,
   `the_capped_events_note_is_read_back_to_its_count`, `the_relabel_share_is_read_back_while_the_relabel_runs` and
   `timeline::tests::the_merged_runs_note_is_found_among_the_notes`; perfy-collector
@@ -22485,7 +22525,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   line alone is reworded), `ipc::timeline_wire::tests::runs_merged_over_the_cap_carry_the_note_perfy_export_finds`
   (fails without the note's push in `capped_runs`) and
   `ipc::advice_wire::tests::setting_changes_older_than_the_cap_of_minor_changes_are_still_sent` (reads the 46 events
-  left out back from the real note); perfy `cli::export::tests::the_tags_of_merged_runs_are_not_taken_as_exact`.
+  left out back from the real note); perfy `cli::export::tests::the_tags_of_merged_runs_are_not_taken_as_exact`. The cut
+  under a reply's cap (item 597's review): perfy-collector
+  `ipc::timeline_wire::tests::a_full_list_of_notes_keeps_the_notes_read_back` and
+  `ipc::advice_wire::tests::a_full_inputs_paragraph_keeps_its_last_line_and_the_lines_read_back`; perfy-wire
+  `advice::tests::a_capped_list_keeps_its_marked_lines_in_place` and `the_lines_read_back_are_recognised`.
 - **Instances**:
   - item 554 (79b22165), 2026-12-22: the refused-rows note (fixed).
   - item 577 (cb10dc82), 2026-12-22: `EVENTS_LEFT_OUT_NOTE` and `RELABEL_SHARE_WORDS` (glossary.rs) moved into
@@ -22498,6 +22542,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `timeline_wire::capped_runs` (tied).
   - Checked and left: perfy report's Coverage line finds the inputs line by its start, "labels over the last". The
     `report-replayed-week.md` golden is produced by a real collector, so it ties both sides.
+  - item 597's review (7ff83d6c), 2026-12-28, fixed: the Timeline notes (cap 8; up to 12 notes since item 597) and the
+    Advice Inputs (cap 16; the replayed week's 15 lines, item 597's line, the relabel line and the events notes) were
+    cut with `perfy_wire::advice::capped`, which left out the events notes first.
+  - Checked and left (item 597's review): the Sessions notes hold at most 4 of their 8; Compare's not-checked lines have
+    no reader that parses them.
 
 ### BC-3527 A note the window reads is cut at the line cap
 
@@ -23383,7 +23432,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   low-priority requester keeps winning if it ends its turn and asks again at once, or if it runs on a thread the
   scheduler favours. The priority waiter is delayed, and when that lasts its whole bound it reads anyway beside the
   others, so their peaks add up. Sibling of BC-3626: there the worker waits without bound; here the priority waiter
-  waits up to its bound and then breaks the exclusion.
+  waits up to its bound and then breaks the exclusion. A precedence given to one kind of waiter without arrival order
+  starves the others when waiters of that kind follow each other without a pause: each new one goes ahead of those
+  already waiting, which reach their deadline.
 - **Seen in**: item 603 (2e705421, then 84e34a1f after its review), 2026-12-23, from the security review of batches 18
   and 19 (finding turns-2, confirmed Low). In perfy-collector `read_turns`, `State::turn_waits` was
   `relabel || reading > 0 || relabel_next`. Waiting Advice evaluations were counted only in `evaluations`, which only
@@ -23392,15 +23443,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   run above normal priority and the worker's evaluation thread below normal. Measured before the fix (test profile): 20
   to 191 Explain turns taken while the evaluation waited. When such a stream lasted the evaluation's whole 10 s
   `ADVICE_WAIT`, the evaluation read beside an Explain (`late_explain`; an Explain beside a 7-day evaluation reached
-  110.7 MB in item 572's measurement, above DEC-81's 100 MB).
+  110.7 MB in item 572's measurement, above DEC-81's 100 MB). Item 612 (27961c7f), 2026-12-28, from the security review
+  of the read-turn fixes (finding turns-1, confirmed Low): item 603's rule had an Explain wait while any Advice
+  evaluation waited. The worker evaluates back to back the times of a reader that keeps its four timed slots busy
+  (`advice_bg::Worker::timed`, `next`), and callers can ask the pool Advice again at once. Each new evaluation took the
+  turn ahead of the other readers' Explains, which timed out at 5 s. Measured before the fix (test profile): 17 of 18
+  Explains timed out after 39 to 40 evaluations of 50 ms.
 - **Search**: `rg -n "Condvar|notify_all|wait_timeout" crates --type rust`. For each wait shared by requesters of
   different priority, ask whether the hand-off gives the turn to the priority waiter (through a count or a flag the
   others wait on) or to whoever takes the mutex first.
-- **Prevention**: `State::advice_waits` counts the Advice evaluations that wait (from `advice` and `advice_by`). An
-  Explain that has not taken its turn waits while that count is above zero (`State::explain_waits`). The count drops
-  when the evaluation takes its turn, on time or late, or gives up (`give_up`). The relabel's `relabel_next` stays
-  ahead. The rule is stated in the module doc of read_turns.rs, analytics.md sections 11.3 and 12, ipc.md section 6.5
-  and TM-91.
+  For each priority rule, ask whether a waiter of the favoured kind that asks again at once can pass those already
+  waiting, and in the tests compare the turns by the order of their requests, not by counts read outside the lock.
+- **Prevention**: since item 612, `State::queue` holds tickets in arrival order, one per waiting thread (the worker and
+  the 4 query threads), in place of item 603's count `State::advice_waits`. A waiter takes the turn only when it is
+  first in the queue and the turn is free. A ticket leaves the queue when its thread takes the turn, on time or late, or
+  gives up. The relabel's `relabel_next` stays ahead. The rule is stated in the read_turns.rs module doc, analytics.md
+  sections 11.3, 12 and 14, ipc.md section 6.5, TM-91 and TM-93. The tests read each turn's ticket (`AdviceTurn::ticket`
+  and `ExplainTurn::ticket`, test builds only) and assert that no request asked after the waiter went first (review
+  612-tests-1, 9664c332).
 - **Regression test**: default tier, perfy-collector:
   - `read_turns::tests::a_waiting_evaluation_never_reads_beside_an_explain_asked_again_as_the_turn_is_handed_over`
     (worker and pool forms, 3 rounds each). Its caller asks again at once as the turn is handed over and holds the new
@@ -23410,9 +23470,19 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     asked the moment the relabel's step ends. Expected order: relabel, advice, explain, explain. It failed 5 of 5 runs
     before the fix, and 8 of 8 against a mutant that clears `advice_waits` when the relabel takes its turn.
   - `a_waiting_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_that_ask_again_at_once` and its pool
-    form: the count of Explain turns taken while the evaluation waits must be at most 1. Before the fix they failed only
-    on that count (20 to 191 turns).
-  - `an_evaluation_that_stopped_waiting_holds_no_explain_back`: the count is released.
+    form: before item 603's fix they failed only on the count of Explain turns taken while the evaluation waited (20 to
+    191 turns). Since 9664c332 (review 612-tests-1) they record the ticket of each turn taken and assert that no Explain
+    asked after the evaluation took its turn before it, in place of a count read from a snapshot taken before the
+    request, which also counted the turns taken while the test thread was descheduled. With the arrival order disabled
+    in `State::waits`, both fail.
+  - `an_evaluation_that_stopped_waiting_holds_no_explain_back`: the evaluation's place is released (since item 612 its
+    ticket leaves the queue in `give_up`).
+  - Item 612: `an_evaluator_asking_again_at_once_keeps_an_explain_waiting_for_one_evaluation_at_most` (worker and pool
+    forms, 3 Explains each with a 2 s deadline, evaluations of 50 ms asked again at once) failed 3 of 3 runs before the
+    fix; since 9664c332 it asserts that no evaluation asked after an Explain took its turn before it.
+    `an_explain_asked_before_an_evaluation_takes_the_turn_first` failed 3 of 3 runs before the fix.
+    `a_reader_that_stopped_waiting_holds_no_later_explain_back` fails with a mutant that leaves a ticket queued after
+    its thread gives up, as does `an_evaluation_that_stopped_waiting_holds_no_explain_back`.
 - **Instances**:
   - item 603 (2e705421, then 84e34a1f after its review), 2026-12-23, from the security review of batches 18 and 19
     (finding turns-2): the Advice evaluations, the worker's and the query pool's, against Explains in `read_turns`
@@ -23421,6 +23491,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     Explain have equal priority. The other Condvar waits (perfy-collect fault, frametiming supervisor, runtime and
     schedule; advice_bg wake; handlers totals scan; layout `SuspendAck`; perfy-win power) share no turn between
     priorities.
+  - item 612 (27961c7f, then 9664c332 after its review), 2026-12-28, from the security review of the read-turn fixes
+    (finding turns-1): the Advice evaluations against the Explains in `read_turns` (fixed by arrival order,
+    `State::queue`). The class search found no other Condvar wait that shares a turn between waiters of different
+    priority.
 
 ### BC-3690 A staleness token read in a later snapshot than the data the result was computed from
 
@@ -23541,17 +23615,28 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   allocation that fails and aborts the service (computed).
 - **Search**: `rg -n "reason|detail|message" crates/perfy-store/src --glob '!*tests*'` in SELECT lists. For each TEXT
   read into Rust, check that it is cut in SQL (`substr`) or capped by its writer.
+  In a SELECT with GROUP BY or DISTINCT, a TEXT or BLOB column that appears as a bare column or as an argument of
+  `substr` is held whole by the sorter for every matching row: look for `GROUP BY` statements whose SELECT list reads a
+  free-text column.
 - **Prevention**: read the text already cut (`substr(reason, 1, REASON_CHARS)`, 240 characters, the length the Inputs
-  entries keep).
+  entries keep). In a GROUP BY or DISTINCT, group or deduplicate on the key columns and the id only, then fetch the cut
+  text of each returned id by rowid (a subquery joined on the id; `quarantine::raw_blocks_of` since item 624).
 - **Regression test**: default tier, perfy-store
   `quarantine::tests::the_moved_blocks_of_a_series_are_read_once_each_up_to_their_bound` (`raw_blocks_of` and `rows_in`
   cut a 1 MiB reason to 240 characters); perfy-collector
   `moved_runs_tests::the_stretches_of_one_read_stop_at_their_bound_in_all_and_each_cause_is_short` (causes of at most
-  400 bytes).
+  400 bytes); item 624: perfy-store `quarantine::tests::the_readers_hold_one_whole_reason_at_a_time` (16 reasons of
+  1 MiB read by the four readers under an 8 MiB `hard_heap_limit`, in a process of its own; `raw_blocks_of` failed for
+  lack of memory with the former query).
 - **Instances**:
   - item 609 (d3b43cb8), 2026-12-23, fixed: `quarantine::rows_in`, `raw_blocks_of`, `raw_rows_of_groups` (the
     recompute's and the relabel's up to 8,192 rows per read: about 8 GiB of reasons at 1 MiB each before, TM-93) and
     `raw_rows_in`.
+  - item 624 (bb3f5044), 2026-12-28, fixed: `quarantine::raw_blocks_of` cut the reason in its SELECT list, but the
+    reason was a bare column of its GROUP BY, so SQLite's sorter held every matching row's whole reason before the LIMIT
+    and the `substr` applied (measured by the security review of items 609 and 610: about 103 MiB at peak for 100 rows
+    of 1 MiB and 2 or 3 rows returned; with `temp_store=MEMORY` the sorter never spills). It now groups on the key
+    columns and `min(id)` alone, then reads each returned row's cut reason by its id.
 
 ### BC-3712 A read of a table without a unique key that repeats its work for each duplicate row
 
@@ -23705,3 +23790,125 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
       lookups;
     - `relabel::row_spans` (d2cbf427) runs one search per table per plan.
   - Checked and left in perfy-collector: `Replay::owns` and `Restarts::between` use binary searches.
+  - item 628 (cbfb8348, then bb905dcf after its review), 2026-12-28: the single search of
+    `relabel::delete_replaced_rows` is kept and now reads the end index in batches of 4,096 rows, each index entry at
+    most once (BC-3746); `the_single_search_deletes_the_rows_of_the_per_run_delete` runs it in random batches of 1, 2,
+    3, 7 or 4,096 rows.
+  - Open (next step 632), from the security review of items 628, 624, 597 and 612 (rewrite-1, confirmed Low),
+    2026-12-28: a crafted `sqlite_stat1` row that marks `episode_end` or `workload_session_end` as unordered turns each
+    batch of item 628's `relabel::delete_replaced_rows` into a full scan and sort, (rows / 4,096) scans in one
+    transaction on the writer thread (12.8 s at 10^6 rows against 0.84 s for item 614's single search under the same
+    statistic); `db::schema_objects` skips every `sqlite_%` object, so the open accepts such a file.
+
+### BC-3745 A stored text read whole before its length is checked
+
+- **Class**: a read of the store selects a TEXT column directly (`get::<String>`, or `get_ref` then `as_str` or its
+  bytes), or measures it with `length(col)` or `length(CAST(col AS BLOB))`. SQLite then loads the whole value, up to its
+  limit of 10^9 bytes, before any Rust check or before `length` applies, even where the writer never writes more than a
+  known number of bytes. This is the text form of BC-3327.
+- **Seen in**: the security review of items 607 and 614 (relabel-5, Info), 2026-12-23: `episode.entity` read uncapped by
+  `relabel::delete_replaced_rows`, `relabel::row_spans` and `labels::episodes`. Item 628's review, 2026-12-28:
+  `stats::history_profile_of` summed `length(CAST(entity AS BLOB))`. The writer refuses entities longer than
+  `labels::MAX_TEXT` (1,024 bytes).
+- **Search**: `rg -n "entity|\bname\b|stable_key|source|symbol|reason" crates/perfy-store/src --glob '!*tests*'` in
+  SELECT lists outside the `#[cfg(test)]` modules, and `rg -n "length\(|CAST\(" crates/perfy-store/src --glob
+  '!*tests*'`. Then check each TEXT column (schema in db.rs: unit.symbol, metric.name, entity.stable_key,
+  sample_group.name, series.source, job_state.name, quarantine.reason, proc_image.name, episode.entity) for a cap:
+  `octet_length` or `substr`.
+- **Prevention**: select the column through a macro that reads its length first (`labels::entity_data!`: NULL past the
+  cap, from the record header), and measure a text's size with `octet_length(col)`, which also reads the header. Tie the
+  number in the macro to the constant in `capped::tests::every_cap_written_as_a_number_is_its_kinds_cap`. Treat NULL as
+  a row that does not decode, or as a key nothing matches.
+- **Regression test**: default tier, perfy-store `relabel::tests::an_oversized_entity_is_refused_without_being_read`
+  (9 MiB entity, 8 MiB heap limit, own process; covers the three reads and the history profile).
+- **Instances**:
+  - item 628 (cbfb8348), 2026-12-28, fixed: `relabel::delete_replaced_rows`, `relabel::row_spans`, `labels::episodes`.
+  - item 628's review (bb905dcf), 2026-12-28, fixed: `stats::history_profile_of` (`length(CAST(entity AS BLOB))`
+    replaced by `octet_length(entity)`).
+  - Open (next step 630), read in the code: `catalogue::load` (metric name, entity stable key, series
+    source), `catalogue::load_groups` and `register_group` (sample group names), `format_stats::format_stats` (series
+    source, metric name), `label_rollup::read_inputs` (metric name, entity stable key), `proc_query::instances` and
+    `instances_at` (process image names) and `relabel::apply` (metric names). Refusing an over-long catalogue name drops
+    a series or an image from every view, which needs its own design.
+  - Open (next step 633), from the security review of items 628, 624, 597 and 612 (quarantine-1), 2026-12-28:
+    `quarantine.reason` is not capped: `substr(reason, 1, 240)` in `quarantine::rows_in`, `raw_blocks_of`,
+    `raw_rows_of_groups` and `raw_rows_in` loads the whole value before it cuts it.
+  - Open (next step 634), same review (stats-1): the size sums of `stats::efficiency` and `stats::history_profile_of`
+    measure BLOB columns with `length()`, which reads a TEXT stored in such a column whole (STRICT is checked only on
+    write).
+
+### BC-3746 Ids collected for every row a pass acts on, before it acts, on the writer thread
+
+- **Class**: a pass first collects into one Vec the id (or row) of every stored row it will delete or rewrite, then
+  acts. The list grows with the rows the store holds, not with a bound, and is held on the writer thread inside one
+  transaction. Its batched replacement has a second risk: it resumes each batch from the key of the last row read. If it
+  trusts the index to return rows in order, a damaged index sends a batch back to rows already read, and the pass never
+  ends.
+- **Seen in**: the security review of items 607 and 614 (relabel-2, Low), 2026-12-23: `relabel::delete_replaced_rows`
+  since item 614. A crafted store of 10,000,000 replaceable episodes made a list of about 134 MB (capacity 2^24), above
+  DEC-81's 100 MB. The per-run DELETE statements that item 614 replaced held no such list. Item 628's review,
+  2026-12-28: the batched loop looped forever on an `episode_end` index with two swapped records, which `quick_check`
+  accepts.
+- **Search**: `rg -n "Vec::new\(\)|Vec::with_capacity" crates/perfy-store/src --glob '!*tests*'`, then follow each Vec
+  filled in a `while let Some(row) = rows.next()` loop and consumed afterwards by an execute per item. For each, check
+  for a LIMIT or a stated cap. For each keyset-paged loop (`after = (..)` set from the row read), check that the key
+  read is compared with the previous one.
+- **Prevention**: page over a unique index order, here (end_ts, id), in fixed batches, and act on each batch before
+  reading the next. Seek each page exactly: the same end by id, then the later ends. A row-value `(a, id) > (?, ?)` is
+  seeked by `a` only, so ties are read again. Refuse a row whose key is not strictly greater than the last one read
+  (SQLITE_CORRUPT), so each entry is read at most once and the loop ends. State the bound in the comment and the threat
+  model.
+- **Regression test**: default tier, perfy-store `relabel::tests::the_rows_to_replace_are_deleted_in_batches`; the
+  differential test `the_single_search_deletes_the_rows_of_the_per_run_delete` with batches of 1 to 7 rows;
+  `relabel::tests::a_damaged_end_index_ends_the_delete` (two swapped index records, batches of 4).
+- **Instances**:
+  - item 628 (cbfb8348), 2026-12-28, fixed: `relabel::delete_replaced_rows`.
+  - item 628's review (bb905dcf), 2026-12-28, fixed: the same loop's progress check (`relabel::out_of_order`).
+  - Checked and left: `relabel::row_spans` keeps at most `ROW_SPANS_MAX` rows per table (LIMIT, one query).
+    `labels::episodes` and `labels::sessions` keep at most `MAX_ROWS` (LIMIT).
+  - Open (next step 631): the other keyset-paged loops of perfy-store (`migrate::rewrite_pass`,
+    `jobs::series_batch`, `Writer::replay_stage`) were not checked for the progress condition.
+
+### BC-3747 A stored text read as a Rust String fails the whole read on bytes that are not UTF-8
+
+- **Class**: SQLite does not check that TEXT is valid UTF-8, so a damaged or crafted row can hold any bytes.
+  `row.get::<String>` then returns a conversion error, which `?` turns into an error for the whole read, where one row
+  should be left out.
+- **Seen in**: item 628 (2026-12-28), in `labels::episodes`: an episode whose entity is CAST(x'ff' AS TEXT) failed the
+  whole range read with "invalid utf-8 sequence".
+- **Search**: String reads (`get::<_, String>`, a `String` field filled by `r.get(n)?`) of the TEXT columns listed in
+  BC-3745.
+- **Prevention**: read through `get_ref`, decode with `std::str::from_utf8`, and leave the row out (corrupt) on failure.
+- **Regression test**: default tier, perfy-store
+  `labels::tests::an_episode_whose_entity_is_not_utf8_is_left_out_and_the_others_read`.
+- **Instances**:
+  - item 628 (cbfb8348), 2026-12-28, fixed: `labels::episodes`.
+  - Open (next step 630): the String reads of BC-3745's open instance.
+  - Open (next step 635), from the security review of items 628, 624, 597 and 612 (quarantine-2, predating them),
+    2026-12-28: `quarantine::block_row` and `rows_in` read the reason as a String and `ts` and `block_end` as integers,
+    so one damaged quarantine row fails the whole read; through `raw_rows_in` in `label_rollup::write_day` the day's
+    label rollup fails on every pass, its mark stays, and `jobs::retain` keeps every raw day from that day on until the
+    disk fills.
+
+### BC-3751 A store cap that keeps the oldest rows under a caller that keeps the newest
+
+- **Class**: a store read caps a range at N rows in one order (the oldest by start), and a caller then applies its own
+  smaller cap in the other order (the newest, so that a live view follows the data). Past N, the caller keeps the newest
+  of the oldest N rows, a stretch from the middle of the range, while its rule and its note say "the newest".
+- **Seen in**: item 583's search, 2026-12-22 (item 597). `labels::episodes` and `labels::sessions` used
+  `ORDER BY start_ts, id LIMIT 10000`, while the Timeline reply's `keep_newest` (H3-01) and Compare's `MAX_UNITS` drain
+  both keep the newest.
+- **Search**: `rg -n "LIMIT \?" crates/perfy-store/src`, then, for each capped read, the order in which its callers cap
+  (`keep_newest`, `drain(..len - N)`, `.rev().take(`, `.take(`). Their direction must match the store's, or the store
+  must read the whole range.
+- **Prevention**: a capped read keeps the rows its callers keep (the newest, as `event::load_range_capped` does and as
+  `labels::episodes` and `labels::sessions` do since item 597), returns them in its stated order, and counts the rest
+  (BC-911).
+- **Regression test**: default tier, perfy-collector
+  `ipc::timeline_wire::tests::rows_past_the_stores_read_cap_are_named_in_a_note` (it checks that the newest episode of a
+  range of MAX_ROWS + 1 rows is the one sent); perfy-store
+  `labels::tests::an_episode_read_over_its_row_cap_keeps_the_newest_and_counts_the_rest`.
+- **Instances**:
+  - item 597 (7ed63db0), 2026-12-28, fixed: `labels::episodes`, `labels::sessions`.
+  - Checked and left: `longest_sessions` ranks inside its statement; `event::load_range_capped` already reads the
+    newest.
