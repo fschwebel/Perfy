@@ -8,30 +8,39 @@
 //!   turn, below). The Advice evaluation waits
 //!   for that step, at most [`ADVICE_WAIT`] (a step reads at most one 30 min slice), then reads anyway: a relabel
 //!   thread that hangs does not stop Advice.
-//! - Explains, and the Advice evaluated on the query pool when the background worker did not start, are not spaced
-//!   as the worker's evaluations are (two callers may each ask again as soon as they have their answer, so one always
-//!   runs or waits), so an evaluation or an Explain that ends while the relabel waits gives the relabel the next turn:
+//! - Explains and Advice evaluations can follow each other without a pause (two callers may each ask again as soon as
+//!   they have their answer, and the worker evaluates the times a reader asks back to back, item 612), so that one
+//!   always runs or waits; an evaluation or an Explain that ends while the relabel waits gives the relabel the next turn:
 //!   those that wait then wait for one relabel step, which ends at its next pacing point since they wait (an Advice
 //!   evaluation still at most [`ADVICE_WAIT`]). The relabel thus waits at most for the turn that is held when it
 //!   asks, never for a stream of them.
 //! - The Advice evaluation and the Explains take turns among themselves (item 572): one reads at a time, so the
 //!   machine facts of an Explain's range (up to 54 MB at the caps of `MachineFacts::from_items`, analytics.md §12)
-//!   are held once, and beside an evaluation's own peak only when one Explain reads for longer than [`ADVICE_WAIT`]:
-//!   the Advice evaluation waits for an Explain at most that long, then reads anyway, as for a relabel step. An
+//!   are held once, and beside an evaluation's own peak only when an Explain still reads at the end of the
+//!   evaluation's wait (below): the Advice evaluation waits for the Explains at most [`ADVICE_WAIT`], then reads
+//!   anyway, as for a relabel step. An
 //!   Explain waits for its turn until its request's deadline (the query timeout) and does not read once it has
 //!   passed: its caller has had the timeout's answer. So does the Advice evaluated on the query pool
 //!   ([`ReadTurns::advice_by`], item 602): it waits at most [`ADVICE_WAIT`] and never past its request's deadline.
-//! - A waiting Advice evaluation has the next turn before the Explains (item 603): an Explain that has not taken its
-//!   turn yet also waits while an evaluation (the worker's or the query pool's) waits, so the evaluation takes the
-//!   turn at the next hand-off (after the relabel's step when the relabel has the next turn), whichever thread the
-//!   scheduler wakes first. Without this, Explains asked back to back (two callers, or one caller while the
-//!   processors are saturated, which favours the above-normal query threads over the worker's below-normal one) took
-//!   the turn in succession ahead of the woken evaluation, and when they did so for its whole [`ADVICE_WAIT`] it read
-//!   beside one. The Explains pay with more waiting, bounded by each one's request deadline (a `Timeout` during a
-//!   long evaluation). The worker's evaluations are spaced by its schedule, so Explains get turns between them; the query pool's Advice is
-//!   not spaced, and callers asking it again at once can keep an evaluation waiting at every hand-off, so that
-//!   Explains time out until those callers stop (an Explain still never waits past its deadline, and the relabel
-//!   still has its next turn).
+//! - The Advice evaluations (the worker's and the query pool's) and the Explains that wait take the turn in the order
+//!   they asked for it (item 612): each gets a ticket as it asks, and one takes the turn only once every evaluation or
+//!   Explain that asked before it has taken its turn or stopped waiting, whichever thread the scheduler wakes first
+//!   (after the relabel's step when the relabel has the next turn).
+//!   - An evaluation asked while an Explain reads takes the turn before the Explains asked after it (item 603).
+//!     Before item 603, Explains asked back to back (two callers, or one caller while the processors are saturated,
+//!     which favours the above-normal query threads over the worker's below-normal one) took the turn in succession
+//!     ahead of the woken evaluation, and when they did so for its whole [`ADVICE_WAIT`] it read beside one.
+//!   - An Explain waits for the evaluations asked before it, not for those asked after it: an evaluation asked again
+//!     at once waits for the Explains asked meanwhile. From item 603 to item 612 every waiting evaluation went first,
+//!     so a reader that kept the worker's four timed slots busy (distinct past times, each asked again once
+//!     answered), or callers asking the query pool's Advice again at once, had evaluations follow each other at every
+//!     hand-off, and the other readers' Explains waited until their deadline (`Timeout`).
+//!   - An evaluation thus waits for the Explains asked before it. Each of them takes its turn before its request's
+//!     deadline (the 5 s query timeout, counted from a request received before the evaluation asked) or not at all,
+//!     so the evaluation reads beside one only when an Explain reads for longer than [`ADVICE_WAIT`] less that
+//!     timeout (5 s); before item 612 it took one Explain reading for longer than [`ADVICE_WAIT`].
+//!   - The queue holds one ticket per thread that waits (the worker's and the query pool's `ipc::pool::THREADS`); a
+//!     ticket leaves it when its thread takes the turn, on time or late, or gives up.
 //! - The relabel takes its turn ([`ReadTurns::take_relabel`]) before every read phase: the listing of the pending
 //!   blocks, the read of a block before its plan and each step of the plan. It gives it back while it sleeps for its
 //!   budget, pauses, waits for a commit (the writer thread's work) or idles.
@@ -69,10 +78,12 @@ struct State {
     reading: u32,
     /// The Explains among `reading`: what a waiting Advice evaluation waits for, besides a relabel step.
     explaining: u32,
-    /// Advice evaluations (the worker's and the query pool's) that wait for their turn (item 603): an Explain that has
-    /// not taken its turn yet waits while one does, so that the evaluation takes the next turn, before any further
-    /// Explain (but the relabel's next turn, `relabel_next`).
-    advice_waits: u32,
+    /// The tickets of the Advice evaluations and Explains that wait for their turn, in the order they asked (item 612):
+    /// only the first may take the turn (but an evaluation that reads anyway after its wait). One per waiting thread:
+    /// the worker's and the query pool's `ipc::pool::THREADS`.
+    queue: Vec<u64>,
+    /// The next ticket. Tickets only tell the waiters apart (their order is `queue`'s), so wrapping is harmless.
+    next_ticket: u64,
     /// A relabel step holds its turn.
     relabel: bool,
     /// The relabel waits for its turn ([`ReadTurns::take_relabel`]).
@@ -99,18 +110,25 @@ impl State {
         self.busy() || self.relabel_next
     }
 
-    /// Whether an Explain that has not taken its turn yet waits: as [`State::turn_waits`], and while an Advice
-    /// evaluation waits (item 603).
-    fn explain_waits(&self) -> bool {
-        self.turn_waits() || self.advice_waits > 0
+    /// Whether the evaluation or Explain holding `ticket` waits now: as [`State::turn_waits`], and while one that
+    /// asked before it waits (item 612).
+    fn waits(&self, ticket: u64) -> bool {
+        self.turn_waits() || self.queue.first() != Some(&ticket)
     }
 
-    /// Whether the Explain (`explain`) or the Advice evaluation whose wait this is waits now.
-    fn waits(&self, explain: bool) -> bool {
-        if explain {
-            self.explain_waits()
-        } else {
-            self.turn_waits()
+    /// Counts an evaluation or an Explain that asks for its turn and queues its ticket.
+    fn arrive(&mut self) -> u64 {
+        self.evaluations = self.evaluations.saturating_add(1);
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket.wrapping_add(1);
+        self.queue.push(ticket);
+        ticket
+    }
+
+    /// Takes `ticket` out of the queue: its thread takes its turn or stops waiting.
+    fn leave(&mut self, ticket: u64) {
+        if let Some(at) = self.queue.iter().position(|&t| t == ticket) {
+            self.queue.remove(at);
         }
     }
 }
@@ -143,17 +161,17 @@ impl ReadTurns {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits on `s` while a relabel step or an evaluation reads, or the relabel has the next turn, and for an Explain
-    /// (`explain`) also while an Advice evaluation waits, until `deadline`; returns the guard and whether an Explain
-    /// held its turn meanwhile.
+    /// Waits on `s` while a relabel step or an evaluation reads, the relabel has the next turn, or an evaluation or an
+    /// Explain that asked before the holder of `ticket` waits, until `deadline`; returns the guard and whether an
+    /// Explain held its turn meanwhile.
     fn wait_turn<'s>(
         &'s self,
         mut s: MutexGuard<'s, State>,
         deadline: Instant,
-        explain: bool,
+        ticket: u64,
     ) -> (MutexGuard<'s, State>, bool) {
         let mut after_explain = false;
-        while s.waits(explain) {
+        while s.waits(ticket) {
             after_explain |= s.explaining > 0;
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
@@ -170,9 +188,11 @@ impl ReadTurns {
         (s, after_explain)
     }
 
-    /// Takes the turn held in `s` and frees the relabel plan's kept blocks parked meanwhile (item 563); returns the
-    /// bytes freed, those [`ReadTurns::park`] freed while the evaluation waited included.
-    fn take_turn(&self, mut s: MutexGuard<'_, State>, explain: bool) -> usize {
+    /// Takes the turn held in `s` for the holder of `ticket` and frees the relabel plan's kept blocks parked meanwhile
+    /// (item 563); returns the bytes freed, those [`ReadTurns::park`] freed while the evaluation waited included.
+    fn take_turn(&self, mut s: MutexGuard<'_, State>, ticket: u64, explain: bool) -> usize {
+        // No longer waiting: those asked after it now wait for its turn to end, as for any turn held (`reading`).
+        s.leave(ticket);
         s.reading = s.reading.saturating_add(1);
         if explain {
             s.explaining = s.explaining.saturating_add(1);
@@ -190,15 +210,15 @@ impl ReadTurns {
     }
 
     /// An Advice evaluation's turn: from now on no relabel step starts, but the one given the next turn; waits until
-    /// the running step, a running Explain or the step given the next turn ends, at most `wait`.
+    /// the running step, a running Explain or the step given the next turn ends, and the evaluations and Explains asked
+    /// before it have taken their turns or stopped waiting (item 612), at most `wait`.
     pub fn advice(&self, wait: Duration) -> AdviceTurn<'_> {
         let asked = Instant::now();
         let deadline = asked.checked_add(wait).unwrap_or(asked);
         let mut s = self.lock();
-        s.evaluations = s.evaluations.saturating_add(1);
-        s.advice_waits = s.advice_waits.saturating_add(1);
-        let (s, after_explain) = self.wait_turn(s, deadline, false);
-        self.advice_turn(s, asked, after_explain)
+        let ticket = s.arrive();
+        let (s, after_explain) = self.wait_turn(s, deadline, ticket);
+        self.advice_turn(s, ticket, asked, after_explain)
     }
 
     /// [`ReadTurns::advice`] for a request with a deadline (item 602): the Advice evaluated on the query pool waits as
@@ -210,29 +230,27 @@ impl ReadTurns {
             .checked_add(wait)
             .map_or(deadline, |w| w.min(deadline));
         let mut s = self.lock();
-        s.evaluations = s.evaluations.saturating_add(1);
-        s.advice_waits = s.advice_waits.saturating_add(1);
-        let (s, after_explain) = self.wait_turn(s, until, false);
+        let ticket = s.arrive();
+        let (s, after_explain) = self.wait_turn(s, until, ticket);
         if Instant::now() >= deadline {
-            self.give_up(s, false);
+            self.give_up(s, ticket);
             return None;
         }
-        Some(self.advice_turn(s, asked, after_explain))
+        Some(self.advice_turn(s, ticket, asked, after_explain))
     }
 
     /// Takes the Advice evaluation's turn held in `s` after its wait: late when a relabel step or an Explain still
     /// reads.
     fn advice_turn<'s>(
         &'s self,
-        mut s: MutexGuard<'s, State>,
+        s: MutexGuard<'s, State>,
+        ticket: u64,
         asked: Instant,
         after_explain: bool,
     ) -> AdviceTurn<'s> {
-        // No longer waiting: the Explains now wait for its turn to end, as for any turn held (`reading`).
-        s.advice_waits = s.advice_waits.saturating_sub(1);
         let late = s.relabel;
         let late_explain = s.explaining > 0;
-        let freed = self.take_turn(s, false);
+        let freed = self.take_turn(s, ticket, false);
         AdviceTurn {
             turns: self,
             waited: asked.elapsed(),
@@ -244,35 +262,33 @@ impl ReadTurns {
     }
 
     /// An `Explain`'s turn (item 572): from now on no relabel step starts, but the one given the next turn; waits
-    /// until the running relabel step, Advice evaluation or other Explain ends, and while an Advice evaluation waits
-    /// for its turn (item 603). `None` when one still reads or an evaluation still waits, or the relabel still has the
-    /// next turn, at `deadline`, and whenever `deadline` has passed: the Explain does not read, as its caller has had
-    /// the request's timeout.
+    /// until the running relabel step, Advice evaluation or other Explain ends, and while an evaluation or an Explain
+    /// asked before it waits for its turn (item 612). `None` when one still reads or one asked before it still waits,
+    /// or the relabel still has the next turn, at `deadline`, and whenever `deadline` has passed: the Explain does not
+    /// read, as its caller has had the request's timeout.
     pub fn explain(&self, deadline: Instant) -> Option<ExplainTurn<'_>> {
         let mut s = self.lock();
-        s.evaluations = s.evaluations.saturating_add(1);
-        let (s, _) = self.wait_turn(s, deadline, true);
-        if s.explain_waits() || Instant::now() >= deadline {
-            self.give_up(s, true);
+        let ticket = s.arrive();
+        let (s, _) = self.wait_turn(s, deadline, ticket);
+        if s.waits(ticket) || Instant::now() >= deadline {
+            self.give_up(s, ticket);
             return None;
         }
         // The bytes freed count for the Advice evaluation's timing line only.
-        self.take_turn(s, true);
+        self.take_turn(s, ticket, true);
         Some(ExplainTurn { turns: self })
     }
 
-    /// Ends the wait of an Advice evaluation or an Explain (`explain`) that does not take its turn, past its request's
-    /// deadline.
-    fn give_up(&self, mut s: MutexGuard<'_, State>, explain: bool) {
+    /// Ends the wait of the Advice evaluation or the Explain holding `ticket` that does not take its turn, past its
+    /// request's deadline.
+    fn give_up(&self, mut s: MutexGuard<'_, State>, ticket: u64) {
+        s.leave(ticket);
         s.evaluations = s.evaluations.saturating_sub(1);
-        if !explain {
-            s.advice_waits = s.advice_waits.saturating_sub(1);
-        }
         if s.evaluations == 0 {
             s.freed = 0;
         }
         drop(s);
-        // A relabel that waits for its turn may take it now, and so may an Explain that waited for this evaluation.
+        // A relabel that waits for its turn may take it now, and so may those asked after this one.
         self.changed.notify_all();
     }
 

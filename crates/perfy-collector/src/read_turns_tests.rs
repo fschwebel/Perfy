@@ -502,7 +502,8 @@ fn evaluation_beside_two_callers_that_explain_again_at_once(pool: bool) -> (u32,
 }
 
 /// Item 603 (BC-3683): an Advice evaluation of the worker that asks while two callers' Explains follow each other
-/// takes its turn when the Explain that reads ends, before any further Explain. Before the item the callers took the
+/// takes its turn after the Explains asked before it (item 612: at most one per caller), before any Explain asked
+/// after it. Before item 603 the callers took the
 /// turn ahead of the waiting evaluation again and again (20 to 191 Explain turns in measured runs, a delay of tens to
 /// hundreds of milliseconds, within its 3 s bound), after which it read alone: it reads beside an Explain only when
 /// such a stream outlasts its bound, the case
@@ -511,9 +512,11 @@ fn evaluation_beside_two_callers_that_explain_again_at_once(pool: bool) -> (u32,
 fn a_waiting_evaluation_takes_the_next_turn_before_the_explains_of_two_callers_that_ask_again_at_once()
  {
     let (during, late_explain) = evaluation_beside_two_callers_that_explain_again_at_once(false);
-    // At most the Explain that took its turn between the count's read and the evaluation's request.
+    // At most the Explains asked before the evaluation (item 612), counted when they take their turn: the other
+    // caller's, waiting as the evaluation asks, and one that the caller whose Explain read asked again between the
+    // count's read and the evaluation's request.
     assert_eq!(
-        (during <= 1, late_explain),
+        (during <= 2, late_explain),
         (true, false),
         "{during} Explain turns taken while the evaluation waited"
     );
@@ -525,7 +528,7 @@ fn a_waiting_pool_evaluation_takes_the_next_turn_before_the_explains_of_two_call
  {
     let (during, late_explain) = evaluation_beside_two_callers_that_explain_again_at_once(true);
     assert_eq!(
-        (during <= 1, late_explain),
+        (during <= 2, late_explain),
         (true, false),
         "{during} Explain turns taken while the evaluation waited"
     );
@@ -679,4 +682,126 @@ fn an_evaluation_that_stopped_waiting_holds_no_explain_back() {
             .is_some()
     };
     assert_eq!((explain_after(true), explain_after(false)), (true, true));
+}
+
+/// An Advice evaluator (the worker's when `!pool`, else the query pool's) that asks again as soon as its evaluation
+/// ends, each reading 50 ms, as the worker does with a reader keeping its four timed slots busy; then three Explains
+/// of another reader, one after the other, each with a 2 s deadline: for each, whether it took its turn and how many
+/// evaluations started while it waited.
+fn explains_beside_back_to_back_evaluations(pool: bool) -> Vec<(bool, u32)> {
+    let turns = Arc::new(ReadTurns::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicU32::new(0));
+    let evaluator = {
+        let (turns, done, started) = (Arc::clone(&turns), Arc::clone(&done), Arc::clone(&started));
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                let turn = if pool {
+                    turns.advice_by(ADVICE_WAIT, Instant::now() + Duration::from_secs(30))
+                } else {
+                    Some(turns.advice(ADVICE_WAIT))
+                };
+                if turn.is_some() {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(turn);
+            }
+        })
+    };
+    while started.load(Ordering::SeqCst) < 2 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rounds = (0..3)
+        .map(|_| {
+            let before = started.load(Ordering::SeqCst);
+            let turn = turns.explain(Instant::now() + Duration::from_secs(2));
+            let during = started.load(Ordering::SeqCst).saturating_sub(before);
+            (turn.is_some(), during)
+        })
+        .collect();
+    done.store(true, Ordering::SeqCst);
+    evaluator.join().expect("evaluator thread");
+    rounds
+}
+
+/// Item 612 (BC-3683): an evaluator that asks again as soon as its evaluation ends (the worker evaluating the timed
+/// requests of a reader that keeps its four slots busy, or callers asking the query pool's Advice again) does not
+/// keep another reader's Explain waiting beyond one evaluation: the Explain takes its turn when the evaluation that
+/// reads, or one asked between the count's read and the Explain's request, ends. With item 603's precedence every
+/// waiting evaluation went first, so the evaluator, asking again before the woken Explain ran, kept it waiting until
+/// its deadline (`Timeout`).
+#[test]
+fn an_evaluator_asking_again_at_once_keeps_an_explain_waiting_for_one_evaluation_at_most() {
+    let worker = explains_beside_back_to_back_evaluations(false);
+    let pool = explains_beside_back_to_back_evaluations(true);
+    let bounded = |rounds: &[(bool, u32)]| rounds.iter().all(|&(took, during)| took && during <= 1);
+    assert_eq!(
+        (bounded(&worker), bounded(&pool)),
+        (true, true),
+        "worker {worker:?}, pool {pool:?} (took the turn, evaluations started while waiting)"
+    );
+}
+
+/// Item 612: the evaluations and Explains that wait take the turn in the order they asked: while a relabel step
+/// holds the turn, an Explain asks, then an Advice evaluation; when the step ends the Explain reads first.
+#[test]
+fn an_explain_asked_before_an_evaluation_takes_the_turn_first() {
+    let turns = Arc::new(ReadTurns::default());
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let stop = AtomicBool::new(false);
+    assert!(turns.take_relabel(&stop));
+    let took = |name: &'static str, order: &Mutex<Vec<&'static str>>| {
+        order
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let explain = {
+        let (turns, order) = (Arc::clone(&turns), Arc::clone(&order));
+        std::thread::spawn(move || {
+            if let Some(turn) = turns.explain(Instant::now() + Duration::from_secs(30)) {
+                took("explain", &order);
+                drop(turn);
+            }
+        })
+    };
+    until_state(&turns, |s| s.evaluations == 1);
+    let advice = {
+        let (turns, order) = (Arc::clone(&turns), Arc::clone(&order));
+        std::thread::spawn(move || {
+            let turn = turns.advice(ADVICE_WAIT);
+            took("advice", &order);
+            drop(turn);
+        })
+    };
+    until_state(&turns, |s| s.evaluations == 2);
+    turns.release_relabel();
+    for thread in [explain, advice] {
+        thread.join().expect("thread");
+    }
+    let order = order.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(*order, ["explain", "advice"]);
+}
+
+/// Item 612: an Explain that stops waiting at its deadline, and an evaluation that reads anyway after its bound, leave
+/// the order of arrival: a later Explain asked once the turns are free takes its turn at once instead of waiting
+/// behind them.
+#[test]
+fn a_reader_that_stopped_waiting_holds_no_later_explain_back() {
+    let turns = ReadTurns::default();
+    let held = turns.explain(Instant::now() + Duration::from_secs(30));
+    let gave_up = turns
+        .explain(Instant::now() + Duration::from_millis(50))
+        .is_none();
+    drop(turns.advice(Duration::from_millis(50)));
+    drop(held);
+    let later = turns
+        .explain(Instant::now() + Duration::from_millis(500))
+        .is_some();
+    assert_eq!(
+        (gave_up, later, turns.evaluation_waits()),
+        (true, true, false)
+    );
 }
