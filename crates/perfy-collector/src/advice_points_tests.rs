@@ -2853,6 +2853,71 @@ fn h1_01_sizes_no_need_when_every_day_is_left_out() {
     );
 }
 
+/// Item 611 (review 611-tests-1): with two days left out (the first day's `mem.commit` rollups spoiled, a `mem.commit`
+/// chunk of the third day moved to quarantine), the second day sizes the need, and the line names both days and says
+/// that the need may be too low if the peak fell on those days.
+#[test]
+fn h1_01_names_the_two_days_left_out_of_a_need_sized_from_the_other_day() {
+    let store = Store::build("points-611-two-left-out");
+    let mem = EntityKey::memory();
+    store.quarantine_chunk("mem.commit", &mem, T0 + 2 * DAY);
+    let (telemetry, notes) = store.rollups_spoiled(("mem.commit", &mem, T0), |s| {
+        crate::workload_cmd::telemetry_read(
+            &s.view(),
+            ts(END),
+            &crate::advice_cmd::StressHours::default(),
+        )
+        .expect("telemetry")
+    });
+    let parts = crate::workload_cmd::not_read_parts(&notes);
+    let named = format!(
+        "daily memory peaks over the last 30 days: {} s, 2 days left out ({} and {}), so the RAM need is sized from \
+         the other days and may be too low if the peak fell on those days (",
+        DAY as u64 + THIRD_DAY_BLOCK_SECONDS,
+        date_of(T0),
+        date_of(T0 + 2 * DAY)
+    );
+    assert_eq!(
+        (
+            telemetry.memory_need.map(|p| p.n),
+            parts.iter().any(|p| p.starts_with(&named))
+        ),
+        (Some(1), true),
+        "{named}\n{parts:#?}"
+    );
+}
+
+/// Item 611 (review 611-correctness-2): when the need is not sized for another reason (here no process row read, so
+/// no peak minute is checked for a stress tool), the line of samples not read names the day left out but does not
+/// give it as the cause; the line of the peaks not checked does. Before the review fix the part ended "so the RAM need
+/// is not sized" although the other two days could have sized it.
+#[test]
+fn h1_01_does_not_blame_the_day_left_out_for_a_need_not_checked_for_a_stress_tool() {
+    let store = Store::build("points-611-not-checked");
+    store.quarantine_chunk("mem.commit", &EntityKey::memory(), T0 + 2 * DAY);
+    let (telemetry, notes) = crate::workload_cmd::telemetry_read(
+        &store.view(),
+        ts(END),
+        &crate::advice_cmd::StressHours::with_budget(0),
+    )
+    .expect("telemetry");
+    let parts = crate::workload_cmd::not_read_parts(&notes);
+    let named = format!(
+        "daily memory peaks over the last 30 days: {THIRD_DAY_BLOCK_SECONDS} s, 1 day left out ({}) (mem.commit: ",
+        date_of(T0 + 2 * DAY)
+    );
+    assert_eq!(
+        (
+            telemetry.memory_need.map(|p| p.n),
+            notes.minutes.days_not_checked,
+            parts.iter().any(|p| p.starts_with(&named)),
+            parts.iter().any(|p| p.contains("not sized")),
+        ),
+        (None, 2, true, false),
+        "{named}\n{parts:#?}"
+    );
+}
+
 /// A store with one SATA disk's `disk.reallocated` read every hour over 40 days (from [`HISTORY_T0`] to
 /// [`HISTORY_NOW`]): 5 on the first day, 8 from the second on; the daily job ran, so the days are rolled up.
 fn reallocated_history(name: &str) -> Store {

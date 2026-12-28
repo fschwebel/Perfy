@@ -1705,9 +1705,23 @@ pub(crate) struct MinutesRead {
     /// Item 611 (BC-3494): the UTC days of the window left out because a read of theirs gave a span not read, oldest
     /// first. BOUND: at most one per day of the window (`WORKLOAD_DAYS` + 1).
     pub days_left_out: Vec<Date>,
-    /// Item 611: whether the need was sized from the days not left out; false when every day with memory data was
-    /// left out, or when the need is not sized for another reason (a day not checked).
-    pub sized_without_left_out: bool,
+    /// Item 611: what the days left out did to the need, for the Inputs paragraph.
+    pub left_out_need: LeftOutNeed,
+}
+
+/// Item 611 (BC-3494): what the days left out of H1-01's RAM need ([`MinutesRead::days_left_out`]) did to it, so that
+/// the Inputs paragraph names the days left out as the cause of a need not sized only where they are.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftOutNeed {
+    /// No day left out, or the need not sized for another reason (a peak minute not checked for a stress tool, no
+    /// peak-candidate minute), which its own line names (review 611-correctness-2).
+    #[default]
+    Other,
+    /// Sized from the other days.
+    Sized,
+    /// Not sized because of them: every day with memory data was left out, or every day that could hold
+    /// [`DAY_MIN_MINUTES`] minutes of it (review 611-correctness-1).
+    NotSized,
 }
 
 /// The minutes (µs of their start) in which a stress tool ran, from the shared stress-tool hours
@@ -1775,7 +1789,10 @@ impl StressMinutes<'_> {
 /// memory data (a `mem.commit` rollup that does not decode left the day out) or its minutes as minutes without it.
 /// Item 611 (BC-3494, as D4's labels since item 575): a day whose reads give a span not read is left out and named
 /// ([`MinutesRead::days_left_out`]), and the other days give the peaks; with every day that holds memory data left out
-/// there are no peaks. Before, one span on any day gave no peaks for the whole window, so one block moved to
+/// there are no peaks. A day left out counts for the day-length rule as a day of [`DAY_MIN_MINUTES`] minutes or more
+/// when its minutes read plus its minutes not read reach that many (review 611-correctness-1): with such a day left
+/// out, the shorter days are still left out, and with only shorter days left there are no peaks, never the peak of a
+/// few minutes after a boot. Before, one span on any day gave no peaks for the whole window, so one block moved to
 /// quarantine (item 584, [`crate::advice_reads::query_known`]) withheld the need for as long as its quarantine row lay
 /// in the window. Cost (advisor.md §12.2b): the need may be understated when the peak fell on a day left out; the
 /// Inputs paragraph says so. Only the rows this function reads count: a `mem.commit` block, or a `mem.total` or
@@ -1823,7 +1840,16 @@ fn memory_need(
                 .filter(|c| pick(c).is_finite())
                 .map(|c| (c.index, pick(c)))
                 .collect::<BTreeMap<u32, f64>>();
-            (values, !spans.is_empty())
+            // The minutes the spans cover, for the day-length rule (the spans lie inside the day read); `None` when
+            // the read gave no span.
+            let unread_minutes = spans
+                .iter()
+                .map(|s| s.to.saturating_sub(s.from).max(0) / 60_000_000)
+                .fold(0i64, i64::saturating_add);
+            (
+                values,
+                (!spans.is_empty()).then(|| usize::try_from(unread_minutes).unwrap_or(usize::MAX)),
+            )
         })
     };
     let mut stress = StressMinutes {
@@ -1836,24 +1862,27 @@ fn memory_need(
     let last = to.micros().saturating_sub(1).div_euclid(DAY_US);
     let mut days: Vec<(i64, Vec<(i64, f64)>)> = Vec::new();
     let mut left_out: Vec<Date> = Vec::new();
+    // Review 611-correctness-1: whether a day left out may hold `DAY_MIN_MINUTES` minutes of memory data.
+    let mut full_left_out = false;
     for d in first..=last {
         let day = d.saturating_mul(DAY_US);
         let (c, c_unread) = minutes(commit, day, |c| c.max)?;
-        if c.is_empty() && !c_unread {
+        if c.is_empty() && c_unread.is_none() {
             continue;
         }
         // `mem.total` and `mem.available` only on a day with `mem.commit` minutes (item 617 pins it).
         let (t, t_unread) = match total {
             Some(e) if !c.is_empty() => minutes(e, day, |c| c.max)?,
-            _ => (BTreeMap::new(), false),
+            _ => (BTreeMap::new(), None),
         };
         let (a, a_unread) = match available {
             Some(e) if !c.is_empty() => minutes(e, day, |c| c.min)?,
-            _ => (BTreeMap::new(), false),
+            _ => (BTreeMap::new(), None),
         };
         // Item 611 (BC-3494): a day with a span not read is left out; its peak is not known.
-        if c_unread || t_unread || a_unread {
+        if c_unread.is_some() || t_unread.is_some() || a_unread.is_some() {
             left_out.push(Date::of(Timestamp::from_micros(day)));
+            full_left_out |= c.len().saturating_add(c_unread.unwrap_or(0)) >= DAY_MIN_MINUTES;
             continue;
         }
         let mut v: Vec<(i64, f64)> = c
@@ -1872,13 +1901,18 @@ fn memory_need(
         let s = unread.seconds();
         stress.read.not_read.add(s.seconds, s.cause.as_deref());
     }
-    stress.read.days_left_out = left_out;
-    // Item 611: with every day that holds memory data left out, no peaks (as before item 611 for any span).
+    let full = full_left_out || days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
+    days.retain(|(_, v)| !full || v.len() >= DAY_MIN_MINUTES);
+    // Item 611: with every day that holds memory data left out, or every day long enough to give a peak, no peaks (as
+    // before item 611 for any span).
     if days.is_empty() {
+        if !left_out.is_empty() {
+            stress.read.left_out_need = LeftOutNeed::NotSized;
+        }
+        stress.read.days_left_out = left_out;
         return Ok((None, stress.read));
     }
-    let full = days.iter().any(|(_, v)| v.len() >= DAY_MIN_MINUTES);
-    days.retain(|(_, v)| !full || v.len() >= DAY_MIN_MINUTES);
+    stress.read.days_left_out = left_out;
     let mut peaks: Vec<(Timestamp, u64)> = Vec::new();
     for (k, (_, v)) in days.iter().enumerate() {
         // The day's highest minute without a stress tool; a minute whose process rows did not read is not a
@@ -1898,7 +1932,9 @@ fn memory_need(
         }
     }
     let peaks = Peaks::of(&peaks);
-    stress.read.sized_without_left_out = peaks.is_some() && !stress.read.days_left_out.is_empty();
+    if peaks.is_some() && !stress.read.days_left_out.is_empty() {
+        stress.read.left_out_need = LeftOutNeed::Sized;
+    }
     Ok((peaks, stress.read))
 }
 
@@ -3825,13 +3861,15 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
     if let Some(e) = &n.minutes.not_read.cause {
         let m = &n.minutes;
         let k = m.days_left_out.len();
-        let need = if m.sized_without_left_out {
-            format!(
-                "so the RAM need is sized from the other days and may be too low if the peak fell on {}",
+        // Review 611-correctness-2: the days left out are named as the cause of a need not sized only where they are;
+        // a need not sized for another reason has its own line.
+        let need = match m.left_out_need {
+            LeftOutNeed::Sized => format!(
+                ", so the RAM need is sized from the other days and may be too low if the peak fell on {}",
                 if k == 1 { "that day" } else { "those days" }
-            )
-        } else {
-            "so the RAM need is not sized".to_owned()
+            ),
+            LeftOutNeed::NotSized => ", so the RAM need is not sized".to_owned(),
+            LeftOutNeed::Other => String::new(),
         };
         let days = if k == 0 {
             String::new()
@@ -3843,7 +3881,7 @@ pub(crate) fn not_read_parts(n: &ReadNotes) -> Vec<String> {
             )
         };
         out.push(format!(
-            "daily memory peaks over the last {WORKLOAD_DAYS} days: {} s{days}, {need} ({e})",
+            "daily memory peaks over the last {WORKLOAD_DAYS} days: {} s{days}{need} ({e})",
             m.not_read.seconds
         ));
     }

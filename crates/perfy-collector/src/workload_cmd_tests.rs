@@ -2382,6 +2382,88 @@ fn the_days_left_out_of_the_memory_need_are_named_up_to_three() {
     );
 }
 
+/// Item 611 (review 611-correctness-1): a day left out counts for the day-length rule. Two days of memory data, the
+/// first with 2 h (a full day, at least `DAY_MIN_MINUTES` minutes), the second with 5 minutes after a boot: intact, the
+/// short day is left out and the full day gives the one peak. With the full day's `mem.commit` block spoiled, that day
+/// is left out and the short day is still not a day of the peaks, so no need is sized and the line says so; before
+/// the review fix the 5 minutes sized the need.
+#[test]
+fn a_full_day_left_out_of_the_memory_need_still_leaves_out_the_short_days() {
+    let base = fixture_common::base(0);
+    let mut inputs = hold(&base, 10 * 3600, 2 * 3600);
+    inputs.extend(hold(&base, DAY + 10 * 3600, 300));
+    let dir = TestDir::new("workload-memory-need-short-day");
+    let view = replayed(&dir, &inputs);
+    let now = Timestamp::from_secs(T0 + DAY + 12 * 3600);
+    let entries = view.series().expect("catalogue");
+    let from = Timestamp::from_micros(now.micros() - WORKLOAD_DAYS * DAY_US);
+    let need = |view: &StoreView| {
+        let shared = crate::advice_cmd::StressHours::default();
+        memory_need(view, &entries, from, now, &shared).expect("read")
+    };
+    let (intact, _) = need(&view);
+    assert_eq!(intact.map(|p| p.n), Some(1), "the full day's peak only");
+    drop(view);
+    let db = dir.join("data").join(crate::datadir::DB_FILE);
+    let spoiled: usize = (0..6)
+        .map(|b| {
+            crate::relabel::tests::spoil_chunks(
+                &db,
+                "mem.commit",
+                Timestamp::from_secs(T0 + b * 4 * 3600),
+            )
+        })
+        .sum();
+    assert!(spoiled > 0, "the first day's mem.commit chunks");
+    let view = StoreView::open(&db).expect("view");
+    let (peaks, read) = need(&view);
+    let text = not_read_parts(&ReadNotes {
+        minutes: read.clone(),
+        ..ReadNotes::default()
+    })
+    .join("\n");
+    assert_eq!(
+        (
+            peaks.map(|p| p.n),
+            read.days_left_out,
+            text.contains("1 day left out") && text.contains("so the RAM need is not sized"),
+        ),
+        (None, vec![Date::of(Timestamp::from_secs(T0))], true),
+        "{text}"
+    );
+}
+
+/// Item 611 (review 611-tests-1): the part of the samples not read names at most three of the days left out of a need
+/// sized from the other days, then counts the others, and says the peak may have fallen on those days.
+#[test]
+fn the_part_of_a_need_sized_without_five_days_names_three_and_counts_the_others() {
+    let day = |n: i64| Date::of(Timestamp::from_secs(T0 + n * 86_400));
+    let mut minutes = MinutesRead {
+        days_left_out: (0..5).map(day).collect(),
+        left_out_need: LeftOutNeed::Sized,
+        ..MinutesRead::default()
+    };
+    minutes.not_read.add(
+        5 * 86_400,
+        Some("mem.commit: the block of ... was moved to quarantine"),
+    );
+    let parts = not_read_parts(&ReadNotes {
+        minutes,
+        ..ReadNotes::default()
+    });
+    assert_eq!(
+        parts,
+        [format!(
+            "daily memory peaks over the last 30 days: 432000 s, 5 days left out ({}, {}, {} and 2 more), so the RAM \
+             need is sized from the other days and may be too low if the peak fell on those days (mem.commit: the \
+             block of ... was moved to quarantine)",
+            day(0),
+            day(1),
+            day(2)
+        )]
+    );
+}
+
 /// N4-COL-01 (BC-2686): a peak minute that the bound of block reads leaves unchecked gives no memory need at all (the
 /// purchase is not sized), never the peaks of the days that were checked; the Inputs line says so.
 #[test]

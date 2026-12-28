@@ -2954,10 +2954,16 @@ request).
   give the peaks, and the line of samples not read names the days ("daily memory peaks over the last 30 days: 14400 s,
   1 day left out (2026-10-05), so the RAM need is sized from the other days and may be too low if the peak fell on
   that day (...)"; at most three dates, then "and N more"). With every day that holds memory data left out, no need
-  is sized ("..., 3 days left out (...), so the RAM need is not sized (...)"). The reason: one damaged or moved block
-  would otherwise withhold the advice for up to a month (from items 557 and 610 to item 611, one span on any day of
-  the 30 withheld the need for the whole window, and a block moved to quarantine keeps its row until the history
-  retention deletes it, [storage.md](storage.md) §10). The cost: the need is understated when the highest or
+  is sized ("..., 3 days left out (...), so the RAM need is not sized (...)"). A day with fewer than 60 minutes of
+  memory data gives no peak when another day has 60 or more; a day left out counts as such a day when its minutes
+  read plus its minutes not read reach 60, so the shorter days are still left out, and with only shorter days left
+  no need is sized, never one from a few minutes after a boot (review 611-correctness-1). When the need is not sized
+  for another reason (a peak minute not checked for a stress tool), the part names the days left out without the
+  consequence ("..., 1 day left out (2026-10-05) (...)"), and that reason's own line says why (review
+  611-correctness-2). The reason: one damaged or moved block would otherwise withhold the advice for up to a month
+  (from items 557 and 610 to item 611, one span on any day of the 30 withheld the need for the whole window, and a
+  block moved to quarantine keeps its row until the history retention deletes it, [storage.md](storage.md) §10).
+  The cost: the need is understated when the highest or
   second-highest peak fell on a day left out; the Inputs line says so. A span counts where it comes from a row H1-01
   reads: a `mem.commit` block, or a `mem.total` or `mem.available` block of a day that holds `mem.commit` minutes, or
   a ticks row of the memory group (the sample group of those series; each read of one of its series lists the
@@ -3507,11 +3513,11 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
   `h1_01_reads_a_*`). A rollup row moved to quarantine still reads as a gap on every tier, since it keeps no series
   ([storage.md](storage.md) §4). Each reader leaves out what its spans cover; H1-01 leaves out the UTC day of a span
   and sizes the RAM need from the other days, naming the days in the Inputs paragraph, and sizes none when every day
-  with memory data is left out (item 611, BC-3494, §12.2b; the need may be understated when the peak fell on a day
-  left out). From item 610 to item 611, one span anywhere in its 30 days withheld the need for the whole window, so
-  one moved `mem.commit` block, `mem.total` or `mem.available` block of a day with `mem.commit` minutes, or ticks row
-  of the memory group, that read as not read withheld it until the block left the window or the history retention
-  deleted its quarantine row.
+  with memory data, or every day of 60 minutes or more of it, is left out (item 611, BC-3494, §12.2b; the need may
+  be understated when the peak fell on a day left out). From item 610 to item 611, one span anywhere in its 30 days
+  withheld the need for the whole window, so one moved `mem.commit` block, `mem.total` or `mem.available` block of a
+  day with `mem.commit` minutes, or ticks row of the memory group, that read as not read withheld it until the block
+  left the window or the history retention deleted its quarantine row.
 - Change history (item 100, 2026-12-21; N4-DSR-D-02 of
   [the delta review D](../security/audits/N4-review-2026-11-01-delta.md)): D3's change evidence and the stability
   watch pair the devices just before and just after change times (§4, §5), over up to the store's cap of 50 000
