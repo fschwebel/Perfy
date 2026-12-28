@@ -3,7 +3,8 @@
 //! efficiency, as the headline (the mean of the last 5 s, DEC-145; this second's estimate in the hover text); the DC split (CPU, graphics card, rest of the PC), today's energy (and its
 //! cost with a price set) and the 15-minute sparkline of the estimate below it. Not set in Settings, the estimate
 //! assumes a supply (DEC-199: 750 W 80 PLUS Gold, or a laptop's adapter), a line names it and another points to
-//! Settings, Power supply; a missing input is named, never guessed. The
+//! Settings, Power supply; a missing input is named, never guessed: in a few words on the tile, in full in the hover
+//! text (item 620). The
 //! efficiency used is in the hover text. Today's energy is derived from the stored inputs' column means
 //! (`QuerySeriesMeans`, asked by [`ask_today`] only while a power supply is set).
 
@@ -24,11 +25,14 @@ pub const TITLE: &str = "Power (estimated)";
 
 /// The hint line while no power supply is set (item 220): the estimate assumes one, the tile shows its headline with
 /// this line only (the split and the assumed supply in the hover text), as short as before, and its click opens
-/// Settings, Power supply.
+/// Settings, Power supply. Without an estimate the hint is in the hover text, after the reason (item 620).
 pub const NOT_SET_HINT: &str = "Choose your power supply in Settings";
 
-/// The headline while an input is missing; the line under it names it.
+/// The headline while an input is missing; the line under it ([`REASON`]) names it.
 pub const NO_ESTIMATE: &str = "No estimate";
+
+/// The name of the line under [`NO_ESTIMATE`]: why, in a few words on one line (`power::short_reason`, item 620).
+pub const REASON: &str = "Reason";
 
 /// The click target of the tile while no power supply is set, and once it is: Measurements, on its estimated wall
 /// power chart, added when the page has none (DEC-214), named by the chart's title (`pages::history::POWER_TITLE`).
@@ -337,30 +341,33 @@ pub(super) fn tile_with(
                 }
             }
             Err(m) => {
+                // Item 620 (A-03): the reason in a few words on one line, also while no supply is chosen (choosing
+                // one gives no estimate before the input is there); the full sentence, with the card's name and
+                // what it needs, in the hover text.
                 t.value = NO_ESTIMATE.to_owned();
+                let no_agent = model
+                    .status
+                    .as_ref()
+                    .is_some_and(|st| st.no_agent_in_session);
                 t.secondary
-                    .push(Secondary::sentence("Reason", reason_sentence(m, &s)));
+                    .push(Secondary::new(REASON, power::short_reason(m, &s, no_agent)));
+                t.hover = Some(format!("{}.", reason_sentence(m, &s)));
             }
         }
     }
-    if supply.assumed {
+    let refused = t.value == NO_ESTIMATE;
+    if supply.assumed && refused {
+        // Item 620: the reason line stays; the hint goes to the hover text after the reason, as choosing a supply
+        // helps only once the missing input is there.
+        t.hover = Some(match t.hover.take() {
+            Some(h) => format!("{h}\n{NOT_SET_HINT}."),
+            None => format!("{NOT_SET_HINT}."),
+        });
+    } else if supply.assumed {
         // Item 220: the headline and the hint only, so that the tile is as short as before an estimate was shown
-        // without a supply; the split, why there is no estimate or a processor left out, and the assumed supply go
-        // to the hover text.
-        let notes: Vec<String> = t
-            .secondary
-            .iter()
-            .filter(|l| l.name == "Reason" || l.name == LEFT_OUT)
-            .map(|l| l.text.clone())
-            .collect();
+        // without a supply; the split and a processor left out are in the hover text already, and the assumed
+        // supply is named before them.
         t.secondary = vec![Secondary::new("Hint", NOT_SET_HINT)];
-        if !notes.is_empty() {
-            let more = notes.join("\n");
-            t.hover = Some(match t.hover.take() {
-                Some(h) => format!("{h}\n{more}"),
-                None => more,
-            });
-        }
         let assumed = power::assumed_text(profile, &psu);
         t.hover = Some(match t.hover.take() {
             Some(h) => format!("{assumed}.\n{h}"),
@@ -369,7 +376,6 @@ pub(super) fn tile_with(
     }
     // Item 623 (A-13): a tile that refuses the estimate shows no top either: the record would be an estimate from
     // the inputs it has (the CPU's power alone, without the graphics card's), which the tile refuses.
-    let refused = t.value == NO_ESTIMATE;
     let t = with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None);
     if refused {
         return t;

@@ -267,6 +267,25 @@ fn tile_line(name: &str) -> String {
     format!("{TILE}: {name}")
 }
 
+/// The name of the tile's line under "No estimate" (item 620).
+const REASON: &str = perfy::ui::pages::now::POWER_REASON;
+
+/// The hover text of the Power (estimated) tile as the harness's window builds it with `setting`.
+fn power_hover(
+    h: &egui_kittest::Harness<'static, perfy::ui::app::App>,
+    setting: &PowerSetting,
+) -> String {
+    let app = h.state();
+    perfy::ui::pages::now::power_summary(
+        &app.model,
+        app.profile(),
+        setting,
+        &perfy::ui::power::Asked::default(),
+    )
+    .hover
+    .unwrap_or_default()
+}
+
 /// Item 220: without a power supply chosen the tile still estimates, from an assumed 750 W 80 PLUS Gold supply
 /// on a desktop; it says so, a line points to Settings, Power supply, and its click opens Settings.
 #[test]
@@ -434,17 +453,18 @@ fn the_tile_shows_the_cost_of_the_day_when_a_price_is_set() {
     }
 }
 
-/// Without the agent the discrete card has no board power: no estimate, and the card is named in a detail line; the
-/// integrated GPU is never what is missing.
+/// Without a board power series the discrete card gives no estimate; the tile's line says so in a few words and its
+/// hover text names the card and what it needs (item 620); the integrated GPU is never what is missing.
 #[test]
 fn a_missing_graphics_card_power_gives_no_estimate_and_names_the_card() {
     for look in [DARK, LIGHT] {
         let h = now_harness(trace(), look, titanium_1000());
         assert_eq!(value_of(&h, TILE), perfy::ui::pages::now::POWER_NO_ESTIMATE);
+        assert_eq!(value_of(&h, &tile_line(REASON)), "GPU power not read");
         assert_eq!(
-            value_of(&h, &tile_line("Reason")),
+            power_hover(&h, &titanium_1000()),
             "The board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or NVIDIA \
-             graphics driver; About, Sources shows their state)"
+             graphics driver; About, Sources shows their state)."
         );
         assert!(!has_value(&h, &tile_line("CPU")));
         assert!(!has_value(&h, &tile_line("Energy today")));
@@ -549,12 +569,13 @@ fn absurd_power_readings_give_no_estimate() {
                 perfy::ui::pages::now::POWER_NO_ESTIMATE,
                 "{metric} = {bad}"
             );
-            let reason = value_of(&h, &tile_line("Reason"));
-            assert!(
-                reason.contains("power") && reason.contains("is not plausible")
-                    || reason.contains("has no value"),
-                "{metric} = {bad}: {reason}"
-            );
+            let reason = value_of(&h, &tile_line(REASON));
+            let expected = if metric == "cpu.ppt" {
+                "CPU power implausible"
+            } else {
+                "GPU power implausible"
+            };
+            assert_eq!(reason, expected, "{metric} = {bad}");
             assert!(!has_value(&h, &tile_line("CPU")), "{metric} = {bad}");
         }
     }
@@ -1526,10 +1547,293 @@ fn a_missing_cpu_power_names_the_sdk_on_amd_only_in_both_themes() {
                     ("cpu.vendor", vendor),
                 ]),
             );
+            // Item 620: the tile's line is short; the hover text says what brings the reading.
             assert_eq!(
-                value_of(&h, &tile_line("Reason")),
-                format!("Perfy has no CPU power reading on this PC {needs}"),
+                [
+                    value_of(&h, &tile_line(REASON)),
+                    power_hover(&h, &titanium_1000())
+                ],
+                [
+                    "CPU power not read".to_owned(),
+                    format!("Perfy has no CPU power reading on this PC {needs}.")
+                ],
                 "{vendor}"
+            );
+        }
+    }
+}
+
+/// `trace` without the series of `metrics`, in the header and in every frame: no source reads them.
+fn without_series(
+    mut trace: perfy_replay::trace::Trace,
+    metrics: &[&str],
+) -> perfy_replay::trace::Trace {
+    let gone: Vec<perfy_model::identity::SeriesId> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| metrics.contains(&s.desc.key.metric.as_str()))
+        .map(|s| s.id)
+        .collect();
+    assert!(!gone.is_empty(), "the trace has {metrics:?}");
+    trace.header.series.retain(|s| !gone.contains(&s.id));
+    for frame in &mut trace.frames {
+        frame.samples.retain(|(id, _)| !gone.contains(id));
+    }
+    trace
+}
+
+/// `trace` with no value in any sample of `metrics`: their series are known, but have no reading.
+fn without_values(
+    mut trace: perfy_replay::trace::Trace,
+    metrics: &[&str],
+) -> perfy_replay::trace::Trace {
+    let ids: Vec<perfy_model::identity::SeriesId> = trace
+        .header
+        .series
+        .iter()
+        .filter(|s| metrics.contains(&s.desc.key.metric.as_str()))
+        .map(|s| s.id)
+        .collect();
+    assert!(!ids.is_empty(), "the trace has {metrics:?}");
+    for frame in &mut trace.frames {
+        for (id, sample) in &mut frame.samples {
+            if ids.contains(id) {
+                sample.value = None;
+            }
+        }
+    }
+    trace
+}
+
+/// The status of a session without the Perfy agent: the collector runs and reports that no agent serves this
+/// session, so ADLX is unavailable.
+fn no_agent_status() -> perfy_wire::ui::StatusReply {
+    use perfy_model::status::{ReasonCode, SourceStatus};
+    perfy_wire::ui::StatusReply {
+        state: perfy_wire::ui::ServiceState::Running,
+        config_error: false,
+        no_agent_in_session: true,
+        sources: vec![perfy_wire::ui::SourceEntry {
+            source: perfy_model::identity::SourceName::new("adlx").expect("a name"),
+            status: SourceStatus::Unavailable {
+                reason: ReasonCode::NoAgentInSession,
+                detail: String::new(),
+            },
+        }],
+    }
+}
+
+/// A harness on Now over `trace` with the GPU inventory, `status` when given (else the trace's own: every source Ok,
+/// an agent in the session) and `setting`, `width` points wide at the text size `size`.
+fn reason_harness(
+    (trace, status): (
+        perfy_replay::trace::Trace,
+        Option<perfy_wire::ui::StatusReply>,
+    ),
+    look: Look,
+    setting: PowerSetting,
+    (width, size): (f32, perfy::ui::prefs::TextSize),
+) -> egui_kittest::Harness<'static, perfy::ui::app::App> {
+    let mut source =
+        perfy::ui::source::trace::TraceSource::new(trace).with_inventory(gpu_inventory());
+    if let Some(status) = status {
+        source = source.with_status(status);
+    }
+    let mut h = source_harness(source, look);
+    h.state_mut().set_power_setting(setting);
+    h.state_mut().set_text_size(size);
+    // The text size applies first, so that the window keeps `width` points of layout, as the window does at its
+    // minimum size at every text size (PG-08).
+    h.run();
+    h.set_size(egui::vec2(width, 1400.0));
+    for _ in 0..3 {
+        h.run();
+    }
+    h
+}
+
+/// The tile's lines as AccessKit gives them: its headline, then the value of each of its lines, without the chart,
+/// its statistics and its top.
+fn visible_lines(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> Vec<String> {
+    use egui_kittest::kittest::NodeT;
+    use perfy::ui::widgets::tile;
+    let title = perfy::ui::pages::now::POWER_TITLE;
+    let skip = [
+        tile::chart_name(title),
+        tile::trend_name(title),
+        tile::corner_name(title),
+    ];
+    let mut lines = vec![value_of(h, TILE)];
+    lines.extend(
+        h.query_all_by_role(egui::accesskit::Role::Unknown)
+            .filter_map(|n| {
+                let node = n.accesskit_node();
+                let label = node.label()?;
+                (label.starts_with(&format!("{TILE}: ")) && !skip.contains(&label))
+                    .then(|| node.value())
+                    .flatten()
+            }),
+    );
+    lines
+}
+
+/// The cases of a missing input: what the trace and the status give, and the tile's line under "No estimate".
+fn missing_cases() -> Vec<(
+    &'static str,
+    perfy_replay::trace::Trace,
+    Option<perfy_wire::ui::StatusReply>,
+    &'static str,
+)> {
+    vec![
+        (
+            "no agent",
+            trace(),
+            Some(no_agent_status()),
+            "Needs the Perfy agent",
+        ),
+        ("no board power series", trace(), None, "GPU power not read"),
+        (
+            "no board power value",
+            without_values(fixture_trace(), &["gpu.power.board"]),
+            None,
+            "No GPU power reading",
+        ),
+        (
+            "no CPU power series",
+            without_series(fixture_trace(), &["cpu.ppt", "cpu.power.package"]),
+            None,
+            "CPU power not read",
+        ),
+        (
+            "no CPU power value",
+            without_values(fixture_trace(), &["cpu.ppt", "cpu.power.package"]),
+            None,
+            "No CPU power reading",
+        ),
+        (
+            "implausible CPU power",
+            with_values(
+                with_values(fixture_trace(), "cpu.ppt", -50.0),
+                "cpu.power.package",
+                -50.0,
+            ),
+            None,
+            "CPU power implausible",
+        ),
+        (
+            "implausible board power",
+            with_values(fixture_trace(), "gpu.power.board", -50.0),
+            None,
+            "GPU power implausible",
+        ),
+    ]
+}
+
+/// Item 620 (A-03, BC-3828): with no Perfy agent in the session and no power supply chosen, the tile's lines are
+/// "No estimate" and why, the agent, under Now's no-agent banner and its Start button; the hover text holds the full
+/// reason, with the card's name, then the power supply hint. The lines were "No estimate" and the hint, a step that
+/// gives no estimate. The click still opens Settings, Power supply. Both themes.
+#[test]
+fn without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes() {
+    use perfy::ui::prefs::TextSize;
+    for look in [DARK, LIGHT] {
+        let mut h = reason_harness(
+            (trace(), Some(no_agent_status())),
+            look,
+            PowerSetting::default(),
+            (1280.0, TextSize::Normal),
+        );
+        assert_eq!(visible_lines(&h), ["No estimate", "Needs the Perfy agent"]);
+        assert!(has_value(&h, "No agent"), "the banner above the tiles");
+        assert!(
+            h.query_by_label(perfy::ui::pages::sensors::START_AGENT)
+                .is_some(),
+            "the banner's Start button"
+        );
+        assert_eq!(
+            power_hover(&h, &PowerSetting::default()),
+            "The board power of AMD Radeon RX 9070 is not read (the Perfy agent reads it through the AMD or NVIDIA \
+             graphics driver; About, Sources shows their state).\nChoose your power supply in Settings."
+        );
+        h.get_by_label(perfy::ui::pages::now::POWER_OPEN_SETTINGS)
+            .click();
+        h.run();
+        assert_eq!(h.state().page, perfy::ui::app::Page::Settings);
+    }
+}
+
+/// Item 620 (BC-3828): each missing input gives its own short line under "No estimate", with a power supply chosen
+/// or not, and the hover text holds the full reason (`power::missing_reason`), in both themes.
+#[test]
+fn each_missing_input_gives_its_short_line_and_the_full_reason_in_the_hover() {
+    use perfy::ui::prefs::TextSize;
+    for (what, trace, status, line) in missing_cases() {
+        for (look, setting) in [(DARK, titanium_1000()), (LIGHT, PowerSetting::default())] {
+            let h = reason_harness(
+                (trace.clone(), status.clone()),
+                look,
+                setting.clone(),
+                (1280.0, TextSize::Normal),
+            );
+            assert_eq!(visible_lines(&h), ["No estimate", line], "{what}");
+            let full = {
+                let app = h.state();
+                let s = perfy::ui::power::sources(&app.model);
+                let psu = perfy::ui::power::supply(&setting.psu, &app.model).psu;
+                let missing =
+                    perfy::ui::power::live(&app.model, &psu, &s).expect_err("no estimate");
+                perfy::ui::power::missing_reason(missing, &s)
+            };
+            let hover = power_hover(&h, &setting);
+            let first = hover.lines().next().unwrap_or_default().to_lowercase();
+            assert_eq!(first, format!("{full}.").to_lowercase(), "{what}: {hover}");
+        }
+    }
+}
+
+/// Item 620 (BC-1802): every short line takes one row of the tile from a window 840 points wide, at a text size of
+/// 100 % and of 130 % (measured in this harness: from 740 to 830 points depending on the wording, the widest "GPU power
+/// implausible" at 130 %), and is never cut with an ellipsis down to the minimum window width (640 points of layout at
+/// every text size, PG-08), where it may wrap; in both themes.
+#[test]
+fn each_short_line_takes_one_row_from_840_points_and_is_never_cut() {
+    use perfy::ui::prefs::TextSize;
+    use perfy::ui::widgets::live::elided;
+    let sizes = [
+        (840.0, TextSize::Normal, DARK),
+        (840.0, TextSize::Larger, LIGHT),
+        (640.0, TextSize::Normal, LIGHT),
+        (640.0, TextSize::Larger, DARK),
+    ];
+    for (what, trace, status, line) in missing_cases() {
+        for (width, size, look) in sizes {
+            let at = format!("{what} at {width} points, {} %", size.percent());
+            let h = reason_harness(
+                (trace.clone(), status.clone()),
+                look,
+                PowerSetting::default(),
+                (width, size),
+            );
+            assert!(
+                (h.ctx.content_rect().width() - width).abs() < 1.0,
+                "{at}: {width} points of layout"
+            );
+            assert_eq!(value_of(&h, &tile_line(REASON)), line, "{at}");
+            assert!(!elided(&h.ctx, &tile_line(REASON)), "{at}: {line} is cut");
+            if width < 840.0 {
+                continue;
+            }
+            // One row: the line's box is one row of the body font high (a wrapped line reserves a row per line).
+            let body = h.ctx.global_style().text_styles[&egui::TextStyle::Body].clone();
+            let row = h.ctx.fonts_mut(|f| f.row_height(&body));
+            let height = h
+                .get_by_role_and_label(egui::accesskit::Role::Unknown, &tile_line(REASON))
+                .rect()
+                .height();
+            assert!(
+                height < 1.5 * row,
+                "{at}: {line} takes {height} points, a row is {row}"
             );
         }
     }

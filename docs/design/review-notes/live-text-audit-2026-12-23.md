@@ -147,6 +147,11 @@ Ordered by severity, then by ID; sections 3 to 5 give each finding's page, text,
 - Fix: while there is no estimate, keep the Reason line in the tile, with the power-supply hint after it or in the
   hover; show the hint alone only beside an estimate (question Q1). Test: with no agent and no supply chosen, the
   tile's visible lines name the missing GPU board power.
+- Status: fixed by item 620 (2026-12-28, option B of Q1 with a short line): without an estimate the tile shows
+  "No estimate" and why in one short line ("Needs the Perfy agent" here; `ui/power.rs` `short_reason`), the full
+  reason in the hover text, then the power-supply hint while no supply is chosen; beside an estimate the hint stays
+  as item 220 shows it. Tests: `crates/perfy/tests/ui_power.rs`
+  `without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes` and the two tests after it.
 
 ### R-B-01 A false warning on the Windows System log source (Minor)
 
@@ -664,6 +669,9 @@ GPU's board power not read without the Perfy agent, is in the hover only.
   estimate.
 
 Recommendation: B: the visible step then matches the cause, and the supply is still asked for.
+
+Decided on 2026-12-28: B, with a reason line of about 20 characters (it takes one row of the tile from a window
+840 points wide) and the hint in the hover text after the full reason; done by item 620.
 
 **Q2 (619 UNLISTED-BROKER-SOURCES, R-B-05): which route does the sentence give to add the hardware sensors service?**
 Today "Modify for Perfy in Settings > Apps adds it.", without steps; for a standard user, that maintenance page

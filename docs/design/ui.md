@@ -465,12 +465,19 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   two thirds of the 15-minute ring was below the curve's lowest point or above the rated power: "; for most of the
   last 15 min the load was below the curve's lowest point, ..."; N6 F8, `power::ring_bound`, so the note does not
   come and go every second around the lowest point). A missing or implausible
-  input reads "No estimate" with the input named in a detail line (the CPU power, or the board power of a named card
-  and what it needs). With no power supply set (DEC-199, item 220), the estimate assumes one: a 750 W 80 PLUS Gold
-  supply on a desktop, a laptop power adapter with the laptop rest-of-PC allowance on a laptop (a lid or a battery in
-  the inventory); the tile shows the estimate's headline and the one line "Choose your power supply in Settings" (as
-  short as before), and its hover text names the assumption ("Assumed power supply: 750 W 80 PLUS Gold."), the split
-  and any reason; Measurements' power chart names the assumed supply with a link "Choose your power supply in Settings". A dash while disconnected (DEC-119). The tile has no card to scroll to: its
+  input reads "No estimate" with why in one short line under it (item 620, A-03; `power::short_reason`, about 20
+  characters, one row of the tile from a window 840 points wide at 100 % and 130 % text size, wrapped but never cut
+  at the minimum width): "Needs the Perfy agent" for a graphics card's board power while no Perfy agent serves the
+  session (Now's no-agent banner above the tiles offers Start Perfy agent), "GPU power not read" or "CPU power not
+  read" when nothing reads the input, "No GPU power reading" or "No CPU power reading" for an input with no value now,
+  "GPU power implausible" or "CPU power implausible". The hover text holds the full reason (`power::missing_reason`:
+  the CPU power, or the board power of the named card and what it needs). With no power supply set (DEC-199, item
+  220), the estimate assumes one: a 750 W 80 PLUS Gold supply on a desktop, a laptop power adapter with the laptop
+  rest-of-PC allowance on a laptop (a lid or a battery in the inventory); beside an estimate the tile shows the
+  headline and the one line "Choose your power supply in Settings" (as short as before), and its hover text names the
+  assumption ("Assumed power supply: 750 W 80 PLUS Gold."), the split and a processor left out; without an estimate
+  the tile keeps "No estimate" and the short line, and the hint goes to the hover text after the full reason
+  (choosing a supply gives no estimate while the input is missing); Measurements' power chart names the assumed supply with a link "Choose your power supply in Settings". A dash while disconnected (DEC-119). The tile has no card to scroll to: its
   click opens Settings while no power supply is set, Measurements otherwise (accessible names "Open Settings, Power
   supply" and "Open Measurements, Estimated wall power (whole PC)", the chart's title, BC-2965), scrolled to its
   estimated wall power chart, which the click adds after the charts when the page has none and room (DEC-214,

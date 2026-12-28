@@ -40,8 +40,8 @@ pub use cpu_card::{
 };
 pub use power_tile::{
     NO_ESTIMATE as POWER_NO_ESTIMATE, NOT_SET_HINT as POWER_NOT_SET_HINT,
-    OPEN_HISTORY as POWER_OPEN_HISTORY, OPEN_SETTINGS as POWER_OPEN_SETTINGS, TITLE as POWER_TITLE,
-    tile as power_summary,
+    OPEN_HISTORY as POWER_OPEN_HISTORY, OPEN_SETTINGS as POWER_OPEN_SETTINGS,
+    REASON as POWER_REASON, TITLE as POWER_TITLE, tile as power_summary,
 };
 #[cfg(test)]
 pub(crate) use strip::tile_builds;

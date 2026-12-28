@@ -706,6 +706,26 @@ pub fn missing_reason(missing: Missing, s: &Sources) -> String {
     }
 }
 
+/// Item 620 (A-03): [`missing_reason`] in a few words, for the one line under Now's "No estimate" (the full reason,
+/// with the card's name, goes to the tile's hover text). Each form, about 20 characters, takes one row of the tile
+/// from a window 840 points wide at a text size of 100 % and 130 %, and wraps without being cut at the minimum window
+/// width (the tile has room for about 15 characters there). `no_agent`: the collector reports no Perfy agent in this
+/// session (the banner of Now, above the tiles, offers to start it): a graphics card's board power is read only by
+/// the agent (ADLX or NVML), so the agent is what a missing one needs, whether it was never read or has stopped.
+pub fn short_reason(missing: Missing, s: &Sources, no_agent: bool) -> &'static str {
+    match missing {
+        Missing::NoValue(Input::Cpu) if s.cpu.is_empty() => "CPU power not read",
+        Missing::NoValue(Input::Cpu) => "No CPU power reading",
+        Missing::NoValue(Input::Gpu(_)) if no_agent => "Needs the Perfy agent",
+        Missing::NoValue(Input::Gpu(i)) => match s.cards.get(i).and_then(|c| c.power) {
+            None => "GPU power not read",
+            Some(_) => "No GPU power reading",
+        },
+        Missing::Implausible(Input::Cpu) => "CPU power implausible",
+        Missing::Implausible(Input::Gpu(_)) => "GPU power implausible",
+    }
+}
+
 /// "489 W".
 pub fn watts(p: &FormatProfile, w: f64) -> String {
     with_unit(&p.number(w.clamp(-1e9, 1e9), 0), "W")
@@ -2448,6 +2468,50 @@ mod tests {
                 "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter or the Ryzen Master SDK)",
                 "Perfy has no CPU power reading on this PC (it needs the CPU's energy meter)",
             ]
+        );
+    }
+
+    /// Item 620 (BC-3828): a missing board power names the agent while the collector reports none in this session,
+    /// whether the card's series was never read or is known without a value (an agent that stopped); with an agent,
+    /// the two cases read apart.
+    #[test]
+    fn a_missing_board_power_names_the_agent_only_without_one() {
+        let card = |power: Option<SeriesId>| Sources {
+            cards: vec![Card {
+                entity: "gpu/0".to_owned(),
+                name: "GPU 1002:7550".to_owned(),
+                power,
+                load: None,
+            }],
+            ..Sources::default()
+        };
+        let gpu = Missing::NoValue(Input::Gpu(0));
+        let lines: Vec<&str> = [
+            (card(None), true),
+            (card(Some(SeriesId(7))), true),
+            (card(None), false),
+            (card(Some(SeriesId(7))), false),
+        ]
+        .iter()
+        .map(|(s, no_agent)| short_reason(gpu, s, *no_agent))
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                "Needs the Perfy agent",
+                "Needs the Perfy agent",
+                "GPU power not read",
+                "No GPU power reading",
+            ]
+        );
+    }
+
+    /// Item 620: a card index the sources do not hold (garbage from a caller) still gives a line, never a panic.
+    #[test]
+    fn a_short_reason_for_an_unknown_card_is_still_a_line() {
+        assert_eq!(
+            short_reason(Missing::NoValue(Input::Gpu(9)), &Sources::default(), false),
+            "GPU power not read"
         );
     }
 
