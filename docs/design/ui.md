@@ -2086,12 +2086,14 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
 - The sources summary (`sensors::sources_summary`, DEC-167) counts a source whose device this computer does not
   have apart (`support::no_device`: Unavailable with `NotPresent` from the AIO cooler's source, `nvme`, `ata`, `wlan` or
   `battery`, the sources the Hardware support card reads as "None", or from `nvml`, `adlx`, `adl` (the library
-  finds no GPU of its vendor), `emi` (no energy meter for this CPU) or `pdh-tz` (no ACPI thermal zone, as on most
-  desktops; item 622)): "17 of 18 sources Ok; 3 have no device on this computer; 1 needs the agent". A source that
-  is switched off (`tone::Standing::Off`) has its own clause after those ("14 of 20 sources Ok; 2 have no device
-  on this computer; 1 is off; 5 need the agent"), so that the parts add up. Degraded, any other reason and a
-  `NotPresent` from another source (PawnIO or PresentMon not installed) stay in the count as not Ok. The hardware report's first line names them apart in
-  the same way: "21 sources listed, 1 not ok: pawnio; 2 with no device on this computer: nvml, battery." ("all ok
+  finds no GPU of its vendor), `emi` (no energy meter for this CPU), `rmsdk` (the Ryzen Master SDK's folder, which
+  setup configures on an AMD CPU only) or `pdh-tz` (no ACPI thermal zone, as on most desktops; item 622)): "17 of
+  18 sources Ok; 3 have no device on this computer; 1 needs the agent". A source that is switched off
+  (`tone::Standing::Off`) is named by its own clause after those ("14 of 20 sources Ok; 2 have no device on this
+  computer; 1 is off; 5 need the agent") and stays in the total as not Ok. Degraded, any other reason and a
+  `NotPresent` from another source (PawnIO or PresentMon not installed) have no clause and stay in the count as not
+  Ok, so the clauses explain every source only when none of those is listed. The hardware report's first line names
+  the sources without their device apart in the same way: "21 sources listed, 1 not ok: pawnio; 2 with no device on this computer: nvml, battery." ("all ok
   except 2 with no device on this computer: nvml, battery." when nothing else is not ok). LV-08: it counts the
   sources of the service's status, as this page does, and names after it a source with series but no status entry
   ("With series but not in the status: analytics."). The advice report names states and devices as the Advice page

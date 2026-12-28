@@ -1411,10 +1411,12 @@ fn one_source_without_its_device_is_counted_in_the_singular() {
 }
 
 /// Item 622 (BC-3783, BC-3784): a desktop without an ACPI thermal zone is counted with the sources without their
-/// device, and a source that is switched off has its own clause, so that the parts add up to the total: the
-/// summary read "14 of 21 sources Ok; 1 has no device; 5 need the agent" over 22 rows.
+/// device, and a source that is switched off is named by its own clause; the two faults of [`status`] (PawnIO
+/// exposed, the hardware sensors service not running) stay in the total as not Ok without a clause (DEC-167). The
+/// live summary read "14 of 21 sources Ok; 1 has no device; 5 need the agent" over 22 rows, leaving the thermal
+/// zones and an off source unexplained. Both themes.
 #[test]
-fn the_parts_of_the_summary_add_up_to_the_sources() {
+fn a_missing_thermal_zone_and_an_off_source_are_named_in_the_summary() {
     let mut s = status(true);
     for (source, st) in [
         (
@@ -1436,11 +1438,67 @@ fn the_parts_of_the_summary_add_up_to_the_sources() {
             status: st,
         });
     }
-    let h = sensors(trace_source().with_status(s), DARK, FixedLocal::default());
-    assert_eq!(
-        value_of(&h, "Sources summary"),
-        "1 of 5 sources Ok; 1 has no device on this computer; 1 is off; 1 needs the agent",
-    );
+    for look in [DARK, LIGHT] {
+        let h = sensors(
+            trace_source().with_status(s.clone()),
+            look,
+            FixedLocal::default(),
+        );
+        assert_eq!(
+            value_of(&h, "Sources summary"),
+            "1 of 5 sources Ok; 1 has no device on this computer; 1 is off; 1 needs the agent",
+        );
+    }
+}
+
+/// Item 622: two sources that are off read "are off", whether Disabled or Unavailable with a reason that reads Off
+/// (`DisabledByConfig`, the source's switch in `config.toml`, item 499). With [`desktop_status`]'s sources without
+/// their device, this is the longest form of the summary: it wraps inside the window at the minimum width. Both
+/// themes.
+#[test]
+fn two_off_sources_are_counted_in_the_plural_and_the_summary_wraps() {
+    let mut s = desktop_status();
+    for (source, st) in [
+        (
+            "kraken",
+            SourceStatus::Disabled {
+                reason: ReasonCode::DisabledByConfig,
+            },
+        ),
+        (
+            "pdh-tz",
+            SourceStatus::Unavailable {
+                reason: ReasonCode::DisabledByConfig,
+                detail: String::new(),
+            },
+        ),
+    ] {
+        s.sources.push(SourceEntry {
+            source: SourceName::new(source).expect("name"),
+            status: st,
+        });
+    }
+    for look in [DARK, LIGHT] {
+        for width in [SIZE[0], perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let mut h = sensors(
+                trace_source().with_status(s.clone()),
+                look,
+                FixedLocal::new(facts(AgentOffer::Available)),
+            );
+            h.set_size(eframe::egui::vec2(width, 8000.0));
+            h.run();
+            assert_eq!(
+                value_of(&h, "Sources summary"),
+                "1 of 8 sources Ok; 3 have no device on this computer; 2 are off; 1 needs the agent",
+                "{width}"
+            );
+            let right = h
+                .get_by_role_and_label(eframe::egui::accesskit::Role::Unknown, "Sources summary")
+                .rect()
+                .right();
+            assert!(right <= width, "{width}: the summary ends at {right}");
+        }
+    }
 }
 
 /// PA-23 (BC-321, BC-322): the health card in a user's words: the collector's CPU share with the precision a
