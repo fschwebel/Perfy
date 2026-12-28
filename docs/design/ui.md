@@ -311,10 +311,15 @@ All pages read through one trait, so the same UI code runs against production an
 - The window renders whatever it gets (AGENTS.md section 15, BC-760 to BC-765). Every time of an answer or a push is
   brought within +-2^60 µs of the epoch before a page sees it (`ui::sane`, at `App::poll`), so that the pages'
   arithmetic with seconds, days and ranges cannot overflow. A page that panics while it draws is caught at its
-  boundary (`ui::guard`): a notice "<page> could not be drawn" with the bounded message (labelled "Technical detail:", item 498) and "Try again now" takes its
-  place, the other pages, the side bar and the top line keep working, and the page is drawn again after a back-off of
-  1 s doubling to 30 s. A hang or a runaway allocation cannot be caught, so loops and lists sized by data are bounded
-  where they are built (plot values within 1e30, at most 400 value marks, at most 100 000 bins per run). Tests:
+  boundary (`ui::guard`): a notice "<page> could not be drawn" with the panic's technical detail (labelled
+  "Technical detail:", item 498) and "Try again now" takes its place. The detail is the message, redacted as the
+  start-failure box's (source paths cut to their crate's part, user profile folders replaced, at most 200 bytes),
+  followed by the place of the panic, `(at <file>:<line>)`, the file from its crate's folder as the window's panic
+  hook recorded it on the drawing thread (`ui::start::last_panic_site`, `PanicSite::shown`; no folder of the build
+  account), so that a report of the notice can be traced to its place (item 580, BC-3597). The other pages, the side
+  bar and the top line keep working, and the page is drawn again after a back-off of 1 s doubling to 30 s. A hang or
+  a runaway allocation cannot be caught, so loops and lists sized by data are bounded where they are built (plot
+  values within 1e30, at most 400 value marks, at most 100 000 bins per run). Tests:
   `tests/ui_faults.rs` (docs/dev/testing.md section 18.1).
 
 ## 3. Pages
@@ -2979,8 +2984,9 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   sends Catalog, Status, Diagnostics, Inventory and the process request, subscribes to all series, refreshes every
   5 s and reconnects with backoff 1 s to 30 s; `ThreadFeed` runs it on a worker thread (the window), `InlineFeed`
   on the UI thread (tests, screenshots). A panic in a round of the worker (a bug in the source's decoding or in the
-  handling of a command) is caught there (`guard::catch`): the command being served is answered with the error, and
-  the connection is reported lost ("The window's connection stopped on an internal error") and opened again on the
+  handling of a command) is caught there (`guard::catch`, its message redacted as a page's, without its place): the
+  command being served is answered with the error, and the connection is reported lost ("The window's connection
+  stopped on an internal error") and opened again on the
   backoff, as after a lost pipe (item 289, BC-522; before, the worker ended without a word and every page waited for
   its answers; test `session::tests::a_panic_in_the_source_is_reported_as_a_lost_connection_and_the_session_starts_again`).
   Panics in a row wait longer each time, 1 s doubling to 30 s, whether or not the connection opened in between, and

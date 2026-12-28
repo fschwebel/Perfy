@@ -301,7 +301,7 @@ fn source_place(path: &str, max: usize) -> String {
 
 /// The most bytes of the file's part that [`PanicSite::shown`] keeps (with the panic's message cut to
 /// [`MAX_PANIC_MESSAGE`], the place and a line number of any size fit in the [`MAX_DETAIL`] bytes of the detail).
-const MAX_SITE_FILE: usize = 72;
+pub(crate) const MAX_SITE_FILE: usize = 72;
 
 const _: () = assert!(
     "panic: ".len() + MAX_PANIC_MESSAGE + " (at ".len() + MAX_SITE_FILE + ":4294967295)".len()
@@ -735,6 +735,13 @@ pub fn notice(
 /// debug build; a panic's place is already cut and stays as it is), user profile folders redacted, control
 /// characters escaped, at most [`MAX_DETAIL`] bytes.
 pub fn detail(raw: &str, redaction: &Redaction) -> String {
+    shown_text(raw, redaction, MAX_DETAIL)
+}
+
+/// `raw` with each Rust source location cut to its crate's part ([`source_place`]), user profile folders redacted
+/// (after the cut, so that no part of a folder's name is left behind), control characters escaped, at most `max`
+/// bytes: the box's [`detail`], and the message of a panic caught at a page's boundary (`ui::guard`, item 580).
+pub(crate) fn shown_text(raw: &str, redaction: &Redaction, max: usize) -> String {
     let cut: Vec<String> = raw
         .split(' ')
         .map(|word| {
@@ -742,11 +749,11 @@ pub fn detail(raw: &str, redaction: &Redaction) -> String {
                 .and_then(|at| word.split_at_checked(at))
                 .map_or_else(
                     || word.to_owned(),
-                    |(path, rest)| format!("{}{rest}", source_place(path, MAX_DETAIL)),
+                    |(path, rest)| format!("{}{rest}", source_place(path, max)),
                 )
         })
         .collect();
-    sanitize::redacted(&cut.join(" "), redaction, MAX_DETAIL)
+    sanitize::redacted(&cut.join(" "), redaction, max)
 }
 
 /// What `perfy.exe` does when `ui::run` fails: the line on standard error (`err`), then, when the error carries a box,

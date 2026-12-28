@@ -648,8 +648,8 @@ impl App {
                 self.page_faults.clear(at);
                 Some(drawn)
             }
-            Err(message) => {
-                self.page_faults.record(at, now, message);
+            Err(caught) => {
+                self.page_faults.record(at, now, caught.detail());
                 if let Some(fault) = self.page_faults.get(at).cloned() {
                     guard::part_notice(ui, title, rest, &fault, now);
                 }
@@ -678,8 +678,8 @@ impl App {
         let drawer = self.page_drawer;
         match guard::catch(|| drawer(ui, self, page)) {
             Ok(()) => self.page_faults.clear(page),
-            Err(message) => {
-                self.page_faults.record(page, now, message);
+            Err(caught) => {
+                self.page_faults.record(page, now, caught.detail());
                 if let Some(fault) = self.page_faults.get(page).cloned() {
                     guard::notice(ui, page.title(), &fault, now);
                 }

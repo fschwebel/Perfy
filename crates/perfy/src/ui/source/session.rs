@@ -1080,8 +1080,8 @@ impl ThreadFeed {
                     let idle =
                         match crate::ui::guard::catch(|| session.pump(now, PUSH_WAIT, &mut out)) {
                             Ok(idle) => idle,
-                            Err(message) => {
-                                session.panicked(now, &message, &mut out);
+                            Err(caught) => {
+                                session.panicked(now, &caught.message, &mut out);
                                 Duration::ZERO
                             }
                         };

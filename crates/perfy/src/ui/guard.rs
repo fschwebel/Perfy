@@ -3,17 +3,21 @@
 //! working. The page is drawn again after a back-off (one second, doubling to [`MAX_RETRY_S`]) or when the user asks
 //! ("Try again now"); a page that draws without a panic is forgiven.
 //!
-//! The caught message is bounded and made display-safe ([`perfy_model::sanitize`]), shown under the notice and
-//! readable through [`PageFault`]; the panic hook still reports the panic on the console, if there is one.
+//! The caught message is redacted as the start-failure box's (source paths cut to their crate's part, user profile
+//! folders replaced), bounded and made display-safe ([`perfy_model::sanitize`]), and followed by the place of the
+//! panic that the window's panic hook recorded on the drawing thread (`ui::start::last_panic_site`, item 580): shown
+//! under the notice as its technical detail and readable through [`PageFault`], so that a report of the notice can be
+//! traced to its place. The panic hook still reports the panic on the console, if there is one.
 //!
 //! A part of a page can have a boundary of its own ([`Part`], item 298): the lanes item of Measurements fails alone,
 //! with a notice in its place, while the charts of the page keep drawing. Its faults are kept by page and part
 //! ([`Boundary`]), with the same back-off.
 
 use crate::ui::format::with_unit;
+use crate::ui::start::{self, PanicSite};
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
-use perfy_model::sanitize;
+use perfy_model::sanitize::Redaction;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -25,6 +29,11 @@ pub const MAX_RETRY_S: f64 = 30.0;
 
 /// The most bytes of a caught message kept for the notice.
 const MAX_MESSAGE: usize = 200;
+
+/// The most bytes of a caught panic's technical detail ([`Caught::detail`]): the message, and the place with a line
+/// number of any size.
+pub const MAX_CAUGHT_DETAIL: usize =
+    MAX_MESSAGE + " (at ".len() + start::MAX_SITE_FILE + ":4294967295)".len();
 
 /// The accessible name of the notice.
 pub const NOTICE: &str = "Page failure notice";
@@ -57,10 +66,32 @@ impl From<crate::ui::app::Page> for Boundary {
     }
 }
 
+/// A panic caught by [`catch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caught {
+    /// The payload's message: source paths cut to their crate's part, user profile folders redacted, display-safe,
+    /// at most [`MAX_MESSAGE`] bytes ("no message" for a payload that is not text).
+    pub message: String,
+    /// Where the panic happened, as the window's panic hook recorded it on this thread ([`PanicSite::shown`]: the file
+    /// from its crate's folder and the line); none where the hook is not installed (`ui::start::record_panics`).
+    pub at: Option<String>,
+}
+
+impl Caught {
+    /// The technical detail of a notice: `<message> (at <file>:<line>)`, or the message alone without a place; at
+    /// most [`MAX_CAUGHT_DETAIL`] bytes.
+    pub fn detail(&self) -> String {
+        match &self.at {
+            Some(at) => format!("{} (at {at})", self.message),
+            None => self.message.clone(),
+        }
+    }
+}
+
 /// What is known of a page that failed to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageFault {
-    /// The panic message, bounded and display-safe.
+    /// The technical detail of the panic ([`Caught::detail`]): its redacted, bounded message and its place.
     pub message: String,
     /// How many draws in a row failed.
     pub failures: u32,
@@ -138,18 +169,27 @@ impl PageFaults {
     }
 }
 
-/// Runs `draw`; a panic is caught and returned as its bounded, display-safe message.
-pub fn catch<R>(draw: impl FnOnce() -> R) -> Result<R, String> {
-    catch_unwind(AssertUnwindSafe(draw)).map_err(|payload| message_of(payload.as_ref()))
+/// Runs `draw`; a panic is caught and returned as its redacted, bounded message and its place ([`Caught`]).
+pub fn catch<R>(draw: impl FnOnce() -> R) -> Result<R, Caught> {
+    catch_unwind(AssertUnwindSafe(draw)).map_err(|payload| {
+        // Read at once, on the thread that panicked: the hook recorded the place there, and nothing ran since.
+        let site = start::last_panic_site();
+        Caught {
+            message: message_of(payload.as_ref(), &Redaction::from_env(None)),
+            at: site.as_ref().map(PanicSite::shown),
+        }
+    })
 }
 
-fn message_of(payload: &(dyn Any + Send)) -> String {
+/// The payload's message as [`Caught::message`] keeps it, redacted by `redaction` as the start-failure box's detail
+/// is (`ui::start::detail`).
+fn message_of(payload: &(dyn Any + Send), redaction: &Redaction) -> String {
     let raw = payload
         .downcast_ref::<&str>()
         .map(|s| (*s).to_owned())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "no message".to_owned());
-    sanitize::text(&raw, MAX_MESSAGE)
+    start::shown_text(&raw, redaction, MAX_MESSAGE)
 }
 
 /// Draws the notice in place of the page `title`; returns whether "Try again now" was pressed.
@@ -243,15 +283,79 @@ mod tests {
         assert_eq!(backoff(u32::MAX), 30.0);
     }
 
+    fn message_caught(draw: impl FnOnce()) -> String {
+        catch(draw).expect_err("panics").message
+    }
+
     #[test]
     fn a_caught_panic_gives_its_message_bounded_and_display_safe() {
-        let text = catch(|| panic!("index {} out of range\u{1b}[31m", 7)).expect_err("panics");
+        let text = message_caught(|| panic!("index {} out of range\u{1b}[31m", 7));
         assert!(text.starts_with("index 7 out of range"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text:?}");
-        let long = catch(|| panic!("{}", "x".repeat(10_000))).expect_err("panics");
-        assert!(long.len() <= MAX_MESSAGE + 8, "{}", long.len());
-        let odd = catch(|| std::panic::panic_any(42_u8)).expect_err("panics");
+        let long = message_caught(|| panic!("{}", "x".repeat(10_000)));
+        assert!(long.len() <= MAX_MESSAGE, "{}", long.len());
+        let odd = message_caught(|| std::panic::panic_any(42_u8));
         assert_eq!(odd, "no message");
+    }
+
+    /// Item 580: a user profile folder in the message is redacted, and a source path in it is cut to its crate's
+    /// part, as in the start-failure box's detail.
+    #[test]
+    fn a_caught_message_is_redacted_as_the_start_failure_box_redacts_it() {
+        let text = message_caught(|| {
+            panic!(
+                r"cannot read C:\Users\Someone\AppData\Local\Perfy\x.toml at C:\Users\Someone\.cargo\registry\src\index.crates.io-0\egui-0.37.0\src\ui.rs:12"
+            )
+        });
+        assert_eq!(
+            text,
+            r"cannot read %USERPROFILE%\AppData\Local\Perfy\x.toml at egui-0.37.0\src\ui.rs:12"
+        );
+    }
+
+    /// Item 580: the message is redacted before it is cut to its bound, so that no part of a profile folder's name is
+    /// left at the cut.
+    #[test]
+    fn a_long_caught_message_keeps_no_part_of_a_profile_folder() {
+        let text = message_caught(|| {
+            panic!(
+                r"{} C:\Users\SomeoneWithALongName\file.txt",
+                "x".repeat(180)
+            )
+        });
+        assert!(
+            text.len() <= MAX_MESSAGE && !text.contains("Some"),
+            "{text}"
+        );
+    }
+
+    /// Item 580: with the window's panic hook, the detail ends with the place of the panic from its crate's folder.
+    #[test]
+    fn a_caught_panic_with_the_hook_names_its_place() {
+        start::record_panics();
+        let line = line!() + 1;
+        let caught = catch(|| panic!("boom")).expect_err("panics");
+        assert_eq!(
+            caught.detail().replace('/', "\\"),
+            format!("boom (at crates\\perfy\\src\\ui\\guard.rs:{line})")
+        );
+    }
+
+    /// The bound of the detail holds for a message and a place that each fill their own.
+    #[test]
+    fn the_detail_of_a_caught_panic_stays_within_its_bound() {
+        let caught = Caught {
+            message: "x".repeat(MAX_MESSAGE),
+            at: Some(
+                PanicSite {
+                    file: format!("crates\\perfy\\src\\{}.rs", "y".repeat(400)),
+                    line: u32::MAX,
+                }
+                .shown(),
+            ),
+        };
+        let detail = caught.detail();
+        assert!(detail.len() <= MAX_CAUGHT_DETAIL, "{detail}");
     }
 
     #[test]

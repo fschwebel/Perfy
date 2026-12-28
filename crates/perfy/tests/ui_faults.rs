@@ -21,7 +21,7 @@ use perfy::ui::source::pipe::{Endpoint, PipeSource};
 use perfy::ui::source::session::InlineFeed;
 use perfy::ui::source::trace::TraceSource;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The pages the window builds, in side-bar order: taken from `Page::ALL`, so that a page added later is drawn too
 /// (BC-3428).
@@ -135,6 +135,53 @@ fn a_page_that_draws_again_replaces_its_notice() {
     h.run();
     assert!(!has_value(&h, NOTICE));
     assert!(h.state().page_fault(Page::Advice).is_none());
+}
+
+/// The line of the panic of [`advice_panics_at_a_profile_path`], which it stores before it panics.
+static PANIC_LINE: AtomicU32 = AtomicU32::new(0);
+
+/// Draws every page but Advice, which panics with a message that holds a file in a user profile folder.
+fn advice_panics_at_a_profile_path(ui: &mut egui::Ui, app: &mut App, page: Page) {
+    if page == Page::Advice {
+        PANIC_LINE.store(line!() + 1, Ordering::SeqCst);
+        panic!(r"cannot read C:\Users\Someone\AppData\Local\Perfy\advice.toml");
+    }
+    pages::show_page(ui, app, page);
+}
+
+/// The notice of Advice after its drawer panicked, with the window's panic hook installed as `ui::run` installs it.
+fn advice_notice_at_a_profile_path() -> String {
+    perfy::ui::start::record_panics();
+    let mut h = harness_with_drawer(advice_panics_at_a_profile_path);
+    open(&mut h, "Advice");
+    value_of(&h, NOTICE).replace('/', "\\")
+}
+
+/// Item 580 (BC-3597): the notice's technical detail names the place of the panic, the file from its crate's folder
+/// and the line, with no folder of the build account before it.
+#[test]
+fn a_page_that_panics_names_its_place_from_its_crate_folder() {
+    let notice = advice_notice_at_a_profile_path();
+    let line = PANIC_LINE.load(Ordering::SeqCst);
+    assert!(
+        notice.ends_with(&format!(
+            "advice.toml (at crates\\perfy\\tests\\ui_faults.rs:{line})"
+        )),
+        "{notice}"
+    );
+}
+
+/// Item 580: a user profile folder in the panic's message is redacted in the notice, as the start-failure box
+/// redacts it.
+#[test]
+fn a_page_that_panics_shows_a_profile_folder_redacted() {
+    let notice = advice_notice_at_a_profile_path();
+    assert!(
+        notice.contains(
+            r"Technical detail: cannot read %USERPROFILE%\AppData\Local\Perfy\advice.toml"
+        ) && !notice.contains("Someone"),
+        "{notice}"
+    );
 }
 
 static PRESSED: AtomicBool = AtomicBool::new(false);
