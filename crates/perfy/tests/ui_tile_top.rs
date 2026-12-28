@@ -201,9 +201,18 @@ fn the_corners_say_the_tops_in_both_themes() {
         assert_eq!(
             value_of(&h, &tile::chart_name("Network")),
             format!(
-                "last 5 minutes, scale {}. {network}",
+                "last 5 minutes, scale {} (the highest 1-minute average since the network adapters last changed)",
                 p.range_compact(Unit::BytePerSecond, "net.rx", 0.0, record)
             )
+        );
+        // Item 623 (A-14): the scale once, in the chart's unit (fps for Frames, whose corner says Hz).
+        let frames_chart = value_of(&h, &tile::chart_name("Frames"));
+        assert!(
+            frames_chart.ends_with(&format!(
+                "fps ({})",
+                perfy::ui::pages::now::tops::FRAMES_SCALE
+            )) && !frames_chart.contains("Chart scale"),
+            "{frames_chart}"
         );
         // Power: the record's wall power, above 400 W (the supply's loss and the rest of the PC).
         let power = value_of(&h, &tile::corner_name("Power (estimated)"));
@@ -213,7 +222,9 @@ fn the_corners_say_the_tops_in_both_themes() {
             power.trim_start_matches("max ")
         );
         assert!(
-            value_of(&h, &tile::chart_name("Power (estimated)")).ends_with(&power_note),
+            value_of(&h, &tile::chart_name("Power (estimated)")).ends_with(
+                "(the highest 1-minute average since the processor or graphics card last changed)"
+            ),
             "{power_note}"
         );
         // The hover text of each tile says what its top is.
@@ -356,8 +367,8 @@ fn the_storage_tile_takes_the_drives_record_above_its_five_minutes() {
             let description = value_of(&h, &tile::chart_name("Storage"));
             assert!(
                 description.ends_with(&format!(
-                    "Chart scale: 0 to {}, {what}",
-                    p.top_compact(Unit::BytePerSecond, "disk.read.bytes", top)
+                    "scale {} ({what})",
+                    p.range_compact(Unit::BytePerSecond, "disk.read.bytes", 0.0, top)
                 )),
                 "{description}"
             );
@@ -423,7 +434,7 @@ fn an_idle_drive_scales_its_tile_to_the_last_decimal_of_its_unit_in_both_themes(
         let description = value_of(&h, &tile::chart_name("Storage"));
         assert!(
             description.ends_with(&format!(
-                "scale 0 to {tenth}. Chart scale: 0 to {tenth}, a round number above the last 5 minutes"
+                "scale 0 to {tenth} (a round number above the last 5 minutes)"
             )),
             "{description}"
         );

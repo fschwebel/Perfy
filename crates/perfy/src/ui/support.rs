@@ -451,10 +451,11 @@ pub fn no_device(source: &str, status: &SourceStatus) -> bool {
 /// Why the agent's GPU library `source` (`adlx` and `adl`: AMD's; `nvml`: NVIDIA's) is not used on this computer
 /// (DEC-248): "no AMD GPU" or "no NVIDIA GPU", when the inventory lists GPUs and each has a known vendor, none the library's
 /// (PCI vendor ID of `gpu.N.device`, as the Hardware support card asks a library only for a GPU of its vendor), and
-/// the library's own state (`status`, [`crate::ui::pages::sensors::shown_status`]) is Ok or the missing device of
-/// [`no_device`]. A library that fails for another reason is not hidden by this, and nothing is said while the
-/// inventory is missing or lists no GPU. The agent lists each library as Ok whether or not its GPU exists, so
-/// the reports said "ok" for a library with nothing to read.
+/// the library's own state (`status`, [`crate::ui::pages::sensors::shown_status`]) is Ok, the missing device of
+/// [`no_device`] or one of [`NO_AGENT_TO_RUN`]. A library that fails for another reason is not hidden by this, and
+/// nothing is said while the inventory is missing or lists no GPU. The agent lists each library as Ok whether or not
+/// its GPU exists, so the reports said "ok" for a library with nothing to read; item 623 (R-B-22): without an agent,
+/// About counted such a library among the sources that need the agent, which would find nothing for it to read.
 pub fn unused_gpu_library(
     source: &str,
     status: &SourceStatus,
@@ -465,7 +466,10 @@ pub fn unused_gpu_library(
         "nvml" => (NVIDIA, "no NVIDIA GPU"),
         _ => return None,
     };
-    if !(status.is_ok() || no_device(source, status)) {
+    let no_agent = status
+        .reason()
+        .is_some_and(|r| NO_AGENT_TO_RUN.contains(&r));
+    if !(status.is_ok() || no_device(source, status) || no_agent) {
         return None;
     }
     let input = Input::from_replies(None, std::iter::empty(), inventory);
@@ -474,6 +478,14 @@ pub fn unused_gpu_library(
     let known = gpus.iter().all(|g| g.vendor.is_some());
     (!gpus.is_empty() && known && gpus.iter().all(|g| g.vendor != Some(vendor))).then_some(why)
 }
+
+/// The reasons of an agent source that no agent runs to read: the vendor check of [`unused_gpu_library`] comes
+/// before them.
+const NO_AGENT_TO_RUN: [ReasonCode; 3] = [
+    ReasonCode::NoAgentInSession,
+    ReasonCode::NoUserLoggedOn,
+    ReasonCode::NeedsUserSession,
+];
 
 /// The reasons of a passing state: nothing to report.
 const PASSING: [ReasonCode; 9] = [
@@ -3654,6 +3666,16 @@ mod tests {
         }
         let amd = inventory(&[("gpu.0.device", "1002:7550")]);
         assert_eq!(unused_gpu_library("adlx", &ok, Some(&amd)), None);
+        // Item 623 (R-B-22): the vendor comes before the agent: no agent to run the library changes nothing.
+        let no_agent = SourceStatus::Unavailable {
+            reason: ReasonCode::NoAgentInSession,
+            detail: String::new(),
+        };
+        assert_eq!(
+            unused_gpu_library("nvml", &no_agent, Some(&amd)),
+            Some("no NVIDIA GPU")
+        );
+        assert_eq!(unused_gpu_library("adlx", &no_agent, Some(&amd)), None);
         assert_eq!(
             unused_gpu_library("nvml", &ok, Some(&amd)),
             Some("no NVIDIA GPU")

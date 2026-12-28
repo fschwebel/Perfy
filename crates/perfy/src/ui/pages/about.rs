@@ -30,14 +30,18 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     super::sensors::page_card(ui, "Diagnostics", |ui| {
         let _ = row(
             ui,
-            "Frames dropped",
-            "Frames dropped",
+            SKIPPED_UPDATES,
+            SKIPPED_UPDATES,
             &dropped_frames(app.model.lagged_frames),
         );
     });
     ui.add_space(8.0);
     super::sensors::page_card(ui, "Installation", |ui| installation(ui, app));
 }
+
+/// The Diagnostics row of the live updates the window skipped (item 623, R-B-19: "Frames dropped" named the pipe's
+/// messages, not the frames of Frame timing).
+pub const SKIPPED_UPDATES: &str = "Live updates skipped";
 
 /// About's button that opens Perfy's setup elevated (211c, DEC-194), and the line under it.
 pub const CHANGE_COMPONENTS: &str = "Change components";
@@ -67,9 +71,10 @@ fn installation(ui: &mut egui::Ui, app: &mut App) {
 pub const SERVICE_DATA_DIR: &str = r"C:\ProgramData\Perfy\data";
 
 /// The retention of a service that does not serve the history settings (storage.md §10; `retention_days` is refused
-/// by the collector's configuration): the default choice of #87, Keep summaries ("All" before DEC-193).
-pub const RETENTION: &str = "Raw samples 30 days, 1-minute rollups 365 days; hourly rollups, label rollups, events, \
-     sessions and inventory snapshots are kept";
+/// by the collector's configuration): the default choice of #87, Keep summaries ("All" before DEC-193), in the tier
+/// names of DEC-198 (item 623, R-B-03).
+pub const RETENTION: &str = "Per-second data 1 month, minute summaries 1 year, hourly summaries and events kept; \
+     inventory snapshots are kept";
 
 /// The Retention row: the service's history choice (#87); [`RETENTION`] for a service (or a trace) that does not
 /// serve the history settings; else that it is not known. Item 447: the default choice was shown while
@@ -100,15 +105,20 @@ fn data_folder(endpoint: Option<&Endpoint>) -> String {
         Some(e) if *e == Endpoint::service() => {
             format!("{SERVICE_DATA_DIR} (the installed service's)")
         }
-        Some(_) => "The console host's --data-dir (the pipe does not report it)".to_owned(),
+        // Item 623 (R-B-19): the folder in words, not the option's name alone.
+        Some(_) => {
+            "The data folder the console host was started with (the console host does not report it)".to_owned()
+        }
     }
 }
 
-/// The service's line: its build and protocol from the connection's `HelloAck`.
-fn service_version(model: &crate::ui::model::Model) -> String {
+/// The service's line: its build and protocol from the connection's `HelloAck`; "Console host" for a console
+/// host's pipe (item 623, R-B-13).
+fn service_version(model: &crate::ui::model::Model, endpoint: Option<&Endpoint>) -> String {
     match &model.connection {
         Connection::Connected { ack, .. } => format!(
-            "Perfy service, build {}, protocol {}",
+            "{}, build {}, protocol {}",
+            crate::ui::app::server_name(endpoint),
             perfy_model::sanitize::text(ack.build_id.as_str(), 64),
             ack.proto_version
         ),
@@ -136,7 +146,7 @@ fn about(ui: &mut egui::Ui, app: &App) {
         ui,
         "Service",
         "Service version",
-        &service_version(&app.model),
+        &service_version(&app.model, app.endpoint.as_ref()),
     );
     let _ = row(
         ui,
@@ -284,14 +294,14 @@ pub fn changelog_entries(ui: &mut egui::Ui, entries: &[crate::ui::changelog::Ent
     }
 }
 
-/// The diagnostics line of the live frames the window dropped behind the live data on this connection (UIR-09,
-/// until the Perfy health card of UIR-34).
+/// The diagnostics line of the live updates the window skipped behind the live data on this connection (UIR-09,
+/// until the Perfy health card of UIR-34; the pipe's live frames, worded for the reader since item 623).
 fn dropped_frames(count: u64) -> String {
     match count {
-        0 => "No live frame dropped on this connection".to_owned(),
+        0 => "None on this connection".to_owned(),
         n => format!(
-            "{} dropped on this connection (the window fell behind)",
-            crate::ui::glossary::counted(n, "live frame", "live frames")
+            "{} on this connection (the window fell behind)",
+            crate::ui::glossary::counted(n, "live update", "live updates")
         ),
     }
 }
@@ -325,12 +335,14 @@ fn connection(ui: &mut egui::Ui, app: &mut App) {
             ui.separator();
             ui.label(RichText::new("Developer (debug build only)").strong());
             ui.horizontal(|ui| {
-                ui.label("Console-host pipe:");
+                // Item 623 (R-B-20): the field carries its caption's name, as UIR-36 asks of every text box.
+                let caption = ui.label("Console-host pipe:");
                 ui.add(
                     crate::ui::widgets::text_field(&mut app.dev_pipe)
                         .hint_text("perfy-dev-<pid>-<hex> or perfy-test-<uuid>")
                         .desired_width(320.0),
-                );
+                )
+                .labelled_by(caption.id);
                 if ui.button("Connect").clicked() {
                     match Endpoint::console(app.dev_pipe.trim()) {
                         Ok(endpoint) => {
@@ -395,7 +407,16 @@ mod tests {
         ] {
             assert!(storage.contains(row), "{row}");
         }
-        assert!(RETENTION.contains("30 days") && RETENTION.contains("365 days"));
+        // Item 623 (R-B-03): the older service's line is the default choice's, as Settings words it.
+        let default =
+            super::super::recording::tiers_text(perfy_model::retention::Choice::KeepSummaries);
+        assert_eq!(
+            Some(RETENTION.to_lowercase().as_str()),
+            default
+                .split_once(": ")
+                .map(|(_, kept)| kept.to_lowercase())
+                .as_deref()
+        );
         assert_eq!(data_folder(None), "None (recorded trace)");
         assert!(data_folder(Some(&Endpoint::service())).starts_with(SERVICE_DATA_DIR));
     }

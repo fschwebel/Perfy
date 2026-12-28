@@ -627,8 +627,8 @@ enum Fact {
 }
 
 /// The facts of an open row as label and value lines in two columns, the labels in the weak colour and as wide as
-/// the widest; each value wraps in its own column and is a node named "<id> <part>".
-fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
+/// the widest; each value wraps in its own column and is a node named "<title>: <part>" (`row::ItemNames`).
+fn facts(ui: &mut egui::Ui, names: row::ItemNames<'_>, lines: &[(&str, &str, Fact)]) {
     if lines.is_empty() {
         return;
     }
@@ -653,7 +653,7 @@ fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
                     ui.label(RichText::new(*label).color(weak));
                 },
             );
-            let name = format!("{id} {part}");
+            let name = names.name(part);
             match value {
                 Fact::Text(text) => {
                     let r = ui.add(egui::Label::new(text.as_str()).wrap());
@@ -662,6 +662,7 @@ fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
                         info.current_text_value = Some(text.clone());
                         info
                     });
+                    names.tag(&r, part);
                 }
                 Fact::After(items) => {
                     // On the line of the label (a wrapped row centres its items lower); the titles are few.
@@ -696,6 +697,7 @@ fn facts(ui: &mut egui::Ui, id: &str, lines: &[(&str, &str, Fact)]) {
                             info.current_text_value = Some(whole.clone());
                             info
                         });
+                        names.tag(&r, part);
                     });
                 }
             }
@@ -733,13 +735,18 @@ fn row_content(
     let item = entry.item;
     let id = safe(item.id.as_str());
     let name = safe(item.title.as_str());
+    let names = row::ItemNames {
+        id: &id,
+        title: &name,
+    };
     let weak = ui.visuals().weak_text_color();
     // An early signal's row already says what its data is.
     if group != Group::EarlySignals
         && let Some(period) = data_period(item)
     {
         let text = format!("Based on {period}");
-        widgets::named_value_coloured(ui, &format!("{id} data period"), &text, weak);
+        let r = widgets::named_value_coloured(ui, &names.name("data period"), &text, weak);
+        names.tag(&r, "data period");
     }
     let mut lines: Vec<(&str, &str, Fact)> = Vec::new();
     // DEC-206: the cause and the episodes, lifted out of the evidence.
@@ -768,48 +775,49 @@ fn row_content(
     if missing_fact {
         lines.push(("Missing inputs", "missing", Fact::Text(missing_text(item))));
     }
-    facts(ui, &id, &lines);
+    facts(ui, names, &lines);
     if !item.actions.is_empty() || item.purchase.is_some() || item.ceiling.is_some() {
         part_label(ui, "What to do");
     }
     for (n, a) in item.actions.iter().enumerate() {
-        widgets::named_value(
+        let part = format!("action {}", n + 1);
+        let r = widgets::named_value(
             ui,
-            &format!("{id} action {}", n + 1),
+            &names.name(&part),
             &format!("{}. {}", n + 1, safe(a.as_str())),
             false,
         );
+        names.tag(&r, &part);
     }
     if let Some(p) = &item.purchase {
-        widgets::named_value(
+        let r = widgets::named_value(
             ui,
-            &format!("{id} purchase"),
+            &names.name("purchase"),
             // T5-13: the service sends "high cost, only if ...: <what>"; the cost first, one colon.
             &format!("Purchase, {}", safe(p.as_str())),
             false,
         );
+        names.tag(&r, "purchase");
     }
     if let Some(c) = &item.ceiling {
-        widgets::named_value(
+        let r = widgets::named_value(
             ui,
-            &format!("{id} ceiling"),
+            &names.name("ceiling"),
             // T5-14: "Ceiling" did not read as the most the fix can gain. REL-F04 (BC-3149): a neutral label, since
             // the text says what kind of figure it gives (an upper bound, an estimate or a value measured on this
             // PC); "Upper bound of the gain" called estimates upper bounds.
             &format!("Possible gain: {}", safe(c.as_str())),
             false,
         );
+        names.tag(&r, "ceiling");
     }
     if !item.notes.is_empty() {
         ui.add_space(2.0);
     }
     for (n, note) in item.notes.iter().enumerate() {
-        widgets::named_value_coloured(
-            ui,
-            &format!("{id} notes {}", n + 1),
-            &safe(note.as_str()),
-            weak,
-        );
+        let part = format!("notes {}", n + 1);
+        let r = widgets::named_value_coloured(ui, &names.name(&part), &safe(note.as_str()), weak);
+        names.tag(&r, &part);
     }
     let lists: [(&str, Vec<String>); 3] = [
         (
@@ -851,12 +859,9 @@ fn row_content(
             .id_salt(("advice-list", entry.section, entry.index, title))
             .show(ui, |ui| {
                 for (n, l) in lines.iter().enumerate() {
-                    widgets::named_value(
-                        ui,
-                        &format!("{id} {} {}", title.to_lowercase(), n + 1),
-                        l,
-                        false,
-                    );
+                    let part = format!("{} {}", title.to_lowercase(), n + 1);
+                    let r = widgets::named_value(ui, &names.name(&part), l, false);
+                    names.tag(&r, &part);
                 }
             });
         widgets::whole_header_name(&header.header_response, &whole);
@@ -869,9 +874,8 @@ fn row_content(
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         let r = ui.small_button(DECLINE).on_hover_text(decline::hover(item));
-        r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} decline"))
-        });
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, names.name("decline")));
+        names.tag(&r, "decline");
         if r.clicked() {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(decline_request_id(), decline::key(item)));
@@ -880,9 +884,8 @@ fn row_content(
             let r = ui.small_button(WHY).on_hover_text(
                 "Opens the topic of Know your PC that explains what this item checks",
             );
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} why"))
-            });
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, names.name("why")));
+            names.tag(&r, "why");
             if r.clicked() {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(learn_request_id(), lesson.to_owned()));
@@ -932,8 +935,9 @@ fn row_content(
             ui.end_row();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::named_value_coloured(ui, &format!("{id} details"), &details, weak)
-                .on_hover_text(sentence(&all.join(", ")));
+            let r = widgets::named_value_coloured(ui, &names.name("details"), &details, weak);
+            names.tag(&r, "details");
+            r.on_hover_text(sentence(&all.join(", ")));
         });
     });
 }
@@ -1041,10 +1045,15 @@ fn rows(
 
 /// The Declined group (DEC-208): one line per declined item, "Undo" then the marker and "<title>: declined on
 /// 2026-11-15; comes back by itself if it becomes advice" (D-18: what brings it back, [`decline::back_text`]; named
-/// "<id> declined"; the button "<id> undo").
+/// "<title>: declined"; the button "<title>: undo"; `row::ItemNames`).
 fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Declines) {
     for e in list {
         let id = safe(e.item.id.as_str());
+        let title = safe(e.item.title.as_str());
+        let names = row::ItemNames {
+            id: &id,
+            title: &title,
+        };
         let text = match decline::holding(declines, e.item) {
             Some(d) => format!(
                 "{}: declined on {}; {}",
@@ -1059,15 +1068,16 @@ fn declined_lines(ui: &mut egui::Ui, list: &[Entry<'_>], declines: &decline::Dec
                 .small_button(UNDO)
                 .on_hover_text("Brings this item back to the advice");
             r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{id} undo"))
+                egui::WidgetInfo::labeled(egui::Role::Button, true, names.name("undo"))
             });
+            names.tag(&r, "undo");
             if r.clicked() {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(undo_request_id(), decline::key(e.item)));
             }
             let _ = row::line(
                 ui,
-                &id,
+                names,
                 "declined",
                 e.item.state,
                 e.item.severity,
@@ -1086,7 +1096,7 @@ fn missing_text(item: &AdviceItem) -> String {
 }
 
 /// Draws `list` as one line each ("All good", "Not enough data"): the marker, then "<title>: <finding>", cut to the
-/// width (the whole text and, for a waiting item, its missing inputs in the hover text); named "<id> <part>".
+/// width (the whole text and, for a waiting item, its missing inputs in the hover text); named "<title>: <part>" (`row::ItemNames`).
 fn lines(
     ui: &mut egui::Ui,
     p: &crate::ui::format::FormatProfile,
@@ -1096,9 +1106,14 @@ fn lines(
 ) {
     for e in list {
         let id = safe(e.item.id.as_str());
+        let title = safe(e.item.title.as_str());
+        let names = row::ItemNames {
+            id: &id,
+            title: &title,
+        };
         let text = format!(
             "{}: {}",
-            safe(e.item.title.as_str()),
+            title,
             local_minutes(p, &safe(&groups::finding(e.item)))
         );
         // T5-06: only a waiting item lists what it lacks (a passed check may carry a missing input it did without).
@@ -1110,7 +1125,7 @@ fn lines(
         };
         let r = row::line(
             ui,
-            &id,
+            names,
             part,
             e.item.state,
             e.item.severity,
@@ -1358,7 +1373,7 @@ const DAY_US: i64 = 86_400_000_000;
 /// lies within a day of the oldest data of every tier (the rollups are dated by their UTC day, so the oldest of them is
 /// the start of the first day), else the oldest data (the raw samples of a longer history were deleted); `None` for
 /// an empty store.
-fn recording_start(span: &perfy_wire::settings::HistorySpan) -> Option<Timestamp> {
+pub(crate) fn recording_start(span: &perfy_wire::settings::HistorySpan) -> Option<Timestamp> {
     let earliest = [span.raw, span.minute, span.history]
         .into_iter()
         .flatten()
@@ -1404,8 +1419,8 @@ pub fn recorded_text(
 /// D-20: asks the service for the store's span (`HistorySpan`, protocol 8, item 219) while the list is empty and the
 /// window holds none: once per connection (an answer, an error or an older service's refusal is kept until the next
 /// connection), so that this store-wide read is not repeated every minute (security review of item 219, L2). Settings
-/// asks for it too while it is shown.
-fn ask_span(app: &mut App) {
+/// asks for it too while it is shown, and Sessions & events while one of its lists is empty (item 623, BC-3528).
+pub(crate) fn ask_span(app: &mut App) {
     if !app.model.is_connected()
         || app.model.history_span.is_some()
         || app.advice.span_asked == Some(app.model.connected_at)
@@ -1523,13 +1538,21 @@ fn details_group(ui: &mut egui::Ui, app: &App, reply: &AdviceReply) {
             let seen: Vec<&WorkloadBlock> =
                 reply.workloads.iter().filter(|w| has_data(w)).collect();
             if seen.is_empty() {
-                // Item 374: the dates of the Advice window row, not "the window".
+                // Item 374: the dates of the Advice window row, not "the window". Item 623 (BC-3528): from the
+                // store's first data when the store is younger than the period, as the event list says it.
+                let start = app
+                    .model
+                    .history_span
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(recording_start);
+                let from = events_period_start(reply.from, reply.to, start);
                 widgets::named_value(
                     ui,
                     "Workloads",
                     &format!(
                         "No labelled workload data from {} to {}",
-                        p.date(reply.from),
+                        p.date(from),
                         p.date(reply.to)
                     ),
                     false,
@@ -1891,6 +1914,10 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     );
     ui.add_space(4.0);
     events(ui, app, &reply);
+    // Item 623 (BC-3528): Details' empty workload line starts where the store does.
+    if !reply.workloads.iter().any(has_data) {
+        ask_span(app);
+    }
     details_group(ui, app, &reply);
     for key in clicked {
         if !app.advice.open.remove(&key) {

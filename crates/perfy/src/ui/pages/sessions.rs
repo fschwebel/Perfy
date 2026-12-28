@@ -37,7 +37,7 @@ const SECOND_US: i64 = 1_000_000;
 /// The longest range the page asks (the collector answers 31 days at most).
 pub const MAX_RANGE_S: i64 = 31 * 86_400;
 /// What the "older service" sentence names.
-pub const WHAT: &str = "The Sessions page";
+pub const WHAT: &str = "The Sessions & events page";
 /// The protocol that brought the `Sessions` request.
 pub const SINCE: u32 = 4;
 /// Longest shown string of the collector, bytes.
@@ -764,16 +764,18 @@ fn status(ui: &mut egui::Ui, text: &str) {
 }
 
 fn range_row(ui: &mut egui::Ui, app: &mut App) {
+    // Item 623 (R-B-17, UIR-36): the Range and Workload rows are option rows, as Settings' and Compare's are.
     ui.horizontal_wrapped(|ui| {
-        ui.label("Range:");
         let state = &mut app.sessions;
-        for span in Span::ALL {
-            if ui
-                .selectable_label(state.view.is_none() && state.span == span, span.label())
-                .clicked()
-            {
-                state.choose(span);
-            }
+        let labels: Vec<&str> = Span::ALL.iter().map(|s| s.label()).collect();
+        let current = if state.view.is_none() {
+            Span::ALL.iter().position(|s| *s == state.span)
+        } else {
+            None
+        };
+        let row = crate::ui::widgets::option_row::option_row(ui, "Range:", &labels, current);
+        if let Some(span) = row.picked.and_then(|i| Span::ALL.get(i)) {
+            state.choose(*span);
         }
         if state.view.is_some() {
             let (label, hover) = if state.view_from_timeline {
@@ -787,7 +789,7 @@ fn range_row(ui: &mut egui::Ui, app: &mut App) {
                     "The telemetry window of the Advice item that opened this page",
                 )
             };
-            let _ = ui.selectable_label(true, label).on_hover_text(hover);
+            let _ = ui.label(RichText::new(label).strong()).on_hover_text(hover);
         }
         if ui.button("Refresh").on_hover_text("F5").clicked() {
             state.refresh();
@@ -797,13 +799,26 @@ fn range_row(ui: &mut egui::Ui, app: &mut App) {
     advice::ensure_loaded(app);
     let seen = advice::seen_workloads(app);
     ui.horizontal_wrapped(|ui| {
-        ui.label("Workload:");
         let state = &mut app.sessions;
-        ui.selectable_value(&mut state.workload, None, "(All)");
-        for code in WORKLOAD_FILTER {
-            if advice::offers(seen.as_deref(), code, state.workload) {
-                ui.selectable_value(&mut state.workload, Some(code), workload_text(Some(code)));
-            }
+        let choices: Vec<Option<u8>> = std::iter::once(None)
+            .chain(
+                WORKLOAD_FILTER
+                    .into_iter()
+                    .filter(|code| advice::offers(seen.as_deref(), *code, state.workload))
+                    .map(Some),
+            )
+            .collect();
+        let labels: Vec<String> = choices
+            .iter()
+            .map(|c| match c {
+                None => "(All)".to_owned(),
+                Some(code) => workload_text(Some(*code)),
+            })
+            .collect();
+        let current = choices.iter().position(|c| *c == state.workload);
+        let row = crate::ui::widgets::option_row::option_row(ui, "Workload:", &labels, current);
+        if let Some(choice) = row.picked.and_then(|i| choices.get(i)) {
+            state.workload = *choice;
         }
     });
 }
@@ -872,10 +887,40 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     for (i, n) in reply.notes.iter().enumerate() {
         widgets::named_value(ui, &format!("Sessions note {}", i + 1), &safe(&n.0), false);
     }
+    // Item 623 (BC-3528): an empty list starts its sentence where the store does, which needs the store's span.
+    if reply.sessions.is_empty() || reply.events.is_empty() {
+        super::advice::ask_span(app);
+    }
     ui.add_space(6.0);
     sessions_part(ui, app, &reply);
     ui.add_space(8.0);
     events_part(ui, app, &reply);
+}
+
+/// When Perfy started recording, from the store's span, when the window holds it.
+fn recording_start(app: &App) -> Option<Timestamp> {
+    app.model
+        .history_span
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .and_then(super::advice::recording_start)
+}
+
+/// Item 623 (R-B-10, BC-3528): the sentence of an empty list, `none` ("No event", "No workload session"): "... in
+/// this period", or "... since Perfy started recording, <date and time>" when the store's first data (`start`) lie
+/// inside the range (`from`..`to`), so that 7 days of a store minutes old do not read as 7 days without any.
+pub fn none_text(
+    p: &FormatProfile,
+    none: &str,
+    (from, to): (Timestamp, Timestamp),
+    start: Option<Timestamp>,
+) -> String {
+    let since = super::advice::events_period_start(from, to, start);
+    if since == from {
+        format!("{none} in this period")
+    } else {
+        format!("{none} since Perfy started recording, {}", when(p, since))
+    }
 }
 
 fn sessions_part(ui: &mut egui::Ui, app: &mut App, reply: &SessionsReply) {
@@ -885,7 +930,13 @@ fn sessions_part(ui: &mut egui::Ui, app: &mut App, reply: &SessionsReply) {
             .size(17.0),
     );
     if reply.sessions.is_empty() {
-        widgets::named_value(ui, "Sessions", "No workload session in this period", false);
+        let text = none_text(
+            &app.profile,
+            "No workload session",
+            (reply.from, reply.to),
+            recording_start(app),
+        );
+        widgets::named_value(ui, "Sessions", &text, false);
     }
     let mut toggled: Option<SessionKey> = None;
     for (i, s) in newest_first(reply).into_iter().enumerate() {
@@ -1062,11 +1113,17 @@ fn events_part(ui: &mut egui::Ui, app: &App, reply: &SessionsReply) {
         .show(ui, |ui| {
             if rows.is_empty() {
                 let none = if not_read > 0 {
-                    "No event listed in this period"
+                    "No event listed"
                 } else {
-                    "No event in this period"
+                    "No event"
                 };
-                widgets::named_value(ui, "Events", none, false);
+                let text = none_text(
+                    &app.profile,
+                    none,
+                    (reply.from, reply.to),
+                    recording_start(app),
+                );
+                widgets::named_value(ui, "Events", &text, false);
             }
             // H2-15: the minor changes (Game Mode, BitLocker, list positions) are folded after the others.
             let (main, minor): (Vec<&glossary::EventRow>, Vec<&glossary::EventRow>) =

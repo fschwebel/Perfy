@@ -229,6 +229,38 @@ fn a_console_host_or_the_trace_window_starts_nothing() {
     }
 }
 
+/// Item 623 (A-05, R-B-12, A-12, R-B-13; BC-3793): a console host counts only an agent started with its pipe, and the
+/// Start buttons start the installed agent, which serves the installed service. So a console host's window offers no
+/// Start button, gives the command instead, says that no agent is connected to this console host, and names the
+/// console host, not the service, with the check that its pipe got. In both themes.
+#[test]
+fn a_console_host_s_window_gives_the_agent_command_and_names_the_console_host_in_both_themes() {
+    use perfy::ui::agent_session::{CONSOLE_HOST_NO_AGENT_BANNER, CONSOLE_HOST_START};
+    for look in [DARK, LIGHT] {
+        let mut w = window(look, true, Some(console()), FixedLocal::default());
+        assert_eq!(value_of(&w.h, "No agent"), CONSOLE_HOST_NO_AGENT_BANNER);
+        assert!(w.h.query_by_label(START).is_none(), "no Start on Now");
+        let connection = value_of(&w.h, "Connection");
+        assert!(
+            connection.starts_with("Console host running (")
+                && connection.contains("console host build")
+                && connection
+                    .contains("the pipe's owner (the current user) was checked before connecting")
+                && !connection.contains("service's process"),
+            "{connection}"
+        );
+        open(&mut w.h, "About");
+        assert!(w.h.query_by_label(START).is_none(), "no Start on About");
+        assert_eq!(value_of(&w.h, "Agent start"), CONSOLE_HOST_START);
+        assert!(
+            value_of(&w.h, "Service version").starts_with("Console host, build "),
+            "{}",
+            value_of(&w.h, "Service version")
+        );
+        assert_eq!(w.starts.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[test]
 fn a_failed_own_start_says_so() {
     let mut local = FixedLocal::default();

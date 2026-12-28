@@ -570,12 +570,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     word fits beside the room of the widest top ("max 888.8 Mbit/s", kept whatever the text, so that a top that
     changes never moves the title, the tile or the row, BC-766), else on a line of its own under the title. It never
     lies on the title, the number or a line, at any width and in both themes.
-  - The tile's hover text (after the statistics) and its chart's description ("last 5 minutes, scale 0 to 280 MB/s.
-    ...") say what the top is: for Frames "Chart scale: 0 to 120 Hz, the highest refresh rate the display that shows
-    the game advertises, at least 120 Hz"; for Storage, Network and Power, while the record is the top, "Chart scale:
-    0 to 280 MB/s, the highest 1-minute average since the drives last changed" (the network adapters; the processor
-    or graphics card), and otherwise (no record yet, or one below the last 5 minutes) "Chart scale: 0 to 100 MB/s, a
-    round number above the last 5 minutes". Tests: `pages::now::tops`, `ui_tile_top`, `ui_tiles`
+  - The tile's hover text (after the statistics) says what the top is: for Frames "Chart scale: 0 to 120 Hz, the
+    highest refresh rate the display that shows the game advertises, at least 120 Hz"; for Storage, Network and
+    Power, while the record is the top, "Chart scale: 0 to 280 MB/s, the highest 1-minute average since the drives
+    last changed" (the network adapters; the processor or graphics card), and otherwise (no record yet, or one below
+    the last 5 minutes) "Chart scale: 0 to 100 MB/s, a round number above the last 5 minutes". The chart's
+    description gives the scale once, in the chart's unit, with the same words in brackets ("last 5 minutes, scale 0
+    to 120 fps (the highest refresh rate ...)"; item 623, A-14). The Power tile shows no top while it has no estimate
+    (item 623, A-13). Tests: `pages::now::tops`, `ui_tile_top`, `ui_tiles`
     (`every_text_of_a_tile_lies_on_its_chart`), `ui_now` (`the_summary_tiles_keep_their_shape_as_values_change`).
 - Frames tile without frames (M5.313): "No capture", the reason ("No game in the foreground" while PresentMon runs:
   a game in the background is not captured; "Frame timing is not installed" while PresentMon reports `NotPresent`,
@@ -1593,7 +1595,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `a_pending_end_is_asked_once_more_once_labelled` and the `pending_from` cases, `timeline::score_lanes_tests`
   `the_answer_of_a_pending_end_asks_the_scores_again`.
 - Visible period (DEC-128): a block under the lanes, each line its own node: the heading "Visible period (<length>)",
-  one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
+  or "Visible period (<length>, <labelled time> labelled)" when fewer seconds are labelled, since the workloads'
+  shares are of the labelled time (item 623, A-07); one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
   share ("Limited by GPU · 93 %", "Not limited", "Not limited (idle)", "Capped by vsync") with a small bar, and the
   closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)". A share that rounds to 0 % is left out; every
   other share has its row (item 470: three were kept and the others dropped without a count). A session's line
@@ -2005,7 +2008,8 @@ over per-section summary cards.
   (joined with the cap's sentence by "and" when both apply, also when a run is listed), and its change mode does not
   say that no change happened. The Timeline page shows the note among its notes. Sessions & events shows it at the
   top of the page, and its Events list reads the same count from it: "Events (0 listed, 2 not read)", "No event
-  listed in this period" instead of "No event in this period", and the line "... so they are not listed: the note at
+  listed in this period" instead of "No event in this period" ("... since Perfy started recording, <date and time>"
+  when the store began inside the range, item 623, BC-3528), and the line "... so they are not listed: the note at
   the top of the page says why" (`ui_sessions`
   `event_rows_the_service_could_not_read_are_named_under_the_events_in_both_themes`).
 - Change rows name devices by identity (85b, BC-04; Advice's change list and Compare's anchors, `glossary::event_rows`):
@@ -2072,8 +2076,8 @@ Settings: its connection card (the pipe and Reconnect) matters most then (DEC-11
    failing, one row per source with its status, reason, feeds and reads), 7. Storage (storage efficiency), as the
    bullets below say.
 8. Connection: the pipe in use and its server check, Reconnect; debug builds add the developer pipe field.
-9. Diagnostics: "Frames dropped", the live frames the window dropped on this connection (the health card no longer
-   repeats it: it keeps the configuration flag).
+9. Diagnostics: "Live updates skipped", the live frames of the pipe that the window skipped on this connection
+   ("Frames dropped" before item 623; the health card no longer repeats it: it keeps the configuration flag).
 10. Installation: Change components (bullet below).
 
 Tests: `ui_pages_other` (`settings_keeps_the_choices_and_about_takes_the_technical_cards`, the versions, the

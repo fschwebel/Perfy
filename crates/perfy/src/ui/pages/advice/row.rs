@@ -4,7 +4,9 @@
 //! texts are drawn after the button, so that their hover texts show over it.
 //!
 //! Accessible names: the button is named by the item's title (expanded or collapsed; [`UNTITLED`] for a blank one),
-//! the marker "<id> state", the finding "<id> finding", the cost and section "<id> cost", a third line "<id> <part>".
+//! the marker "<title>: state", the finding "<title>: finding", the cost and section "<title>: cost", a third line
+//! "<title>: <part>" ([`ItemNames`]). Item 623 (R-B-07): the names carried the rule id ("D15 state"), which the page
+//! never shows; the id is each node's AutomationId (AccessKit's `author_id`, "D15 state"), which tests use.
 
 use crate::ui::glossary;
 use crate::ui::look;
@@ -17,6 +19,38 @@ use perfy_wire::advice::{ItemSeverity, ItemState};
 
 /// The accessible name of a row button whose item has a blank title.
 pub const UNTITLED: &str = "Advice item without a title";
+
+/// The accessible names of an item's nodes, "<title>: <part>", and their AutomationIds, "<id> <part>" (item 623,
+/// R-B-07). `id` and `title` are escaped.
+#[derive(Debug, Clone, Copy)]
+pub struct ItemNames<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+}
+
+impl ItemNames<'_> {
+    /// The accessible name of the node `part` of the item: "Crashes and restarts: state".
+    pub fn name(&self, part: &str) -> String {
+        let title = if self.title.trim().is_empty() {
+            UNTITLED
+        } else {
+            self.title
+        };
+        format!("{title}: {part}")
+    }
+
+    /// The AutomationId of the node `part`: "D15 state".
+    pub fn author(&self, part: &str) -> String {
+        format!("{} {part}", self.id)
+    }
+
+    /// Gives `r`'s node the AutomationId of `part`.
+    pub fn tag(&self, r: &Response, part: &str) {
+        let author = self.author(part);
+        r.ctx
+            .accesskit_node_builder(r.id, |node| node.set_author_id(author));
+    }
+}
 
 /// What a row shows.
 pub struct Row<'a> {
@@ -95,13 +129,34 @@ pub const MARKER: f32 = 12.0;
 
 /// Paints the marker of `state` centred in `rect` in the state's colour ([`state_colour`]) and adds its accessible
 /// node "<id> state" (the state's name as value and hover text).
-pub fn marker(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, severity: Option<ItemSeverity>) {
+pub fn marker(
+    ui: &mut Ui,
+    rect: Rect,
+    names: ItemNames<'_>,
+    state: ItemState,
+    severity: Option<ItemSeverity>,
+) {
     let colour = state_colour(ui, state, severity);
-    marker_in(ui, rect, id, state, colour, glossary::advice_state(state));
+    marker_in(
+        ui,
+        rect,
+        names,
+        state,
+        colour,
+        glossary::advice_state(state),
+    );
 }
 
 /// [`marker`] in `colour`, named `word`.
-fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color32, word: &str) {
+fn marker_in(
+    ui: &mut Ui,
+    rect: Rect,
+    names: ItemNames<'_>,
+    state: ItemState,
+    colour: Color32,
+    word: &str,
+) {
+    let id = names.id;
     let p = ui.painter();
     let c = rect.center();
     let stroke = egui::Stroke::new(1.5, colour);
@@ -154,7 +209,7 @@ fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color3
             p.line_segment([c - egui::vec2(r, 0.0), c + egui::vec2(r, 0.0)], stroke);
         }
     }
-    let name = format!("{id} state");
+    let name = names.name("state");
     let node = ui.interact(
         rect,
         ui.scope_id()
@@ -166,6 +221,7 @@ fn marker_in(ui: &mut Ui, rect: Rect, id: &str, state: ItemState, colour: Color3
         w.current_text_value = Some(word.to_owned());
         w
     });
+    names.tag(&node, "state");
     node.on_hover_text(word);
 }
 
@@ -211,6 +267,19 @@ pub(crate) fn place(
             info
         });
     }
+    r
+}
+
+/// [`place`] for the node `part` of an item: named "<title>: <part>", with the AutomationId "<id> <part>".
+fn place_part(
+    ui: &mut Ui,
+    rect: Rect,
+    text: impl Into<egui::WidgetText>,
+    (names, part): (ItemNames<'_>, &str),
+    fit: Fit,
+) -> Response {
+    let r = place(ui, rect, text, Some(&names.name(part)), fit);
+    names.tag(&r, part);
     r
 }
 
@@ -291,10 +360,14 @@ pub fn row(
     );
     let marker_rect = Rect::from_min_size(first.left_top(), egui::vec2(MARKER, body));
     let colour = state_colour(ui, row.state, row.severity);
+    let names = ItemNames {
+        id: row.id,
+        title: row.title,
+    };
     marker_in(
         ui,
         marker_rect,
-        row.id,
+        names,
         row.state,
         colour,
         marker_word(row.state, row.information),
@@ -353,34 +426,30 @@ pub fn row(
     );
     let finding_rect =
         Rect::from_min_max(egui::pos2(text_left, second.top()), second.right_bottom());
-    place(
+    place_part(
         ui,
         finding_rect,
         RichText::new(row.finding).color(if wrap { s.text } else { s.weak }),
-        Some(&format!(
-            "{} {}",
-            row.id,
-            if wrap { "summary" } else { "finding" }
-        )),
+        (names, if wrap { "summary" } else { "finding" }),
         if wrap { Fit::Wrap } else { Fit::Cut },
     );
     if let Some(r) = meta_rect {
-        place(
+        place_part(
             ui,
             r,
             RichText::new(row.meta).font(caption.clone()).color(s.weak),
-            Some(&format!("{} cost", row.id)),
+            (names, "cost"),
             Fit::CutRight,
         );
     }
     if let Some((part, text)) = row.extra {
         let extra_rect =
             Rect::from_min_max(egui::pos2(text_left, third.top()), third.right_bottom());
-        place(
+        place_part(
             ui,
             extra_rect,
             RichText::new(text).font(caption).color(s.weak),
-            Some(&format!("{} {part}", row.id)),
+            (names, part),
             Fit::Cut,
         );
     }
@@ -388,12 +457,13 @@ pub fn row(
 }
 
 /// One line of a group ("All good", "Not enough data", "Declined"): the state marker, then `text` cut to the width
-/// (the whole text in the hover text when cut), named "<id> <part>", with `hover`, when not empty, added to the hover
-/// text. A `muted` marker is in the weak colour whatever the state (a declined item is not to act on, BC-480).
+/// (the whole text in the hover text when cut), named "<title>: <part>" ([`ItemNames`]), with `hover`, when not
+/// empty, added to the hover text. A `muted` marker is in the weak colour whatever the state (a declined item is not
+/// to act on, BC-480).
 #[allow(clippy::too_many_arguments)]
 pub fn line(
     ui: &mut Ui,
-    id: &str,
+    names: ItemNames<'_>,
     part: &str,
     state: ItemState,
     severity: Option<ItemSeverity>,
@@ -410,21 +480,22 @@ pub fn line(
     if muted {
         let weak = ui.visuals().weak_text_color();
         // A declined item was a row: an Ok one was shown for information.
-        marker_in(ui, marker_rect, id, state, weak, marker_word(state, true));
+        marker_in(
+            ui,
+            marker_rect,
+            names,
+            state,
+            weak,
+            marker_word(state, true),
+        );
     } else {
-        marker(ui, marker_rect, id, state, severity);
+        marker(ui, marker_rect, names, state, severity);
     }
     let text_rect = Rect::from_min_max(
         egui::pos2(marker_rect.right() + look.space.s, inner.top()),
         inner.right_bottom(),
     );
-    let r = place(
-        ui,
-        text_rect,
-        RichText::new(text),
-        Some(&format!("{id} {part}")),
-        Fit::Cut,
-    );
+    let r = place_part(ui, text_rect, RichText::new(text), (names, part), Fit::Cut);
     if hover.is_empty() {
         r
     } else {

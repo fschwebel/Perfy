@@ -171,7 +171,7 @@ fn backlog_harness(look: Look) -> (Harness<'static, App>, Arc<AtomicUsize>, Arc<
 }
 
 fn workload(h: &Harness<'static, App>) -> String {
-    value_of(h, "Workload")
+    value_of(h, perfy::ui::app::LIMITER_LINE)
 }
 
 /// Clicks About, Reconnect and draws until the session has opened the connection again.
@@ -222,7 +222,10 @@ fn reconnect_shows_no_age_anywhere_on_now_while_the_ring_is_replayed() {
         click_reconnect(&mut h);
         open(&mut h, "Now");
         assert!(h.state().model.waiting_for_data());
-        assert_eq!(value_of(&h, "Limiter"), "Waiting for the classifier");
+        assert_eq!(
+            value_of(&h, perfy::ui::app::NOW_LIMITER_LINE),
+            "Waiting for the classifier"
+        );
         let as_of = value_of(&h, "As of");
         assert!(!as_of.contains("ago"), "{as_of}");
         assert!(as_of.starts_with("Waiting"), "{as_of}");

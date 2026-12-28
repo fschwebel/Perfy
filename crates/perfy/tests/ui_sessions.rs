@@ -409,6 +409,44 @@ fn an_empty_period_and_a_source_without_sessions_are_named_in_both_themes() {
     }
 }
 
+/// Item 623 (R-B-10, BC-3528): over a store that began inside the range, the empty lists start their sentence where
+/// the store does; over 7 days of a store minutes old, "in this period" read as 7 days without any event. A store
+/// older than the range keeps "in this period". In both themes.
+#[test]
+fn empty_lists_start_at_the_stores_first_data_in_both_themes() {
+    let span = |start| perfy_wire::settings::HistorySpan {
+        now: at(86_400),
+        raw: Some(start),
+        minute: Some(start),
+        history: Some(start),
+    };
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let mut r = reply();
+        r.sessions.clear();
+        r.events.clear();
+        let h = page(
+            trace_source()
+                .with_sessions(r.clone())
+                .with_history_span(span(at(3_600))),
+            look,
+        );
+        let since = format!("since Perfy started recording, {}", p.date_time(at(3_600)));
+        assert_eq!(
+            value_of(&h, "Sessions"),
+            format!("No workload session {since}")
+        );
+        assert_eq!(value_of(&h, "Events"), format!("No event {since}"));
+        let h = page(
+            trace_source()
+                .with_sessions(r.clone())
+                .with_history_span(span(at(-2 * 86_400))),
+            look,
+        );
+        assert_eq!(value_of(&h, "Events"), "No event in this period");
+    }
+}
+
 /// ui.md §12: "Show sessions" on a telemetry item opens Sessions & events on the telemetry window, filtered to the
 /// item's workload.
 #[test]

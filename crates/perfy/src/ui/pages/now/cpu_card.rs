@@ -1520,7 +1520,7 @@ fn ccd_table(
                 let shown = now(&i.clock, dash(row.clock.map(|c| clock_text(profile, c))));
                 value_cell(
                     ui,
-                    &format!("{entity}: Effective clock"),
+                    &format!("{entity}: {CCD_CLOCK}"),
                     shown,
                     false,
                     estimated_hover(model, &i.clock),
@@ -1612,6 +1612,10 @@ fn strip(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {
         scale(ui);
     }
 }
+
+/// The accessible name of a CCD row's clock cell after "<CCD>: " (item 623, A-15): it says what its two numbers
+/// are, which only the column header's hover said, out of a screen reader's reach.
+pub const CCD_CLOCK: &str = "Effective clock, mean / maximum";
 
 /// The collapsed per-core table: `Core | CCD (or Group; not with one group) | CPU a | CPU b | Eff. clock | Min | Max | Power`.
 fn per_core(ui: &mut egui::Ui, cpu: &CpuSeries, profile: &FormatProfile) {

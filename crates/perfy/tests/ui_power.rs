@@ -425,6 +425,40 @@ fn a_missing_graphics_card_power_gives_no_estimate_and_names_the_card() {
     }
 }
 
+/// Item 623 (A-13): a tile that refuses the estimate shows no top either, even with a 1-minute record of the CPU
+/// and graphics power: the record is the CPU's power alone while the card's board power is not read, the estimate
+/// the tile refuses. It read "max 247.9 W" beside "No estimate". Both themes.
+#[test]
+fn a_tile_without_an_estimate_shows_no_top() {
+    use perfy_model::time::Timestamp;
+    use perfy_wire::records::{Component, GroupRecord, MinuteRecord};
+    for look in [DARK, LIGHT] {
+        let record = GroupRecord {
+            since: Some(Timestamp::from_secs(1_791_000_000)),
+            record: Some(MinuteRecord {
+                at: Timestamp::from_secs(1_791_000_060),
+                mean: 200.0,
+            }),
+        };
+        let source = perfy::ui::source::trace::TraceSource::new(trace())
+            .with_inventory(gpu_inventory())
+            .with_records(vec![(Component::ProcessorAndGraphics, record)]);
+        let mut h = source_harness(source, look);
+        h.state_mut().set_power_setting(titanium_1000());
+        for _ in 0..4 {
+            h.run();
+        }
+        assert_eq!(value_of(&h, TILE), perfy::ui::pages::now::POWER_NO_ESTIMATE);
+        assert!(
+            !has_value(
+                &h,
+                &perfy::ui::widgets::tile::corner_name(perfy::ui::pages::now::POWER_TITLE)
+            ),
+            "a top beside No estimate"
+        );
+    }
+}
+
 /// BC-2000: with the integrated GPU disabled, the inventory no longer lists it but the catalogue still holds its
 /// series: it is not a card of the estimate (the discrete card, now gpu.0, is the only one), so the estimate
 /// stands and nothing names the gone GPU as missing. Before, it counted as a card without a board power series

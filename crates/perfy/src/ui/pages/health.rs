@@ -52,7 +52,9 @@ pub fn advice_line(
     now: Timestamp,
 ) -> String {
     use perfy_wire::advice::EvaluationOutcome;
-    let secs = |us: u64| with_unit(&p.number(us as f64 / 1e6, 1), "s");
+    // Item 623 (R-B-08): Settings' Duration unit (µs below 1 ms, ms below 1 s, s from 1 s); one decimal of a second
+    // wrote an evaluation of 20 ms as "0.0 s".
+    let secs = |us: u64| p.quantity(perfy_model::units::Unit::Second, "", us as f64 / 1e6);
     let last = match &a.last {
         None if a.running => "the first one is running".to_owned(),
         None => "none yet".to_owned(),
@@ -67,6 +69,7 @@ pub fn advice_line(
                 .parts
                 .iter()
                 .max_by_key(|part| part.us)
+                .filter(|part| part.us >= SLOWEST_FROM_US)
                 .map(|part| {
                     format!(
                         " (slowest part: {}, {})",
@@ -89,6 +92,13 @@ pub fn advice_line(
     );
     format!("Advice evaluation: {last}; {result}")
 }
+
+/// The accessible name of the line of the service's settings file.
+pub const SETTINGS_FILE: &str = "Service settings file";
+
+/// The shortest part time that the Advice evaluation line names as its slowest part (1 ms): below it, a part's
+/// share of the time says nothing.
+pub const SLOWEST_FROM_US: u64 = 1_000;
 
 /// The logical processors of this machine: from the catalogue's CPU entities, else from the OS.
 pub(crate) fn logical_processors(app: &App) -> usize {
@@ -166,8 +176,9 @@ pub fn counter_lines(
         out.push((
             "Health analytics",
             format!(
-                "Workload analysis: seconds skipped (queue full) {}, labels not saved {}, foreground reports \
-                 refused {}, games kept out of frame capture {}",
+                "Workload analysis: seconds left out because the analysis fell behind {}, labels not saved {}, \
+                 foreground applications not used (no matching process in the agent's session) {}, games kept out \
+                 of frame capture {}",
                 n(a.dropped),
                 n(a.errors),
                 n(a.foreground_refused),
@@ -318,7 +329,8 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
             Some(_) => "Configuration Ok",
             None => "Configuration not known yet",
         };
-        widgets::named_value(ui, "Health window", config, false);
+        // Item 623 (R-B-20): the node holds the state of the service's settings file, not of the window.
+        widgets::named_value(ui, SETTINGS_FILE, config, false);
     });
     ui.add_space(8.0);
 }
@@ -357,6 +369,45 @@ mod tests {
             .replace(['\u{a0}', '\u{202f}'], " ");
         assert!(
             line.starts_with("Advice evaluation: last took 4.2 s (slowest part: memory (D4), 2.1 s); result computed 3"),
+            "{line}"
+        );
+    }
+
+    /// Item 623 (R-B-08): a 20 ms evaluation reads in Settings' Duration unit, not "0.0 s", and a slowest part under
+    /// 1 ms is not named.
+    #[test]
+    fn a_short_evaluation_reads_in_the_duration_unit() {
+        let now = Timestamp::from_secs(1_791_115_200);
+        let part = |us| PartTime {
+            name: Line("catalogue, inventory and changes".to_owned()),
+            us,
+        };
+        let line_of = |total_us, part_us| {
+            let a = AdviceStatusReply {
+                computed_at: None,
+                running: false,
+                evaluations: 1,
+                last: Some(EvaluationLine {
+                    started: now,
+                    total_us,
+                    outcome: EvaluationOutcome::Done,
+                    parts: vec![part(part_us)],
+                    error: None,
+                }),
+            };
+            advice_line(&a, &crate::ui::format::FormatProfile::en_us(), now)
+                .replace(['\u{a0}', '\u{202f}'], " ")
+        };
+        let line = line_of(20_000, 15_000);
+        assert!(
+            line.starts_with(
+                "Advice evaluation: last took 20.0 ms (slowest part: catalogue, inventory and changes, 15.0 ms)"
+            ),
+            "{line}"
+        );
+        let line = line_of(900, 600);
+        assert!(
+            line.starts_with("Advice evaluation: last took 900 µs;"),
             "{line}"
         );
     }

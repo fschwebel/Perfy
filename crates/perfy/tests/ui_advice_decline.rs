@@ -19,6 +19,20 @@ use perfy_wire::advice::{AdviceReply, ItemSeverity, Line};
 
 type H = egui_kittest::Harness<'static, perfy::ui::app::App>;
 
+/// Item 623 (R-B-07): an item's nodes are named by its title and found by their AutomationId ("D1 state",
+/// [`by_author_id`]); the page's other nodes by their names.
+fn value_of(h: &H, name: &str) -> String {
+    match by_author_id(h, name) {
+        Some(n) => n.value().unwrap_or_else(|| panic!("{name} has no value")),
+        None => common::value_of(h, name),
+    }
+}
+
+/// [`value_of`]'s lookup: whether the node is shown.
+fn has_value(h: &H, name: &str) -> bool {
+    by_author_id(h, name).is_some() || common::has_value(h, name)
+}
+
 /// The UTC date of the harness clock (the trace's end), as a decline stores it.
 fn today() -> String {
     perfy_analyze::advice::date::Date::of(last_tick(&trace())).to_string()
@@ -71,6 +85,13 @@ fn open_section(h: &mut H, label: &str) {
 }
 
 fn click_role(h: &mut H, role: egui::accesskit::Role, label: &str) {
+    if by_author_id(h, label).is_some() {
+        by_author_id(h, label).expect("shown").scroll_to_me();
+        h.run();
+        by_author_id(h, label).expect("shown").click();
+        h.run();
+        return;
+    }
     h.get_by_role_and_label(role, label).scroll_to_me();
     h.run();
     h.get_by_role_and_label(role, label).click();
@@ -87,10 +108,7 @@ fn entry(h: &H) -> String {
 
 /// The colour of the painted state marker named `name` (a filled diamond for an advised item).
 fn marker_colour(h: &H, name: &str) -> egui::Color32 {
-    let centre = h
-        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
-        .rect()
-        .center();
+    let centre = by_author_id(h, name).expect("a marker").rect().center();
     h.output()
         .shapes
         .iter()

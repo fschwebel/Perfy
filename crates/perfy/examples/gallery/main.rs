@@ -193,7 +193,7 @@ const FROZEN_FOR_S: i64 = 20;
 const ESTIMATED_SAMPLES: usize = 5;
 
 /// The CPU card's cell whose hover text says the value is estimated ([`State::Estimated`]).
-const ESTIMATED_CELL: &str = "CPU CCD 1: Effective clock";
+const ESTIMATED_CELL: &str = "CPU CCD 1: Effective clock, mean / maximum";
 
 /// Most parts of one scrolled page.
 const MAX_PARTS: u32 = 8;
@@ -400,7 +400,7 @@ fn scenes() -> Vec<Scene> {
         Scene {
             actions: &[
                 Action::Click("BIOS update"),
-                Action::Click("D1 decline"),
+                Action::Click("BIOS update: decline"),
                 Action::Click("Declined (1)"),
             ],
             ..scene(

@@ -831,7 +831,14 @@ fn the_lesson_page_text_matches_its_golden() {
         .query_all_by_role(egui::accesskit::Role::Unknown)
         .filter_map(|n| {
             let label = n.accesskit_node().label()?;
-            if ["Connection", "Limiter", "Workload", "Time offset"].contains(&label.as_str()) {
+            if [
+                "Connection",
+                perfy::ui::app::NOW_LIMITER_LINE,
+                perfy::ui::app::LIMITER_LINE,
+                "Time offset",
+            ]
+            .contains(&label.as_str())
+            {
                 return None;
             }
             Some(format!("{label}: {}", n.value()?))
@@ -869,8 +876,10 @@ fn why_on_an_advice_item_opens_its_lesson_in_both_themes() {
                 .click();
             h.run();
         }
-        assert!(h.query_by_label("D8 why").is_none(), "no lesson links D8");
-        h.get_by_label("GAME.cpu1t why").click();
+        assert!(by_author_id(&h, "D8 why").is_none(), "no lesson links D8");
+        by_author_id(&h, "GAME.cpu1t why")
+            .expect("a Why button")
+            .click();
         h.run();
         assert_eq!(h.state().page, Page::Learn);
         let lesson = learn::catalogue().get("1.1").expect("1.1");

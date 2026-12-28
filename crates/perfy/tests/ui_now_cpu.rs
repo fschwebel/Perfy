@@ -482,7 +482,7 @@ fn expected_row(h: &Harness<'static, App>, look: Look, ccd: u16) -> Vec<(String,
             format!("{e}: Busiest CPU"),
             dash(cpu_view::busiest(loads.iter().copied()).map(|(_, v)| ratio(v))),
         ),
-        (format!("{e}: Effective clock"), dash(clock)),
+        (format!("{e}: Effective clock, mean / maximum"), dash(clock)),
         (
             format!("{e}: Temperature"),
             dash(temp.map(|t| p.quantity(Unit::Celsius, "cpu.temp.ccd", t))),
@@ -657,7 +657,7 @@ fn stale_inputs_age_only_the_values_they_feed() {
             assert!(v.ends_with(" old"), "{name}: {v}");
         }
         for name in [
-            "CPU CCD 1: Effective clock",
+            "CPU CCD 1: Effective clock, mean / maximum",
             "CPU CCD 1: Temperature",
             "CPU CCD 1: Parked",
             "CPU CCD 0: Load",
@@ -968,7 +968,7 @@ fn the_cpu_tables_headings_are_right_aligned_over_their_values() {
         let ccd = [
             ("Load", "CPU CCD 0: Load"),
             ("Max", "CPU CCD 0: Load: Max (15 min)"),
-            ("Eff. clock", "CPU CCD 0: Effective clock"),
+            ("Eff. clock", "CPU CCD 0: Effective clock, mean / maximum"),
             ("Temp", "CPU CCD 0: Temperature"),
         ];
         for (head, value) in ccd {

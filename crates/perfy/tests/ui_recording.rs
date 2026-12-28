@@ -526,7 +526,7 @@ fn an_older_service_is_offered_nothing_to_click_and_sent_nothing() {
             "no request reaches it"
         );
         assert!(!has_value(&h, BANNER_NAME));
-        assert!(retention(&mut h).starts_with("Raw samples 30 days"));
+        assert!(retention(&mut h).starts_with("Per-second data 1 month"));
     }
 }
 
@@ -641,7 +641,7 @@ fn absurd_answers_are_drawn() {
             value_of(&h, &size_name(Choice::OneDay)),
             "size not known yet (all data 1 day)"
         );
-        assert!(value_of(&h, BASIS_NAME).starts_with("The sizes show once"));
+        assert!(value_of(&h, BASIS_NAME).starts_with("The sizes will show once"));
 
         let (h, _) = settings_harness(
             trace_source().with_settings(SettingsReply {

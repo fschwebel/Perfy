@@ -367,7 +367,13 @@ pub(super) fn tile_with(
             None => format!("{assumed}."),
         });
     }
+    // Item 623 (A-13): a tile that refuses the estimate shows no top either: the record would be an estimate from
+    // the inputs it has (the CPU's power alone, without the graphics card's), which the tile refuses.
+    let refused = t.value == NO_ESTIMATE;
     let t = with_sparkline(t, (model, profile), Unit::Watt, "power.wall", ring, None);
+    if refused {
+        return t;
+    }
     // DEC-251: the top is the highest 1-minute mean of the CPU and graphics power since they last changed.
     super::tops::power(t, model, profile, &psu)
 }

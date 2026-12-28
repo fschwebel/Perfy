@@ -24,6 +24,10 @@ pub enum AgentSession {
     /// Another session (Remote Desktop, a switched-out user), or no console session: the collector does not count an
     /// agent started here.
     Other,
+    /// A console host's window (debug builds only; item 623, A-05, R-B-12): the console host counts only an agent
+    /// started with its pipe (`perfy-agent --supervise --pipe <pipe>`), and the Start buttons start the installed
+    /// agent, which serves the installed service: no button, and the command instead.
+    ConsoleHost,
 }
 
 impl AgentSession {
@@ -48,6 +52,7 @@ impl AgentSession {
         match self {
             AgentSession::Console => "The Perfy agent is not running in this session.",
             AgentSession::Other => OTHER_NO_AGENT_SENTENCE,
+            AgentSession::ConsoleHost => CONSOLE_HOST_NO_AGENT_SENTENCE,
         }
     }
 
@@ -56,6 +61,7 @@ impl AgentSession {
         match self {
             AgentSession::Console => "the Perfy agent is not running in this session",
             AgentSession::Other => OTHER_NO_AGENT_SHORT,
+            AgentSession::ConsoleHost => CONSOLE_HOST_NO_AGENT_SHORT,
         }
     }
 
@@ -64,6 +70,7 @@ impl AgentSession {
         match self {
             AgentSession::Console => crate::ui::pages::now::NO_AGENT,
             AgentSession::Other => OTHER_NO_AGENT_BANNER,
+            AgentSession::ConsoleHost => CONSOLE_HOST_NO_AGENT_BANNER,
         }
     }
 
@@ -71,9 +78,11 @@ impl AgentSession {
     pub fn agent_serves(self) -> &'static str {
         match self {
             AgentSession::Console => {
-                "An agent serves this session (GPU sensors, cooler, Game Mode and the foreground application)"
+                "An agent serves this session (GPU power, clocks and fan, cooler, Game Mode and the foreground \
+                 application)"
             }
             AgentSession::Other => OTHER_AGENT_SERVES,
+            AgentSession::ConsoleHost => CONSOLE_HOST_AGENT_SERVES,
         }
     }
 
@@ -83,6 +92,7 @@ impl AgentSession {
         match self {
             AgentSession::Console => None,
             AgentSession::Other => Some(OTHER_START_REFUSAL),
+            AgentSession::ConsoleHost => Some(CONSOLE_HOST_START),
         }
     }
 
@@ -120,18 +130,35 @@ pub const OTHER_NO_AGENT_SENTENCE: &str = "No Perfy agent is running in the sess
 pub const OTHER_NO_AGENT_SHORT: &str =
     "no Perfy agent is running in the session shown on the computer's own screen";
 /// The banner of Now.
-pub const OTHER_NO_AGENT_BANNER: &str = "No Perfy agent in the session shown on the computer's own screen: the GPU \
-     sensors, the cooler, the foreground application, Game Mode and BitLocker are not read. Sign in at the \
-     computer's own screen to have them read: the agent will start with the sign-in, unless it is turned off in \
-     Windows' Startup apps.";
+pub const OTHER_NO_AGENT_BANNER: &str = "No Perfy agent in the session shown on the computer's own screen: the GPU's \
+     power, clocks and fan, the cooler, the foreground application, Game Mode and BitLocker are not read. Sign in \
+     at the computer's own screen to have them read: the agent will start with the sign-in, unless it is turned \
+     off in Windows' Startup apps.";
 /// The Agent card while an agent is listed.
-pub const OTHER_AGENT_SERVES: &str = "An agent serves the session shown on the computer's own screen (GPU sensors, \
-     cooler, Game Mode and the foreground application)";
+pub const OTHER_AGENT_SERVES: &str = "An agent serves the session shown on the computer's own screen (GPU power, \
+     clocks and fan, cooler, Game Mode and the foreground application)";
 /// The value of "Agent start".
 pub const OTHER_START_REFUSAL: &str = "Perfy counts only the agent of the session shown on the computer's own \
      screen, so an agent started from this session would not be counted: sign in at the computer's own screen, \
      where the agent will start with the sign-in, or open Perfy in that session and click Start Perfy agent on \
      About";
+
+/// The value of "Agent start" on a console host: why there is no Start button (the banner above it gives the command).
+pub const CONSOLE_HOST_START: &str = "Perfy's Start buttons start the installed agent, which serves the installed \
+     service, not this console host";
+/// The sentence of a source that needs the agent, on a console host.
+pub const CONSOLE_HOST_NO_AGENT_SENTENCE: &str =
+    "No Perfy agent is connected to this console host.";
+/// After "<source>: ".
+pub const CONSOLE_HOST_NO_AGENT_SHORT: &str = "no Perfy agent is connected to this console host";
+/// The banner of Now on a console host.
+pub const CONSOLE_HOST_NO_AGENT_BANNER: &str = "No Perfy agent is connected to this console host: the GPU's power, \
+     clocks and fan, the cooler, the foreground application, Game Mode and BitLocker are not read. To start one, run \
+     perfy-agent --supervise --pipe followed by the console host's pipe (About, Connection, Pipe) in a terminal, \
+     from the folder of this build; the console host will list the agent once it connects.";
+/// The Agent card while the console host lists an agent.
+pub const CONSOLE_HOST_AGENT_SERVES: &str = "An agent serves this console host (GPU power, clocks and fan, cooler, \
+     Game Mode and the foreground application)";
 
 #[cfg(test)]
 mod tests {
@@ -159,6 +186,44 @@ mod tests {
         ));
         assert!(s.no_agent_sentence().contains("not counted"));
         assert!(s.start_refusal().is_some());
+    }
+
+    /// Item 623 (A-04, R-B-14): without the agent, Windows still gives the GPU's load, temperature and VRAM, so the
+    /// texts of both sessions name what only the agent reads, never "the GPU sensors" as a whole.
+    #[test]
+    fn the_agent_texts_name_only_what_the_agent_reads_of_the_gpu() {
+        for s in [AgentSession::Console, AgentSession::Other] {
+            for text in [s.no_agent_banner(), s.agent_serves()] {
+                assert!(
+                    !text.contains("GPU sensors") && text.contains("power, clocks and fan"),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// Item 623 (A-05, R-B-12): a console host's window offers no Start button (it would start the installed
+    /// service's agent), names the console host in every sentence, and gives the command with the console host's
+    /// pipe in its banner.
+    #[test]
+    fn a_console_host_s_texts_name_it_and_give_the_command() {
+        let s = AgentSession::ConsoleHost;
+        assert!(!s.counts_agent_started_here());
+        assert!(s.start_refusal().is_some());
+        for text in [
+            s.no_agent_sentence(),
+            s.no_agent_short(),
+            s.no_agent_banner(),
+        ] {
+            assert!(text.contains("console host"), "{text}");
+            assert!(!text.contains("in this session"), "{text}");
+        }
+        assert!(
+            s.no_agent_banner()
+                .contains("perfy-agent --supervise --pipe followed by the console host's pipe"),
+            "{}",
+            s.no_agent_banner()
+        );
     }
 
     #[test]

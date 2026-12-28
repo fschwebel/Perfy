@@ -17,6 +17,20 @@ use perfy_wire::advice::{AdviceReply, ItemSeverity, ItemState, Line};
 
 type H = egui_kittest::Harness<'static, perfy::ui::app::App>;
 
+/// Item 623 (R-B-07): an item's nodes are named by its title and found by their AutomationId ("D1 state",
+/// [`by_author_id`]); the page's other nodes by their names.
+fn value_of(h: &H, name: &str) -> String {
+    match by_author_id(h, name) {
+        Some(n) => n.value().unwrap_or_else(|| panic!("{name} has no value")),
+        None => common::value_of(h, name),
+    }
+}
+
+/// [`value_of`]'s lookup: whether the node is shown.
+fn has_value(h: &H, name: &str) -> bool {
+    by_author_id(h, name).is_some() || common::has_value(h, name)
+}
+
 fn advice_harness(look: Look) -> H {
     reply_harness(docs::advice(), look)
 }
@@ -35,11 +49,42 @@ fn reply_harness(reply: AdviceReply, look: Look) -> H {
 /// telemetry items by score (X.commit 0.098, GAME.vram 0.031), then GAME.display (medium cost).
 const RANKED: [&str; 5] = ["D1", "D8", "X.commit", "GAME.vram", "GAME.display"];
 
+/// Item 623 (R-B-07, BC-3794): an item's nodes are named by its title, which the page shows, not by its rule id
+/// ("D15 state"), which it never shows; the id stays as their AutomationId. Open rows included, in both themes.
+#[test]
+fn item_nodes_are_named_by_the_title_not_the_rule_id_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut h = advice_harness(look);
+        click(&mut h, "BIOS update");
+        for id in RANKED {
+            let node = by_author_id(&h, &format!("{id} state")).expect("a marker");
+            let name = node.accesskit_node().label().unwrap_or_default();
+            assert!(
+                name.ends_with(": state") && !name.contains(id),
+                "{id}: {name}"
+            );
+        }
+        let named_by_id: Vec<String> = h
+            .query_all_by(|n| {
+                n.label()
+                    .is_some_and(|l| RANKED.iter().any(|id| l.starts_with(&format!("{id} "))))
+            })
+            .filter_map(|n| n.accesskit_node().label())
+            .collect();
+        assert!(named_by_id.is_empty(), "{named_by_id:?}");
+        assert!(has_value(&h, "D1 action 1"), "the open row's actions");
+    }
+}
+
 /// Clicks the control labelled exactly `label` (a button, else any node: a chip is a radio button), scrolled into
 /// view first; a row's title is also the text of a label inside it.
 fn click(h: &mut H, label: &str) {
     let button = egui::accesskit::Role::Button;
-    if h.query_by_role_and_label(button, label).is_some() {
+    if by_author_id(h, label).is_some() {
+        by_author_id(h, label).expect("shown").scroll_to_me();
+        h.run();
+        by_author_id(h, label).expect("shown").click();
+    } else if h.query_by_role_and_label(button, label).is_some() {
         h.get_by_role_and_label(button, label).scroll_to_me();
         h.run();
         h.get_by_role_and_label(button, label).click();
@@ -70,7 +115,7 @@ fn open_details(h: &mut H) {
 }
 
 fn top(h: &H, name: &str) -> f32 {
-    h.get_by_label(name).rect().top()
+    by_author_id(h, name).map_or_else(|| h.get_by_label(name).rect().top(), |n| n.rect().top())
 }
 
 /// The largest side of a painted marker shape, points (`row::MARKER` and its stroke).
@@ -78,10 +123,7 @@ const MARKER_SIDE: f32 = 14.0;
 
 /// The colour of the state marker named `name`: the painted shape under the centre of its node.
 fn marker_colour(h: &H, name: &str) -> egui::Color32 {
-    let centre = h
-        .get_by_role_and_label(egui::accesskit::Role::Unknown, name)
-        .rect()
-        .center();
+    let centre = by_author_id(h, name).expect("a marker").rect().center();
     // The marker's shape: at most its 12-point box (row frames and fills under it are larger).
     let small = |r: egui::Rect| {
         r.expand(1.0).contains(centre) && r.width() <= MARKER_SIDE && r.height() <= MARKER_SIDE
@@ -674,6 +716,29 @@ fn an_empty_event_list_starts_at_the_stores_first_data_in_both_themes() {
     }
 }
 
+/// Item 623 (BC-3528, found by the class's widened search): Details' line for no workload data starts where a store
+/// younger than the period does, as the event list's sentence does. In both themes.
+#[test]
+fn details_without_workload_data_start_at_the_stores_first_data_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let mut advice = docs::advice();
+        advice.workloads.clear();
+        let span = recorded_for(3 * 24);
+        let start = span.raw.expect("a raw start");
+        let mut h = span_harness(advice.clone(), span, None, look);
+        open_details(&mut h);
+        assert_eq!(
+            value_of(&h, "Workloads"),
+            format!(
+                "No labelled workload data from {} to {}",
+                p.date(start),
+                p.date(advice.to)
+            )
+        );
+    }
+}
+
 /// Item 570: with no span (an older service, settings not yet answered) the sentence keeps the period's start, and so
 /// does a store older than the period. In both themes.
 #[test]
@@ -993,7 +1058,13 @@ fn the_advice_page_text_matches_its_golden() {
         .filter_map(|n| {
             let label = n.accesskit_node().label()?;
             // The top bar is not the page (its connection line carries the build ids).
-            if ["Connection", "Limiter", "Workload"].contains(&label.as_str()) {
+            if [
+                "Connection",
+                perfy::ui::app::NOW_LIMITER_LINE,
+                perfy::ui::app::LIMITER_LINE,
+            ]
+            .contains(&label.as_str())
+            {
                 return None;
             }
             let value = n.value()?;

@@ -451,7 +451,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                 state.picker.target = target;
             });
             // H2-08: the list takes the height the window has, so that a larger window shows more series.
-            egui::ScrollArea::vertical()
+            let list = egui::ScrollArea::vertical()
                 .id_salt("history-picker-list")
                 .auto_shrink([false, false])
                 .max_height(list_height(ui.available_height()))
@@ -501,6 +501,7 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut App) {
                         );
                     }
                 });
+            crate::ui::widgets::name_scroll_bars(ui.ctx(), list.id, "Series list");
             ui.horizontal(|ui| {
                 let n = state.picker.checked.len()
                     + usize::from(state.picker.power)

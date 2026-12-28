@@ -293,6 +293,14 @@ pub fn value_of(h: &Harness<'static, App>, name: &str) -> String {
         .unwrap_or_else(|| panic!("{name} has no value"))
 }
 
+/// The node whose AutomationId (AccessKit's `author_id`) is `id`: Advice names an item's nodes by its title and
+/// gives them the AutomationId "<item id> <part>" ("D1 state"; item 623, R-B-07).
+pub fn by_author_id<'a>(h: &'a Harness<'static, App>, id: &str) -> Option<egui_kittest::Node<'a>> {
+    let id = id.to_owned();
+    h.query_all_by(move |n| n.author_id() == Some(id.as_str()))
+        .next()
+}
+
 /// Whether a named value `name` is shown.
 pub fn has_value(h: &Harness<'static, App>, name: &str) -> bool {
     h.query_by_role_and_label(egui::accesskit::Role::Unknown, name)

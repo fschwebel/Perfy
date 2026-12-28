@@ -168,8 +168,9 @@ pub fn cost_name(row: &str, column: &str) -> String {
 }
 
 /// The note under the cost card: the broker's and the agent's rows are not in it.
-pub const COST_NOTE: &str = "The cost of the hardware sensors service and of the agent is not shown: the service stores process rows only \
-     for the busiest processes of each second, so their CPU time and memory have no history to read.";
+/// Item 623 (R-B-19): in the reader's words, without the store's "process rows".
+pub const COST_NOTE: &str = "The cost of the hardware sensors service and of the agent is not shown: the service \
+     stores CPU time and memory only for each second's busiest processes, so these two have no history to read.";
 
 /// The collector's cost figures, from its stored `self.cpu.time` series and the window's 15-minute ring of it.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -902,6 +903,11 @@ fn agent(ui: &mut egui::Ui, app: &mut App) {
                 // perfy-agent.exe comes first, as no session can start it until Perfy is repaired; then, item 565,
                 // a session other than the console's, whose agent would not be counted.
                 match (session.start_refusal(), offer) {
+                    // Item 623: a console host's agent is the build's, started by hand; the installed one is not
+                    // what it needs.
+                    (Some(why), _) if session == AgentSession::ConsoleHost => {
+                        widgets::named_value(ui, "Agent start", why, false);
+                    }
                     (_, Some(missing @ AgentOffer::NotInstalled)) => {
                         if let Some(why) = missing.refusal() {
                             widgets::named_value(ui, "Agent start", &why, false);
@@ -1067,6 +1073,10 @@ pub fn reason_line(
         ));
     }
     let sentence = source_names::source_reason_sentence_in(session, id, reason);
+    // Item 623 (R-B-23): the console host's detail without a frame target says what the sentence says.
+    if id == "presentmon" && reason == ReasonCode::DisabledByConfig {
+        return Some(sentence);
+    }
     Some(source_names::with_detail(&sentence, &detail))
 }
 
@@ -1171,21 +1181,35 @@ pub fn shown_sources(entries: &[perfy_wire::ui::SourceEntry]) -> Vec<perfy_wire:
 /// apart, not in the "of 15"; a source that is switched off ([`crate::ui::tone::Standing::Off`], DEC-166) is named
 /// by its own clause and stays in the total (item 622). Degraded and the other passing and fault states have no
 /// clause: they stay in the total as not Ok, so the clauses explain every source only when none of those is listed.
-pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
+/// Item 623 (R-B-22): a GPU library that no agent runs, of a vendor whose GPU the inventory does not list
+/// ([`crate::ui::support::unused_gpu_library`]), has no device: it is counted there, not among the sources that need
+/// the agent, which would find nothing for it to read. An Ok library keeps its Ok (item 338).
+pub fn sources_summary(
+    status: &perfy_wire::ui::StatusReply,
+    inventory: Option<&perfy_wire::ui::InventorySnapshot>,
+) -> String {
     let sources = shown_sources(&status.sources);
+    let unused = |e: &perfy_wire::ui::SourceEntry| {
+        !e.status.is_ok()
+            && crate::ui::support::unused_gpu_library(e.source.as_str(), &e.status, inventory)
+                .is_some()
+    };
     let absent = sources
         .iter()
-        .filter(|e| crate::ui::support::no_device(e.source.as_str(), &e.status))
+        .filter(|e| unused(e) || crate::ui::support::no_device(e.source.as_str(), &e.status))
         .count();
     let total = sources.len().saturating_sub(absent);
-    let ok = sources.iter().filter(|e| e.status.is_ok()).count();
+    let ok = sources
+        .iter()
+        .filter(|e| e.status.is_ok() && !unused(e))
+        .count();
     let off = sources
         .iter()
         .filter(|e| crate::ui::tone::standing(&e.status) == crate::ui::tone::Standing::Off)
         .count();
     let agent = sources
         .iter()
-        .filter(|e| e.status.reason() == Some(ReasonCode::NoAgentInSession))
+        .filter(|e| e.status.reason() == Some(ReasonCode::NoAgentInSession) && !unused(e))
         .count();
     let mut text = format!("{ok} of {total} sources Ok");
     if absent > 0 {
@@ -1201,6 +1225,24 @@ pub fn sources_summary(status: &perfy_wire::ui::StatusReply) -> String {
         text.push_str(&format!("; {agent} {verb} the agent"));
     }
     text
+}
+
+/// The status word of a GPU library that this computer has no GPU of (item 623, R-B-22): the word of a source
+/// without its device ([`status_word`] of `NotPresent`).
+pub const UNUSED_LIBRARY: &str = "Unavailable";
+
+/// The reason line of a GPU library that this computer has no GPU of: "No NVIDIA GPU on this computer: this library
+/// has nothing to read." (`why`: [`crate::ui::support::unused_gpu_library`]'s words).
+pub fn unused_library_line(why: &str) -> String {
+    let mut chars = why.chars();
+    let first: String = chars
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default();
+    format!(
+        "{first}{} on this computer: this library has nothing to read.",
+        chars.as_str()
+    )
 }
 
 /// The sources that have a series in the catalogue.
@@ -1314,9 +1356,21 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
             .local_facts
             .as_ref()
             .is_some_and(|f| f.agent == AgentOffer::Available);
+    let inventory = app
+        .model
+        .inventory
+        .as_ref()
+        .and_then(Option::as_ref)
+        .cloned();
+    let inventory = inventory.as_ref();
     let card_top = ui.cursor().top();
     page_card(ui, "Sources", |ui| {
-        widgets::named_value(ui, "Sources summary", &sources_summary(&status), false);
+        widgets::named_value(
+            ui,
+            "Sources summary",
+            &sources_summary(&status, inventory),
+            false,
+        );
         // DEC-166: a source back from a safety stop says so once.
         crate::ui::off::back_lines(ui, &app.model);
         ui.add_space(4.0);
@@ -1378,6 +1432,12 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
         for entry in &merged_sources(&status.sources) {
             let id = entry.source.as_str();
             let shown = shown_status(id, &entry.status);
+            // Item 623 (R-B-22): a GPU library that is not Ok (no agent to run it) and has no GPU of its vendor has no
+            // device: it is worded as a source without its device. An Ok one keeps its state and the merged parts
+            // of the agent's GPU status (item 338).
+            let unused = (!shown.is_ok())
+                .then(|| crate::ui::support::unused_gpu_library(id, &shown, inventory))
+                .flatten();
             let known = source_names::lookup(id);
             let row_top = ui.cursor().top();
             ui.horizontal_top(|ui| {
@@ -1409,14 +1469,15 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                 cell(ui, col(1), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         // An Ok source without any series delivers nothing: something to look at.
-                        let colour = source_colour(ui, live, id, &shown, &fed);
+                        let (colour, word) = match unused {
+                            Some(_) => (crate::ui::tone::Tone::Weak.colour(ui), UNUSED_LIBRARY),
+                            None => (
+                                source_colour(ui, live, id, &shown, &fed),
+                                status_word(&shown),
+                            ),
+                        };
                         widgets::dot(ui, colour);
-                        widgets::named_value(
-                            ui,
-                            &format!("{id} status"),
-                            status_word(&shown),
-                            false,
-                        );
+                        widgets::named_value(ui, &format!("{id} status"), word, false);
                     });
                 });
                 if narrow {
@@ -1432,13 +1493,16 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     cell(ui, width - 16.0 - gap, |ui| feeds_value(ui, id, &known));
                 });
             }
-            let reason = reason_line(
-                id,
-                &entry.status,
-                &|n| app.model.adlx_gpu_words(n),
-                app.model.agent_session,
-            )
-            .or_else(|| silent(id, &shown).then(|| OK_WITHOUT_SERIES.to_owned()));
+            let reason = match unused {
+                Some(why) => Some(unused_library_line(why)),
+                None => reason_line(
+                    id,
+                    &entry.status,
+                    &|n| app.model.adlx_gpu_words(n),
+                    app.model.agent_session,
+                )
+                .or_else(|| silent(id, &shown).then(|| OK_WITHOUT_SERIES.to_owned())),
+            };
             if crate::ui::tone::safety_stop(&shown) {
                 ui.horizontal_top(|ui| {
                     ui.add_space(16.0);
@@ -1457,6 +1521,7 @@ fn sources(ui: &mut egui::Ui, app: &mut App) {
                     // One inline offer, on the first source that needs the agent.
                     if offer_start
                         && !start_offered
+                        && unused.is_none()
                         && entry.status.reason() == Some(ReasonCode::NoAgentInSession)
                     {
                         start_offered = true;
@@ -2658,6 +2723,26 @@ fn cpu_totals(items: &[(String, String)]) -> Vec<InventoryRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 623 (A-11, R-B-23): a console host without a frame target is worded once, with the step, on About and
+    /// Components (the reason line) and on Now (the phrase); the host's detail, which says the same, is not repeated
+    /// as a technical detail.
+    #[test]
+    fn frame_timing_without_a_target_is_one_sentence_with_its_step() {
+        let status = SourceStatus::Unavailable {
+            reason: ReasonCode::DisabledByConfig,
+            detail: "the console host captures frames only with --frame-target <pid>".to_owned(),
+        };
+        let line = reason_line("presentmon", &status, &|_| None, AgentSession::Console);
+        assert_eq!(line.as_deref(), Some(source_names::FRAME_TARGET_SENTENCE));
+        let phrase = crate::ui::pages::now::reason_phrase(
+            AgentSession::Console,
+            "presentmon",
+            Some(ReasonCode::DisabledByConfig),
+        );
+        assert_eq!(phrase, source_names::FRAME_TARGET_PHRASE);
+        assert!(phrase.contains("restart it with that option"), "{phrase}");
+    }
 
     /// Item 619 (BC-3787): About's Sources table words a broker source of a console host without `--broker-pipe`
     /// with the console host's sentence and a failed query of the service manager with its own, each with the

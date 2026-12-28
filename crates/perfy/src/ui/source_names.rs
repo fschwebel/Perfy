@@ -223,9 +223,7 @@ pub fn source_reason_sentence_in(session: AgentSession, id: &str, reason: Reason
                 .to_owned()
         }
         // #181: the development console host started without `--frame-target`.
-        ("presentmon", DisabledByConfig) => {
-            "This collector captures frames only for a process given with --frame-target.".to_owned()
-        }
+        ("presentmon", DisabledByConfig) => FRAME_TARGET_SENTENCE.to_owned(),
         (_, DisabledByConfig) => turned_off_sentence(id),
         (_, VendorRuntimeMissing) => format!(
             "{cap} needs a Microsoft Visual C++ runtime file that is missing from Windows' System32 folder; the \
@@ -674,6 +672,14 @@ fn part_sentence(
         ),
     })
 }
+
+/// Why a console host captures no frames (#181; item 623, A-11, R-B-23): one wording on Now, Components and About,
+/// with the step; the host's own detail, which says the same, is not repeated after it.
+pub const FRAME_TARGET_SENTENCE: &str = "This console host captures frames only for a process given with \
+     --frame-target <process ID> when it starts: restart it with that option to capture that process's frames.";
+/// [`FRAME_TARGET_SENTENCE`] after "<source>: " on Now.
+pub const FRAME_TARGET_PHRASE: &str = "this console host captures frames only for a process given with \
+     --frame-target <process ID> when it starts: restart it with that option to capture that process's frames";
 
 /// The label of a raw detail from the service, a vendor library or a page fault (item 498, W-15): such a detail is
 /// shown verbatim, so the label says it is data for a bug report rather than a message to act on.

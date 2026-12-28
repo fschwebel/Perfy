@@ -1448,6 +1448,28 @@ fn tags_have_lanes_and_words_in_both_themes() {
     }
 }
 
+/// Item 623 (A-18, BC-3794): egui gives its scroll bars the role ScrollBar and no name, so a screen reader met
+/// unnamed bars; the Explain trace's bar and the page's are named. In both themes.
+#[test]
+fn the_explain_trace_and_the_page_name_their_scroll_bars_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let (mut source, _) = Labelled::new(seconds());
+        source.extra_lines = 60;
+        let mut h = timeline_harness(source, look);
+        click_lanes(&mut h);
+        open_trace(&mut h);
+        let names: Vec<String> = h
+            .query_all_by_role(egui::accesskit::Role::ScrollBar)
+            .map(|n| n.accesskit_node().label().unwrap_or_default())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "Explain trace") && names.iter().any(|n| n == "Page"),
+            "{names:?}"
+        );
+        assert!(names.iter().all(|n| !n.is_empty()), "{names:?}");
+    }
+}
+
 /// Bug class BC-329 (LUI-60): the Explain trace's box took the height left beside the lanes, whatever the height
 /// of a text row, and its last line showed cut in half. The box holds whole rows, in both themes.
 #[test]
@@ -2199,10 +2221,9 @@ fn the_health_section_names_dropped_seconds_and_a_full_disk_in_both_themes() {
             value_of(&h, "Health writes"),
             "Writes failed: the disk is full, samples are kept in memory"
         );
-        assert!(
-            value_of(&h, "Health analytics")
-                .starts_with("Workload analysis: seconds skipped (queue full) 12, ")
-        );
+        assert!(value_of(&h, "Health analytics").starts_with(
+            "Workload analysis: seconds left out because the analysis fell behind 12, "
+        ));
         assert!(value_of(&h, "Health service").contains(&format!(
             ", protocol {}, up ",
             perfy_wire::ui::PROTO_VERSION
@@ -2212,10 +2233,10 @@ fn the_health_section_names_dropped_seconds_and_a_full_disk_in_both_themes() {
             value_of(&h, "Health collector"),
             "Collector CPU \u{2013}, working set \u{2013}"
         );
-        assert_eq!(value_of(&h, "Health window"), "Configuration Ok");
+        assert_eq!(value_of(&h, "Service settings file"), "Configuration Ok");
         assert_eq!(
-            value_of(&h, "Frames dropped"),
-            "No live frame dropped on this connection"
+            value_of(&h, "Live updates skipped"),
+            "None on this connection"
         );
         assert_eq!(
             asked.lock().expect("lock").health,
@@ -2834,7 +2855,7 @@ fn the_visible_period_is_a_block_of_headings_rows_and_a_gap_line_in_both_themes(
         let nb = "\u{a0}";
         assert_eq!(
             value_of(&h, "Visible period"),
-            format!("Visible period (3{nb}min{nb}56{nb}s)")
+            format!("Visible period (3{nb}min{nb}56{nb}s, 2{nb}min{nb}56{nb}s labelled)")
         );
         assert_eq!(
             value_of(&h, "Visible period workload 1"),

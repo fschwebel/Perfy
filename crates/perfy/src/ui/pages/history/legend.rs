@@ -513,7 +513,7 @@ pub(super) fn table(
     // BC-2955: the scroll position belongs to the chart's series, not only to its place: a chart that takes other
     // series (a view chosen, a chart removed or moved) opens its table at the first row, the active entities.
     let content: Vec<u32> = rows.iter().map(|r| r.info.id.0).collect();
-    egui::ScrollArea::vertical()
+    let table = egui::ScrollArea::vertical()
         .id_salt(("history-legend", index, &content))
         .max_height(height)
         .min_scrolled_height(height)
@@ -621,6 +621,7 @@ pub(super) fn table(
                     }
                 });
         });
+    widgets::name_scroll_bars(ui.ctx(), table.id, "Legend table");
     super::chart::set_emphasis(ui.ctx(), index, super::chart::Pointer::Legend, under);
     action
 }

@@ -517,7 +517,7 @@ impl App {
         };
         let pending_charts = view.history.charts.clone();
         let timeline_view = view.timeline;
-        let agent_session = config.local.agent_session();
+        let agent_session = for_endpoint(config.local.agent_session(), config.endpoint.as_ref());
         App {
             feed: config.feed,
             clock: config.clock,
@@ -1328,6 +1328,8 @@ impl App {
             self.feed = reconnect(endpoint.clone());
             self.endpoint = Some(endpoint);
             self.model = Model::default();
+            // Item 623: the new endpoint may be a console host, whose agent texts differ.
+            self.refresh_agent_session();
             self.history = pages::history::HistoryState::default();
             self.advice = pages::advice::AdviceState::default();
             self.compare = pages::compare::CompareState::default();
@@ -1506,6 +1508,7 @@ impl App {
                         widgets::clear_of_scroll_bar(ui);
                         self.draw_page(ui);
                     });
+                widgets::name_scroll_bars(ui.ctx(), page.id, PAGE_SCROLL);
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(page_size_id(), page.content_size));
             });
@@ -1560,6 +1563,12 @@ impl App {
             service_badge(ui, error.badge());
         }
         ui.separator();
+        // Item 623 (A-12): a console host is not the installed service; the top bar names what it is connected to.
+        let server = if is_console_host(self.endpoint.as_ref()) {
+            "Console host"
+        } else {
+            "Service"
+        };
         let (text, details, colour) = match &self.model.connection {
             // BC-480 (Y-14): a normal transient state, neutral as in Settings and History.
             Connection::Connecting => (
@@ -1578,7 +1587,7 @@ impl App {
                         perfy_wire::ui::ServiceState::Stopping => "stopping",
                     });
                 (
-                    format!("Service {state}"),
+                    format!("{server} {state}"),
                     self.connection_details(description, ack),
                     widgets::ok_colour(ui),
                 )
@@ -1593,7 +1602,7 @@ impl App {
         let (text, colour) = if self.model.busy.is_some()
             && !matches!(self.model.connection, Connection::Disconnected { .. })
         {
-            ("Service busy".to_owned(), widgets::warn_colour(ui))
+            (format!("{server} busy"), widgets::warn_colour(ui))
         } else {
             (text, colour)
         };
@@ -1617,16 +1626,18 @@ impl App {
         let mut lines = vec![
             description.to_owned(),
             format!(
-                "service build {}, this window {}",
+                "{} build {}, this window {}",
+                if is_console_host(self.endpoint.as_ref()) {
+                    "console host"
+                } else {
+                    "service"
+                },
                 ack.build_id.as_str(),
                 perfy_wire::BUILD_ID
             ),
         ];
-        if self.endpoint.is_some() {
-            lines.push(
-                "the pipe's owner and the service's process were checked before connecting"
-                    .to_owned(),
-            );
+        if let Some(endpoint) = &self.endpoint {
+            lines.push(server_check_sentence(endpoint).to_owned());
         }
         lines.join("\n")
     }
@@ -1641,16 +1652,16 @@ impl App {
         ui.separator();
         // DEC-119: no live label while disconnected.
         if !self.model.live_values_shown() {
-            widgets::named_value(ui, "Workload", NO_LIVE_VALUE, false);
+            widgets::named_value(ui, LIMITER_LINE, NO_LIVE_VALUE, false);
             return;
         }
         let Some(label) = self.model.current_label(self.clock.now_utc()) else {
-            widgets::named_value(ui, "Workload", "Waiting for the classifier", false);
+            widgets::named_value(ui, LIMITER_LINE, "Waiting for the classifier", false);
             return;
         };
         if let Some(text) = crate::ui::glossary::stale_label(&label) {
             widgets::dot(ui, widgets::warn_colour(ui));
-            widgets::named_value(ui, "Workload", &text, false)
+            widgets::named_value(ui, LIMITER_LINE, &text, false)
                 .on_hover_text(crate::ui::glossary::label_hover(&label));
             return;
         }
@@ -1665,7 +1676,7 @@ impl App {
         let fps = self.model.current_fps();
         widgets::limiter_fields(
             ui,
-            "Workload",
+            LIMITER_LINE,
             &crate::ui::glossary::limiter_fields(&label, &devices, fps),
             &crate::ui::glossary::label_line_with(&label, &devices, fps),
             &crate::ui::glossary::label_hover_with(&label, &devices),
@@ -1872,7 +1883,7 @@ impl App {
     /// session queries, made at each connection, at each status reply (every 5 s while connected) and just before
     /// each start of the agent, never per frame.
     fn refresh_agent_session(&mut self) {
-        self.model.agent_session = self.local.agent_session();
+        self.model.agent_session = for_endpoint(self.local.agent_session(), self.endpoint.as_ref());
     }
 
     /// Starts the agent for the Start buttons of About and Now (UIR-17, UIR-18), unless a start is
@@ -2044,6 +2055,52 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_view();
+    }
+}
+
+/// The agent session of a window on `endpoint`: [`crate::ui::agent_session::AgentSession::ConsoleHost`] on a
+/// console host's pipe, whose agent is one started with that pipe (item 623, A-05, R-B-12), else `session`.
+fn for_endpoint(
+    session: crate::ui::agent_session::AgentSession,
+    endpoint: Option<&Endpoint>,
+) -> crate::ui::agent_session::AgentSession {
+    if is_console_host(endpoint) {
+        crate::ui::agent_session::AgentSession::ConsoleHost
+    } else {
+        session
+    }
+}
+
+/// The accessible names of the live workload and limiter line, in the top bar and on Now (item 623, A-18): one
+/// value, "No workload   Not limited (idle)", was named "Workload" in one place and "Limiter" in the other.
+pub const LIMITER_LINE: &str = "Workload and limiter";
+/// The accessible name of the page's scroll bar (item 623, A-18).
+pub const PAGE_SCROLL: &str = "Page";
+pub const NOW_LIMITER_LINE: &str = "Now: Workload and limiter";
+
+/// Whether `endpoint` is a console host's pipe (debug builds only), not the installed service's.
+pub fn is_console_host(endpoint: Option<&Endpoint>) -> bool {
+    endpoint.is_some_and(|e| e.name != perfy_ipc::name::UI_PIPE)
+}
+
+/// What the window is connected to, as the top bar and About name it (item 623, A-12, R-B-13): "Console host" for a
+/// console host's pipe, which is not the installed service, else "Perfy service".
+pub fn server_name(endpoint: Option<&Endpoint>) -> &'static str {
+    if is_console_host(endpoint) {
+        "Console host"
+    } else {
+        "Perfy service"
+    }
+}
+
+/// The hover sentence of the checks made on the server before connecting: the owner and the service's process for
+/// the installed service; only the owner, the current user, for a console host (`ServerCheck::console_host`).
+pub fn server_check_sentence(endpoint: &Endpoint) -> &'static str {
+    match endpoint.check.pid {
+        perfy_ipc::client::ServerPid::Any => {
+            "the pipe's owner (the current user) was checked before connecting"
+        }
+        _ => "the pipe's owner and the service's process were checked before connecting",
     }
 }
 

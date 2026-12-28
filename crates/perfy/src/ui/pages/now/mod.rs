@@ -35,7 +35,9 @@ pub use cards::{
     ring_names, ring_span, ring_span_heading, ring_span_start, ring_span_words, ring_text,
     stale_age, table_age_room,
 };
-pub use cpu_card::{CCD_MAX, CCD_TEMP_TOOLTIP, PACKAGE_POWER, TCTL_NOTE, clock_text, tctl_text};
+pub use cpu_card::{
+    CCD_CLOCK, CCD_MAX, CCD_TEMP_TOOLTIP, PACKAGE_POWER, TCTL_NOTE, clock_text, tctl_text,
+};
 pub use power_tile::{
     NO_ESTIMATE as POWER_NO_ESTIMATE, NOT_SET_HINT as POWER_NOT_SET_HINT,
     OPEN_HISTORY as POWER_OPEN_HISTORY, OPEN_SETTINGS as POWER_OPEN_SETTINGS, TITLE as POWER_TITLE,
@@ -411,8 +413,10 @@ fn waiting_for_samples(ui: &mut egui::Ui, app: &mut App) {
 /// (`App::start_agent`); cards that miss only agent sources say "Needs the Perfy agent".
 /// Item 469 (review 447, A-05): the one wording of a session without the agent, on Now, on Components and in both
 /// reports (they said it three ways, and the advice report named ADLX on an NVIDIA PC).
-pub const NO_AGENT: &str = "No Perfy agent in this session: the GPU sensors, the cooler, the foreground \
-                            application, Game Mode and BitLocker are not read.";
+/// Item 623 (A-04): it names what only the agent reads; "the GPU sensors" was false beside the GPU's load,
+/// temperature and VRAM, which Windows' own counters and kernel interface give without it.
+pub const NO_AGENT: &str = "No Perfy agent in this session: the GPU's power, clocks and fan, the cooler, the \
+                            foreground application, Game Mode and BitLocker are not read.";
 
 fn no_agent_banner(ui: &mut egui::Ui, app: &mut App) {
     if !app

@@ -607,6 +607,19 @@ pub fn scroll_bar_overlap(ui: &Ui) -> f32 {
     }
 }
 
+/// Names the scroll bars of the scroll area `area` (its `ScrollAreaOutput::id`) `name` for screen readers (item
+/// 623, A-18): egui gives them the role ScrollBar and no name. egui 0.37 registers each bar as `area.with(d)`, `d`
+/// 0 for the horizontal bar and 1 for the vertical one, and only while the bar is shown; a bar not shown has no
+/// node, and none is created here.
+pub fn name_scroll_bars(ctx: &egui::Context, area: egui::Id, name: &str) {
+    for d in 0..2usize {
+        let id = area.with(d);
+        if ctx.has_accesskit_node(id) {
+            ctx.accesskit_node_builder(id, |node| node.set_label(name.to_owned()));
+        }
+    }
+}
+
 /// Keeps the rest of a page clear of the page's floating scroll bar (LUI-38): the widgets that take the full width
 /// (lanes, charts) and the text that wraps to it end where the bar starts.
 pub fn clear_of_scroll_bar(ui: &mut Ui) {

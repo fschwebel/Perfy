@@ -56,16 +56,24 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
     let mut size = app.text_size();
     let mut accent = app.accent_source();
     widgets::card(ui, "Appearance", |ui| {
-        ui.horizontal(|ui| {
-            ui.label("Colour mode:");
-            for (choice, label) in THEME_CHOICES {
-                ui.selectable_value(&mut prefs.theme, choice, label);
+        // Item 623 (R-B-17, UIR-36): every single-choice row of the card is an option row (one Tab stop, the arrow
+        // keys, a radio group); Colour mode and Numbers were a Tab stop per toggle button.
+        ui.horizontal_wrapped(|ui| {
+            let labels: Vec<&str> = THEME_CHOICES.iter().map(|(_, l)| *l).collect();
+            let current = THEME_CHOICES.iter().position(|(c, _)| *c == prefs.theme);
+            let row = option_row(ui, "Colour mode:", &labels, current);
+            if let Some((choice, _)) = row.picked.and_then(|i| THEME_CHOICES.get(i)) {
+                prefs.theme = *choice;
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Numbers:");
-            for style in NumberStyle::ALL {
-                ui.selectable_value(&mut prefs.number_style, style, style.label());
+        ui.horizontal_wrapped(|ui| {
+            let labels: Vec<&str> = NumberStyle::ALL.iter().map(|s| s.label()).collect();
+            let current = NumberStyle::ALL
+                .iter()
+                .position(|s| *s == prefs.number_style);
+            let row = option_row(ui, "Numbers:", &labels, current);
+            if let Some(style) = row.picked.and_then(|i| NumberStyle::ALL.get(i)) {
+                prefs.number_style = *style;
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -145,9 +153,9 @@ pub const POWER_CARD: &str = "Power supply (estimated power)";
 
 /// What the power supply card says first.
 pub const POWER_INTRO: &str = "Perfy cannot read the power your PC draws from the wall, nor detect its power \
-    supply. Once you give its certification (80 PLUS or Cybenetics ETA) and rated power here, Now, Measurements and \
-    Sessions show an estimate from the CPU and graphics card power, the rest of the PC and the typical efficiency \
-    of that certification.";
+    supply. Choose its certification (80 PLUS or Cybenetics ETA) below and set its rated power in the Rated power \
+    box that will then appear: Now, Measurements and Sessions & events will then show an estimate from the CPU and \
+    graphics card power, the rest of the PC and the typical efficiency of that certification.";
 
 /// The first option of the power supply row.
 pub const PSU_NOT_SET: &str = "Not set";
@@ -239,7 +247,7 @@ fn power_card(ui: &mut egui::Ui, app: &mut App) {
             let edit = ui
                 .add(
                     crate::ui::widgets::text_field(&mut text)
-                        .hint_text("none")
+                        .hint_text(format!("for example {}", app.profile.number(0.25, 2)))
                         .desired_width(90.0),
                 )
                 .labelled_by(caption.id);

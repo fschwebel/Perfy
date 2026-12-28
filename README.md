@@ -236,7 +236,7 @@ pasted into a PowerShell window started with Run as administrator).
 - The `Perfy` service starts at the end of the install. Open Perfy from the Start menu (shortcut "Perfy") or run
   `perfy`.
 - The agent starts at the next sign-in. Until then, Now shows "No Perfy agent in this session" and a
-  **Start Perfy agent** button, which About also has. The agent provides the GPU sensors, the cooler,
+  **Start Perfy agent** button, which About also has. The agent reads the GPU's power, clocks and fan, the cooler,
   Game Mode and the foreground application.
 - The first sample arrives within 2 s.
 - Full advice for a workload needs enough data about it. For games, that is at least 3 sessions and 3 hours on 2

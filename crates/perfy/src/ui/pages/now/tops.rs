@@ -215,7 +215,8 @@ pub const ADAPTERS: &str = "the network adapters";
 pub const PROCESSOR_OR_GPU: &str = "the processor or graphics card";
 
 /// `t` scaled from 0 to `top` (in `unit`, the unit of its chart's `metric`): the top written in its corner after
-/// [`MAX_WORD`], and "Chart scale: 0 to <top>, `what`" in its hover text and chart description.
+/// [`MAX_WORD`], "Chart scale: 0 to <top>, `what`" in its hover text, and `what` in brackets after the scale, in
+/// the chart's unit, in its description.
 fn with_top(
     mut t: Tile,
     profile: &FormatProfile,
@@ -226,6 +227,7 @@ fn with_top(
     let range = profile.range_compact(unit, metric, 0.0, top);
     let shown = profile.top_compact(corner_unit.0, corner_unit.1, top);
     t.scale_note = Some(format!("Chart scale: 0 to {shown}, {what}"));
+    t.scale_what = Some(what.to_owned());
     t.range = Some((0.0, top));
     t.scale_range = Some(range);
     t.corner = Some(format!("{MAX_WORD} {shown}"));

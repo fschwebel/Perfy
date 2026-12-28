@@ -122,6 +122,9 @@ pub struct Tile {
     /// What the chart's top is ("Chart scale: 0 to 120 Hz, the highest refresh rate ..."; DEC-251): a line of the hover
     /// text after the statistics, and a sentence of the chart's accessible description.
     pub scale_note: Option<String>,
+    /// What the chart's top is, without the top ("the highest refresh rate ..."): the brackets after the scale in the
+    /// chart's accessible description (item 623, A-14: the description gave the scale twice, Frames' in two units).
+    pub scale_what: Option<String>,
 }
 
 /// The span a tile's chart covers, µs (TILE-SPAN): the last 5 minutes up to the latest tick, 300 one-second samples at
@@ -848,8 +851,8 @@ pub fn begin(ui: &mut Ui, tile: &Tile, width: f32) -> Pending {
             thresholds: tile.thresholds,
             stale: tile.stale,
             description: tile.range.and(tile.scale_range.as_deref()).map(|r| {
-                match &tile.scale_note {
-                    Some(note) => format!("{}. {note}", chart_description(r)),
+                match &tile.scale_what {
+                    Some(what) => format!("{} ({what})", chart_description(r)),
                     None => chart_description(r),
                 }
             }),
@@ -1041,6 +1044,7 @@ mod tests {
             open: None,
             corner: None,
             scale_note: None,
+            scale_what: None,
         };
         let harness = Harness::new_ui(|ui| {
             tile(ui, &t, 170.0, 100.0);

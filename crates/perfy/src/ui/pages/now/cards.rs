@@ -187,7 +187,9 @@ pub fn reason_phrase(
         // T4-UI: PresentMon's NotPresent is the Frame timing feature not installed, not a missing device.
         Some(ReasonCode::NotPresent) if source == "presentmon" => "not installed",
         // #181: the development console host started without `--frame-target`.
-        Some(ReasonCode::DisabledByConfig) if source == "presentmon" => "no --frame-target given",
+        Some(ReasonCode::DisabledByConfig) if source == "presentmon" => {
+            crate::ui::source_names::FRAME_TARGET_PHRASE
+        }
         // Item 496 (W-06): every other reason in the cards' words, never the logs' `ReasonCode::describe`.
         Some(r) => return crate::ui::source_names::reason_short_in(session, source, r),
     };
@@ -3120,7 +3122,7 @@ fn processes(ui: &mut egui::Ui, model: &Model, profile: &FormatProfile) {
             widgets::named_value(ui, "Top processes", &e.to_string(), false);
         }
         Some(Ok(None)) => {
-            widgets::named_value(ui, "Top processes", "No process rows yet", false);
+            widgets::named_value(ui, "Top processes", "No process list received yet", false);
         }
         Some(Ok(Some(top))) => process_table(ui, model, profile, top, logical),
     }

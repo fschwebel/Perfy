@@ -165,12 +165,7 @@ pub fn size_text(p: &FormatProfile, m: &MeasuredProfile, choice: Choice) -> Stri
     let tiers = choice.tiers();
     let (bounded, forever) = (bounded_text(&tiers), forever_text(&tiers));
     let Some(e) = model_profile(m).and_then(|profile| retention::estimate(&profile, choice)) else {
-        let kept = match (bounded, forever) {
-            (Some(b), Some(f)) if f != EVERYTHING_KEPT => format!("{b}, {f} kept"),
-            (Some(b), _) => b,
-            (None, f) => f.unwrap_or_default(),
-        };
-        return format!("size not known yet ({kept})");
+        return format!("size not known yet ({})", kept_text(&tiers));
     };
     estimate_text(p, &e, bounded.as_deref(), forever.as_deref())
 }
@@ -196,6 +191,16 @@ fn estimate_text(
         }
     }
     text
+}
+
+/// What a choice keeps, in the tier names of DEC-198: "per-second data 1 month, minute summaries 1 year, hourly
+/// summaries and events kept", "everything is kept" (Settings' line without a size, and About's Retention row).
+fn kept_text(tiers: &Tiers) -> String {
+    match (bounded_text(tiers), forever_text(tiers)) {
+        (Some(b), Some(f)) if f != EVERYTHING_KEPT => format!("{b}, {f} kept"),
+        (Some(b), _) => b,
+        (None, f) => f.unwrap_or_default(),
+    }
 }
 
 /// What [`forever_text`] says of a choice that keeps every tier forever.
@@ -278,7 +283,7 @@ pub fn growth_warning(p: &FormatProfile, m: &MeasuredProfile, choice: Choice) ->
 /// last 30 days."
 pub fn basis_text(p: &FormatProfile, m: &MeasuredProfile) -> String {
     if model_profile(m).is_none() {
-        return "The sizes show once the service has measured a day of recording on this PC."
+        return "The sizes will show once the service has measured a day of recording on this PC."
             .to_owned();
     }
     let days = match m.observed_days {
@@ -542,31 +547,18 @@ pub fn banner_text(p: &FormatProfile, since: Timestamp) -> String {
     )
 }
 
-/// The tiers of a choice as the About card's Retention row says them.
+/// The tiers of a choice as the About card's Retention row says them: Settings' words ([`kept_text`], DEC-198) after
+/// the choice's name (item 623, R-B-03: About said "rollups" where Settings says "summaries").
 pub fn tiers_text(choice: Choice) -> String {
-    let t = choice.tiers();
-    if [t.raw_days, t.minute_days, t.rest_days] == [None; 3] {
-        return format!(
-            "{}: raw samples, 1-minute rollups, hourly rollups, events, sessions and inventory snapshots are all \
-             kept",
-            choice_label(choice)
-        );
+    let kept = kept_text(&choice.tiers());
+    if kept == EVERYTHING_KEPT {
+        return format!("{}: {kept}", choice_label(choice));
     }
-    let days = |d: Option<i64>| {
-        d.map_or_else(
-            || "kept".to_owned(),
-            |d| format!("{d} {}", if d == 1 { "day" } else { "days" }),
-        )
-    };
-    format!(
-        "{}: raw samples {}, 1-minute rollups {}, hourly rollups, events and sessions {}; inventory snapshots are \
-         kept",
-        choice_label(choice),
-        days(t.raw_days),
-        days(t.minute_days),
-        days(t.rest_days)
-    )
+    format!("{}: {kept}; {INVENTORY_KEPT}", choice_label(choice))
 }
+
+/// What every choice keeps besides its tiers.
+pub const INVENTORY_KEPT: &str = "inventory snapshots are kept";
 
 /// The card's one line when the service gives no settings to choose from.
 pub fn unserved_text(e: &SourceError) -> String {
@@ -694,10 +686,16 @@ fn body(ui: &mut egui::Ui, app: &mut App) {
 fn served(ui: &mut egui::Ui, app: &mut App, reply: &SettingsReply) {
     let p = app.profile.clone();
     let now = app.clock.now_utc();
-    ui.label(
-        "How much history the Perfy service keeps on this PC, and whether it records. A shorter history deletes \
-         older data at a nightly maintenance; inventory snapshots are always kept.",
-    );
+    // Item 623 (R-B-13): a console host is not the installed service.
+    let who = if crate::ui::app::is_console_host(app.endpoint.as_ref()) {
+        "this console host"
+    } else {
+        "the Perfy service"
+    };
+    ui.label(format!(
+        "How much history {who} keeps on this PC, and whether it records. A shorter history deletes older data at \
+         a nightly maintenance; inventory snapshots are always kept."
+    ));
     let basis = basis_text(&p, &reply.profile);
     line(ui, BASIS_NAME, RichText::new(&basis).weak(), &basis);
     ui.add_space(4.0);
@@ -1112,7 +1110,7 @@ mod tests {
                 size_text(&p(), &m, Choice::OneWeek),
                 "size not known yet (all data 1 week)"
             );
-            assert!(basis_text(&p(), &m).starts_with("The sizes show once"));
+            assert!(basis_text(&p(), &m).starts_with("The sizes will show once"));
         }
     }
 
@@ -1298,22 +1296,30 @@ mod tests {
         assert!(early.contains("Nothing is deleted before"), "{early}");
     }
 
+    /// Item 623 (R-B-03): About's Retention row names the tiers as Settings does (DEC-198), for every choice: the
+    /// choice's name, Settings' words, and the inventory snapshots; never "rollups" or "raw samples".
     #[test]
-    fn the_about_retention_names_each_tier() {
+    fn the_about_retention_names_each_tier_as_settings_does() {
         assert_eq!(
             tiers_text(Choice::KeepSummaries),
-            "1 year + summaries forever: raw samples 30 days, 1-minute rollups 365 days, hourly rollups, events and sessions \
-             kept; inventory snapshots are kept"
+            "1 year + summaries forever: per-second data 1 month, minute summaries 1 year, hourly summaries and \
+             events kept; inventory snapshots are kept"
         );
         assert_eq!(
             tiers_text(Choice::KeepEverything),
-            "Everything forever: raw samples, 1-minute rollups, hourly rollups, events, sessions and inventory \
-             snapshots are all kept"
+            "Everything forever: everything is kept"
         );
         assert_eq!(
             tiers_text(Choice::OneWeek),
-            "1 week: raw samples 7 days, 1-minute rollups 7 days, hourly rollups, events and sessions 7 days; \
-             inventory snapshots are kept"
+            "1 week: all data 1 week; inventory snapshots are kept"
         );
+        for &choice in Choice::listed() {
+            let about = tiers_text(choice);
+            assert!(about.contains(&kept_text(&choice.tiers())), "{about}");
+            assert!(
+                !about.contains("rollup") && !about.contains("raw samples"),
+                "{about}"
+            );
+        }
     }
 }

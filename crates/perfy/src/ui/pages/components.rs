@@ -335,14 +335,59 @@ fn device(
     let fact = |key: &str| crate::ui::facts::fact(facts, key).map(str::to_owned);
     let text = match section.title {
         "Display" => fact("display.0.name"),
-        "OS" => match (fact("os.edition"), fact("os.version")) {
-            (Some(e), Some(v)) => Some(format!("{e} {v}")),
-            (e, v) => e.or(v),
-        },
+        "OS" => os_name(
+            fact("os.edition").as_deref(),
+            fact("os.version").as_deref(),
+            fact("os.build").as_deref(),
+        ),
         _ => None,
     };
     text.map(|t| perfy_model::sanitize::text(&t, 120))
         .unwrap_or_default()
+}
+
+/// The name Windows shows for the registry's edition id (`EditionID`, inventory `os.edition`): "Pro" for
+/// `Professional`, "Home" for `Core`; an id not listed is shown as it is.
+fn edition_name(id: &str) -> &str {
+    match id {
+        "Core" => "Home",
+        "CoreSingleLanguage" => "Home Single Language",
+        "CoreCountrySpecific" => "Home China",
+        "Professional" => "Pro",
+        "ProfessionalEducation" => "Pro Education",
+        "ProfessionalWorkstation" => "Pro for Workstations",
+        "Education" => "Education",
+        "Enterprise" => "Enterprise",
+        "EnterpriseS" => "Enterprise LTSC",
+        "IoTEnterprise" => "IoT Enterprise",
+        "IoTEnterpriseS" => "IoT Enterprise LTSC",
+        other => other,
+    }
+}
+
+/// The OS row's device as Windows names it (item 623, R-B-16): "Windows 11 Pro, version 26H2", from the edition id,
+/// the display version and the build (Windows 11 from build 22000; the registry's `ProductName` says "Windows 10" on
+/// Windows 11, so it is not read). Before, the row showed the registry's id, "Professional 26H2". `None` without an
+/// edition and a version.
+pub fn os_name(
+    edition: Option<&str>,
+    version: Option<&str>,
+    build: Option<&str>,
+) -> Option<String> {
+    let major = build
+        .and_then(|b| b.split('.').next())
+        .and_then(|b| b.parse::<u32>().ok());
+    let product = match major {
+        Some(b) if b >= 22_000 => "Windows 11",
+        Some(_) => "Windows 10",
+        None => "Windows",
+    };
+    match (edition.map(edition_name), version) {
+        (Some(e), Some(v)) => Some(format!("{product} {e}, version {v}")),
+        (Some(e), None) => Some(format!("{product} {e}")),
+        (None, Some(v)) => Some(format!("{product}, version {v}")),
+        (None, None) => None,
+    }
 }
 
 /// The accessible name of a row's device: the support card's (`CPU hardware`), else `<name> device`.
@@ -1015,6 +1060,26 @@ fn live_table(
 
 #[cfg(test)]
 mod tests {
+    /// Item 623 (R-B-16): the OS row names Windows as Windows does, not by the registry's edition id; an id not
+    /// listed is kept, and a missing build says only "Windows".
+    #[test]
+    fn the_os_row_names_windows_as_windows_does() {
+        use super::os_name;
+        assert_eq!(
+            os_name(Some("Professional"), Some("26H2"), Some("26300.1000")).as_deref(),
+            Some("Windows 11 Pro, version 26H2")
+        );
+        assert_eq!(
+            os_name(Some("Core"), Some("22H2"), Some("19045")).as_deref(),
+            Some("Windows 10 Home, version 22H2")
+        );
+        assert_eq!(
+            os_name(Some("SomethingNew"), None, None).as_deref(),
+            Some("Windows SomethingNew")
+        );
+        assert_eq!(os_name(None, None, Some("26300")), None);
+    }
+
     use super::natural_cmp;
     use std::cmp::Ordering;
 

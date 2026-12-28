@@ -223,8 +223,7 @@ fn the_chart_and_its_scale_cover_only_the_last_five_minutes() {
         h.run();
         assert_eq!(
             value_of(&h, &tile::chart_name("Network")),
-            "last 5 minutes, scale 0 to 10\u{a0}kbit/s. Chart scale: 0 to 10\u{a0}kbit/s, a round number above \
-             the last 5 minutes"
+            "last 5 minutes, scale 0 to 10\u{a0}kbit/s (a round number above the last 5 minutes)"
         );
         let app = h.state();
         let tiles = perfy::ui::pages::now::tiles(&app.model, app.profile());

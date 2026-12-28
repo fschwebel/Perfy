@@ -1611,7 +1611,17 @@ pub fn period_block(reply: &Answered, p: &FormatProfile, devices: &DeviceNames) 
             p.duration(gap_seconds as f64)
         )
     };
-    let heading = format!("Visible period ({})", p.duration(length));
+    // Item 623 (A-07): the workloads' shares are of the labelled seconds; a range with fewer states that base, so
+    // that "6 min 51 s (60 %)" under "15 min 00 s" is not read as a share of the range.
+    let heading = if total > 0 && (total as f64) < length - 0.5 {
+        format!(
+            "Visible period ({}, {} labelled)",
+            p.duration(length),
+            p.duration(total as f64)
+        )
+    } else {
+        format!("Visible period ({})", p.duration(length))
+    };
     if total == 0 {
         return PeriodBlock {
             heading,
@@ -3362,6 +3372,53 @@ pub fn net_adapters(model: &crate::ui::model::Model) -> Vec<(String, String)> {
     out
 }
 
+/// The trace's resources line ("resources: GPU 0 = ..., Disk 0 = <model>, Network 0 = ...") with each drive named
+/// as the rest of the window names it, by its letters, model and medium ("Disk 0 = D: <model> (HDD)",
+/// [`DeviceNames::disk_by_model`]; item 623, A-09: the indexes run in another order than the letters). A model the
+/// inventory does not list once (two drives of one model, a model the collector cut) keeps the trace's words; every
+/// other line is returned as it is.
+pub fn disk_names(line: &str, devices: &DeviceNames) -> String {
+    let Some(list) = line.strip_prefix(RESOURCES) else {
+        return line.to_owned();
+    };
+    // The items, a model's own ", " kept inside its item: an item starts with a resource kind and an index.
+    let starts = |s: &str| {
+        ["GPU ", "Disk ", "Network "].iter().any(|kind| {
+            s.strip_prefix(kind).is_some_and(|rest| {
+                rest.split_once(" = ")
+                    .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+    };
+    let mut items: Vec<String> = Vec::new();
+    for part in list.split(", ") {
+        match items.last_mut() {
+            Some(last) if !starts(part) => {
+                last.push_str(", ");
+                last.push_str(part);
+            }
+            _ => items.push(part.to_owned()),
+        }
+    }
+    let named: Vec<String> = items
+        .into_iter()
+        .map(|item| {
+            let disk = item
+                .strip_prefix("Disk ")
+                .and_then(|rest| rest.split_once(" = "))
+                .and_then(|(n, model)| Some((n, devices.disk_by_model(model)?)));
+            match disk {
+                Some((n, name)) => format!("Disk {n} = {name}"),
+                None => item,
+            }
+        })
+        .collect();
+    format!("{RESOURCES}{}", named.join(", "))
+}
+
+/// The start of the trace's resources line.
+const RESOURCES: &str = "resources: ";
+
 /// The words of the classifier's trace for an adapter the window does not name ([`adapter_names`], DEC-218).
 pub const UNKNOWN_ADAPTER: &str = "(unknown adapter)";
 
@@ -3965,6 +4022,7 @@ fn trace_fold(
     lanes: Option<f32>,
 ) {
     let adapters = net_adapters(&app.model);
+    let devices = app.model.device_names();
     let warm_up = p.duration(r.at.micros_since(r.from) as f64 / 1e6);
     let fold = egui::CollapsingHeader::new(TRACE_FOLD)
         .id_salt("timeline-trace")
@@ -3994,7 +4052,7 @@ fn trace_fold(
                     .y
             });
             let height = whole_rows(room, row);
-            egui::ScrollArea::vertical()
+            let trace = egui::ScrollArea::vertical()
                 .id_salt("timeline-explain")
                 .max_height(height)
                 .min_scrolled_height(height)
@@ -4002,7 +4060,10 @@ fn trace_fold(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, l) in r.lines.iter().enumerate() {
-                        let text = adapter_names(&trace_local(&safe(&l.0), p), &adapters);
+                        let text = disk_names(
+                            &adapter_names(&trace_local(&safe(&l.0), p), &adapters),
+                            &devices,
+                        );
                         let shown = ui.label(RichText::new(trace_line_text(&text)).monospace());
                         shown.widget_info(|| {
                             let mut info = egui::WidgetInfo::labeled(
@@ -4015,6 +4076,7 @@ fn trace_fold(
                         });
                     }
                 });
+            crate::ui::widgets::name_scroll_bars(ui.ctx(), trace.id, "Explain trace");
         });
     fold.header_response.on_hover_text(format!(
         "The classifier's trace: {} lines, times in local time, recomputed from the stored data since {}",
@@ -4166,6 +4228,36 @@ mod tests {
         for kept in ["a { brace", "{90d4b67\u{e9}...}", "\u{e9}{", "{", ""] {
             assert_eq!(adapter_names(kept, &adapters), kept);
         }
+    }
+
+    /// Item 623 (A-09): the trace's drives read as the rest of the window names them, by letters, model and medium;
+    /// two drives of one model and a model the inventory does not list keep the trace's words, and a model's own
+    /// ", " stays inside its item.
+    #[test]
+    fn the_trace_names_drives_by_letter_model_and_medium() {
+        let devices = DeviceNames::from_items([
+            ("disk.0.model", "Big Disk"),
+            ("disk.0.class", "hdd"),
+            ("disk.0.volumes", "D:"),
+            ("disk.1.model", "Fast, Drive"),
+            ("disk.1.class", "nvme"),
+            ("disk.1.volumes", "C:"),
+            ("disk.2.model", "Twin"),
+            ("disk.3.model", "Twin"),
+        ]);
+        assert_eq!(
+            disk_names(
+                "resources: GPU 0 = G, Disk 0 = Big Disk, Disk 1 = Fast, Drive, Disk 2 = Twin, Disk 3 = Gone, \
+                 Network 0 = Wi-Fi",
+                &devices
+            ),
+            "resources: GPU 0 = G, Disk 0 = D: Big Disk (HDD), Disk 1 = C: Fast, Drive (NVMe), Disk 2 = Twin, \
+             Disk 3 = Gone, Network 0 = Wi-Fi"
+        );
+        assert_eq!(
+            disk_names("Disk 0 = Big Disk", &devices),
+            "Disk 0 = Big Disk"
+        );
     }
 
     /// DEC-218 (BC-3040): an interface identifier the window does not name, the shortened form or a whole braced

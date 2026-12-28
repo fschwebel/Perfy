@@ -488,7 +488,7 @@ pub trait DataSource: Send {
         &mut self,
         _request: &perfy_wire::sessions::SessionsRequest,
     ) -> Result<perfy_wire::sessions::SessionsReply, SourceError> {
-        unsupported("The Sessions page")
+        unsupported(crate::ui::pages::sessions::WHAT)
     }
     /// The state and part times of the service's Advice evaluation (v5, ADVICE-BG).
     fn advice_status(&mut self) -> Result<perfy_wire::advice::AdviceStatusReply, SourceError> {

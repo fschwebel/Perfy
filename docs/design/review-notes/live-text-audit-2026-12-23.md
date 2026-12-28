@@ -8,7 +8,9 @@ no image (the screen was locked), so layout, colours and clipping were not check
 As of: 2026-12-23 (window and console host built from main at a53b9a14, about 20 minutes of live data; the window's
 code and the other code files cited are unchanged at 2c6e8047)
 
-Status: open, no finding fixed; next steps in section 7, questions in section 8.
+Status: open. Item 623 (2026-12-28) fixed the Low and Info findings that need no decision; A-06, A-08, A-10
+with R-B-06, A-16, A-17 with R-B-21, A-19, R-B-09, R-B-15, R-B-18 and R-B-24 wait for question Q3, and the Minor
+findings for items 618 to 622. Next steps in section 7, questions in section 8.
 
 ## 1. Scope and method
 

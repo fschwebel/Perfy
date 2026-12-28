@@ -634,13 +634,15 @@ fn each_gpu_source_reads_its_own_state_and_reason_in_the_sources_table() {
         ),
         "{text}"
     );
-    // A detail of another form (the collector's own) keeps the received status on every row.
+    // A detail of another form (the collector's own) keeps the received status on AMD's rows; NVIDIA's library has
+    // no GPU of its vendor on this computer, whatever the agent's state (item 623, R-B-22).
     let odd = SourceStatus::Unavailable {
         reason: ReasonCode::NoAgentInSession,
         detail: "no agent in the console session".to_owned(),
     };
     let text = report_of(&with_gpu_status(status(), &odd));
-    for id in ["adlx", "adl", "nvml"] {
+    assert_eq!(status_cell(&text, "nvml"), "not used: no NVIDIA GPU");
+    for id in ["adlx", "adl"] {
         assert_eq!(
             status_cell(&text, id),
             "unavailable: the Perfy agent is not running in this session \\(no agent in the console session\\) \

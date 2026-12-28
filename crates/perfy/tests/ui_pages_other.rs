@@ -99,16 +99,90 @@ fn dropped_frames_show_in_about_not_in_the_side_bar() {
         let mut h = trace_harness(look);
         h.state_mut().model.lagged_frames = 3;
         h.run();
-        assert!(!has_value(&h, "Frames dropped"), "side bar on Now");
+        assert!(!has_value(&h, "Live updates skipped"), "side bar on Now");
         open(&mut h, "About");
         assert_eq!(
-            value_of(&h, "Frames dropped"),
-            "3 live frames dropped on this connection (the window fell behind)"
+            value_of(&h, "Live updates skipped"),
+            "3 live updates on this connection (the window fell behind)"
         );
         // Stated once on the page: the health card keeps the configuration only.
-        let health = value_of(&h, "Health window");
+        let health = value_of(&h, "Service settings file");
         assert!(!health.contains("frames"), "{health}");
     }
+}
+
+/// Item 623 (R-B-20, UIR-36): the developer pipe box of a debug build carries its caption's name, as the window's
+/// other text boxes do; before, a screen reader met an unnamed edit box.
+#[test]
+fn the_developer_pipe_box_carries_its_caption_s_name() {
+    use perfy::ui::source::session::InlineFeed;
+    let app = perfy::ui::app::App::new(perfy::ui::app::AppConfig {
+        feed: Box::new(InlineFeed::new(trace_source())),
+        clock: std::sync::Arc::new(perfy_model::time::ManualClock::new(last_tick(&trace()))),
+        zone: zone(),
+        prefs_store: None,
+        prefs: perfy::ui::prefs::Prefs {
+            theme: DARK.theme,
+            number_style: DARK.numbers,
+        },
+        local: Box::new(perfy::ui::local::FixedLocal::default()),
+        endpoint: None,
+        reconnector: Some(Box::new(|_| Box::new(InlineFeed::new(trace_source())))),
+    });
+    let mut h = harness(app);
+    h.run();
+    open(&mut h, "About");
+    assert!(
+        h.query_by_role_and_label(
+            eframe::egui::accesskit::Role::TextInput,
+            "Console-host pipe:"
+        )
+        .is_some()
+    );
+}
+
+/// Item 623 (R-B-17, UIR-36): every single-choice row of Settings' Appearance card and of Sessions & events is an
+/// option row (one Tab stop, the arrow keys), exposed as a radio group named by its caption; Colour mode, Numbers,
+/// Range and Workload were toggle buttons, a Tab stop each.
+#[test]
+fn single_choice_rows_are_radio_groups_in_both_themes() {
+    use eframe::egui::accesskit::Role;
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "Settings");
+        for caption in ["Colour mode:", "Numbers:", "Text size:"] {
+            assert!(
+                h.query_by_role_and_label(Role::RadioGroup, caption)
+                    .is_some(),
+                "{caption}"
+            );
+        }
+        open(&mut h, "Sessions & events");
+        for caption in ["Range:", "Workload:"] {
+            assert!(
+                h.query_by_role_and_label(Role::RadioGroup, caption)
+                    .is_some(),
+                "{caption}"
+            );
+        }
+    }
+}
+
+/// Item 623 (R-B-11): the power supply intro asks for what the card shows first, the certification, says that the
+/// Rated power box will appear then, names the page Sessions & events as the side bar does, and puts what follows in
+/// the future tense.
+#[test]
+fn the_power_supply_intro_asks_for_what_the_card_shows() {
+    let intro = perfy::ui::pages::settings::POWER_INTRO;
+    assert!(intro.contains("Choose its certification"), "{intro}");
+    assert!(
+        intro.contains("Rated power box that will then appear"),
+        "{intro}"
+    );
+    assert!(
+        intro.contains("Sessions & events will then show"),
+        "{intro}"
+    );
 }
 
 /// With no frame dropped, the diagnostics line says so.
@@ -117,8 +191,8 @@ fn about_says_when_no_frame_was_dropped() {
     let mut h = trace_harness(DARK);
     open(&mut h, "About");
     assert_eq!(
-        value_of(&h, "Frames dropped"),
-        "No live frame dropped on this connection"
+        value_of(&h, "Live updates skipped"),
+        "None on this connection"
     );
 }
 
@@ -198,7 +272,7 @@ fn settings_shows_the_zone_and_units_and_about_lists_both_versions() {
             )
         );
         assert_eq!(value_of(&h, "Data folder"), "None (recorded trace)");
-        assert!(value_of(&h, "Retention").starts_with("Raw samples 30 days"));
+        assert!(value_of(&h, "Retention").starts_with("Per-second data 1 month"));
         // A recorded trace is not a database.
         assert_eq!(value_of(&h, "Database size"), "\u{2013}");
     }
@@ -422,7 +496,7 @@ fn settings_keeps_the_choices_and_about_takes_the_technical_cards() {
         for name in ["Preferences saved", "Times", "Units"] {
             assert!(has_value(&h, name), "Settings: {name}");
         }
-        for name in ["Pipe", "Window version", "Frames dropped"] {
+        for name in ["Pipe", "Window version", "Live updates skipped"] {
             assert!(!has_value(&h, name), "Settings still shows {name}");
         }
         for card in moved {
@@ -444,7 +518,7 @@ fn settings_keeps_the_choices_and_about_takes_the_technical_cards() {
         for name in [
             "Pipe",
             "Window version",
-            "Frames dropped",
+            "Live updates skipped",
             "Health collector",
         ] {
             assert!(has_value(&h, name), "About: {name}");

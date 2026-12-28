@@ -129,6 +129,7 @@ fn same_tile(a: &Tile, b: &Tile) -> bool {
         open,
         corner,
         scale_note,
+        scale_what,
     } = a;
     let pair = |r: Option<(f64, f64)>| r.map(|(lo, hi)| (lo.to_bits(), hi.to_bits()));
     *title == b.title
@@ -152,6 +153,7 @@ fn same_tile(a: &Tile, b: &Tile) -> bool {
         && *open == b.open
         && *corner == b.corner
         && *scale_note == b.scale_note
+        && *scale_what == b.scale_what
 }
 
 /// Everything the strip's tiles are built from (item 509): the model's revisions and the plain values the tiles

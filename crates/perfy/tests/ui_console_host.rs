@@ -168,7 +168,7 @@ fn os_now_shows_the_replayed_trace_last_values_over_the_pipe() {
     });
     let connection = value_of(&h, "Connection");
     assert!(
-        connection.starts_with("Service running (pipe perfy-test-"),
+        connection.starts_with("Console host running (pipe perfy-test-"),
         "{connection}"
     );
     // Drives and adapters idle over the trace are behind "n idle ... hidden" (UIR-21).

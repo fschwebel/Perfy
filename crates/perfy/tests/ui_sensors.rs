@@ -1410,6 +1410,50 @@ fn one_source_without_its_device_is_counted_in_the_singular() {
     );
 }
 
+/// Item 623 (R-B-22, BC-3792): on a PC whose only GPU is AMD's, NVIDIA's library has nothing to read, so without an
+/// agent it is counted and worded as a source without its device, not as one that needs the agent; the Start button
+/// stays on the AMD library's row. Both themes.
+#[test]
+fn a_gpu_library_of_another_vendor_has_no_device_without_the_agent_in_both_themes() {
+    let mut s = status(true);
+    s.sources.push(SourceEntry {
+        source: SourceName::new("nvml").expect("name"),
+        status: SourceStatus::Unavailable {
+            reason: ReasonCode::NoAgentInSession,
+            detail: String::new(),
+        },
+    });
+    let inventory = perfy_wire::ui::InventorySnapshot {
+        taken_at: perfy_model::time::Timestamp::from_secs(1),
+        items: vec![perfy_wire::ui::InventoryItem {
+            key: perfy_wire::ui::InventoryKey::new("gpu.0.device").expect("key"),
+            value: "1002:7550".to_owned(),
+        }],
+    };
+    for look in [DARK, LIGHT] {
+        let h = sensors(
+            trace_source()
+                .with_status(s.clone())
+                .with_inventory(inventory.clone()),
+            look,
+            FixedLocal::new(facts(AgentOffer::Available)),
+        );
+        assert_eq!(
+            value_of(&h, "Sources summary"),
+            "1 of 4 sources Ok; 1 has no device on this computer; 1 needs the agent"
+        );
+        assert_eq!(value_of(&h, "nvml status"), "Unavailable");
+        assert_eq!(
+            value_of(&h, "nvml reason"),
+            "No NVIDIA GPU on this computer: this library has nothing to read."
+        );
+        assert_eq!(
+            value_of(&h, "adlx reason"),
+            "The Perfy agent is not running in this session."
+        );
+    }
+}
+
 /// Item 622 (BC-3783, BC-3784): a desktop without an ACPI thermal zone is counted with the sources without their
 /// device, and a source that is switched off is named by its own clause; the two faults of [`status`] (PawnIO
 /// exposed, the hardware sensors service not running) stay in the total as not Ok without a clause (DEC-167). The
@@ -1695,7 +1739,7 @@ fn each_collector_fact_is_stated_once_in_both_themes() {
             value_of(&h, "Configuration"),
             perfy::ui::pages::sensors::CONFIG_REJECTED
         );
-        let window = value_of(&h, "Health window");
+        let window = value_of(&h, "Service settings file");
         assert!(!window.contains("defaults"), "{window}");
     }
 }
@@ -2047,9 +2091,10 @@ fn a_merged_gpu_part_without_an_agent_is_worded_for_the_window_s_session() {
                 format!("{own} NVIDIA GPU (NVML): {own}"),
                 "{session:?}"
             );
+            // Item 623 (R-B-22): the fixture's only GPU is AMD's, so NVIDIA's library has no device.
             assert_eq!(
                 value_of(&about, "nvml reason"),
-                format!("{own} AMD GPU (ADLX): {own}"),
+                perfy::ui::pages::sensors::unused_library_line("no NVIDIA GPU"),
                 "{session:?}"
             );
             assert_eq!(

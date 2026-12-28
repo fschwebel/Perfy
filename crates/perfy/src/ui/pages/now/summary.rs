@@ -65,19 +65,25 @@ fn limiter_line(ui: &mut egui::Ui, model: &Model) {
     {
         // DEC-119: no live label while disconnected.
         if !model.live_values_shown() {
-            widgets::named_value(ui, "Limiter", NO_LIVE_VALUE, false);
+            widgets::named_value(ui, crate::ui::app::NOW_LIMITER_LINE, NO_LIVE_VALUE, false);
             return;
         }
         let label = model.now().and_then(|now| model.current_label(now));
         let Some(label) = label else {
-            widgets::named_value(ui, "Limiter", "Waiting for the classifier", false);
+            widgets::named_value(
+                ui,
+                crate::ui::app::NOW_LIMITER_LINE,
+                "Waiting for the classifier",
+                false,
+            );
             return;
         };
         let hover = glossary::label_hover(&label);
         // LA-26: the top bar's rule, the label's age alone.
         if let Some(text) = glossary::stale_label(&label) {
             widgets::dot(ui, widgets::warn_colour(ui));
-            widgets::named_value(ui, "Limiter", &text, false).on_hover_text(hover);
+            widgets::named_value(ui, crate::ui::app::NOW_LIMITER_LINE, &text, false)
+                .on_hover_text(hover);
             return;
         }
         // LUI-31: in the text colour, as the top bar's dot and the Timeline's neutral limiter lane.
@@ -88,7 +94,7 @@ fn limiter_line(ui: &mut egui::Ui, model: &Model) {
         let fps = model.current_fps();
         widgets::limiter_fields(
             ui,
-            "Limiter",
+            crate::ui::app::NOW_LIMITER_LINE,
             &glossary::limiter_fields(&label, &devices, fps),
             &glossary::label_line_with(&label, &devices, fps),
             &glossary::label_hover_with(&label, &devices),
@@ -208,7 +214,7 @@ fn foreground(model: &Model) -> String {
     match &model.processes {
         None => "waiting for process data".to_owned(),
         Some(Err(e)) => e.headline().to_owned(),
-        Some(Ok(None)) => "no process rows yet".to_owned(),
+        Some(Ok(None)) => "no process list received yet".to_owned(),
         Some(Ok(Some(top))) => {
             let data = &top.section.data;
             data.foreground

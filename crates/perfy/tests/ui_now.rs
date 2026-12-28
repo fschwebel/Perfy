@@ -2865,7 +2865,7 @@ fn an_estimated_value_says_so() {
                 .find(|n| {
                     n.accesskit_node()
                         .label()
-                        .is_some_and(|l| l.ends_with("Effective clock"))
+                        .is_some_and(|l| l.ends_with(perfy::ui::pages::now::CCD_CLOCK))
                         && n.value().is_some_and(|v| v.contains("GHz"))
                 })
                 .map(|n| n.accesskit_node().label().unwrap_or_default())
@@ -3697,8 +3697,8 @@ const LIVE_NAMES: [&str; 6] = [
     "Summary: CPU",
     "Summary: Memory",
     "Memory: Used",
-    "Limiter",
-    "Workload",
+    perfy::ui::app::NOW_LIMITER_LINE,
+    perfy::ui::app::LIMITER_LINE,
     "Game Mode",
 ];
 
@@ -3737,8 +3737,8 @@ fn now_shows_dashes_from_the_moment_the_service_is_lost() {
 fn now_shows_the_live_limiter_line() {
     for look in [DARK, LIGHT] {
         let h = source_harness(fixture_source(), look);
-        let line = value_of(&h, "Limiter");
-        assert_eq!(line, value_of(&h, "Workload"));
+        let line = value_of(&h, perfy::ui::app::NOW_LIMITER_LINE);
+        assert_eq!(line, value_of(&h, perfy::ui::app::LIMITER_LINE));
         assert!(!line.is_empty() && !line.contains("M6"), "{line}");
     }
 }
@@ -3746,7 +3746,7 @@ fn now_shows_the_live_limiter_line() {
 #[test]
 fn the_limiter_line_is_hidden_without_label_series() {
     let h = trace_harness(DARK);
-    assert!(!has_value(&h, "Limiter"));
+    assert!(!has_value(&h, perfy::ui::app::NOW_LIMITER_LINE));
 }
 
 #[test]
@@ -3755,7 +3755,10 @@ fn an_old_label_reads_as_stale() {
         let (mut h, clock) = clocked(fixture_source(), look);
         clock.advance_micros(6_000_000);
         h.run();
-        assert_eq!(value_of(&h, "Limiter"), "label stale (6\u{a0}s)");
+        assert_eq!(
+            value_of(&h, perfy::ui::app::NOW_LIMITER_LINE),
+            "label stale (6\u{a0}s)"
+        );
     }
 }
 
@@ -3868,7 +3871,7 @@ fn without_a_collector_now_shows_no_waiting_lines() {
             dropped: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         };
         let (h, _clock) = clocked(source, look);
-        for name in ["As of", "Limiter", "Game Mode"] {
+        for name in ["As of", perfy::ui::app::NOW_LIMITER_LINE, "Game Mode"] {
             assert!(!has_value(&h, name), "{name}");
         }
         let status = value_of(&h, "Now status");

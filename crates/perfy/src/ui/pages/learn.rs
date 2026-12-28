@@ -136,7 +136,7 @@ fn status_line(app: &App, has_facts: bool) -> Option<String> {
                  general topics show below."
             }
             Connection::Connecting => {
-                "Connecting to the service: the topics about this PC's hardware show once it has sent the \
+                "Connecting to the service: the topics about this PC's hardware will show once it has sent the \
                  inventory."
             }
             Connection::Connected { .. } => {

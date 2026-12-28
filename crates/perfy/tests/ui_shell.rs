@@ -812,9 +812,12 @@ fn the_workload_line_shows_the_live_label() {
             let (mut h, clock) = clocked_harness(TraceSource::new(trace), look);
             clock.advance_micros(tick.micros_since(last_tick(&common::trace())));
             h.run();
-            assert_eq!(value_of(&h, "Workload"), expected);
+            assert_eq!(value_of(&h, perfy::ui::app::LIMITER_LINE), expected);
             wait(&mut h, &clock, 6);
-            assert_eq!(value_of(&h, "Workload"), "label stale (6\u{a0}s)");
+            assert_eq!(
+                value_of(&h, perfy::ui::app::LIMITER_LINE),
+                "label stale (6\u{a0}s)"
+            );
         }
     }
 }
@@ -865,7 +868,10 @@ fn the_limiter_dots_take_the_text_colour() {
         h.run();
         let text = h.ctx.global_style().visuals.text_color();
         let shapes = h.output().shapes.clone();
-        for name in ["Workload", "Limiter"] {
+        for name in [
+            perfy::ui::app::LIMITER_LINE,
+            perfy::ui::app::NOW_LIMITER_LINE,
+        ] {
             let label = h.get_by_label(name).rect();
             // The dot nearest before the label (the connection state has its own dot further left).
             let dot = shapes
@@ -910,7 +916,10 @@ fn connecting_is_neutral_and_both_limiter_lines_agree() {
             dot_before(&h, "Connection"),
             Some(visuals(&h).weak_text_color())
         );
-        assert_eq!(value_of(&h, "Limiter"), value_of(&h, "Workload"));
+        assert_eq!(
+            value_of(&h, perfy::ui::app::NOW_LIMITER_LINE),
+            value_of(&h, perfy::ui::app::LIMITER_LINE)
+        );
     }
 }
 
@@ -955,12 +964,12 @@ fn the_limiter_lines_name_the_device_from_the_inventory() {
         let (mut h, clock) = clocked_harness(source, look);
         clock.advance_micros(tick.micros_since(last_tick(&common::trace())));
         h.run();
-        let line = value_of(&h, "Workload");
+        let line = value_of(&h, perfy::ui::app::LIMITER_LINE);
         assert_eq!(
             line,
             "Workload: Gaming   Limited by: GPU Test Radeon   High confidence"
         );
-        assert_eq!(value_of(&h, "Limiter"), line);
+        assert_eq!(value_of(&h, perfy::ui::app::NOW_LIMITER_LINE), line);
     }
 }
 
@@ -1010,14 +1019,18 @@ fn the_top_bar_leaves_the_time_offset_clear_at_the_narrowest_width() {
         let (mut h, clock) = clocked_harness(TraceSource::new(trace), look);
         clock.advance_micros(tick.micros_since(last_tick(&common::trace())));
         h.run();
-        let line = value_of(&h, "Workload");
+        let line = value_of(&h, perfy::ui::app::LIMITER_LINE);
         assert!(line.ends_with("Medium confidence"), "{line}");
         assert!(line.contains("Limited by: CPU (all cores)"), "{line}");
         assert!(in_the_top_bar(&h, "Medium confidence"), "1280 pt");
         h.set_size(egui::vec2(perfy::ui::MIN_WINDOW_SIZE[0], 900.0));
         h.run_steps(4);
         assert_eq!(over_the_offset(&h), Vec::<String>::new(), "{look:?}");
-        assert_eq!(value_of(&h, "Workload"), line, "the accessible value");
+        assert_eq!(
+            value_of(&h, perfy::ui::app::LIMITER_LINE),
+            line,
+            "the accessible value"
+        );
         h.set_size(egui::vec2(1280.0, 900.0));
         h.run_steps(4);
         assert!(in_the_top_bar(&h, "Medium confidence"), "wide again");
@@ -1042,7 +1055,7 @@ fn the_longest_live_label_is_cut_before_the_time_offset() {
         h.run_steps(4);
         assert_eq!(over_the_offset(&h), Vec::<String>::new(), "{look:?}");
         assert_eq!(
-            value_of(&h, "Workload"),
+            value_of(&h, perfy::ui::app::LIMITER_LINE),
             "Workload: Gaming   Capped by a frame limiter that keeps the CPU busy   High confidence"
         );
     }
@@ -1112,7 +1125,7 @@ fn each_page_keeps_its_own_scroll_offset() {
 fn the_workload_line_is_hidden_without_label_series() {
     for look in [DARK, LIGHT] {
         let h = trace_harness(look);
-        assert!(!has_value(&h, "Workload"));
+        assert!(!has_value(&h, perfy::ui::app::LIMITER_LINE));
     }
 }
 
@@ -2755,12 +2768,12 @@ fn the_limiter_line_names_the_drive_by_letter_and_medium() {
         let (mut h, clock) = clocked_harness(source, look);
         clock.advance_micros(tick.micros_since(last_tick(&common::trace())));
         h.run();
-        let line = value_of(&h, "Workload");
+        let line = value_of(&h, perfy::ui::app::LIMITER_LINE);
         assert_eq!(
             line,
             "Workload: Gaming   Limited by: Disk D: (HDD)   High confidence"
         );
-        assert_eq!(value_of(&h, "Limiter"), line);
+        assert_eq!(value_of(&h, perfy::ui::app::NOW_LIMITER_LINE), line);
         h.get_all_by_label("Limited by:")
             .next()
             .expect("the field name")
