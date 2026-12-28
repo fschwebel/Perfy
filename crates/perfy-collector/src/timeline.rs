@@ -231,10 +231,14 @@ pub(crate) mod seam {
     }
 }
 
-/// Whether the label group's ticks row of a block that starts in `[from, to)` was moved to quarantine: a `raw_ticks`
-/// row moved that starts there, which every label series of `series` lists among its quarantined blocks (a chunk is
-/// listed only by its own series; the quarantine table names no group for [`StoreView::quarantined`]). False without a
-/// series.
+/// Whether the label group's ticks row of a block that starts in `[from, to)` was moved to quarantine: a label series
+/// of `series` lists, among its quarantined blocks, one that starts there and is not a chunk
+/// ([`perfy_store::quarantine::QuarantinedBlock::chunk`] false: a `raw_ticks` row of the label group, which every label
+/// series' listing holds). Item 608 (BC-3763): a chunk listed at the start of another group's moved ticks row is not
+/// the label group's ticks row; before, a start was taken where any group's ticks row moved
+/// ([`StoreView::quarantined`] names no group) and every label series listed a row, chunk or not, so a block whose
+/// label chunks were all moved read as without known ticks. False without a series or without any ticks row moved
+/// there.
 fn ticks_row_moved(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -246,7 +250,6 @@ fn ticks_row_moved(
     if moved.is_empty() || series.is_empty() {
         return Ok(false);
     }
-    let mut starts: std::collections::BTreeSet<i64> = moved.iter().map(|q| q.ts.micros()).collect();
     for e in series {
         let listed = view
             .quarantined_blocks(
@@ -257,17 +260,19 @@ fn ticks_row_moved(
                 crate::advice_reads::MAX_MOVED_BLOCKS,
             )
             .map_err(ctx("quarantine"))?;
-        // Item 609 (BC-3570): a read cut at its bound may leave out the start sought, so it keeps every start, the
-        // block's ticks then taken as unknown rather than as none.
-        if listed.more {
-            continue;
+        if listed
+            .blocks
+            .iter()
+            .any(|q| !q.chunk && from <= q.ts && q.ts < to)
+        {
+            return Ok(true);
         }
-        let listed: std::collections::BTreeSet<i64> =
-            listed.blocks.iter().map(|q| q.ts.micros()).collect();
-        starts.retain(|s| listed.contains(s));
-        if starts.is_empty() {
+        // Every label series lists the group's ticks rows, so one listing read whole that holds none decides.
+        if !listed.more {
             return Ok(false);
         }
+        // Item 609 (BC-3570): a listing cut at its bound may leave out the row sought; the next series' listing may be
+        // whole (another series has other chunks), else the block's ticks are taken as unknown rather than as none.
     }
     Ok(true)
 }

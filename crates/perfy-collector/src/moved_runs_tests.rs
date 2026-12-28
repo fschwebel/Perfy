@@ -345,13 +345,31 @@ impl LabelStore {
 
     /// Inserts one `raw_ticks` quarantine row of the label group over each block `[start, end)` (s) of `blocks`.
     fn ticks_moved(&self, blocks: &[(i64, i64)]) {
+        self.rows_moved("raw_ticks", LABEL_GROUP.id, None, blocks);
+    }
+
+    /// Inserts one quarantine row of `origin`, of the sample group `group` and `series` (a chunk's), over each block
+    /// `[start, end)` (s) of `blocks`.
+    fn rows_moved(
+        &self,
+        origin: &str,
+        group: GroupId,
+        series: Option<perfy_model::identity::SeriesId>,
+        blocks: &[(i64, i64)],
+    ) {
         let conn = open(&self.db, Access::ReadWrite).expect("open");
         conn.execute_batch("BEGIN").expect("begin");
         for (start, end) in blocks {
             conn.execute(
                 "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
-                 VALUES (?1, 'raw_ticks', 0, 'spoiled', x'', ?2, NULL, ?3)",
-                (start * US, i64::from(LABEL_GROUP.id.0), end * US),
+                 VALUES (?1, ?2, 0, 'spoiled', x'', ?3, ?4, ?5)",
+                (
+                    start * US,
+                    origin,
+                    i64::from(group.0),
+                    series.map(|s| i64::from(s.0)),
+                    end * US,
+                ),
             )
             .expect("insert");
         }
@@ -562,4 +580,31 @@ fn a_label_block_whose_moved_ticks_row_lies_past_the_bound_reads_its_ticks_as_un
     let ticks = crate::timeline::block_ticks(&store.view(), &store.series(), (from * US, to * US))
         .expect("ticks");
     assert_eq!(ticks, crate::timeline::BlockTicks::Unreadable);
+}
+
+/// Item 608 (BC-3763): a label block whose every label chunk was moved, at the start of another group's moved ticks
+/// row, holds no known tick (its label ticks row was not moved), and reads its ticks as unknown once the label group's
+/// own ticks row of that start is moved too. Before, the other group's ticks row and the chunks listed at its start
+/// were taken as the label ticks row moved, and the block's whole extent read as not read.
+#[test]
+fn moved_label_chunks_at_another_groups_moved_ticks_row_leave_the_label_ticks_known() {
+    let store = LabelStore::build("moved-runs-608-ticks-row-chunk");
+    let block = (T0 + DAY + 12 * H, T0 + DAY + 16 * H);
+    for e in store.series() {
+        store.rows_moved("raw_chunk", LABEL_GROUP.id, Some(e.id), &[block]);
+    }
+    store.rows_moved("raw_ticks", G, None, &[block]);
+    let ticks = || {
+        crate::timeline::block_ticks(&store.view(), &store.series(), (block.0 * US, block.1 * US))
+            .expect("ticks")
+    };
+    let with_other_group = ticks();
+    store.ticks_moved(&[block]);
+    assert_eq!(
+        (with_other_group, ticks()),
+        (
+            crate::timeline::BlockTicks::None,
+            crate::timeline::BlockTicks::Unreadable
+        )
+    );
 }
