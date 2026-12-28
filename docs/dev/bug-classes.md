@@ -9046,7 +9046,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a tile's texts wrap to the rows they need (`live::block_growing`, up to `tile::MAX_LINE_ROWS`),
   lines that are long by nature reserve their rows (`Secondary::lines`), and `live::elided` says when a block was cut.
 - **Regression test**: `ui_tiles` `no_text_of_a_tile_is_cut` (every line of every tile at 1920, 1280 and 800 points
-  in both themes).
+  in both themes); `ui_power` `each_short_line_takes_one_row_from_840_points_and_is_never_cut` (item 620, the power
+  tile's reason line: one row at 840 points at 100 % and 130 %, no ellipsis at 640 points).
 - **Instances**:
   - LC-09 2026-10-15: the summary tiles' lines and title.
   - LD-08 2026-10-16: the Bottlenecks disk lane "Disk D: <HDD model>…" cut at 1 600 px at 150 %: a disk with
@@ -9054,6 +9055,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     hover; a GPU lane is cut below 1 067 points with its name on hover (LUI-30, kept). Tests
     `timeline::tests::disk_lanes_are_labelled_by_their_letters_and_medium`, `ui_timeline`
     `a_disk_lane_is_labelled_by_its_letters_and_medium_in_both_themes`.
+  - item 620 (4931989a), 2026-12-28, a test only: the power tile's new short reason line (`power::short_reason`) was
+    never cut.
 
 ### BC-2000 A catalogue series the service no longer collects shown as a failing reading
 
@@ -23121,15 +23124,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   the payload (`ui::start::run_guarded`, `ui/guard.rs` `message_of`, `perfy-agent/src/contain.rs` `panic_message`,
   `perfy-collect/src/frametiming/supervisor.rs`, `perfy-broker/src/setup/lib.rs`).
 - **Prevention**: `ui::start::PanicSite` (the file and line recorded by the hook), `End::Panic { at }` and
-  `ui::start::panic_text`.
+  `ui::start::panic_text`; at a page's and a part's boundary, `ui::guard::Caught` (the message and the place),
+  `Caught::detail` and `guard::MAX_CAUGHT_DETAIL` (item 580).
 - **Regression test**: default tier. perfy
   `ui::start::tests::the_detail_of_a_window_stopped_by_a_panic_names_its_file_and_line`,
   `the_detail_of_a_panic_keeps_the_crate_of_its_place_and_redacts_the_message`,
-  `a_long_panic_message_keeps_the_place_in_the_detail`.
+  `a_long_panic_message_keeps_the_place_in_the_detail`;
+  `ui::guard::tests::a_caught_panic_with_the_hook_names_its_place`,
+  `a_caught_message_is_redacted_as_the_start_failure_box_redacts_it`,
+  `a_long_caught_message_keeps_no_part_of_a_profile_folder` (a profile outside `\Users\`),
+  `a_caught_panic_in_a_dependency_names_its_place_from_the_crate_folder`; `ui_faults`
+  `a_page_that_panics_names_its_place_from_its_crate_folder`, `a_page_that_panics_shows_a_profile_folder_redacted`;
+  `ui_history_lanes` `a_failing_lanes_item_names_its_place_and_redacts_a_profile_folder_in_both_themes`;
+  `ui::source::session::tests::a_panic_in_the_source_is_reported_redacted_and_without_its_place`.
 - **Instances**:
   - item 578 (bbfa9d56, 9aab3fd0), 2026-12-22: the window's start-failure box and its line on standard error (fixed).
-  - Open (next step 580): a page's failure notice (`ui/guard.rs` `message_of`) shows the message alone; its
-    text is user-visible, so it needs its own wording decision.
+  - item 580 (a5a333dc, 4b9e7dde), 2026-12-28, fixed: `ui/guard.rs` `catch`, the page and part failure notices. The
+    technical detail held the payload's message alone, unredacted. It now holds the message redacted as
+    `ui::start::detail` redacts it (`ui::start::shown_text`) and the place recorded by the hook (`last_panic_site`,
+    `PanicSite::shown`).
+  - Changed in the same item, place not added: the session worker's boundary (`ui/source/session.rs`) now passes the
+    redacted message without a place, as `SourceError` Internal text.
   - Not checked: the agent's source failure cause (`perfy-agent/src/contain.rs` `panic_message`) and the collector's
     frame-timing supervisor (`perfy-collect/src/frametiming/supervisor.rs`).
 
@@ -24364,3 +24379,38 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the live line's two nodes, the developer pipe box, the settings-file node, the CCD clock cell.
   - item 623's review (3c95cef1), 2026-12-28: tests added for the legend and picker scroll bars, whose names
     `widgets::name_scroll_bars` finds through egui 0.37's bar ids.
+
+### BC-3828 A hint that replaces the reason of a missing value, so the only step shown does not bring the value
+
+- **Class**: a tile or line has two things to say about a value it cannot show: why it is missing, and a step the user
+  could take. The visible line names a step that cannot bring the value back while the real cause stays. Two forms: a
+  setting the user has not made yet replaces the reason, which moves to the hover text; or the reason names a remedy
+  (start a service, install a component) that does not cover this case, such as a device the service has no source
+  for.
+- **Seen in**: the live text audit of 2026-12-23 (A-03), item 620. With no power supply chosen (the default, item 220),
+  Now's Power (estimated) tile read "No estimate" and "Choose your power supply in Settings". The estimate was missing
+  because no Perfy agent ran in the session, so nothing read the graphics card's board power; choosing a supply gave no
+  estimate. The review of 4931989a found the second form: "Needs the Perfy agent" was shown for any card, also one the
+  agent cannot read (an Intel card; the agent reads AMD cards through ADLX and NVIDIA cards through NVML).
+- **Search**: `rg -n "secondary = vec!\[" crates/perfy/src/ui` (code that rebuilds a tile's lines). Also look for hint
+  or link constants (`rg -n "HINT|_LINK" crates/perfy/src/ui`) and for remedy wordings
+  (`rg -n "Needs the Perfy agent|NEEDS_AGENT" crates/perfy/src/ui`) shown while a value is missing. For each one, check
+  that the reason stays visible while the value is missing, and that the step shown can bring the value on this device
+  (vendor, source present).
+- **Prevention**: while a value is missing, the visible line says why, in words a narrow tile can hold, and names a step
+  only when that step can bring the value for this device. The full reason and any secondary step go to the hover text.
+  A hint takes the visible line only beside a value it would improve.
+- **Regression test**: default tier, perfy `ui_power`
+  `without_the_agent_the_tile_says_the_gpu_power_needs_it_in_both_themes`,
+  `without_the_agent_a_card_it_cannot_read_is_not_said_to_need_it_in_both_themes` and
+  `each_missing_input_gives_its_short_line_and_the_full_reason_in_the_hover` (this one reads the shown tooltip: the
+  hint after the reason without a supply, no hint with one); perfy
+  `ui::power::tests::a_missing_board_power_names_the_agent_only_for_a_card_it_reads`.
+- **Instances**:
+  - item 620 (4931989a), 2026-12-28, fixed: `ui/pages/now/power_tile.rs` `tile_with`.
+  - item 620's review (b33ee23e), 2026-12-28, fixed: `ui/power.rs` `short_reason` named the agent for a card of any
+    vendor; it now checks the PCI vendor (`agent_may_read`).
+  - Checked and left as they are: Measurements' power chart (`ui/pages/history/power.rs`), which shows the missing
+    input ("No estimate for 5 min of it: ...") and the assumed supply with its `CHOOSE_LINK` side by side; Now's
+    Frames tile (`strip.rs`), which keeps its Reason line.
+  - Not checked: the cards' `NEEDS_AGENT` in `ui/pages/now/cards.rs` and `summary.rs`.
