@@ -1,7 +1,9 @@
-//! Item 637 (SPAN-LISTS-BOUND, BC-3771): the CPU series reads of the cool-start clock and of the cross scan's clocks
+//! Item 637 (SPAN-LISTS-BOUND, BC-3771, BC-3875): the CPU series reads of the cool-start clock and of the cross scan
 //! hold a bounded number of not-read spans whatever the catalogue holds: the cross scan's clock read stops at the first
-//! series whose read gives a span (one read's spans), and the cool-start clock keeps one cause per run of a day (at
-//! most `COOL_STARTS_MAX`). The bounds are checked by counts (reads made, causes held), never by timings.
+//! series whose read gives a span (one read's spans), its label read stops past `timeline::LABEL_SPANS_MAX` spans, the
+//! cool-start clock keeps one cause per run of a day (at most `COOL_STARTS_MAX`), and the clock reads keep the series of
+//! at most `CLOCK_PACKAGES_MAX` packages. The bounds are checked by counts (reads made, spans and causes held,
+//! packages), never by timings.
 
 use super::*;
 use perfy_model::frame::{GroupFrame, GroupId, Sample, SampleFlags};
@@ -26,22 +28,35 @@ fn ts(s: i64) -> Timestamp {
 /// each with a sample at `T0` and one at `T0 + DAY`, and a moved ticks row of the group over each of `rows` (`[from,
 /// to)` s): a read of each series over a row gives a span. The database's path.
 pub(crate) fn cpu_store(dir: &TestDir, n: u16, rows: &[(i64, i64)]) -> PathBuf {
+    series_store(dir, G, &[("cpu.tctl", "pawnio")], n, rows)
+}
+
+/// [`cpu_store`] with the group `group` and, for each CPU package 0 to `n - 1`, a series of each (metric, source) of
+/// `series`.
+fn series_store(
+    dir: &TestDir,
+    group: GroupId,
+    series: &[(&str, &str)],
+    n: u16,
+    rows: &[(i64, i64)],
+) -> PathBuf {
     let db = dir.join("perfy.db");
     let mut w = Writer::new(
         open(&db, Access::ReadWrite).expect("open"),
         StagePolicy::default(),
     );
     crate::analytics::tests::no_flush(&w);
-    w.register_group(G, "1s", US).expect("group");
+    w.register_group(group, "1s", US).expect("group");
     let ids: Vec<_> = (0..n)
-        .map(|k| {
-            let d = metrics::desc("cpu.tctl", EntityKey::cpu_package(k), "pawnio").expect("series");
-            w.register_series(&d, G, ts(T0)).expect("register")
+        .flat_map(|k| series.iter().map(move |(m, source)| (k, *m, *source)))
+        .map(|(k, m, source)| {
+            let d = metrics::desc(m, EntityKey::cpu_package(k), source).expect("series");
+            w.register_series(&d, group, ts(T0)).expect("register")
         })
         .collect();
     for t in [T0, T0 + DAY] {
         w.accept(&GroupFrame {
-            group: G,
+            group,
             tick: ts(t),
             samples: ids
                 .iter()
@@ -66,7 +81,7 @@ pub(crate) fn cpu_store(dir: &TestDir, n: u16, rows: &[(i64, i64)]) -> PathBuf {
         conn.execute(
             "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
              VALUES (?1, 'raw_ticks', 0, 'bad checksum', x'', ?2, NULL, ?3)",
-            (from * US, i64::from(G.0), to * US),
+            (from * US, i64::from(group.0), to * US),
         )
         .expect("insert");
     }
@@ -97,10 +112,106 @@ fn the_cross_scans_clock_read_stops_at_the_first_series_whose_read_gives_a_span(
     );
 }
 
+/// Review 637-robustness-1: 300 `label.clock.reference` series (one per CPU package entity) with 64 moved ticks rows of
+/// the label group in a cross-scan block, 19,200 spans: the block's label read stops at the read that would take it
+/// past `LABEL_SPANS_MAX` (16,384) spans, the 257th, with an error the cross scan takes as the block unreadable; before,
+/// it read all 300 series and returned their 19,200 spans in one list.
+#[test]
+fn the_cross_scans_label_read_stops_past_its_bound_of_spans() {
+    let dir = TestDir::new("span-lists-637-labels");
+    let rows: Vec<(i64, i64)> = (0..64)
+        .map(|k| (T0 + 600 + 100 * k, T0 + 602 + 100 * k))
+        .collect();
+    let label = perfy_collect::groups::LABEL_GROUP.id;
+    let db = series_store(
+        &dir,
+        label,
+        &[(record::REFERENCE_METRIC, record::SOURCE)],
+        300,
+        &rows,
+    );
+    let view = StoreView::open(&db).expect("view");
+    let entries = view.series().expect("catalogue");
+    let mut reads = SeriesReads::plain();
+    let read = crate::timeline::stored_labels(
+        &view,
+        &entries,
+        (ts(T0), ts(T0 + 4 * 3_600)),
+        scan_metric,
+        &mut reads,
+    );
+    assert_eq!(
+        (
+            reads.made,
+            read.err()
+                .is_some_and(|e| e.starts_with("labels: more than"))
+        ),
+        (crate::timeline::LABEL_SPANS_MAX / 64 + 1, true)
+    );
+}
+
+/// Review 637-robustness-1: under the bound, the label read of the same store with 8 moved rows returns every span of
+/// its 300 series (2,400), as before.
+#[test]
+fn under_its_bound_the_label_read_returns_every_span() {
+    let dir = TestDir::new("span-lists-637-labels-under");
+    let rows: Vec<(i64, i64)> = (0..8)
+        .map(|k| (T0 + 600 + 100 * k, T0 + 602 + 100 * k))
+        .collect();
+    let label = perfy_collect::groups::LABEL_GROUP.id;
+    let db = series_store(
+        &dir,
+        label,
+        &[(record::REFERENCE_METRIC, record::SOURCE)],
+        300,
+        &rows,
+    );
+    let view = StoreView::open(&db).expect("view");
+    let entries = view.series().expect("catalogue");
+    let read = crate::timeline::stored_labels(
+        &view,
+        &entries,
+        (ts(T0), ts(T0 + 4 * 3_600)),
+        scan_metric,
+        &mut SeriesReads::plain(),
+    )
+    .expect("labels");
+    assert_eq!(read.unread.len(), 2_400);
+}
+
+/// Review 637-robustness-2: a catalogue with the clock, load and temperature series of 300 CPU packages: the clock
+/// reads keep those of the lowest `CLOCK_PACKAGES_MAX` (16) package numbers, so the cross scan's per-second readings
+/// hold at most 16 packages; before, all 300.
+#[test]
+fn the_clock_reads_keep_the_series_of_the_lowest_packages() {
+    let dir = TestDir::new("span-lists-637-packages");
+    let db = series_store(
+        &dir,
+        G,
+        &[
+            ("cpu.freq.actual", "pdh-cpu"),
+            ("cpu.busy", "pdh-cpu"),
+            ("cpu.tctl", "pawnio"),
+        ],
+        300,
+        &[],
+    );
+    let view = StoreView::open(&db).expect("view");
+    let entries = view.series().expect("catalogue");
+    let ids = ClockSeries::of(&entries);
+    let packages = |v: &[(u16, &SeriesEntry)]| v.iter().map(|(p, _)| *p).collect::<BTreeSet<u16>>();
+    let lowest: BTreeSet<u16> = (0..CLOCK_PACKAGES_MAX as u16).collect();
+    assert_eq!(
+        (packages(&ids.freq), packages(&ids.busy), ids.temp.len()),
+        (lowest.clone(), lowest, CLOCK_PACKAGES_MAX)
+    );
+}
+
 /// All-core runs a day, one every 1,000 s from 01:00 UTC; the even ones start 2 s before 8 moved ticks rows of 2 s
-/// within their kept seconds, the odd ones meet none. With 300 CPU series (2,400 spans a read of the day, 720,000 for
-/// the day before item 637), the cool-start clock leaves out the 10 even runs, names the block of a CPU series, and
-/// reads the 10 others.
+/// within their kept seconds, the odd ones meet none. The cool-start clock reads the day once per series, so with
+/// `CLOCK_PACKAGES_MAX` (16) CPU series of the 300 kept, each read gives 80 spans (1,280 for the day; 24,000 over the 300
+/// series before review 637-robustness-2). It leaves out the 10 even runs, names the block of a CPU series, and reads
+/// the 10 others.
 #[test]
 fn the_cool_start_clock_of_many_cpu_series_leaves_out_each_run_a_span_meets() {
     let dir = TestDir::new("span-lists-637-cool");
@@ -137,6 +248,39 @@ fn the_cool_start_clock_of_many_cpu_series_leaves_out_each_run_a_span_meets() {
         ),
         (20, 10, 10, true),
         "{read:?}"
+    );
+}
+
+/// Review 637-tests-1: through `cool_start_clock` on the store of the test above, the day's reads give 1,280 spans
+/// (80 for each of the 16 CPU series kept) and its runs hold at most one cause each, 10 (those of the even runs).
+#[test]
+fn the_cool_start_clock_holds_one_cause_per_run_of_its_reads_spans() {
+    let dir = TestDir::new("span-lists-637-cool-held");
+    let starts: Vec<i64> = (0..20).map(|j| T0 + 3_600 + 1_000 * j).collect();
+    let rows: Vec<(i64, i64)> = starts
+        .iter()
+        .step_by(2)
+        .flat_map(|s| (0..8).map(move |i| (s + 2 + 5 * i, s + 4 + 5 * i)))
+        .collect();
+    let view = StoreView::open(&cpu_store(&dir, 300, &rows)).expect("view");
+    let entries = view.series().expect("catalogue");
+    let episodes: Vec<EpisodeSummary> = starts
+        .iter()
+        .map(|t| EpisodeSummary {
+            resource: ResourceRef::new(ResourceKind::CpuAll, "CPU"),
+            start: ts(*t),
+            end: ts(t + 600),
+            sustained: true,
+            tags: Tags::EMPTY,
+            workload: None,
+            top: Vec::new(),
+        })
+        .collect();
+    COOL_SPANS.with(|c| c.set((0, 0)));
+    cool_start_clock(&view, &entries, &episodes, ts(T0), ts(T0 + DAY)).expect("cool-start clock");
+    assert_eq!(
+        COOL_SPANS.with(std::cell::Cell::get),
+        (80 * CLOCK_PACKAGES_MAX, 10)
     );
 }
 

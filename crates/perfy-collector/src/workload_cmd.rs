@@ -1030,6 +1030,12 @@ fn package_of(entity: &str) -> Option<u16> {
     canonical.then(|| p.parse().ok()).flatten()
 }
 
+/// Item 637 (review 637-robustness-2, BC-3875): the CPU packages whose series [`ClockSeries`] reads at most, those of
+/// the lowest package numbers. A desktop or workstation has one or two; a crafted catalogue can name 65,536, and the
+/// cross scan's clock read keeps each package's reading of each second of its 4 h 15 min block (15,300 s times 10,000
+/// packages made about 153 million entries, computed).
+pub(crate) const CLOCK_PACKAGES_MAX: usize = 16;
+
 /// Each package's (load, clock MHz) of one second, by package number.
 type PackageClocks = BTreeMap<u16, (Option<f64>, Option<f64>)>;
 
@@ -1044,13 +1050,32 @@ fn clock_of(readings: &PackageClocks) -> Option<f64> {
 impl<'a> ClockSeries<'a> {
     /// `cpu.freq.actual` and `cpu.busy` of every package (#184, #193: the classifier reads the busiest package's
     /// clock), and their temperatures: Tctl (Ryzen Master SDK or PawnIO) and Intel's `cpu.temp.package`, and their
-    /// limits.
+    /// limits. Item 637 (review 637-robustness-2, BC-3875): only the series of the lowest [`CLOCK_PACKAGES_MAX`]
+    /// package numbers these series name, so that [`ClockSeries::read_kept`]'s per-second readings of each package
+    /// hold at most that many packages a second; before, every package the catalogue named was kept (up to 65,536).
     fn of(entries: &'a [SeriesEntry]) -> ClockSeries<'a> {
+        const METRICS: [&str; 6] = [
+            "cpu.freq.actual",
+            "cpu.busy",
+            "cpu.tctl",
+            "cpu.temp.package",
+            "cpu.temp.limit",
+            "cpu.htc.limit",
+        ];
+        let kept: BTreeSet<u16> = entries
+            .iter()
+            .filter(|e| METRICS.contains(&e.metric.as_str()))
+            .filter_map(|e| package_of(&e.entity))
+            .collect::<BTreeSet<u16>>()
+            .into_iter()
+            .take(CLOCK_PACKAGES_MAX)
+            .collect();
         let numbered = |metrics: &[&str]| -> Vec<(u16, &'a SeriesEntry)> {
             entries
                 .iter()
                 .filter(|e| metrics.contains(&e.metric.as_str()))
                 .filter_map(|e| Some((package_of(&e.entity)?, e)))
+                .filter(|(p, _)| kept.contains(p))
                 .collect()
         };
         let all = |metrics: &[&str]| numbered(metrics).into_iter().map(|(_, e)| e).collect();
@@ -1074,6 +1099,7 @@ impl<'a> ClockSeries<'a> {
     ) -> Result<BTreeSet<i64>, String> {
         let mut out = BTreeSet::new();
         for e in &self.limit {
+            crate::advice_cmd::checkpoint()?;
             let (points, unread) =
                 read_kept_spans(reads, view, e, (from, to), &|_| true, "temperature limits")?;
             if let Some(u) = unread.first() {
@@ -1119,7 +1145,9 @@ impl<'a> ClockSeries<'a> {
     /// Item 514 (BC-977): each read's spans of a block that does not decode and holds a kept second
     /// ([`read_kept_spans`]) go to `unread` as the read returns them; before, its seconds read as seconds without a
     /// clock or a temperature. Item 637 (BC-3771): `unread` checks them and drops them, and an error it returns ends
-    /// the read; before, the spans of every series read were gathered in a list returned with the clocks.
+    /// the read; before, the spans of every series read were gathered in a list returned with the clocks. BOUND of the
+    /// readings held: one clock and temperature a kept second, and each package's load and clock a kept second (at most
+    /// [`CLOCK_PACKAGES_MAX`] packages, [`ClockSeries::of`]).
     fn read_kept(
         &self,
         view: &StoreView,
@@ -1145,6 +1173,8 @@ impl<'a> ClockSeries<'a> {
         let temp_ids: Vec<(u16, &SeriesEntry)> = self.temp.iter().map(|e| (0, *e)).collect();
         for (ids, what) in [(busy_ids, 0), (freq_ids, 1), (&temp_ids, 2)] {
             for (package, e) in ids {
+                // Item 637: each series' read stops at the job's interrupt, as the series of a source can be many.
+                crate::advice_cmd::checkpoint()?;
                 let (points, spans) = read_kept_spans(reads, view, e, (from, to), &keep, "clocks")?;
                 unread(spans)?;
                 for p in points {
@@ -1402,6 +1432,21 @@ impl RunCauses {
 
     /// Gives each run that a span of `spans` meets and that none met before the cause of the first such span.
     fn mark(&mut self, spans: &[UnreadSpan]) {
+        #[cfg(test)]
+        COOL_SPANS.with(|c| {
+            let (seen, held) = c.get();
+            c.set((seen.saturating_add(spans.len()), held));
+        });
+        self.mark_spans(spans);
+        #[cfg(test)]
+        COOL_SPANS.with(|c| {
+            let (seen, held) = c.get();
+            c.set((seen, held.max(self.held())));
+        });
+    }
+
+    /// [`RunCauses::mark`] without the tests' count.
+    fn mark_spans(&mut self, spans: &[UnreadSpan]) {
         for u in spans {
             if self.open == 0 {
                 return;
@@ -1429,6 +1474,13 @@ impl RunCauses {
     fn held(&self) -> usize {
         self.cause.iter().flatten().count()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Review 637-tests-1: on this thread, the spans the cool-start clock's reads gave to [`RunCauses::mark`] and the
+    /// most causes a day's [`RunCauses`] held, so that a test counts what [`cool_start_clock`] holds.
+    pub(crate) static COOL_SPANS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// N3C-F11: the seconds of `windows` (sorted `[start, end)` ranges, merged) that contain `s`.
@@ -1556,6 +1608,7 @@ pub(crate) fn cool_start_clock(
         let mut plain = SeriesReads::plain();
         let mut references: BTreeMap<i64, f64> = BTreeMap::new();
         for e in &references_of {
+            crate::advice_cmd::checkpoint()?;
             let (points, unread) =
                 read_kept_spans(&mut plain, view, e, (lo, hi), &keep, "reference clock")?;
             left_out.mark(&unread);
@@ -1576,6 +1629,7 @@ pub(crate) fn cool_start_clock(
         })?;
         let mut limit_at: BTreeMap<i64, f64> = BTreeMap::new();
         for e in &limits {
+            crate::advice_cmd::checkpoint()?;
             let (points, unread) = read_kept_spans(&mut plain, view, e, (lo, hi), &keep, "limits")?;
             left_out.mark(&unread);
             for p in points {

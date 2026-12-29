@@ -3369,15 +3369,27 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       left out is named by. Before, both kept the spans of every CPU series read (a day's, or the block's) in a list,
       and the catalogue gives the number of CPU series without a cap: 10,000 series with 1,024 moved rows each made
       about 11.4 GB of spans before the 60 s deadline (computed, finding spans-1 of the security review of items 625,
-      608, 592, 616 and 617). Outside the evaluation, Compare's means (`compare_cmd::mean_of`, every temperature and
-      power series of a unit over its 4 h pieces) and `doctor`'s self-cost (6 reads) add each read's spans to a holder;
-      `timeline::stored_labels` returns the spans of each label series it reads over one range (a Compare piece or a
-      cross-scan block of at most 4 h, a timeline or Explain request), at most a read's bound per label series of the
-      catalogue that its caller asks for, as its callers use each span's block and cause. Tests of item 637:
+      608, 592, 616 and 617). The cross scan's label read of a block (`timeline::stored_labels`, the same 4 h 15 min
+      range) holds at most `timeline::LABEL_SPANS_MAX` (16,384) spans plus those of the read in hand: a read that would
+      take it past the bound ends it with an error, and the block's hours count as unreadable (review 637-robustness-1:
+      before, it held a read's bound per label series read, and the catalogue sets that number without a cap, one
+      `label.clock.reference` series per CPU package entity). The clock reads keep the series of the lowest
+      `workload_cmd::CLOCK_PACKAGES_MAX` (16) CPU package numbers, so the cross scan's per-second readings hold at most
+      16 packages a second (review 637-robustness-2: 15,300 s times 10,000 packages made about 153 million entries,
+      computed), and check the job's interrupt at each series read. Residual: the label points of a range are held one
+      per sample a series read returns, so their number follows the samples the store holds in the range, never a moved
+      row multiplied by the series. Outside the evaluation, Compare's means (`compare_cmd::mean_of`, every temperature
+      and power series of a unit over its 4 h pieces) and `doctor`'s self-cost (6 reads) add each read's spans to a
+      holder; `timeline::stored_labels` keeps the same bound for a Compare piece and a timeline or Explain request,
+      whose callers use each span's block, cause and kind. Tests of item 637:
       `span_lists_tests::the_cross_scans_clock_read_stops_at_the_first_series_whose_read_gives_a_span` (1 read of 300
-      CPU series with 64 moved rows, 300 before),
-      `the_cool_start_clock_holds_one_cause_per_run_whatever_the_reads_give` (100 causes for 1,000 reads of 1,024
-      spans), `each_run_keeps_the_cause_the_days_list_gave_it`,
+      CPU series with 64 moved rows, 300 before), `the_cross_scans_label_read_stops_past_its_bound_of_spans` (257 reads
+      of 300 label series with 64 moved rows each, 300 reads and 19,200 spans before),
+      `under_its_bound_the_label_read_returns_every_span`, `the_clock_reads_keep_the_series_of_the_lowest_packages` (16
+      of 300 packages), `the_cool_start_clock_holds_one_cause_per_run_whatever_the_reads_give` (100 causes for 1,000
+      reads of 1,024 spans), `the_cool_start_clock_holds_one_cause_per_run_of_its_reads_spans` (10 causes held through
+      `cool_start_clock` for the 1,280 spans its reads gave, 24,000 without the package bound),
+      `each_run_keeps_the_cause_the_days_list_gave_it`,
       `the_cool_start_clock_of_many_cpu_series_leaves_out_each_run_a_span_meets` and
       `compare_cmd::tests::compare_means_hold_their_not_read_spans_within_the_bound`. Tests:
       `eval_spans_tests::the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound` (6,000 spans of

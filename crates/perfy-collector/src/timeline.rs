@@ -646,6 +646,11 @@ fn record_field(metric: &str) -> bool {
     ) || role_field(metric)
 }
 
+/// Item 637 (review 637-robustness-1, BC-3771, BC-3875): the spans not read that one [`stored_labels`] call holds at
+/// most, every label series read together. A stored block gives one span per series and window, so an ordinary range
+/// holds a few per series; this many needs thousands of damaged or moved label blocks in one range.
+pub(crate) const LABEL_SPANS_MAX: usize = 16_384;
+
 /// The stored records of `[from, to)` from the label series whose metric `wanted` accepts, read through `reads`
 /// (item 504: the Advice cross scan reads only the series it uses and keeps their decoded blocks for its next blocks).
 /// A label's fields of the series not read are unset. ADVICE-PARTS (BC-1111): each point names its series by index
@@ -654,12 +659,15 @@ fn record_field(metric: &str) -> bool {
 /// seconds of a block of a series read that does not decode are left out and their span is returned
 /// ([`StoredRead::unread`]).
 ///
-/// Item 637 (BC-3771): BOUND of the spans returned: one read's bound (its corrupt rows plus 5,120 spans, item 609) per
-/// label series read, those of the label group that `wanted` accepts, whose number the catalogue gives (one per label
-/// field, package and resource of each source written; a crafted catalogue can hold more). The callers keep them for
-/// one range at a time (a Compare piece or a cross-scan block of at most 4 h, a timeline or Explain request) and
-/// need each span's block, cause and kind, so no holder replaces them; the range's label points are held beside them
-/// (`by_tick`), one per series and tick.
+/// Item 637 (BC-3771, BC-3875): BOUND of the spans returned: at most [`LABEL_SPANS_MAX`]; a read whose spans would take
+/// the call past it ends the call with an error (the cross scan takes the block as unreadable, a timeline, Explain or
+/// Compare request refuses with it), so the call holds at most [`LABEL_SPANS_MAX`] spans plus those of the read in
+/// hand (its corrupt rows plus 5,120, item 609). Review 637-robustness-1: before, the bound was a read's bound times
+/// the label series read, whose number the catalogue sets without a cap (one `label.clock.reference` series per CPU
+/// package entity); 10,000 such series with 1,024 moved rows of the label group each in one cross-scan block gave
+/// 10,240,000 spans (computed). The callers keep the spans for one range at a time (a Compare piece, a cross-scan block
+/// of at most 4 h 15 min, a timeline or Explain request) and need each span's block, cause and kind, so no holder
+/// replaces them. The range's label points are held beside them (`by_tick`), one per sample a series read returns.
 pub(crate) fn stored_labels(
     view: &StoreView,
     entries: &[perfy_store::catalogue::SeriesEntry],
@@ -677,6 +685,11 @@ pub(crate) fn stored_labels(
     for (k, (e, _)) in labels.iter().enumerate() {
         crate::advice_cmd::checkpoint()?;
         let read = reads.read_known(view, e, from, to).map_err(ctx("labels"))?;
+        if unread.len().saturating_add(read.unread.len()) > LABEL_SPANS_MAX {
+            return Err(format!(
+                "labels: more than {LABEL_SPANS_MAX} stored label blocks in the range could not be read"
+            ));
+        }
         unread.extend(read.unread);
         for p in read.points {
             by_tick
