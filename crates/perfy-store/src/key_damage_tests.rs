@@ -1,5 +1,6 @@
 //! Item 635: one damaged bit in a store, run through the daily jobs of the next two days and one past the raw retention,
-//! with none, one and three blocks of each group sealed between the damage and the first job, as the service seals them.
+//! with none, one and three blocks of each group sealed between the damage and the first job, as the service seals them;
+//! with a relabel in their place; and with a bounded history, one unit of work per call of the job.
 //!
 //! The rule: what the build before items 632 to 635 (commit cf1b17cc6) still read, rolled up or finished after a damage,
 //! this build does too. `tests/golden/one-damaged-bit-cf1b17cc6.txt` holds what that build kept for each damage of
@@ -18,6 +19,7 @@ use crate::testutil::{
 use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
+use perfy_model::time::Timestamp;
 use perfy_testkit::TestDir;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,9 +32,11 @@ const MINUTE: i64 = 60 * SECOND;
 /// What a build kept of the store: the valid samples of group 1 and of the label group that read with their own series'
 /// value and the process rows of group 1, read 4 h at a time after the jobs of two days (a read that fails gives none);
 /// then, after a job past the raw retention, the samples that the minute rollups of group 1 count, the seconds of the
-/// label rollups and the rows of the process aggregates, and how many of the three days' jobs ended without an error.
+/// label rollups, the rows of the process aggregates and what the hour rollups count (samples and seconds); then how many
+/// of the three days' jobs ended without an error, and how many ended at all. With a bounded history, all of them are read
+/// after the last job, of the day that it keeps, and the last number is that of the expired days still stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) struct Kept(pub(crate) [u64; 7]);
+pub(crate) struct Kept(pub(crate) [u64; 10]);
 
 impl Kept {
     pub(crate) fn at_least(self, other: Kept) -> bool {
@@ -116,6 +120,35 @@ impl Store {
         }
     }
 
+    /// Writes the labels of the newest block again, with their values, as a relabel does ([`crate::relabel::apply`]).
+    pub(crate) fn relabel(&self, w: &mut Writer) {
+        let start = BASE + 2 * DAY + 4 * HOUR;
+        let Ok(blob) = w.connection().query_row(
+            "SELECT data FROM raw_ticks WHERE sample_group = 10 AND block_start = ?1",
+            [start],
+            |r| r.get::<_, Vec<u8>>(0),
+        ) else {
+            return;
+        };
+        let ticks = crate::ticks::decode_ticks(&blob).expect("ticks");
+        let columns = self.labels.iter().map(|(series, value)| {
+            let sample = crate::chunk::ChunkSample {
+                value: Some(*value as i64),
+                flags: SampleFlags::NONE,
+            };
+            (*series, vec![sample; ticks.len()])
+        });
+        let block =
+            crate::seal::encode_block_from(LABELS, ts(start), &ticks, columns).expect("block");
+        let mut rewrite = crate::relabel::Rewrite::new(LABELS, ts(start), blob, 1);
+        rewrite.chunks = block
+            .chunks
+            .into_iter()
+            .map(|chunk| (chunk.series, Some(chunk), None))
+            .collect();
+        let _ = w.relabel_block(&rewrite);
+    }
+
     pub(crate) fn db(&self) -> PathBuf {
         self.dir.join("perfy.db")
     }
@@ -136,16 +169,22 @@ pub(crate) fn resumed(path: &Path) -> Result<Writer, String> {
     Ok(w)
 }
 
-/// What `w` reads of `store` now ([`Kept`]; the number of jobs is 0).
+/// What `w` reads of `store` now ([`Kept`]; the numbers of jobs are 0).
 pub(crate) fn kept(w: &Writer, store: &Store) -> Kept {
-    let ([raw, labels, procs], [rolled, labelled, proc_days]) = (reads(w, store), rolled(w, store));
-    Kept([raw, labels, procs, rolled, labelled, proc_days, 0])
+    let [raw, labels, procs] = reads(w, store, BASE);
+    let [rolled, labelled, proc_days, hours] = rolled(w, store, BASE);
+    Kept([
+        raw, labels, procs, rolled, labelled, proc_days, hours, 0, 0, 0,
+    ])
 }
 
-/// The samples, the label samples and the process rows of [`Kept`].
-fn reads(w: &Writer, store: &Store) -> [u64; 3] {
+/// The samples, the label samples and the process rows of [`Kept`], from the day `from` on.
+fn reads(w: &Writer, store: &Store, from: i64) -> [u64; 3] {
     let conn = w.connection();
-    let windows = || (0..18).map(|k| (ts(BASE + k * 4 * HOUR), ts(BASE + (k + 1) * 4 * HOUR)));
+    let windows = || {
+        let blocks = (from - BASE) / (4 * HOUR)..18;
+        blocks.map(|k| (ts(BASE + k * 4 * HOUR), ts(BASE + (k + 1) * 4 * HOUR)))
+    };
     let samples = |ids: &[(SeriesId, f64)]| -> usize {
         ids.iter()
             .flat_map(|s| windows().map(move |range| (*s, range)))
@@ -176,24 +215,26 @@ fn reads(w: &Writer, store: &Store) -> [u64; 3] {
     ]
 }
 
-/// The rollups and the process aggregates of [`Kept`].
-fn rolled(w: &Writer, store: &Store) -> [u64; 3] {
+/// The rollups and the process aggregates of [`Kept`], from the day `from` on.
+fn rolled(w: &Writer, store: &Store, from: i64) -> [u64; 4] {
     let conn = w.connection();
-    let (from, to) = (ts(BASE), ts(BASE + 3 * DAY));
-    let rolled: u64 = store
-        .raw
-        .iter()
-        .map(|(s, _)| {
-            rollup::load(conn, *s, Level::L1, from, to).map_or(0, |r| {
-                r.days
-                    .iter()
-                    .flat_map(|(_, r)| r.rows.iter().map(|b| u64::from(b.count)))
-                    .sum()
+    let (from, to) = (ts(from), ts(BASE + 3 * DAY));
+    let numbers = |level: Level| -> u64 {
+        store
+            .raw
+            .iter()
+            .map(|(s, _)| {
+                rollup::load(conn, *s, level, from, to).map_or(0, |r| {
+                    r.days
+                        .iter()
+                        .flat_map(|(_, r)| r.rows.iter().map(|b| u64::from(b.count)))
+                        .sum()
+                })
             })
-        })
-        .sum();
-    let labelled: u64 =
-        label_rollup::load(conn, Some(w.block()), Level::L1, from, to).map_or(0, |r| {
+            .sum()
+    };
+    let labels = |level: Level| -> u64 {
+        label_rollup::load(conn, Some(w.block()), level, from, to).map_or(0, |r| {
             r.days
                 .iter()
                 .flat_map(|day| &day.buckets)
@@ -201,13 +242,47 @@ fn rolled(w: &Writer, store: &Store) -> [u64; 3] {
                     u64::from(b.seconds) + b.on.iter().map(|(_, n)| u64::from(*n)).sum::<u64>()
                 })
                 .sum()
-        });
-    let proc_days: i64 = conn
-        .query_row("SELECT coalesce(sum(rows), 0) FROM proc_day", [], |r| {
-            r.get(0)
         })
+    };
+    let proc_days: i64 = conn
+        .query_row(
+            "SELECT coalesce(sum(rows), 0) FROM proc_day WHERE day >= ?1",
+            [from.micros()],
+            |r| r.get(0),
+        )
         .unwrap_or(0);
-    [rolled, labelled, u64::try_from(proc_days).unwrap_or(0)]
+    [
+        numbers(Level::L1),
+        labels(Level::L1),
+        u64::try_from(proc_days).unwrap_or(0),
+        numbers(Level::L2) + labels(Level::L2),
+    ]
+}
+
+/// The days before `until` of which a tier with a retention still holds rows, added up over the tiers (a table that does
+/// not read counts as 1,000). Not the rows: their number changes with the compaction, which rests beside a damaged key.
+fn expired(w: &Writer, until: i64) -> u64 {
+    let tables = [
+        ("raw_ticks", "block_start"),
+        ("raw_chunk", "block_start"),
+        ("proc_block", "block_start"),
+        ("rollup", "day"),
+        ("label_rollup", "day"),
+        ("proc_day", "day"),
+    ];
+    tables
+        .into_iter()
+        .map(|(table, time)| {
+            let sql = format!(
+                "SELECT count(DISTINCT ({time} - {BASE}) / {DAY}) FROM {table} NOT INDEXED \
+                 WHERE {time} >= {BASE} AND {time} < {until}"
+            );
+            let days: rusqlite::Result<i64> = w.connection().query_row(&sql, [], |r| r.get(0));
+            days.ok()
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(1_000)
+        })
+        .sum()
 }
 
 /// Where a damage is: a record of a b-tree by row id, or a mark of `job_state` by name.
@@ -217,9 +292,21 @@ enum At {
     Mark(&'static str),
 }
 
-/// One flipped bit: whether the store is the compacted one, the blocks sealed after it, the record, its column, the part
-/// and the bit.
-type Damage = (bool, i64, At, usize, KeyPart, u32);
+/// What happens between a damage and the first job, and the retention of the jobs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Then {
+    /// So many more blocks sealed; the default policy, each job in one call.
+    Seals(i64),
+    /// The labels of the newest block written again with their values, as a relabel does; the default policy.
+    Relabel,
+    /// Nothing; every tier kept for 38 days, so that the last job deletes the first two days and keeps the third, and a
+    /// budget of zero: each call of a job does one unit of work.
+    Bounded,
+}
+
+/// One flipped bit: whether the store is the compacted one, what happens after it, the record, its column, the part and
+/// the bit.
+type Damage = (bool, Then, At, usize, KeyPart, u32);
 
 /// Changes the bit in the closed store at `path`; false when the value has no such bit.
 fn flip(path: &Path, (_, _, at, column, part, bit): Damage) -> bool {
@@ -229,10 +316,18 @@ fn flip(path: &Path, (_, _, at, column, part, bit): Damage) -> bool {
     }
 }
 
-/// Runs the jobs on a copy of `store` with `damage`, after `seals` blocks more; `None`: the value has no such bit. Without
-/// `repair`, the daily check of the keys changes nothing, as when it cannot repair them. With what the store reads before
-/// the jobs. A store that does not open for writing keeps nothing: the service does not start.
-fn run(store: &Store, damage: Option<Damage>, seals: i64, repair: bool) -> Option<Outcome> {
+/// Runs the daily job of `now` to its end: whether without an error; `None`: it was still pending after 400 calls.
+fn run_job(w: &mut Writer, now: Timestamp, policy: &JobPolicy) -> Option<bool> {
+    (0..400).find_map(|_| match w.run_daily(now, policy) {
+        Ok(report) => (!report.pending).then_some(true),
+        Err(_) => Some(false),
+    })
+}
+
+/// Runs the jobs on a copy of `store` with `damage`; `None`: the value has no such bit. Without `repair`, the daily check
+/// of the keys changes nothing, as when it cannot repair them. With what the store reads before the jobs. A store that
+/// does not open for writing keeps nothing: the service does not start.
+fn run(store: &Store, damage: Option<Damage>, then: Then, repair: bool) -> Option<Outcome> {
     let copy = TestDir::new("damage-case");
     let path = copy.join("perfy.db");
     std::fs::copy(store.db(), &path).expect("copy");
@@ -244,25 +339,52 @@ fn run(store: &Store, damage: Option<Damage>, seals: i64, repair: bool) -> Optio
     let Ok(mut w) = resumed(&path) else {
         return Some(([0; 3], Kept::default()));
     };
-    store.seal_more(&mut w, seals);
-    let before = reads(&w, store);
-    let mut ended = 0;
-    let mut job = |w: &mut Writer, at: i64| {
-        // A job that fails is run again a minute later.
-        ended += u64::from((0..2).any(|_| {
-            let now = ts(BASE + at);
-            if !repair {
-                w.without_key_check(now);
+    let mut policy = JobPolicy::default();
+    match then {
+        Then::Seals(blocks) => store.seal_more(&mut w, blocks),
+        Then::Relabel => store.relabel(&mut w),
+        Then::Bounded => {
+            policy = JobPolicy {
+                raw_days: Some(38),
+                l1_days: Some(38),
+                history_days: Some(38),
+                pass_budget: Some(std::time::Duration::ZERO),
+                ..policy
             }
-            w.run_daily(now, &JobPolicy::default()).is_ok()
-        }));
+        }
+    }
+    let before = reads(&w, store, BASE);
+    let (mut clean, mut ended) = (0, 0);
+    let mut job = |w: &mut Writer, at: i64| {
+        let now = ts(BASE + at);
+        // A job that fails is run again a minute later.
+        let mut outcome = Some(false);
+        for _ in 0..2 {
+            if outcome == Some(false) {
+                if !repair {
+                    w.without_key_check(now);
+                }
+                outcome = run_job(w, now, &policy);
+            }
+        }
+        clean += u64::from(outcome == Some(true));
+        ended += u64::from(outcome.is_some());
     };
     job(&mut w, 2 * DAY + 22 * HOUR);
     job(&mut w, 3 * DAY + 10 * HOUR);
-    let [raw, labels, procs] = reads(&w, store);
+    let mut read = reads(&w, store, BASE);
     job(&mut w, 40 * DAY + 10 * HOUR);
-    let [rolled, labelled, proc_days] = rolled(&w, store);
-    let after = Kept([raw, labels, procs, rolled, labelled, proc_days, ended]);
+    let (mut kept_from, mut left) = (BASE, 0);
+    if then == Then::Bounded {
+        kept_from = BASE + 2 * DAY;
+        read = reads(&w, store, kept_from);
+        left = expired(&w, kept_from);
+    }
+    let [raw, labels, procs] = read;
+    let [rolled, labelled, proc_days, hours] = rolled(&w, store, kept_from);
+    let after = Kept([
+        raw, labels, procs, rolled, labelled, proc_days, hours, clean, ended, left,
+    ]);
     Some((before, after))
 }
 
@@ -298,16 +420,20 @@ fn key_rows(store: &Store, compacted: bool) -> Vec<(&'static str, i64)> {
     rows
 }
 
-/// The blocks sealed between a damage of a block's key and the first job.
-const SEALS: [i64; 3] = [0, 1, 3];
+/// What happens between a damage of a block's key and the first job, on both stores.
+const SEALS: [Then; 3] = [Then::Seals(0), Then::Seals(1), Then::Seals(3)];
 
 /// Every damage of the slow test: each bit of the serial type and of the last 16 bytes of the value of
 /// - the group or series and the start of [`key_rows`], in the record and in the entry, and the low byte of the row id in
-///   the entry, each with [`SEALS`] blocks sealed after it, the others with none;
+///   the entry, each with [`SEALS`] after it, those of the label chunk on the store not compacted also with
+///   [`Then::Relabel`]; the others with nothing after it;
 /// - every other column of the first three of those rows;
 /// - every column of one row each of `series` (two), `metric` (two), `entity`, `sample_group` (two), `proc_instance`,
-///   `proc_image` and, on the compacted day, `rollup` and `label_rollup`, and of their entries in every index;
+///   `proc_image` and, on the compacted day, `rollup` and `label_rollup` (one of each level), and of their entries in
+///   every index;
 /// - the time of the marks of the daily steps and of group 1's seals.
+///
+/// Each of them on the compacted store also with [`Then::Bounded`].
 fn damages(store: &Store, compacted: bool) -> Vec<Damage> {
     let mut columns: Vec<(At, std::ops::Range<usize>)> = Vec::new();
     let mut row_ids = Vec::new();
@@ -357,21 +483,24 @@ fn damages(store: &Store, compacted: bool) -> Vec<Damage> {
     row("proc_image", 1, 2, &[("sqlite_autoindex_proc_image_1", 1)]);
     let mut marks = vec!["seal/1"];
     if compacted {
-        let rollup = store.id("SELECT id FROM rollup WHERE series = 2 AND level = 60");
-        row("rollup", rollup, 5, &[("sqlite_autoindex_rollup_1", 3)]);
-        let labels = store.id("SELECT id FROM label_rollup WHERE level = 60");
-        row(
-            "label_rollup",
-            labels,
-            4,
-            &[("sqlite_autoindex_label_rollup_1", 2)],
-        );
+        for level in [60, 3600] {
+            let of = |rows: &str| store.id(&format!("SELECT id FROM {rows} level = {level}"));
+            let numbers = of("rollup WHERE series = 2 AND");
+            row("rollup", numbers, 5, &[("sqlite_autoindex_rollup_1", 3)]);
+            let labels = of("label_rollup WHERE");
+            row(
+                "label_rollup",
+                labels,
+                4,
+                &[("sqlite_autoindex_label_rollup_1", 2)],
+            );
+        }
         marks.extend(["rollup", "compact", "proc_day", "label_rollup", "daily"]);
     }
     let bits = |at: At, column: usize| {
         (0..8)
-            .map(move |bit| (compacted, 0, at, column, KeyPart::Type, bit))
-            .chain((0..128).map(move |bit| (compacted, 0, at, column, KeyPart::Value, bit)))
+            .map(move |bit| (at, column, KeyPart::Type, bit))
+            .chain((0..128).map(move |bit| (at, column, KeyPart::Value, bit)))
     };
     let marks = marks.into_iter().map(|name| (At::Mark(name), 1));
     columns
@@ -379,14 +508,23 @@ fn damages(store: &Store, compacted: bool) -> Vec<Damage> {
         .flat_map(|(at, columns)| columns.clone().map(|column| (*at, column)))
         .chain(marks)
         .flat_map(|(at, column)| bits(at, column))
-        .chain(row_ids.iter().flat_map(|(at, column)| {
-            (0..8).map(|bit| (compacted, 0, *at, *column, KeyPart::Value, bit))
-        }))
-        .flat_map(|case| {
-            let seals: &[i64] = if is_key(&keys, &case) { &SEALS } else { &[0] };
-            seals
+        .chain(
+            row_ids
                 .iter()
-                .map(move |n| (case.0, *n, case.2, case.3, case.4, case.5))
+                .flat_map(|(at, column)| (0..8).map(|bit| (*at, *column, KeyPart::Value, bit))),
+        )
+        .flat_map(|(at, column, part, bit)| {
+            let case = |then: Then| (compacted, then, at, column, part, bit);
+            let key = is_key(&keys, &case(Then::Bounded));
+            let label = is_key(&keys[7..], &case(Then::Bounded));
+            let mut after = if key {
+                SEALS.to_vec()
+            } else {
+                vec![Then::Seals(0)]
+            };
+            after.extend((label && !compacted).then_some(Then::Relabel));
+            after.extend(compacted.then_some(Then::Bounded));
+            after.into_iter().map(case).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -431,19 +569,28 @@ fn run_all(cases: &[Damage], repair: bool) -> BTreeMap<Damage, Outcome> {
 
 /// The start of a line of the golden file: a record's column and part.
 fn line(case: &Damage) -> String {
-    let (compacted, seals, at, column, part, _) = case;
+    let (compacted, then, at, column, part, _) = case;
     let at = match at {
         At::Row(btree, id) => format!("{btree} {id}"),
         At::Mark(name) => format!("mark {name}"),
     };
     let day = if *compacted { "compacted" } else { "blocks" };
-    format!("{day}+{seals} {at} {column} {part:?}")
+    format!("{day}+{} {at} {column} {part:?}", name(*then))
+}
+
+/// The name of `then` in the golden file.
+fn name(then: Then) -> String {
+    match then {
+        Then::Seals(blocks) => blocks.to_string(),
+        Then::Relabel => "relabel".to_owned(),
+        Then::Bounded => "bounded".to_owned(),
+    }
 }
 
 /// The outcomes that differ from the undamaged stores' as the lines of the golden file, with the bits whose damage left the
 /// same.
 fn golden(outcomes: &BTreeMap<Damage, Outcome>, whole: &Whole) -> String {
-    let mut lines: BTreeMap<(String, [u64; 7]), Vec<String>> = BTreeMap::new();
+    let mut lines: BTreeMap<(String, [u64; 10]), Vec<String>> = BTreeMap::new();
     for (case, (_, after)) in outcomes {
         if *after != whole[&case.1] {
             lines
@@ -476,11 +623,11 @@ fn before() -> BTreeMap<(String, u32), Kept> {
         .collect()
 }
 
-/// What an undamaged store keeps, by the blocks sealed more.
-type Whole = BTreeMap<i64, Kept>;
+/// What an undamaged store keeps, by what happens before the jobs.
+type Whole = BTreeMap<Then, Kept>;
 
 /// The cases of `outcomes` that keep less than the build before, or count more than an undamaged store holds where it did
-/// not (a block read twice through an entry of another row).
+/// not (a block read twice through an entry of another row, an expired day still stored).
 fn worse(outcomes: &BTreeMap<Damage, Outcome>, whole: &Whole) -> Vec<(Damage, Kept, Kept)> {
     let before = before();
     outcomes
@@ -502,22 +649,23 @@ fn worse(outcomes: &BTreeMap<Damage, Outcome>, whole: &Whole) -> Vec<(Damage, Ke
 fn undamaged() -> Whole {
     let stores = [false, true].map(|compacted| store("undamaged", compacted));
     SEALS
-        .iter()
-        .map(|seals| {
+        .into_iter()
+        .chain([Then::Relabel, Then::Bounded])
+        .map(|then| {
             let [a, b] = stores
                 .each_ref()
-                .map(|store| run(store, None, *seals, true).expect("no damage").1);
+                .map(|store| run(store, None, then, true).expect("no damage").1);
             assert_eq!(a, b);
-            (*seals, a)
+            (then, a)
         })
         .collect()
 }
 
-/// How many damages cost something, by whether they are in a key and by the blocks sealed after them.
+/// How many damages cost something, by whether they are in a key and by what happens after them.
 fn costly(outcomes: &BTreeMap<Damage, Outcome>, whole: &Whole) -> String {
     let stores = [false, true].map(|compacted| store("damage-count", compacted));
     let keys = [false, true].map(|c| key_rows(&stores[usize::from(c)], c));
-    let mut counts: BTreeMap<(bool, i64), [usize; 2]> = BTreeMap::new();
+    let mut counts: BTreeMap<(bool, Then), [usize; 2]> = BTreeMap::new();
     for (case, (_, after)) in outcomes {
         let count = counts
             .entry((is_key(&keys[usize::from(case.0)], case), case.1))
@@ -527,17 +675,18 @@ fn costly(outcomes: &BTreeMap<Damage, Outcome>, whole: &Whole) -> String {
     }
     counts
         .iter()
-        .map(|((key, seals), [all, costly])| {
+        .map(|((key, then), [all, costly])| {
             let what = if *key { "keys" } else { "others" };
-            format!("{what}, {seals} seal(s) after: {costly} of {all} cost something; ")
+            format!("{what}+{}: {costly} of {all} cost something; ", name(*then))
         })
         .collect()
 }
 
 /// Bits 0, 2, 20 and 44 of the group or series and of the start of the key rows, and bit 0 of their serial types, in the
 /// record and in the entry (findings keys-1, keys-2 and keyrepair-1 of the security reviews among them), with a block
-/// sealed before the daily check (none on the compacted store): the store keeps at least what the build before did, and
-/// all that an undamaged one does but for the damages that nothing proves.
+/// sealed before the daily check (none on the compacted store), those of the label rows with a relabel before it (finding
+/// repair-final-3); and the same bits of the keys of the rollups with a bounded history (finding repair-final-1): the
+/// store keeps at least what the build before did, its jobs end, and most of the damages of the block tables cost nothing.
 #[test]
 fn a_damaged_copy_of_a_block_key_costs_no_more_than_before() {
     let whole = undamaged();
@@ -551,20 +700,31 @@ fn a_damaged_copy_of_a_block_key_costs_no_more_than_before() {
                     KeyPart::Type => case.5 == 0,
                     KeyPart::Value => [0, 2, 20, 44].contains(&case.5),
                 };
-                is_key(&rows, case) && bit && case.1 == i64::from(!compacted)
+                let rollup = match case.2 {
+                    At::Row("rollup", _) => (1..4).contains(&case.3),
+                    At::Row(btree, _) => btree == "sqlite_autoindex_rollup_1",
+                    At::Mark(_) => false,
+                };
+                bit && match case.1 {
+                    Then::Seals(blocks) => is_key(&rows, case) && blocks == i64::from(!compacted),
+                    Then::Relabel => true,
+                    Then::Bounded => rollup,
+                }
             })
         })
         .collect();
     let outcomes = run_all(&cases, true);
-    let costly = outcomes
-        .iter()
-        .filter(|(case, (_, after))| *after != whole[&case.1])
-        .count();
     assert_eq!(worse(&outcomes, &whole), Vec::new());
+    let costs: Vec<bool> = outcomes
+        .iter()
+        .filter(|(case, _)| case.1 != Then::Bounded)
+        .map(|(case, (_, after))| *after != whole[&case.1])
+        .collect();
+    let costly = costs.iter().filter(|costs| **costs).count();
     assert!(
-        outcomes.len() > 200 && costly < outcomes.len() / 5,
+        costs.len() > 200 && costly < costs.len() / 5,
         "{costly} of {}",
-        outcomes.len()
+        costs.len()
     );
 }
 
@@ -603,7 +763,7 @@ fn slow_the_jobs_hide_nothing_that_reads_beside_a_key_not_repaired() {
             let rows = key_rows(&store, compacted);
             damages(&store, compacted)
                 .into_iter()
-                .filter(move |case| is_key(&rows, case))
+                .filter(move |case| is_key(&rows, case) && SEALS.contains(&case.1))
         })
         .collect();
     let hidden: Vec<_> = run_all(&cases, false)

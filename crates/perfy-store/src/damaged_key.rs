@@ -140,7 +140,12 @@ impl LeftRows {
 /// The text of the log line and of the commands' reports.
 impl fmt::Display for LeftRows {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the store file is damaged, and the maintenance goes on past it")?;
+        // Notes alone may come from a read that failed.
+        f.write_str(if self.rows.is_empty() && self.more.is_empty() {
+            "the daily maintenance left out a part of its work"
+        } else {
+            "the store file is damaged, and the maintenance goes on past it"
+        })?;
         let reasons: BTreeSet<Why> = self
             .rows
             .iter()
@@ -215,12 +220,6 @@ fn index_of_time(table: &str) -> Option<&'static str> {
         "raw_ticks" => "sqlite_autoindex_raw_ticks_1",
         "raw_chunk" => "sqlite_autoindex_raw_chunk_1",
         "proc_block" => "sqlite_autoindex_proc_block_1",
-        "rollup" => "sqlite_autoindex_rollup_1",
-        "label_rollup" => "sqlite_autoindex_label_rollup_1",
-        "episode" => "episode_end",
-        "workload_session" => "workload_session_end",
-        "event" => "event_ts",
-        "system_event" => "sqlite_autoindex_system_event_1",
         _ => return None,
     })
 }

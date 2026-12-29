@@ -644,7 +644,6 @@ fn the_history_pass_reads_no_long_text_of_the_quarantine() {
         &conn,
         &HISTORY,
         BASE + 10 * DAY,
-        &mut LeftRows::default(),
         &crate::jobs::Deadline::none(),
     )
     .map_err(|e| e.to_string());
@@ -695,7 +694,6 @@ fn the_history_pass_reads_no_long_text_in_a_session_end() {
         &conn,
         &HISTORY,
         BASE + 10 * DAY,
-        &mut LeftRows::default(),
         &crate::jobs::Deadline::none(),
     )
     .map_err(|e| e.to_string());
@@ -1202,7 +1200,6 @@ fn a_recent_row_whose_index_entry_is_a_real_is_not_deleted_by_the_history_pass()
         &conn,
         &HISTORY,
         BASE + 10 * DAY,
-        &mut LeftRows::default(),
         &crate::jobs::Deadline::none(),
     )
     .map_err(|e| e.to_string());

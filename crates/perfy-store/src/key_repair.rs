@@ -59,14 +59,16 @@ const WRITE_MAX: Duration = Duration::from_secs(5);
 /// each day.
 const REST_DAYS: i64 = 10;
 
-/// The calls in which a repair may meet a busy file, a full disk or rows that changed meanwhile, before the check goes on
-/// without it until the next UTC day.
+/// The calls in which a walk or a repair of a table may meet an error (a failed read, a busy file, a full disk) or rows that
+/// changed meanwhile, before the check goes on without it until the next UTC day.
 const TRIES: u8 = 5;
 
 #[cfg(test)]
 thread_local! {
     /// Test seam: what a repair meets after the rebuild of the index.
     static MID: std::cell::Cell<Mid> = const { std::cell::Cell::new(Mid::Nothing) };
+    /// Test seam: the walks that fail with an I/O error before one goes on.
+    static WALK_FAILS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     /// Test seam: the limit in place of [`WRITE_MAX`].
     static LIMIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(WRITE_MAX) };
 }
@@ -288,7 +290,7 @@ pub struct KeyCheck {
     /// The comparison of the table once its walk met a damage, and the calls its repair had to give up in.
     whole: Option<Whole>,
     tries: u8,
-    /// The tables that hold a damaged key.
+    /// The tables that hold a damaged key, or could not be walked.
     unsound: Vec<&'static str>,
     /// The day's search by type was done ([`KeyCheck::first_search`]).
     searched: bool,
@@ -323,6 +325,8 @@ enum Walk {
     Sound,
     /// An entry is out of order, holds no pair of integers, does not read or differs from its record.
     Damaged,
+    /// Another entry stands at the place reached: rows were stored or deleted since the last call.
+    Moved,
     /// The deadline passed.
     Stopped,
 }
@@ -383,9 +387,9 @@ impl KeyCheck {
     /// `report`, and the check goes on with the next one. While `disk_full`, a repair waits for a later call and the
     /// steps go on without it.
     ///
-    /// `Err`: a repair met a busy file or a full disk. The caller ends the job, as when a step of it meets them, and the
-    /// next call tries again, [`TRIES`] times: the steps wait for the repair, since a rollup written before it stays
-    /// without the blocks it gives back.
+    /// `Err`: a repair met a busy file or a full disk, or the walk an error that is no damage (a failed read). The caller
+    /// ends the job, as when a step of it meets them, and the next call tries again, [`TRIES`] times: the steps wait for
+    /// the repair, since a rollup written before it stays without the blocks it gives back.
     pub(crate) fn run(
         &mut self,
         conn: &Connection,
@@ -409,12 +413,26 @@ impl KeyCheck {
                 match self.walk(conn, table, &catalogue, compared, deadline) {
                     Ok(Walk::Stopped) => return Ok(false),
                     Ok(Walk::Sound) => {}
+                    Ok(Walk::Moved) if self.tries < TRIES => {
+                        self.tries += 1;
+                        (self.seen, self.last) = (0, None);
+                        continue;
+                    }
+                    Ok(Walk::Moved) => {
+                        self.unsound.push(table.name);
+                        let why = "its rows changed during each walk".to_owned();
+                        report.unchecked.push((table.name, why));
+                    }
                     Ok(Walk::Damaged) => {
                         self.unsound.push(table.name);
                         if !rests(conn, table, day) {
-                            self.whole = Some(Whole::new());
+                            (self.whole, self.tries) = (Some(Whole::new()), 0);
                             continue;
                         }
+                    }
+                    Err(e) if self.tries < TRIES => {
+                        self.tries += 1;
+                        return Err(e);
                     }
                     Err(e) => {
                         self.unsound.push(table.name);
@@ -483,15 +501,20 @@ impl KeyCheck {
         compared: Compared,
         deadline: &Deadline,
     ) -> rusqlite::Result<Walk> {
+        #[cfg(test)]
+        if let Some(left) = WALK_FAILS.with(std::cell::Cell::get).checked_sub(1) {
+            WALK_FAILS.with(|n| n.set(left));
+            let error = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR);
+            return Err(rusqlite::Error::SqliteFailure(error, None));
+        }
         let mut walk = || -> rusqlite::Result<Walk> {
             let mut record = conn.prepare(&table.record())?;
             let mut st = conn.prepare(&table.entries())?;
             let mut rows = st.query((-1, self.seen.saturating_sub(1).max(0)))?;
             if self.seen > 0 {
-                // The last entry seen is in its place still; else (rows sealed in between) the comparison looks at all.
                 let found = rows.next()?.map(|r| key_at(r, 1)).transpose()?;
                 if found.flatten() != self.last {
-                    return Ok(Walk::Damaged);
+                    return Ok(Walk::Moved);
                 }
             }
             let mut steps = 0;
@@ -853,12 +876,15 @@ impl Whole {
     /// The right key of each row that differs, and every key with its row id as the repaired index will hold them; `Err`
     /// of the reason when one is not proven.
     ///
-    /// A copy is the damaged one when no block can have its key ([`Catalogue::possible`]), or when a row whose two copies
-    /// agree has it. The entry is it too when it does not lie between its two neighbours, provided that every entry of a
-    /// sound row is in its place and both neighbours are such entries. A record's key says nothing by its place: the
-    /// blocks sealed after a damage of the entry are inserted by the damaged key. When neither copy fails, the rows beside
-    /// the block decide ([`beside`]). A record is taken as damaged only when the rest of it reads as a block of the right
-    /// key ([`whole_block`]): a changed serial type shifts the values after it.
+    /// A copy is the damaged one when no block can have its key ([`Catalogue::possible`]). The entry is it too when a row
+    /// whose two copies agree has its key, or when it does not lie between its two neighbours, provided that every entry of
+    /// a sound row is in its place and both neighbours are such entries. The record is it when such a row that was stored
+    /// before (a smaller row id) has its key, since SQLite refuses a second row with a stored key. A row stored after it
+    /// proves nothing: with the entry damaged, a relabel does not find the row and stores another one with the right key.
+    /// Nor does the place of a record's key: the blocks sealed after a damage of the entry are inserted by the damaged
+    /// key. When neither copy fails, the rows beside the block decide ([`beside`]). A record is taken as damaged only when
+    /// the rest of it reads as a block of the right key ([`whole_block`]): a changed serial type shifts the values after
+    /// it.
     ///
     /// An entry that names no row, or a row that has its own entry, is the one of a row without an entry whose record holds
     /// the same key: the row id was the damaged value.
@@ -895,10 +921,9 @@ impl Whole {
             .flat_map(|d| <[Option<Key>; 2]>::from(copies(d)))
             .flatten()
             .collect();
-        let taken: HashSet<Key> = self
+        let taken: HashMap<Key, i64> = self
             .sound(&apart)
-            .map(|(key, _)| key)
-            .filter(|key| keys.contains(key))
+            .filter(|(key, _)| keys.contains(key))
             .collect();
         let moved = moved_starts(conn, &keys)?;
         let out_of_place = |at: usize, key: Key| {
@@ -912,27 +937,35 @@ impl Whole {
                 && !(before.is_none_or(|at| key_of(at) < Some(key))
                     && after.is_none_or(|at| Some(key) < key_of(at)))
         };
-        let usable = |key: &Key| catalogue.possible(table, *key) && !taken.contains(key);
+        let possible = |key: &Key| catalogue.possible(table, *key);
         let mut decided = Vec::with_capacity(self.different.len());
         for d in &self.different {
             check()?;
             let (entry, record) = copies(d);
             let place = d.entry.map(|(at, _)| at);
-            let right = match (entry.filter(usable), record.filter(usable)) {
+            let entry = entry.filter(|key| possible(key) && !taken.contains_key(key));
+            let record = record.filter(possible);
+            let holder = record.and_then(|key| taken.get(&key));
+            let right = match (entry, record) {
                 (Some(e), None) => Some(Right::Entry(e, d.record)),
-                (None, Some(r)) => Some(Right::Record(r)),
-                (None, None) => None,
-                (Some(e), Some(r)) if place.is_some_and(|at| out_of_place(at, e)) => {
+                (Some(e), Some(_)) if holder.is_some_and(|holder| *holder < d.id) => {
+                    Some(Right::Entry(e, d.record))
+                }
+                (None, Some(r)) if holder.is_none() => Some(Right::Record(r)),
+                (Some(e), Some(r))
+                    if holder.is_none() && place.is_some_and(|at| out_of_place(at, e)) =>
+                {
                     Some(Right::Record(r))
                 }
                 (Some(e), Some(r)) => {
                     let beside = |key: Key| beside(conn, table, &catalogue, &moved, key);
                     match (beside(e)?, beside(r)?) {
                         (Some(true), Some(false)) => Some(Right::Entry(e, d.record)),
-                        (Some(false), Some(true)) => Some(Right::Record(r)),
+                        (Some(false), Some(true)) if holder.is_none() => Some(Right::Record(r)),
                         _ => None,
                     }
                 }
+                (None, _) => None,
             };
             match right {
                 Some(Right::Entry(e, _)) if !whole_block(conn, table, d.id, e)? => {

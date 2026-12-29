@@ -1396,9 +1396,9 @@ impl Writer {
         std::sync::Arc::clone(&self.keys.stopping)
     }
 
-    /// Makes the line of the rows left since the last one, once the UTC day of `now` has none yet. Rows met later on that
-    /// day wait for the next day's line, without those the day's line named: the marks may have passed them, and no
-    /// later job would meet them again.
+    /// Makes the line of the rows left since the last one, once the UTC day of `now` has none yet. Rows met after the
+    /// day's line wait in memory for the line of the next daily job, without those the day's line named: a stop of the
+    /// service before it loses them until a step meets them again.
     fn report_left(&mut self, now: Timestamp) {
         let day = crate::rollup::day_start(now).micros();
         if self.left_line.as_ref().is_some_and(|(d, _)| *d == day) {

@@ -221,10 +221,9 @@ pub struct InstanceInfo {
 }
 
 /// The stored instances among `ids` (unknown ids are left out). Item 635 (BC-3747, BC-3804): the image name is decoded
-/// lossily (for display; the daily aggregates key an image by its id, [`instance_images`]), a pid, creation time,
-/// parent pid or time stored as a real is taken at its floor, and an instance whose pid, creation time, parent pid or
-/// times hold no number (a text, a blob, NULL, an infinite real) is left out as unknown (a parent that is not an
-/// integer is unknown), where `get` failed the whole read.
+/// lossily (for display; the daily aggregates key an image by its id, [`instance_images`]), and an instance whose pid,
+/// creation time, parent pid or times are not integers is left out as unknown (a parent that is not an integer is
+/// unknown), where `get` failed the whole read.
 pub fn instances(
     conn: &Connection,
     ids: impl IntoIterator<Item = i64>,

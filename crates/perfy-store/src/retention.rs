@@ -33,7 +33,6 @@
 //! keeps what the longer of the old and the new policy keeps ([`Grace`], [`policy_in_force`]). An Undo, a change
 //! back before `not_before`, therefore deletes nothing that the old policy keeps. [`pending_deletion`] tells the window what a change will delete and when.
 
-use crate::damaged_key::{LeftRows, whole_or_by_row};
 use crate::event::EventKind;
 use crate::failpoint;
 use crate::jobs::{JobError, JobPolicy, START_AFTER_MIDNIGHT_US, mark, set_mark};
@@ -186,14 +185,6 @@ fn recording_in_force(conn: &Connection, cutoff: i64) -> rusqlite::Result<Option
     Ok(None)
 }
 
-/// The deletes of every pass, for the test of their row by row form ([`crate::damaged_key`]).
-#[cfg(test)]
-pub(crate) fn deletes() -> impl Iterator<Item = &'static str> {
-    [LABEL_L1, L2, HISTORY]
-        .into_iter()
-        .flat_map(|pass| pass.delete.iter().copied())
-}
-
 /// The named parameter by which a statement of a pass names the row it keeps (item 192: by name, not by the
 /// statement's parameter count).
 const KEEP: &str = ":keep";
@@ -246,13 +237,14 @@ fn days_before(
 
 /// Runs `pass` up to `cutoff`: one transaction per UTC day with rows, committed with the mark, until `deadline`
 /// (asked before each day). Returns the days and the rows deleted, and false when the deadline passed before the
-/// last day (the next call lists the days that are left from the rows). A row whose delete meets an index entry that
-/// does not match it stays and goes to `left` (item 635, BC-3931, [`crate::damaged_key`]).
+/// last day (the next call lists the days that are left from the rows). A row whose delete meets an index entry that does
+/// not match it ends the pass with the error, at that day in every run. The row is not left in place as in the raw
+/// retention, which goes by its mark: its day would come first in every call, and a call that a budget ends after one day
+/// would never reach the next one (item 635, BC-3967).
 fn run_pass(
     conn: &Connection,
     pass: &Pass,
     cutoff: i64,
-    left: &mut LeftRows,
     deadline: &crate::jobs::Deadline,
 ) -> Result<(u64, u64, bool), JobError> {
     let (mut days, mut rows) = (0u64, 0u64);
@@ -266,60 +258,40 @@ fn run_pass(
             return Ok((days, rows, false));
         }
         let end = day.saturating_add(DAY_US);
-        let (deleted, kept, done) = whole_or_by_row(deadline, |by_row| {
-            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let mut deleted = 0u64;
-            for sql in pass.delete {
-                let n = by_row.delete(&tx, sql, |st| bind(st, &[day, end], keep))?;
-                deleted = deleted.saturating_add(n);
-            }
-            if !by_row.stopped() {
-                let done = mark(&tx, pass.key)?.map_or(end, |m| m.micros().max(end));
-                set_mark(&tx, pass.key, Timestamp::from_micros(done))?;
-            }
-            failpoint::hit(pass.point);
-            tx.commit()?;
-            Ok(deleted)
-        })?;
-        left.append(&kept);
-        rows = rows.saturating_add(deleted);
-        if !done {
-            return Ok((days, rows, false));
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        for sql in pass.delete {
+            let mut st = tx.prepare(sql)?;
+            bind(&mut st, &[day, end], keep)?;
+            rows = rows.saturating_add(st.raw_execute()? as u64);
         }
+        let done = mark(&tx, pass.key)?.map_or(end, |m| m.micros().max(end));
+        set_mark(&tx, pass.key, Timestamp::from_micros(done))?;
+        failpoint::hit(pass.point);
+        tx.commit()?;
         days = days.saturating_add(1);
         deadline.worked();
     }
     Ok((days, rows, true))
 }
 
-/// Deletes the image names that no instance and no process aggregate names, except `keep`; one whose delete meets an
-/// index entry that does not match it stays and goes to `left` (item 635, BC-3931).
-fn delete_unnamed_images(
-    conn: &Connection,
-    keep: &BTreeSet<i64>,
-    left: &mut LeftRows,
-) -> rusqlite::Result<u64> {
-    let (deleted, kept, _) = whole_or_by_row(&crate::jobs::Deadline::none(), |pass| {
-        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let unnamed: Vec<i64> = {
-            let mut st = tx.prepare(
-                "SELECT id FROM proc_image WHERE id NOT IN (SELECT image FROM proc_instance) \
-                 AND id NOT IN (SELECT image FROM proc_day)",
-            )?;
-            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
-        };
-        let mut deleted = 0u64;
-        {
-            let mut delete = tx.prepare("DELETE FROM proc_image WHERE id = ?1")?;
-            for id in unnamed.into_iter().filter(|id| !keep.contains(id)) {
-                let n = pass.delete_id(&tx, "proc_image", &mut delete, id)?;
-                deleted = deleted.saturating_add(n);
-            }
+/// Deletes the image names that no instance and no process aggregate names, except `keep`.
+fn delete_unnamed_images(conn: &Connection, keep: &BTreeSet<i64>) -> rusqlite::Result<u64> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let unnamed: Vec<i64> = {
+        let mut st = tx.prepare(
+            "SELECT id FROM proc_image WHERE id NOT IN (SELECT image FROM proc_instance) \
+             AND id NOT IN (SELECT image FROM proc_day)",
+        )?;
+        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let mut deleted = 0u64;
+    {
+        let mut delete = tx.prepare("DELETE FROM proc_image WHERE id = ?1")?;
+        for id in unnamed.into_iter().filter(|id| !keep.contains(id)) {
+            deleted = deleted.saturating_add(delete.execute([id])? as u64);
         }
-        tx.commit()?;
-        Ok(deleted)
-    })?;
-    left.append(&kept);
+    }
+    tx.commit()?;
     Ok(deleted)
 }
 
@@ -329,31 +301,29 @@ pub(crate) fn retain_history(
     conn: &Connection,
     cutoffs: &Cutoffs,
     keep_images: &BTreeSet<i64>,
-    left: &mut LeftRows,
     report: &mut HistoryReport,
     deadline: &crate::jobs::Deadline,
 ) -> Result<bool, JobError> {
-    let (_, rows, done) = run_pass(conn, &LABEL_L1, cutoffs.label_l1, left, deadline)?;
+    let (_, rows, done) = run_pass(conn, &LABEL_L1, cutoffs.label_l1, deadline)?;
     report.label_l1_rows_deleted = report.label_l1_rows_deleted.saturating_add(rows);
     if !done {
         return Ok(false);
     }
-    let (days, rows, done) = run_pass(conn, &L2, cutoffs.history, left, deadline)?;
+    let (days, rows, done) = run_pass(conn, &L2, cutoffs.history, deadline)?;
     report.l2_days_deleted = report.l2_days_deleted.saturating_add(days);
     report.l2_rows_deleted = report.l2_rows_deleted.saturating_add(rows);
     if !done {
         return Ok(false);
     }
-    let (days, rows, done) = run_pass(conn, &HISTORY, cutoffs.history, left, deadline)?;
+    let (days, rows, done) = run_pass(conn, &HISTORY, cutoffs.history, deadline)?;
     report.history_days_deleted = report.history_days_deleted.saturating_add(days);
     report.history_rows_deleted = report.history_rows_deleted.saturating_add(rows);
     if !done {
         return Ok(false);
     }
-    report.images_deleted =
-        report
-            .images_deleted
-            .saturating_add(delete_unnamed_images(conn, keep_images, left)?);
+    report.images_deleted = report
+        .images_deleted
+        .saturating_add(delete_unnamed_images(conn, keep_images)?);
     Ok(true)
 }
 

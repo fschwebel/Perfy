@@ -923,9 +923,8 @@ pub fn rewrite_pass(
         for (id, why) in corrupt {
             match blob.origin() {
                 Some((origin, time)) => {
-                    // Item 635 (BC-3804): a time that is not an integer (only a damaged file holds one) is taken
-                    // as `typed::time_of` takes it, else 0; read with `get::<i64>`, it failed the pass at every
-                    // start.
+                    // Item 635 (BC-3804): a time that is not an integer (only a damaged file holds one) is taken as
+                    // 0; read with `get::<i64>`, it failed the pass at every start.
                     let ts = conn
                         .query_row(
                             &format!("SELECT {time} FROM {table} WHERE id = ?1"),

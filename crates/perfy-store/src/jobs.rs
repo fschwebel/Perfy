@@ -764,30 +764,15 @@ fn retain(
         if deadline.stop() {
             return Ok(false);
         }
-        // Item 635 (BC-3931): as the raw days above.
-        let (n, left, done) = whole_or_by_row(deadline, |pass| {
-            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let n = pass.delete(
-                &tx,
-                "DELETE FROM rollup WHERE level = ?1 AND day >= ?2 AND day < ?3",
-                |st| {
-                    st.raw_bind_parameter(1, Level::L1.seconds())?;
-                    st.raw_bind_parameter(2, day)?;
-                    st.raw_bind_parameter(3, end)
-                },
-            )?;
-            if !pass.stopped() {
-                set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(end))?;
-            }
-            failpoint::hit(failpoint::RETENTION_MID);
-            tx.commit()?;
-            Ok(n)
-        })?;
-        report.left.append(&left);
-        report.l1_rows_deleted += n;
-        if !done {
-            return Ok(false);
-        }
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "DELETE FROM rollup WHERE level = ?1 AND day >= ?2 AND day < ?3",
+            (Level::L1.seconds(), day, end),
+        )?;
+        set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(end))?;
+        failpoint::hit(failpoint::RETENTION_MID);
+        tx.commit()?;
+        report.l1_rows_deleted += n as u64;
         deadline.worked();
     }
     // The history tier (#87): only when it is bounded, and only days that are rolled up, aggregated and labelled
@@ -802,7 +787,6 @@ fn retain(
             conn,
             &cutoffs,
             &keep.images,
-            &mut report.left,
             &mut report.history,
             deadline,
         );

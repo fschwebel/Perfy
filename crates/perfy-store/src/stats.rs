@@ -533,8 +533,8 @@ pub fn history_profile_of(
 }
 
 /// [`HistoryProfile::recording_share`]. The ticks are summed with `total()` (review 633-robustness-3: `sum()` failed
-/// with "integer overflow" past `i64`), NULL for a group without an integer count; a real block start in the window
-/// counts at its floor (`typed::time_at`), where `Option<i64>` failed the share.
+/// with "integer overflow" past `i64`), NULL for a group without an integer count. A first block start that is not an
+/// integer gives no share, where `Option<i64>` failed the read.
 fn recording_share(conn: &Connection, now: Timestamp) -> rusqlite::Result<Option<f64>> {
     let window = now.micros().saturating_sub(RECORDING_WINDOW_US);
     let (first, ticks): (Option<i64>, Option<f64>) = conn.query_row(

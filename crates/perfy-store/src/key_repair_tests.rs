@@ -201,6 +201,102 @@ fn a_damaged_entry_is_repaired_after_it_misled_the_blocks_sealed_after_it() {
     );
 }
 
+/// Finding repair-final-3 (BC-3963): the entry of a label chunk took another series, a relabel did not find the row and
+/// stored a second one with the right key, and the check finds the record's key held by that sound row. It was stored
+/// after the damaged one, so it proves nothing: the table is left as it is. The record of a chunk that took the key of
+/// a row stored after it looks the same and is left too.
+#[test]
+fn a_key_held_by_a_row_stored_later_proves_nothing() {
+    let store = store("key-repair-relabelled", false);
+    let outcomes: Vec<_> = [true, false]
+        .into_iter()
+        .map(|relabel| {
+            let copy = TestDir::new("key-repair-relabelled-copy");
+            let path = copy.join("perfy.db");
+            std::fs::copy(store.db(), &path).expect("copy");
+            if relabel {
+                let id = chunk(&store, LAST, NEWEST);
+                flip_key_bit(&path, index_of("raw_chunk"), id, 0, KeyPart::Value, SILENT);
+            } else {
+                let id = chunk(&store, 2, BASE + 4 * HOUR);
+                flip_key_bit(&path, "raw_chunk", id, 1, KeyPart::Value, 0);
+            }
+            let mut w = resumed(&path).expect("writer");
+            if relabel {
+                store.relabel(&mut w);
+            }
+            let before = keys(w.connection());
+            let (_, report) = check(w.connection(), &mut KeyCheck::default(), BASE);
+            (report, keys(w.connection()) == before)
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        vec![(refused("raw_chunk", NOT_PROVEN, REST_DAYS), true); 2]
+    );
+}
+
+/// Finding healthy-2: a block sealed between two calls of the walk of a sound store moves the entries it saw: the walk
+/// starts again, no table is compared whole, nothing is reported and the days may be compacted.
+#[test]
+fn a_block_sealed_during_the_walk_of_a_sound_store_is_no_damage() {
+    let store = store("key-repair-sealed-walk", false);
+    let path = store.db();
+    {
+        let conn = open(&path, Access::ReadWrite).expect("open");
+        fill(&conn, 3 * LOOK as i64);
+    }
+    let mut w = resumed(&path).expect("writer");
+    let mut state = KeyCheck::default();
+    let mut report = KeyRepairs::default();
+    let (mut done, mut sealed, mut whole) = (false, false, false);
+    for _ in 0..40 {
+        let deadline = Deadline::after(Some(Duration::ZERO));
+        done = state
+            .run(w.connection(), BASE, ALL, false, &deadline, &mut report)
+            .expect("check");
+        whole |= state.whole.is_some();
+        if done {
+            break;
+        }
+        if !sealed && state.seen > 0 {
+            store.seal_more(&mut w, 1);
+            sealed = true;
+        }
+    }
+    assert_eq!(
+        (done, sealed, whole, report, state.compacts()),
+        (true, true, false, KeyRepairs::default(), true)
+    );
+}
+
+/// Finding healthy-1: a walk that meets an I/O error ends the job's pass with it, and the next one walks again. An error
+/// that lasts lets the steps go on after five tries, reported as a check that failed, not as damage.
+#[test]
+fn a_walk_that_meets_an_error_is_tried_again() {
+    let store = store("key-repair-walk-error", false);
+    let w = resumed(&store.db()).expect("writer");
+    let mut runs = Vec::new();
+    for fails in [1, TRIES + 1] {
+        WALK_FAILS.with(|n| n.set(fails));
+        let mut state = KeyCheck::default();
+        let mut failed = 0;
+        let report = loop {
+            let (result, report, _) = check_meeting(w.connection(), &mut state, BASE, Mid::Nothing);
+            if result.is_ok() {
+                break report;
+            }
+            failed += 1;
+        };
+        let unchecked: Vec<_> = report.unchecked.iter().map(|(table, _)| *table).collect();
+        runs.push((failed, report.refused.len(), unchecked, state.compacts()));
+    }
+    assert_eq!(
+        runs,
+        vec![(1, 0, vec![], true), (TRIES, 0, vec!["raw_ticks"], false)]
+    );
+}
+
 /// Two damages in one table: a chunk's start in its entry, whose record is proven right, and the series of another
 /// chunk, which nothing proves. A rebuild of the index would settle the second one by its record, so the table is left
 /// as it is; the other table's damage is repaired.
@@ -241,16 +337,16 @@ fn a_table_with_one_key_not_proven_is_left_and_the_others_are_repaired() {
     );
 }
 
-/// A record that took the key of another row (the chunk of the next series at the same start), so that the index cannot
-/// be rebuilt while both have it, and the entry of a third chunk: both are repaired together, and every key is again
-/// what it was before the damages.
+/// A record that took the key of another row (the chunk of the series before it at the same start), so that the index
+/// cannot be rebuilt while both have it, and the entry of a third chunk: both are repaired together, and every key is
+/// again what it was before the damages.
 #[test]
 fn a_record_with_the_key_of_another_row_and_an_entry_are_repaired_together() {
     let store = store("key-repair-doubled", false);
     let path = store.db();
     let before = keys(&open(&path, Access::ReadWrite).expect("open"));
     let (doubled, other) = (
-        chunk(&store, 2, BASE + 4 * HOUR),
+        chunk(&store, 3, BASE + 4 * HOUR),
         chunk(&store, 1, BASE + 8 * HOUR),
     );
     flip_key_bit(&path, "raw_chunk", doubled, 1, KeyPart::Value, 0);

@@ -1550,6 +1550,93 @@ fn a_mark_that_does_not_read_stops_its_own_step_only() {
     );
 }
 
+/// Finding repair-final-1 (BC-3967): a store of three days, rolled up and compacted, with one flipped bit in the key of a
+/// row of its first day (the series of a record becomes one without a row at that time), and the job past every retention
+/// (30 days each) in calls of one unit of work: whether it ended without an error within 400 calls (`None`: still
+/// pending), and the days of level 60, of level 3600 and of raw ticks still stored.
+fn job_past_a_damaged_key(select: &str) -> (Option<bool>, [i64; 3]) {
+    use crate::key_damage_tests::{resumed, store};
+    use crate::testutil::{KeyPart, flip_key_bit};
+    let store = store("jobs-635-expired-key", false);
+    let path = store.db();
+    let mut w = resumed(&path).expect("writer");
+    w.run_daily(ts(BASE + 3 * DAY + HOUR), &JobPolicy::default())
+        .expect("first job");
+    drop(w);
+    let (table, condition) = select.split_once(' ').expect("table and condition");
+    let id = store.id(&format!("SELECT id FROM {table} WHERE {condition}"));
+    let column = if table == "rollup" { 2 } else { 1 };
+    assert!(flip_key_bit(&path, table, id, column, KeyPart::Value, 4));
+    let mut w = resumed(&path).expect("writer");
+    let policy = JobPolicy {
+        raw_days: Some(30),
+        l1_days: Some(30),
+        history_days: Some(30),
+        pass_budget: Some(std::time::Duration::ZERO),
+        ..JobPolicy::default()
+    };
+    let ended =
+        (0..400).find_map(
+            |_| match w.run_daily(ts(BASE + 40 * DAY + 10 * MINUTE), &policy) {
+                Ok(report) => (!report.pending).then_some(true),
+                Err(_) => Some(false),
+            },
+        );
+    let days = |sql: &str| one_id(w.connection(), &format!("SELECT count(DISTINCT {sql}"));
+    let stored = [
+        days("day) FROM rollup NOT INDEXED WHERE level = 60"),
+        days("day) FROM rollup NOT INDEXED WHERE level = 3600"),
+        days("block_start / 86400000000) FROM raw_ticks NOT INDEXED"),
+    ];
+    (ended, stored)
+}
+
+/// The history passes list their days from the stored rows, so a row left in place put its day first in every call: with
+/// a budget, the job never ended. A damaged key of a minute or of an hour rollup ends its pass with the error, as before
+/// item 635, with that day, the later ones and the tiers after it kept. The raw retention goes by its mark: the damaged row
+/// stays alone, the later days go and the job ends.
+#[test]
+fn a_damaged_key_of_an_expired_row_lets_the_job_end_in_every_tier() {
+    let day = format!("series = 2 AND day = {BASE}");
+    assert_eq!(
+        [
+            job_past_a_damaged_key(&format!("rollup level = 3600 AND {day}")),
+            job_past_a_damaged_key(&format!("rollup level = 60 AND {day}")),
+            job_past_a_damaged_key(&format!("raw_chunk series = 2 AND block_start = {BASE}")),
+        ],
+        [
+            (Some(false), [0, 3, 0]),
+            (Some(false), [3, 3, 0]),
+            (Some(true), [0, 0, 0]),
+        ]
+    );
+}
+
+/// Finding repair-final-2 (BC-3966): a quarantine row that does not read leaves the process aggregates of a new day as they
+/// were before item 635: the step does not read that table for a day without stored aggregates.
+#[test]
+fn a_quarantine_that_does_not_read_leaves_the_process_aggregates_going() {
+    let (dir, w) = damaged_writer("jobs-635-quarantine-unread", false, &[]);
+    w.connection()
+        .execute(
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES (?1, 'proc_block', 1, 'moved', x'00')",
+            [BASE - DAY],
+        )
+        .expect("moved row");
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::break_record_header(&path, "quarantine", 1);
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let (mut report, mut corrupt) = (crate::proc_jobs::ProcJobReport::default(), Vec::new());
+    let done = crate::proc_jobs::aggregate_days(&conn, ts(BASE + DAY), &mut report, &mut corrupt)
+        .map_err(|e| e.to_string());
+    let read = conn.query_row("SELECT count(ts) FROM quarantine", [], |_| Ok(()));
+    assert_eq!(
+        (read.is_err(), done, report.days_aggregated),
+        (true, Ok(()), vec![ts(BASE)])
+    );
+}
+
 /// One integer of a test query.
 fn one_id(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).expect(sql)

@@ -139,8 +139,8 @@ impl ProcCatalogue {
             }
             return Ok(Some(id));
         }
-        // Item 635 (review intern-1, BC-3804): `last_ts` as `typed::time_of` takes it (a real at its floor; a value of
-        // another type, which only a damaged file holds, as no committed time). Read with `get::<i64>`, a real there
+        // Item 635 (review intern-1, BC-3804): a `last_ts` that is not an integer, which only a damaged file holds, is
+        // no committed time. Read with `get::<i64>`, a real there
         // failed this lookup, and with it every group-1 frame whose process section listed the instance, at every
         // tick until the raw retention deleted the instance (about a day; with no raw retention, for as long as the
         // process ran). The next commit's `UPDATE ... WHERE last_ts < ?2` writes the column as an integer again.

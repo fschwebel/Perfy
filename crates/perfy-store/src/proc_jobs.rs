@@ -171,19 +171,18 @@ pub(crate) fn aggregate_days_within(
         }
         let (aggregates, mut bad) = aggregate_day(conn, day)?;
         let following = Timestamp::from_micros(day.micros() + DAY_US);
-        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         // Item 635 (review damage-3): a day that has its aggregates already (the mark was lost) keeps them unless every
-        // block of the day is still there: fewer blocks give smaller sums.
-        let kept = (!bad.is_empty()
-            || crate::quarantine::starts_in(
-                &tx,
-                crate::quarantine::Origin::ProcBlock,
-                day,
-                following,
-            )?)
-            && tx
-                .prepare("SELECT 1 FROM proc_day WHERE day = ?1")?
-                .exists([day.micros()])?;
+        // block of the day is still there: fewer blocks give smaller sums. A quarantine that does not read may hold one.
+        let stored = conn
+            .prepare("SELECT 1 FROM proc_day WHERE day = ?1")?
+            .exists([day.micros()])
+            .unwrap_or(false);
+        let moved = || {
+            let origin = crate::quarantine::Origin::ProcBlock;
+            crate::quarantine::starts_in(conn, origin, day, following).unwrap_or(true)
+        };
+        let kept = stored && (!bad.is_empty() || moved());
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         corrupt.append(&mut bad);
         if !kept {
             // Item 635: `proc_day.image` is written from the image id, which `instance_images` took from a stored

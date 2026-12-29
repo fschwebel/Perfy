@@ -784,9 +784,8 @@ pub(crate) const STRAY_ROWS: i64 = 256;
 /// its table for good; a row whose group or series is not an integer was never selected either. These rows are
 /// found by type: `typeof` reads the record header only, and each table's unique index on (group or series, block
 /// start) holds both columns, so the search reads the index, not the blobs. The time of a ticks row is its first
-/// tick when its blob decodes; otherwise the stored start as `typed::time_of` takes it (0, 1970-01-01, for such a
-/// real), else 0: a time no read range meets, so that no read shows a quarantined block at a time the row may not
-/// have held.
+/// tick when its blob decodes; otherwise the stored start when it is an integer, else 0 (1970-01-01): a time no read
+/// range meets, so that no read shows a quarantined block at a time the row may not have held.
 pub(crate) fn stray_rows(conn: &Connection) -> rusqlite::Result<Vec<CorruptRow>> {
     let tables = [
         (Origin::RawTicks, "raw_ticks", "sample_group"),

@@ -145,18 +145,15 @@ fn the_rows_that_stay_neither_repeat_nor_run_without_an_end() {
     );
 }
 
-/// The selects of the row by row deletes prepare for every delete of the retentions, on the index that holds the time.
+/// The selects of the row by row deletes prepare for every delete of the raw retention, on the index that holds the time.
 #[test]
-fn every_delete_of_the_retentions_goes_row_by_row() {
+fn every_delete_of_the_raw_retention_goes_row_by_row() {
     let (_dir, conn) = store(1, |_| {});
-    let refused: Vec<_> = crate::retention::deletes()
-        .chain(DELETE)
+    let refused: Vec<_> = DELETE
+        .into_iter()
         .chain([
             "DELETE FROM raw_chunk WHERE series IN (SELECT id FROM series) AND block_start >= ?1 AND block_start < ?2",
-            "DELETE FROM rollup WHERE level = ?1 AND day >= ?2 AND day < ?3",
         ])
-        // `proc_day` has no row ids: its one copy of a key cannot differ.
-        .filter(|sql| !sql.contains("proc_day"))
         .filter_map(|sql| {
             let (table, condition) = parts(sql);
             index_of_time(table)
@@ -173,6 +170,25 @@ fn every_delete_of_the_retentions_goes_row_by_row() {
         })
         .collect();
     assert_eq!(refused, Vec::new());
+}
+
+/// Finding healthy-1: notes alone, which a failed read gives too, do not say that the file is damaged; a row left does.
+#[test]
+fn a_note_alone_does_not_call_the_file_damaged() {
+    let mut left = LeftRows::default();
+    left.note("the search failed");
+    let note = left.to_string();
+    left.add(Why::KeyDiffers, "raw_chunk", 3);
+    assert_eq!(
+        (
+            note.as_str(),
+            left.to_string().starts_with("the store file is damaged")
+        ),
+        (
+            "the daily maintenance left out a part of its work; the search failed",
+            true
+        )
+    );
 }
 
 /// The rows named keep their bound, each row once, the others are counted, and each reason is given with its rows.
