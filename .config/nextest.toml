@@ -92,7 +92,7 @@ filter = "package(perfy-store) & test(/^relabel::tests::/) & not test(/(^|::)slo
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [[profile.default.overrides]]
-filter = "package(perfy-collector) & (test(=compare_cmd::tests::a_comparison_whose_inventory_reads_succeed_ends_a_run_of_failed_reads) | test(=compare_cmd::tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named) | test(=compare_cmd::tests::a_unit_across_the_boundary_is_left_out_of_both_sides) | test(=compare_cmd::tests::a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts) | test(=compare_cmd::tests::runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares))"
+filter = "package(perfy-collector) & (test(=compare_cmd::tests::a_comparison_whose_inventory_reads_succeed_ends_a_run_of_failed_reads) | test(=compare_cmd::tests::a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named) | test(=compare_cmd::tests::a_quarantine_page_that_does_not_read_changes_no_answer) | test(=compare_cmd::tests::a_unit_across_the_boundary_is_left_out_of_both_sides) | test(=compare_cmd::tests::a_unit_read_in_pieces_counts_what_one_read_over_its_span_counts) | test(=compare_cmd::tests::runs_before_and_after_a_change_compare_with_intervals_and_limiter_shares))"
 test-group = "compare-builds"
 
 [[profile.default.overrides]]
@@ -131,6 +131,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_quarantined_sample_chunk_keeps_the_labels_of_its_block_after_the_daily_job)
     | test(=relabel::tests::a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode)
     | test(=relabel::tests::a_rewrite_applied_twice_is_stale_the_second_time)
+    | test(=relabel::tests::a_relabel_of_a_store_whose_quarantine_does_not_read_gives_the_live_labels)
     | test(=relabel::tests::an_aged_f10d_store_is_relabelled_to_the_live_labels)
     | test(=relabel::tests::an_interrupted_relabel_resumes_to_the_same_end)
     | test(=relabel::tests::an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled)

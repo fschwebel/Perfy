@@ -1644,6 +1644,8 @@ fn published(statuses: Vec<ProviderStatus>, held: bool) -> Vec<ProviderStatus> {
 #[derive(Default)]
 struct StoreWatch {
     last_error: Option<String>,
+    /// The last line on a quarantine that does not read (`WriterStatus::quarantine_unread`).
+    quarantine_unread: Option<(i64, String)>,
     disk_full: bool,
     /// For `Diagnostics`.
     last_stage_commit: Option<perfy_model::time::Timestamp>,
@@ -1714,6 +1716,13 @@ impl StoreWatch {
             log.warn("store", line);
         }
         self.keys_repaired.clone_from(&st.keys_repaired);
+        // Security review quarantine-readers-1 (BC-3980): one line per UTC day while the quarantine does not read.
+        if let Some((_, line)) = &st.quarantine_unread
+            && st.quarantine_unread != self.quarantine_unread
+        {
+            log.warn("store", line);
+        }
+        self.quarantine_unread.clone_from(&st.quarantine_unread);
         // Item 632 (BC-3800): one line per UTC day on planner statistics in the store.
         if let Some((_, line)) = &st.statistics
             && st.statistics != self.statistics
@@ -2085,6 +2094,30 @@ mod store_watch_tests {
         };
         let mut watch = StoreWatch::default();
         for st in [left(1), left(1), left(2)] {
+            watch.check(&st, &log);
+        }
+        let levels: Vec<String> = memory
+            .lines()
+            .iter()
+            .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(levels, vec!["WARN".to_owned(); 2]);
+    }
+
+    /// Security review quarantine-readers-1 (BC-3980): a quarantine that does not read is logged at Warn once per UTC
+    /// day, and at no other level: the daily job did its work.
+    #[test]
+    fn the_store_watch_logs_an_unread_quarantine_once_per_day() {
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(Level::Warn);
+        log.add_target(Box::new(memory.clone()), Level::Warn, false);
+        let unread = |day: i64| WriterStatus {
+            quarantine_unread: Some((day, "the quarantine does not read".to_owned())),
+            ..WriterStatus::default()
+        };
+        let mut watch = StoreWatch::default();
+        for st in [unread(1), unread(1), unread(2)] {
             watch.check(&st, &log);
         }
         let levels: Vec<String> = memory

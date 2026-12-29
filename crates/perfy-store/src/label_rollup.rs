@@ -1660,10 +1660,26 @@ fn next_label_day(
 pub struct LabelJobReport {
     /// Days whose label rollups were written.
     pub days: Vec<Timestamp>,
+    /// The table of the rows moved to quarantine does not read, for this reason: the seconds of the days above around
+    /// each move that are no longer stored were left out, whatever was moved ([`crate::quarantine::raw_rows_of_groups`]).
+    pub quarantine_unread: Option<String>,
 }
 
-/// Writes (or writes again) both levels of the label rollups of `day` from its sealed per-second records, in the
-/// caller's transaction (the daily job). Returns the corrupt sealed rows met.
+/// What the daily job stores for a completed day ([`completed_day`]).
+struct CompletedDay {
+    /// `None`: the rollups that the day has already stay.
+    records: Option<Records>,
+    inputs: Inputs,
+    /// The corrupt sealed rows met.
+    corrupt: Vec<CorruptRow>,
+    /// [`LabelJobReport::quarantine_unread`].
+    quarantine_unread: Option<String>,
+}
+
+/// The per-second records of `day` from its sealed rows, for the daily job, which writes both levels of the day's label
+/// rollups from them. Read before the job's transaction: SQLite refuses every later write of a transaction in which a
+/// statement met a damaged page, and a page of the quarantine that does not read must not keep the day from being
+/// written (security review quarantine-readers-1, BC-3980).
 ///
 /// Item 529 (BC-977, BC-3491): the seconds of a block whose samples of an input that places a second in the rollups
 /// are unknown ([`leaves_seconds_out`]: the state, the workload, the tags or a role) are left out of the rollups
@@ -1675,7 +1691,7 @@ pub struct LabelJobReport {
 /// out: the mean confidence and the versions count the seconds that have one, as for a second without it. The rollups
 /// are written once per day and kept forever, so its seconds stay left out; the relabel never writes such a day again
 /// ([`write_day_if_whole`]).
-pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, JobError> {
+fn completed_day(conn: &Connection, day: Timestamp) -> Result<CompletedDay, JobError> {
     let inputs = read_inputs(conn)?;
     let (mut records, corrupt) = day_records(conn, None, &inputs, day)?;
     let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
@@ -1687,11 +1703,21 @@ pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, J
             .prepare("SELECT 1 FROM label_rollup WHERE day = ?1")?
             .exists([day.micros()])?
     {
-        return Ok(corrupt);
+        return Ok(CompletedDay {
+            records: None,
+            inputs,
+            corrupt,
+            quarantine_unread: None,
+        });
     }
-    records.leave_out(&unread_blocks(conn, &inputs, &corrupt, (day, end))?);
-    store_day(conn, day, &records, &inputs.resources)?;
-    Ok(corrupt)
+    let (spans, quarantine_unread) = unread_blocks(conn, &inputs, &corrupt, (day, end))?;
+    records.leave_out(&spans);
+    Ok(CompletedDay {
+        records: Some(records),
+        inputs,
+        corrupt,
+        quarantine_unread,
+    })
 }
 
 /// Item 529 (BC-3491): whether a block of the label series `metric` whose samples are unknown leaves its seconds out of
@@ -1711,17 +1737,21 @@ impl Field {
     }
 }
 
+/// Spans (µs, `[start, end)`) that the rollups leave out, and why the table of the rows moved to quarantine does not
+/// read, when it does not.
+type LeftOut = (Vec<(i64, i64)>, Option<String>);
+
 /// The spans (µs, `[start, end)`) of the blocks of `[from, to)` whose samples of an input that places a second in the
 /// rollups are unknown (item 529): those of `corrupt`, the rows a read of the range could not decode (each block from
 /// its start to its end, `relabel::block_end`), and those of the raw rows moved to quarantine ([`quarantined_spans`]).
 /// A ticks row counts for every input of its group; a chunk of `label.confidence` or `label.version` for none
-/// ([`Field::places_seconds`]).
+/// ([`Field::places_seconds`]). And why the quarantine does not read, when it does not ([`quarantined_spans`]).
 fn unread_blocks(
     conn: &Connection,
     inputs: &Inputs,
     corrupt: &[CorruptRow],
     range: (Timestamp, Timestamp),
-) -> Result<Vec<(i64, i64)>, JobError> {
+) -> Result<LeftOut, JobError> {
     let mut out = Vec::new();
     for c in corrupt {
         let (_, series, end) = crate::quarantine::raw_place(conn, c.origin, c.id)?;
@@ -1733,8 +1763,9 @@ fn unread_blocks(
             out.push((c.ts.micros(), end));
         }
     }
-    out.extend(quarantined_spans(conn, inputs, range)?);
-    Ok(out)
+    let (moved, quarantine_unread) = quarantined_spans(conn, inputs, range)?;
+    out.extend(moved);
+    Ok((out, quarantine_unread))
 }
 
 /// The spans (µs, `[start, end)`) of the raw rows moved to quarantine since schema v3 whose block meets `[from, to)`
@@ -1745,11 +1776,14 @@ fn unread_blocks(
 /// Item 633 (BC-3745): at most [`MAX_QUARANTINED_ROWS`] rows are read; past them, the seconds from the start of the
 /// last row read to the end of the range are one unknown span (the rows not read start there or later), so that the
 /// rollups leave them out instead of writing them as seconds without the label.
+///
+/// Second: why the quarantine's table does not read, when it does not; the spans are then those around its moves'
+/// events that are no longer stored ([`crate::quarantine::QuarantinedRawRead::unread`]).
 fn quarantined_spans(
     conn: &Connection,
     inputs: &Inputs,
     (from, to): (Timestamp, Timestamp),
-) -> Result<Vec<(i64, i64)>, JobError> {
+) -> Result<LeftOut, JobError> {
     let read = crate::quarantine::raw_rows_of_groups(
         conn,
         &inputs.groups,
@@ -1761,7 +1795,7 @@ fn quarantined_spans(
         let start = read.rows.last().map_or(from, |q| q.block.ts).max(from);
         (start.micros(), to.micros())
     });
-    Ok(read
+    let spans = read
         .rows
         .into_iter()
         .filter(|q| match q.series {
@@ -1770,7 +1804,8 @@ fn quarantined_spans(
         })
         .map(|q| (q.block.ts.micros(), q.block.end.micros()))
         .chain(rest)
-        .collect())
+        .collect();
+    Ok((spans, read.unread))
 }
 
 /// The most raw rows moved to quarantine that the label rollups read for one day ([`quarantined_spans`], item 633). A
@@ -1780,13 +1815,19 @@ fn quarantined_spans(
 /// in one day.
 pub(crate) const MAX_QUARANTINED_ROWS: usize = 4_096;
 
-/// [`write_day`] only when every sealed row the rollups read of the day decodes and none of the day's sealed rows is
+/// Writes both levels of the label rollups of `day` again from its sealed per-second records, in the caller's
+/// transaction, only when every sealed row the rollups read of the day decodes and none of the day's sealed rows is
 /// in quarantine (the relabel, N3R-F03, N3R-F18): otherwise the stored rollups stay as they are (rollups are kept
 /// forever; partial ones would lose the seconds of the rows that do not decode or were moved away) and the result is
 /// false. A label series the rollups do not read ([`Inputs`]) takes no part in them, whether its rows decode or not.
-pub fn write_day_if_whole(conn: &Connection, day: Timestamp) -> Result<bool, JobError> {
-    let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
-    if crate::quarantine::holds_sealed_rows(conn, day, end)? {
+/// `moved`: a sealed row of the day is in quarantine ([`crate::quarantine::holds_sealed_rows`], which the caller asks
+/// before its transaction).
+pub fn write_day_if_whole(
+    conn: &Connection,
+    day: Timestamp,
+    moved: bool,
+) -> Result<bool, JobError> {
+    if moved {
         return Ok(false);
     }
     let inputs = read_inputs(conn)?;
@@ -1851,8 +1892,16 @@ pub(crate) fn roll_up_days_within(
             return Ok(false);
         }
         let end = Timestamp::from_micros(day.micros() + DAY_US);
+        // Read before the transaction (`completed_day`): the writer's thread alone changes the rows it reads.
+        let mut completed = completed_day(conn, day)?;
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        corrupt.append(&mut write_day(&tx, day)?);
+        if let Some(records) = &completed.records {
+            store_day(&tx, day, records, &completed.inputs.resources)?;
+        }
+        corrupt.append(&mut completed.corrupt);
+        report.quarantine_unread = completed
+            .quarantine_unread
+            .or(report.quarantine_unread.take());
         let target = next_label_day(&tx, Some(end))?.map_or(today, |d| d.min(today));
         set_mark(&tx, LABEL_ROLLUP_KEY, target.max(end))?;
         failpoint::hit(failpoint::LABEL_ROLLUP_MID);
@@ -1895,7 +1944,7 @@ struct DayRollup {
 /// With `kept` and inputs of one group, the part that comes from sealed rows is taken from `kept` when it was computed
 /// from the same inputs and rows, and kept there otherwise ([`kept_day`]).
 ///
-/// Item 529 (BC-3491): the seconds of the inputs' raw rows moved to quarantine are left out, as [`write_day`] leaves
+/// Item 529 (BC-3491): the seconds of the inputs' raw rows moved to quarantine are left out, as [`completed_day`] leaves
 /// them out when it writes the day ([`quarantined_spans`]), so that a day computed before the daily job reads as the
 /// rollups the job will store (a label step stopped at its deadline, or failed, leaves a day after the mark whose rows
 /// the job moved). A block that does not decode in place is reported in `corrupt` and keeps its seconds until then.
@@ -1913,7 +1962,7 @@ fn live_day(
     }
     let (mut records, corrupt) = day_records(conn, block, inputs, day)?;
     let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
-    records.leave_out(&quarantined_spans(conn, inputs, (day, end))?);
+    records.leave_out(&quarantined_spans(conn, inputs, (day, end))?.0);
     Ok(DayRollup {
         rollup: rollup_of(level, day, &records, &inputs.resources),
         corrupt,
@@ -1957,7 +2006,7 @@ fn kept_day(
             };
             let mut copy = RowsCopy::new(series.len());
             let (mut records, corrupt) = records(conn, inputs, &[part], range, Some(&mut copy))?;
-            records.leave_out(&quarantined_spans(conn, inputs, range)?);
+            records.leave_out(&quarantined_spans(conn, inputs, range)?.0);
             let last = records.ticks.last().copied();
             let buckets: Arc<[LabelBucket]> = rollup_of(level, day, &records, &inputs.resources)
                 .buckets

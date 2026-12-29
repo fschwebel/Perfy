@@ -3753,9 +3753,11 @@ fn the_chart_replies_keep_the_extent_of_a_block_whose_ticks_are_unknown() {
 
 /// Review 585-robustness-2 (AGENTS.md section 15): a store whose quarantine does not read (the root pages of its table
 /// and of its indexes overwritten, as a damaged disk can leave them: SQLite fails each read with SQLITE_CORRUPT) still
-/// answers both chart replies with the series' columns and gaps, without a span; before, the whole reply was refused
-/// with `Internal`, and every chart of Measurements lost its data. `query history` prints the history with a line
-/// saying that the spans could not be read. A row whose reason is not UTF-8 no longer fails the read (item 635 reads
+/// answers both chart replies with the series' columns and gaps; before, the whole reply was refused
+/// with `Internal`, and every chart of Measurements lost its data. Security review quarantine-readers-1 (BC-3980): the
+/// moved chunk's span is still named, from the event of its move, and `query history` prints it. With
+/// the events' pages overwritten too, the spans cannot be told: the replies keep their data without a span. A row
+/// whose reason is not UTF-8 no longer fails the read (item 635 reads
 /// it lossily), so the damage is to the pages.
 #[test]
 fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
@@ -3768,38 +3770,43 @@ fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
         1,
         "the moved chunk's span"
     );
-    damage_the_quarantine(&store);
-    let (data, coverage) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
+    damage_table(&store.db, "quarantine");
+    let (told, _) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
     let history = history_text(&store);
+    assert_eq!(
+        (
+            &told.data,
+            chart_spans(&told.not_read),
+            history.contains("not read: 1 span(s)")
+        ),
+        (&moved.data, chart_spans(&moved.not_read), true),
+        "{history}"
+    );
+    damage_table(&store.db, "event");
+    let (data, coverage) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
     assert_eq!(
         (
             &data.data,
             chart_spans(&data.not_read),
             chart_spans(&coverage.not_read),
-            history.contains(
-                "not read: unknown, the spans whose stored data were not read could not be read"
-            ),
         ),
-        (&moved.data, (Vec::new(), 0), (Vec::new(), 0), true),
-        "{history}"
+        (&moved.data, (Vec::new(), 0), (Vec::new(), 0)),
     );
 }
 
-/// Overwrites the root pages of the quarantine table and of its indexes in the store's file, after a checkpoint that
-/// leaves no log: every read of the quarantine then fails with SQLITE_CORRUPT, whichever index its plan uses.
-fn damage_the_quarantine(store: &Store) {
+/// Overwrites the root pages of `table` and of its indexes in the store's file, after a checkpoint that
+/// leaves no log: every read of the table then fails with SQLITE_CORRUPT, whichever index its plan uses.
+pub(crate) fn damage_table(db: &std::path::Path, table: &str) {
     use std::io::{Seek, SeekFrom, Write};
-    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let conn = open(db, Access::ReadWrite).expect("open");
     let roots = conn
-        .prepare(
-            "SELECT rootpage FROM sqlite_master WHERE tbl_name = 'quarantine' AND rootpage > 1",
-        )
+        .prepare("SELECT rootpage FROM sqlite_master WHERE tbl_name = ?1 AND rootpage > 1")
         .expect("root pages")
-        .query_map([], |r| r.get::<_, i64>(0))
+        .query_map([table], |r| r.get::<_, i64>(0))
         .expect("root pages")
         .collect::<Result<Vec<_>, _>>()
         .expect("root pages");
-    assert!(!roots.is_empty(), "the quarantine's pages");
+    assert!(!roots.is_empty(), "the pages of {table}");
     let page = conn
         .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
         .expect("page size");
@@ -3808,7 +3815,7 @@ fn damage_the_quarantine(store: &Store) {
     drop(conn);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .open(&store.db)
+        .open(db)
         .expect("file");
     for root in roots {
         let at = u64::try_from((root - 1) * page).expect("offset");

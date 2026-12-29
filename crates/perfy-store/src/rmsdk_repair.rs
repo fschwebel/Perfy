@@ -1185,6 +1185,12 @@ fn apply_day(
     day: Timestamp,
     cover: Timestamp,
 ) -> Result<(Counts, u64), RepairError> {
+    // Before the transaction, whose later writes a page of the quarantine that does not read would refuse.
+    let moved = crate::quarantine::holds_sealed_rows(
+        conn,
+        day,
+        Timestamp::from_micros(day.micros().saturating_add(crate::rollup::DAY_US)),
+    )?;
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut counts = Counts::default();
     let mut peak = 0u64;
@@ -1263,7 +1269,7 @@ fn apply_day(
             // Not rolled up yet: the daily job rolls the day up from the flagged samples.
             continue;
         }
-        if jobs::roll_up_series_again(&tx, *series, day)? {
+        if jobs::roll_up_series_again(&tx, *series, day, moved)? {
             counts.rollups = counts.rollups.saturating_add(1);
         } else {
             counts.rollups_kept = counts.rollups_kept.saturating_add(1);

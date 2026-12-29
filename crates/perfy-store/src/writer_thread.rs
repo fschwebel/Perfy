@@ -203,6 +203,10 @@ pub struct WriterStatus {
     /// that met some and the start (µs) of its UTC day (`Writer::rows_left`): the host logs each new one at Warn. No
     /// write failed, so it stays out of `last_error`, which the Health page reads as "Writes failed" (BC-2988).
     pub rows_left: Option<(i64, String)>,
+    /// Security review quarantine-readers-1 (BC-3980): the table of the rows moved to quarantine does not read, as the
+    /// log line of the last daily job that met it and the start (µs) of its UTC day: the host logs each new one at Warn.
+    /// The job did its work without the table, so it stays out of `last_error`, as [`WriterStatus::rows_left`] does.
+    pub quarantine_unread: Option<(i64, String)>,
     /// Item 635: the log line on the damaged keys that the last check met, repaired or not (`Writer::key_repairs`); the
     /// host logs each new one at Warn.
     pub keys_repaired: Option<(i64, String)>,
@@ -221,6 +225,8 @@ struct State {
     accepted: u64,
     rejected: u64,
     last_error: Option<String>,
+    /// [`WriterStatus::quarantine_unread`].
+    quarantine_unread: Option<(i64, String)>,
     /// The process section waiting for its frame.
     section: Option<ProcessSection>,
     /// Stage commits seen, and the time the last new one was seen.
@@ -235,6 +241,16 @@ struct State {
     /// The UTC day (its start, µs) of the last look for planner statistics, and their line ([`WriterStatus::statistics`]).
     statistics_day: Option<i64>,
     statistics: Option<(i64, String)>,
+}
+
+/// The log line of a daily job whose label rollups could not read the table of the rows moved to quarantine, for `why`
+/// ([`WriterStatus::quarantine_unread`]).
+fn quarantine_unread_line(why: &str) -> String {
+    format!(
+        "the table of the damaged rows set aside (`quarantine`) does not read ({why}): the daily totals of the labels were \
+         written without it, leaving out the seconds around each row ever set aside that day; recording, the other daily \
+         work and the pages of the window go on"
+    )
 }
 
 /// The log line on the planner statistics `tables` in the store (item 632).
@@ -263,6 +279,7 @@ impl State {
             accepted: 0,
             rejected: 0,
             last_error: None,
+            quarantine_unread: None,
             section: None,
             capacity: config.capacity,
         }
@@ -444,6 +461,12 @@ impl State {
                 // Best effort (T4-F04): reported, and the job is done for the day.
                 self.last_error = Some(format!("maintenance: vacuum: {e}"));
             }
+            if let Some(e) = &report.labels.quarantine_unread {
+                self.quarantine_unread = Some((
+                    crate::rollup::day_start(now).micros(),
+                    quarantine_unread_line(e),
+                ));
+            }
             return Ok((Some(report), 0));
         }
         Ok((None, self.writer.continue_vacuum(now, &self.jobs)?))
@@ -483,6 +506,7 @@ impl State {
             daily_done: daily_done.ok().flatten(),
             disk_full_since: self.writer.disk_full().map(|f| f.since),
             last_error: self.last_error.clone(),
+            quarantine_unread: self.quarantine_unread.clone(),
             last_stage_commit: self.last_stage_commit,
             processes: self.writer.proc_stats(),
             repair: self.writer.repair_progress(),

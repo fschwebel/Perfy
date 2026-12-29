@@ -623,6 +623,55 @@ fn daily_job_after_a_damaged_quarantine_row(
     .map_err(|e| e.to_string())
 }
 
+/// Security review quarantine-readers-1 (BC-3980): a store in which no row was ever moved, whose `quarantine` table has
+/// a damaged page (its root, of a page type SQLite does not know: every read of the table fails with SQLITE_CORRUPT).
+/// The daily job writes the day's label rollups, whole, and the raw retention then deletes the day; it reports the
+/// table once. The read of the table failed the day's label rollups at every pass, their mark stayed, and the raw
+/// retention, which waits for it, kept every raw day from then on.
+#[test]
+fn a_quarantine_page_that_does_not_read_leaves_the_label_rollup_and_the_raw_retention_going() {
+    let dir = TestDir::new("label-rollup-quarantine-page");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let series = label_series(&mut w);
+    let mut t = BASE;
+    while t < BASE + 2 * HOUR {
+        w.accept(&label_frame(&series, t)).expect("frame");
+        t += 10 * SECOND;
+    }
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::break_last_leaf(&path, "quarantine");
+    let mut w = Writer::resume(
+        crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    let report = w
+        .run_daily(
+            ts(BASE + 40 * DAY + 600 * SECOND),
+            &crate::jobs::JobPolicy::default(),
+        )
+        .expect("the daily job ends");
+    let seconds: u32 = load(w.connection(), None, Level::L2, ts(BASE), ts(BASE + DAY))
+        .expect("load")
+        .days
+        .iter()
+        .flat_map(|d| d.buckets.iter().map(|b| b.seconds))
+        .sum();
+    assert_eq!(
+        (
+            report.labels.days,
+            report.raw_days_deleted,
+            seconds,
+            report.labels.quarantine_unread.is_some()
+        ),
+        (vec![ts(BASE)], 1, 720, true)
+    );
+}
+
 /// Item 635 (BC-3747): a quarantine row of the day whose reason is not UTF-8 (SQLite does not check TEXT, and one
 /// flipped bit of a damaged file makes such a reason) leaves the daily job going: it writes the day's label rollups,
 /// and the raw retention then deletes the day. The reason read as a Rust `String` failed the day's label rollups on
@@ -678,7 +727,7 @@ fn moved_rows_past_the_bound_leave_the_rest_of_the_day_unknown() {
     }
     conn.execute_batch("COMMIT").expect("commit");
     let inputs = read_inputs(conn).expect("inputs");
-    let spans = quarantined_spans(conn, &inputs, (ts(BASE), ts(BASE + DAY))).expect("spans");
+    let (spans, _) = quarantined_spans(conn, &inputs, (ts(BASE), ts(BASE + DAY))).expect("spans");
     let last_read = BASE + (rows - 2) * SECOND;
     assert_eq!(
         (spans.len(), spans.last().copied()),
@@ -1569,6 +1618,15 @@ fn shared_reads_from_several_threads_answer_as_fresh_reads() {
 /// daily job whose label step failed after another step met the chunk, moves it before the day's label rollups are
 /// written). Returns the day's L1 rollup computed before the daily job, and the one the job stored.
 fn day_with_a_moved_chunk(name: &str, metric: Option<&str>) -> (LabelRollup, LabelRollup) {
+    day_with_a_moved_chunk_and(name, metric, false)
+}
+
+/// [`day_with_a_moved_chunk`]; `damaged`: the page of the quarantine that holds the moved row then does not read.
+fn day_with_a_moved_chunk_and(
+    name: &str,
+    metric: Option<&str>,
+    damaged: bool,
+) -> (LabelRollup, LabelRollup) {
     let dir = TestDir::new(name);
     let (mut w, _) = fixture(dir.path(), staged_on_demand());
     no_flush(&w);
@@ -1596,6 +1654,17 @@ fn day_with_a_moved_chunk(name: &str, metric: Option<&str>) -> (LabelRollup, Lab
             }])
             .expect("quarantine");
         assert_eq!(moved, 1, "{metric} moved");
+    }
+    if damaged {
+        let path = dir.join("perfy.db");
+        drop(w);
+        crate::testutil::break_last_leaf(&path, "quarantine");
+        w = Writer::resume(
+            crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+            staged_on_demand(),
+        )
+        .expect("writer");
+        no_flush(&w);
     }
     let day = |w: &Writer| {
         let read = load(
@@ -1644,6 +1713,23 @@ fn a_tags_chunk_already_in_quarantine_leaves_its_block_out_of_the_days_rollups()
         ),
         (0, true, true, 240)
     );
+}
+
+/// Security review quarantine-readers-1 (BC-3980): the same with the quarantine's page damaged after the move. The
+/// table cannot say which row was moved, but the move's event tells its time, and the tags' chunk is no longer stored
+/// there: its block stays out of the rollups, read before the job and stored by it, as with a table that reads.
+#[test]
+fn a_moved_tags_chunk_leaves_its_block_out_also_when_the_quarantine_does_not_read() {
+    let whole = day_with_a_moved_chunk("label-rollup-page-tags", Some("label.tags"));
+    let damaged = day_with_a_moved_chunk_and("label-rollup-page-tags-2", Some("label.tags"), true);
+    let seconds = |r: &LabelRollup| -> Vec<(usize, u32)> {
+        r.buckets.iter().map(|b| (b.index, b.seconds)).collect()
+    };
+    assert_eq!(
+        (seconds(&damaged.0), seconds(&damaged.1)),
+        (seconds(&whole.0), seconds(&whole.1))
+    );
+    assert_eq!(damaged, whole);
 }
 
 /// Item 529 (review 529-correctness-1): a `label.confidence` or `label.version` chunk moved to quarantine leaves only its

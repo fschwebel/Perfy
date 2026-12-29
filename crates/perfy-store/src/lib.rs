@@ -44,6 +44,7 @@ pub mod proc_jobs;
 pub mod proc_query;
 pub mod procs;
 pub mod quarantine;
+pub(crate) mod quarantine_events;
 pub mod query;
 pub mod reader;
 pub mod record;

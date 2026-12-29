@@ -1115,6 +1115,11 @@ pub(crate) fn apply(
     if rewrite.group != LABEL_GROUP_ID {
         return Err(RelabelError::Invalid("a group other than the label group"));
     }
+    // Before the transaction, whose later writes a page of the quarantine that does not read would refuse.
+    let day = day_start(rewrite.start);
+    let next_day = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
+    let moved =
+        !rewrite.chunks.is_empty() && crate::quarantine::holds_sealed_rows(conn, day, next_day)?;
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let (ticks_blob, tick_count) = match ticks_row(&tx, rewrite.group, rewrite.start) {
         Ok(Some(row)) => row,
@@ -1239,19 +1244,18 @@ pub(crate) fn apply(
     }
     // A finished day's rollups are written again only from rows that all decode; otherwise the stored ones stay
     // (N3R-F03: partial rollups, kept forever, would lose the seconds of the rows that do not decode).
-    let day = day_start(start);
     let mut rollups_kept = false;
     let mut label_rollup = false;
     if !rewrite.chunks.is_empty()
         && jobs::mark(&tx, label_rollup::LABEL_ROLLUP_KEY)?.is_some_and(|m| day < m)
     {
-        label_rollup = label_rollup::write_day_if_whole(&tx, day)?;
+        label_rollup = label_rollup::write_day_if_whole(&tx, day, moved)?;
         rollups_kept |= !label_rollup;
     }
     let mut numeric_rollups = false;
     if !rewrite.chunks.is_empty() && jobs::mark(&tx, jobs::ROLLUP_KEY)?.is_some_and(|m| day < m) {
         for (series, _, _) in &rewrite.chunks {
-            let written = jobs::roll_up_series_again(&tx, *series, day)?;
+            let written = jobs::roll_up_series_again(&tx, *series, day, moved)?;
             numeric_rollups |= written;
             rollups_kept |= !written;
         }

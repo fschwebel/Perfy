@@ -389,8 +389,8 @@ pub(crate) struct LeftOutHour {
 /// Item 529 (BC-977, BC-3492): the hours (start, µs) of the days of `rollups` whose seconds the label rollups left out
 /// for a block moved to quarantine, which [`scan_hours`] cannot find. The daily job leaves out the seconds of a block of
 /// a series that places a second in the rollups (`label_rollup::leaves_seconds_out`: the state, the workload, the tags
-/// and every role, whether the scan reads it or not) whose samples are unknown (`label_rollup::write_day`), and so does
-/// the rollup of a day computed before the job. An hour counts when it holds ticks of such a block (a quarantined chunk
+/// and every role, whether the scan reads it or not) whose samples are unknown (`label_rollup::completed_day`), and so
+/// does the rollup of a day computed before the job. An hour counts when it holds ticks of such a block (a quarantined chunk
 /// keeps its block's ticks, which the reader gives without a value; a quarantined ticks row keeps none, and neither do
 /// the rollups) and the rollups hold no second of the block's part of it: a block moved after its day's rollups were
 /// written (an upgrade's blob rewrite, a later night's compaction of an older day) left them whole, and the scan finds

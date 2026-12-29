@@ -5,6 +5,8 @@
 
 use crate::damaged_key::Why;
 use crate::event::{self, Event};
+use crate::quarantine_events::{self, MovedStarts, does_not_read};
+use crate::seal::BLOCK_4H_US;
 use crate::typed::integer_at;
 use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesId;
@@ -192,7 +194,43 @@ pub struct Quarantined {
 /// Item 633 (BC-3745): at most `max` rows ([`QuarantinedRead::more`] tells that more start in the range). The table has
 /// no unique key, so a damaged or tampered file can hold any number of rows in a range, and the read held them all.
 /// BOUND: `max` rows, whatever the table holds.
+///
+/// A table that does not read gives the blocks of the moves' events ([`MovedStarts`]), whatever their origin: the
+/// caller leaves out those it still finds stored.
 pub fn rows_in(
+    conn: &Connection,
+    origin: Origin,
+    from: Timestamp,
+    to: Timestamp,
+    max: usize,
+) -> rusqlite::Result<QuarantinedRead> {
+    match read_rows_in(conn, origin, from, to, max) {
+        Err(e) if does_not_read(&e) => {
+            let moved = MovedStarts::read(conn, from, to, max)?;
+            let mut rows: Vec<Quarantined> = moved
+                .starts
+                .iter()
+                .map(|t| Quarantined {
+                    ts: match origin {
+                        Origin::Stage => *t,
+                        _ => crate::seal::block_start(*t, BLOCK_4H_US),
+                    },
+                    reason: quarantine_events::reason(&e),
+                })
+                .filter(|q| q.ts >= from)
+                .collect();
+            rows.dedup_by_key(|q| q.ts);
+            Ok(QuarantinedRead {
+                rows,
+                more: moved.more,
+            })
+        }
+        read => read,
+    }
+}
+
+/// [`rows_in`] from the table alone.
+fn read_rows_in(
     conn: &Connection,
     origin: Origin,
     from: Timestamp,
@@ -259,6 +297,8 @@ const ORIGIN_READ: usize = 16;
 /// are tested through `typeof` and `octet_length`, which SQLite answers from the row's header: a text or blob there,
 /// which only a damaged file holds, is not loaded (an origin of more than [`ORIGIN_READ`] bytes, a start that is not
 /// an integer), and the reason is never read.
+///
+/// With a table that does not read, whether the event of a move of any origin lies in the range ([`quarantine_events::any`]).
 pub fn starts_in(
     conn: &Connection,
     origin: Origin,
@@ -269,7 +309,7 @@ pub fn starts_in(
         return Ok(false);
     }
     crate::interrupt::check()?;
-    conn.query_row(
+    let read = conn.query_row(
         &format!(
             "SELECT EXISTS (SELECT 1 FROM quarantine WHERE \
              CASE WHEN typeof(origin) = 'text' AND octet_length(origin) <= {ORIGIN_READ} THEN origin = ?1 ELSE 0 END \
@@ -277,18 +317,26 @@ pub fn starts_in(
         ),
         (origin.table(), from.micros(), to.micros()),
         |r| r.get(0),
-    )
+    );
+    match read {
+        Err(e) if does_not_read(&e) => quarantine_events::any(conn, from, to),
+        read => read,
+    }
 }
 
 /// Whether a sealed row (`raw_ticks` or `raw_chunk`, of any group or series) whose block starts in
 /// `[from, to)` was moved to quarantine: rollups written before the move hold seconds that the rows no longer have,
-/// so they are not written again from what is left (the relabel, N3R-F18).
+/// so they are not written again from what is left (the relabel, N3R-F18). With a table that does not read, whether the
+/// event of a move of any origin lies in the range ([`quarantine_events::any`]).
+///
+/// To be asked before the transaction that writes: inside one, SQLite refuses every later write of a transaction in
+/// which a statement met a damaged page.
 pub fn holds_sealed_rows(
     conn: &Connection,
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<bool> {
-    conn.query_row(
+    let read = conn.query_row(
         concat!(
             "SELECT EXISTS (SELECT 1 FROM quarantine WHERE ",
             column_data!("origin"),
@@ -300,7 +348,11 @@ pub fn holds_sealed_rows(
         ),
         (from.micros(), to.micros()),
         |r| r.get(0),
-    )
+    );
+    match read {
+        Err(e) if does_not_read(&e) => quarantine_events::any(conn, from, to),
+        read => read,
+    }
 }
 
 /// The condition on a quarantine row's block (`ts`, `block_end`) that meets the range `[?from, ?to)` of a read of the
@@ -359,7 +411,26 @@ pub struct QuarantinedBlock {
 /// once, with the reason of the first moved (`GROUP BY` with `min(id)`), and so are those whose ends, cut by
 /// [`span_end`], are the same. BOUND: `max` blocks, whatever the table holds; the read stops at `max` + 1 rows of the
 /// `GROUP BY`, each counted, so `more` tells of more such rows, not of more distinct blocks once cut.
+///
+/// A table that does not read gives the blocks around the moves' events that are no longer stored ([`MovedStarts`]).
 pub fn raw_blocks_of(
+    conn: &Connection,
+    group: GroupId,
+    series: SeriesId,
+    from: Timestamp,
+    to: Timestamp,
+    max: usize,
+) -> rusqlite::Result<QuarantinedBlocks> {
+    match read_raw_blocks_of(conn, group, series, from, to, max) {
+        Err(e) if does_not_read(&e) => {
+            quarantine_events::blocks_of(conn, (group, series), (from, to), max, &e)
+        }
+        read => read,
+    }
+}
+
+/// [`raw_blocks_of`] from the table alone.
+pub(crate) fn read_raw_blocks_of(
     conn: &Connection,
     group: GroupId,
     series: SeriesId,
@@ -505,6 +576,9 @@ pub struct QuarantinedRawRead {
     pub rows: Vec<QuarantinedRaw>,
     /// More rows than `max` meet the range: those after `rows` were not read.
     pub more: bool,
+    /// The table does not read, for this reason: `rows` are the blocks around the moves' events that are no longer
+    /// stored ([`MovedStarts`]).
+    pub unread: Option<String>,
 }
 
 /// The raw rows of the sample groups `groups` moved to quarantine since schema v3 (item 529) whose block meets
@@ -519,7 +593,26 @@ pub struct QuarantinedRawRead {
 /// 633, BC-3745: their read of every group's rows, `raw_rows_in`, had no bound). The reason is read lossily
 /// ([`reason_at`]) and a damaged row is left out, so that one damaged row does not fail the label rollups of its day:
 /// their mark would stay and hold the raw retention (`jobs::retain`, item 635).
+///
+/// A table that does not read gives the blocks around the moves' events that are no longer stored
+/// ([`QuarantinedRawRead::unread`]).
 pub fn raw_rows_of_groups(
+    conn: &Connection,
+    groups: &[GroupId],
+    from: Timestamp,
+    to: Timestamp,
+    max: usize,
+) -> rusqlite::Result<QuarantinedRawRead> {
+    match read_raw_rows_of_groups(conn, groups, from, to, max) {
+        Err(e) if does_not_read(&e) => {
+            quarantine_events::rows_of_groups(conn, groups, (from, to), max, &e)
+        }
+        read => read,
+    }
+}
+
+/// [`raw_rows_of_groups`] from the table alone.
+fn read_raw_rows_of_groups(
     conn: &Connection,
     groups: &[GroupId],
     from: Timestamp,

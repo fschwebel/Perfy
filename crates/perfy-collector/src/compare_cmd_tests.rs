@@ -1426,3 +1426,87 @@ fn a_label_block_that_does_not_decode_is_left_out_of_its_units_and_named() {
         used.render()
     );
 }
+
+/// Security review quarantine-readers-1 (BC-3980): a store in which nothing was ever moved to quarantine, whose
+/// `quarantine` table has a damaged page. The per-second and per-minute Timeline (the command's and the pipe's),
+/// Explain, Advice and Compare read that table for blocks moved out of their range and passed its error on, so every
+/// one of them refused every range. They now answer as with a sound table.
+#[test]
+fn a_quarantine_page_that_does_not_read_changes_no_answer() {
+    use crate::timeline::Per;
+    use perfy_wire::timeline::{TimelinePer, TimelineRequest};
+    let dir = TestDir::new("compare-quarantine-page");
+    let db = store(&dir);
+    let now = Timestamp::from_secs(T0 + 4 * DAY);
+    let build = T0 + 10 * 3600;
+    let answers = || -> Vec<(&str, Result<String, String>)> {
+        let view = StoreView::open(&db).expect("view");
+        let hour = Timestamp::from_secs(build + 1800);
+        let pipe = |per, from: i64, to: i64| {
+            crate::ipc::timeline_wire::timeline_not_read(
+                &db,
+                &std::sync::Arc::new(perfy_store::shared_open::SharedOpenBlock::new()),
+                &TimelineRequest {
+                    from: Timestamp::from_secs(from),
+                    to: Timestamp::from_secs(to),
+                    per,
+                    workload: None,
+                },
+            )
+            .map(|t| format!("{t:?}"))
+            .map_err(|e| format!("{e:?}"))
+        };
+        let [a, b] = around(Timestamp::from_secs(T0 + 2 * DAY), 2, now);
+        let filter = Filter {
+            workload: None,
+            label: Some("build".to_owned()),
+        };
+        vec![
+            (
+                "timeline per second",
+                crate::timeline::render_timeline(&view, 60, hour, Some(Per::Second)),
+            ),
+            (
+                "timeline per minute",
+                crate::timeline::render_timeline(&view, 24 * 60, now, Some(Per::Minute)),
+            ),
+            (
+                "pipe per second",
+                pipe(TimelinePer::Second, build, build + 3600),
+            ),
+            (
+                "pipe per minute",
+                pipe(TimelinePer::Minute, T0, T0 + 4 * DAY),
+            ),
+            (
+                "explain",
+                crate::timeline::render_explain(
+                    &view,
+                    Timestamp::from_secs(build + 100),
+                    &perfy_analyze::ClassifierConfig::default(),
+                ),
+            ),
+            ("advice", crate::advice_cmd::render(&view, now)),
+            (
+                "compare",
+                compare(
+                    &view,
+                    a,
+                    b,
+                    &filter,
+                    ("before", "after"),
+                    &crate::logging::null(),
+                )
+                .map(|c| c.render()),
+            ),
+        ]
+    };
+    let sound = answers();
+    crate::advice_points_tests::damage_table(&db, "quarantine");
+    let changed: Vec<_> = answers()
+        .into_iter()
+        .zip(sound)
+        .filter(|(damaged, sound)| damaged != sound || sound.1.is_err())
+        .collect();
+    assert_eq!(changed, Vec::new());
+}

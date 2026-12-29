@@ -567,6 +567,32 @@ fn an_aged_f10d_store_is_relabelled_to_the_live_labels() {
     assert!(pending_starts(&db).is_empty());
 }
 
+/// Security review quarantine-readers-1 (BC-3980): the relabel of F10d's aged store after its daily job, with a damaged
+/// page of the `quarantine` table and nothing ever moved. The plan's reads of the table failed; and the apply asks it
+/// whether the day's rollups may be written again: inside the write transaction, SQLite would refuse every later write.
+/// The relabel gives the live labels and writes the day's rollups again, as with a sound table.
+#[test]
+fn a_relabel_of_a_store_whose_quarantine_does_not_read_gives_the_live_labels() {
+    let (from, to) = span(&f10d(ACROSS_04));
+    let dir = TestDir::new("relabel-quarantine-page");
+    let db = f10d_live(&dir, true);
+    let reference = labels(&db, from, to);
+    let rollups = |db: &Path| {
+        StoreView::open(db)
+            .expect("view")
+            .label_rollups(perfy_store::rollup::Level::L2, at(0), at(24 * 3600))
+            .expect("rollups")
+            .days
+    };
+    let live = rollups(&db);
+    age(&db);
+    crate::advice_points_tests::damage_table(&db, "quarantine");
+    relabel_all(&db);
+    assert_eq!(pending_starts(&db), Vec::<Timestamp>::new());
+    assert!(labels(&db, from, to) == reference, "the live labels");
+    assert_eq!(rollups(&db), live);
+}
+
 /// The listing and the stamp of a raise by one, whatever the raise changes: every block the previous build labelled
 /// is pending, and the relabel gives each of its seconds this build's version, with the labels, episodes and sessions
 /// of the live store where the two builds' rules agree (F10d's machine). What raise 14 changes is tested by

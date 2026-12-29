@@ -1164,7 +1164,10 @@ before it runs as a service (AGENTS.md §6).
     far in the future made every later second unknown, so the relabel kept every later label). The slower groups' rows
     moved to quarantine are read in a third read of their own under the same bound, over the slice and, for its first
     slice, the three periods before it (item 571; test
-    `explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound`). A tick of a moved chunk at which the
+    `explain_refuses_a_range_with_more_quarantined_slow_rows_than_its_bound`). When the quarantine's table does not
+    read, these reads take the blocks around the moves' events that are no longer stored
+    ([storage.md](storage.md) §4, `quarantine_events.rs`): a second of theirs stays unknown, and a range without a
+    move is read as with a sound table. A tick of a moved chunk at which the
     store holds a sample again is read (528-correctness-1): a moved `label.version` chunk makes its block pending, and
     the relabel writes each label series of the block again, so the moved row no longer stands for those seconds; the
     seconds the relabel kept hold no sample and stay unread. The raw readers of stored labels outside the recompute

@@ -248,7 +248,7 @@ pub struct JobReport {
 /// that its step starts again from the data (the rollup from the first raw day, the retention from the oldest row) and
 /// sets the mark anew. Read with `get::<i64>`, such a mark failed every daily run before any step (`is_due`, `retain`),
 /// and the raw retention stopped for good. A step that goes over days it did before does not replace a stored row by one
-/// computed from fewer rows (`label_rollup::write_day`, `proc_jobs::aggregate_days_within`, `rollup::store`).
+/// computed from fewer rows (`label_rollup::completed_day`, `proc_jobs::aggregate_days_within`, `rollup::store`).
 pub fn mark(conn: &Connection, key: &str) -> rusqlite::Result<Option<Timestamp>> {
     Ok(conn
         .query_row(
@@ -534,17 +534,19 @@ fn roll_up_series(
 }
 
 /// The L1 and L2 rollups of one series and day written again (the relabel, N3R-F03), only when every sealed row of
-/// the day decodes and none of the day's sealed rows is in quarantine (N3R-F18): otherwise the stored rollups stay as
-/// they are and the result is false.
+/// the day decodes and none of the day's sealed rows is in quarantine (N3R-F18: `moved`,
+/// [`crate::quarantine::holds_sealed_rows`], which the caller asks once for the day, before its transaction): otherwise
+/// the stored rollups stay as they are and the result is false.
 pub(crate) fn roll_up_series_again(
     conn: &Connection,
     series: SeriesId,
     day: Timestamp,
+    moved: bool,
 ) -> Result<bool, JobError> {
-    let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
-    if crate::quarantine::holds_sealed_rows(conn, day, end)? {
+    if moved {
         return Ok(false);
     }
+    let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
     let (meta, read) = read_samples(conn, None, series, day, end)?;
     if !read.corrupt.is_empty() {
         return Ok(false);

@@ -212,6 +212,7 @@ mod tests {
             processes: Default::default(),
             repair: None,
             rows_left: None,
+            quarantine_unread: None,
             keys_repaired: None,
             statistics: None,
         };

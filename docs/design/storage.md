@@ -186,7 +186,19 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   unread, and the kept-mark key of a ticks row is built only from an integer start and tick count (the pending blocks
   leave such a row out). Not covered: a key column that an index search, an index walk or a delete compares
   (`rollup.day`, `event.ts`, a `job_state.name` next to the row a delete removes) is loaded whole by SQLite's b-tree,
-  and the event readers read `event.kind` as stored. Tests:
+  and the event readers read `event.kind` as stored.
+  A table that does not read (a damaged page: SQLITE_CORRUPT, or a sector the disk cannot read) stops none of its
+  readers (`quarantine_events.rs`, security review quarantine-readers-1, BC-3980): the table is empty in an ordinary
+  store, and one damaged page failed the label rollup of every daily job, with it the raw retention, and every request
+  of Timeline, Advice, Compare and Explain. What was moved is then told by the `Quarantine` event that each move writes
+  in its transaction, at the time of the row. A range without such an event had no row moved and reads as before.
+  Around one, the ticks row of each group's block, else each series' chunk of it, counts as moved when it is no longer
+  stored; a block that a compaction merged into its day since counts as moved whole. The event names neither group,
+  series nor origin, so more can stay unknown than was moved, and none of it reads as good. The daily job reports the
+  table (`LabelJobReport::quarantine_unread`, a Warn line of the service once per UTC day). The reads that a write
+  transaction depends on are made before it, since SQLite refuses every later write of a transaction in which a read
+  met a damaged page. An interrupt, a busy database and any other error still end the read. Not covered: the moves
+  themselves and a bounded history tier's pass, which write the table, fail as before while it is damaged. Tests:
   `migrate_tests.rs` `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
   `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`,
   `quarantine::tests::a_damaged_block_end_is_cut_at_the_end_of_its_day`.
@@ -820,7 +832,7 @@ Resolution = max(sensor LSB, analysis step):
   scores, the reason, the headroom or the reference clock), so a row of another label series that does not decode
   no longer keeps a day's rollups from being written again by the relabel. The daily job's rollups of a day leave out
   the seconds of a block whose samples of an input that places a second in them are unknown (item 529, BC-977,
-  BC-3491, `label_rollup::write_day`, `label_rollup::leaves_seconds_out`: the state, the workload, the tags and every
+  BC-3491, `label_rollup::completed_day`, `label_rollup::leaves_seconds_out`: the state, the workload, the tags and every
   role): a block of such an input that does not decode (the job moves it to quarantine after its steps) and such an
   input's raw row already in quarantine (an upgrade's blob rewrite, or a job whose label step failed after another
   step met the row); before, those seconds were written as seconds without that input (a `label.tags` block: seconds
