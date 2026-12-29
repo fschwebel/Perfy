@@ -885,7 +885,17 @@ before it runs as a service (AGENTS.md §6).
   held its turn with no time limit; test `a_writer_slow_to_answer_the_full_disk_check_does_not_hold_the_read_turn`).
   A row that the note no longer shows open was queued before the note, so the
   flush commits it and the plan reads it; a row open since the last stepped second before a gap, or earlier, is across
-  that gap (a row opened during the gap is not; item 626's second review, BC-3850). On the service the case arises
+  that gap (a row opened during the gap is not; item 626's second review, BC-3850). A noted row counts only when it
+  starts after the analysed group's last stored tick when the process started (`relabel_worker::stored_floor`, read
+  from the writer before its thread starts: its last tick in the open block, or the last microsecond before its
+  sealed-until mark): with the wall clock behind the stored records at the start (a reset CMOS clock before Windows
+  Time corrects it, a date set back), the online classifier labels ticks that the writer refuses and holds rows that
+  begin before the stored data, and such a row, counted as across every gap after its start, hid every stop and
+  engine restart of the stored runs while it stayed open, so the plans joined rows across crashes and restarts and
+  stored a restart's part twice where it lay in a current block (item 626's fourth review, BC-3861; tests
+  `an_open_row_that_starts_at_or_before_the_stored_data_does_not_count` and
+  `a_row_held_open_from_before_the_stored_data_does_not_keep_the_block_pending`). A row open on the stored timeline
+  starts at a tick of this process that the writer accepted, so after the floor. On the service the case arises
   under a session that does not pause the relabel (VM, MEDIA, AI or BUILD; a GAME or VR second pauses it for 70 s);
   its tests drive the plan directly, with a GAME session from the F10d fixture, the rule being the same for every
   workload: `a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait` (before the fix the session open
@@ -981,6 +991,9 @@ before it runs as a service (AGENTS.md §6).
     seconds after the gap are in no row (read in the code, not run). A plan whose
     writer does not commit within 30 s (a long daily job) is a transient error, and a block that meets 3 in a row is
     skipped until the service restarts, as at a registration that times out.
+  - The wall clock behind the stored records when the service starts: the rows the online classifier holds open from
+    before the stored data do not count (Determinism, above), so the gaps of the stored runs read as from the stored
+    rows alone. The writer stores those rows when they end, over seconds whose ticks it refused (open, BC-3861).
   - An unlabelled run longer than 76 s inside a run of ticks (the online queue dropped it, the collector went on) is
     stepped as a tail (Look-ahead, below) but is no crash's tail: the replay reads no stop after it and keeps its
     classifier warm across the gap, as the online one did (item 626's review, BC-3730; test
@@ -1031,7 +1044,8 @@ before it runs as a service (AGENTS.md §6).
     stepped as a tail whatever follows; inside a run of ticks it is no crash's tail for the relabel's restart rule
     (`label_feed::Fed::crash`; Determinism, above). A drop in the last seconds of a run, at any gap after it, reads
     as a crash's tail, so the replay settles the seconds before it with more samples than the online classifier did,
-    and the relabel reads a stop at that gap unless a stored row is across it (Determinism, above). A second
+    and the relabel reads a stop at that gap unless a row, stored or held open by the online classifier, is across it
+    (Determinism, above). A second
     the idle gate cannot judge has no label online either and is stepped, so a short stall (LV-SR-03) carries the
     state across in the replays as online. A labelled second of a stored `label.version` block that does not decode
     (item 528, BC-977) is stepped, its version unknown, as Explain steps every second of a store without the series:

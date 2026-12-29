@@ -106,10 +106,35 @@ pub struct LiveLoad {
     /// of an open episode and the start of the open session, in µs ([`NONE_OPEN`]: none). Two atomics: the analytics
     /// thread never waits for the relabel.
     open: [AtomicI64; 2],
+    /// The analysed group's last stored tick when the process started, in µs ([`stored_floor`]; `i64::MIN`: none): an
+    /// open row that starts at or before it is not on the stored timeline and does not count ([`LiveLoad::open_rows`]).
+    floor: i64,
 }
 
 /// [`LiveLoad`]'s mark of a table without an open row.
 const NONE_OPEN: i64 = i64::MAX;
+
+/// The analysed group's last stored tick as the process starts, read from its writer before the writer thread starts
+/// ([`LiveLoad::with_floor`]): the later of its last tick in the open block and the last microsecond before its
+/// sealed-until mark. The writer refuses every tick at or before it (`Writer::accept`), so the online classifier's rows
+/// that start there began on ticks that are not stored: the wall clock was behind the stored records when the process
+/// started (a reset CMOS clock before Windows Time corrects it, a date set back; item 626's fourth review, BC-3861).
+/// A mark that cannot be read gives the latest time, so that no open row counts: the relabel then reads only the
+/// stored rows, as it did before the open rows were noted (BC-3850).
+pub fn stored_floor(writer: &perfy_store::writer::Writer) -> Timestamp {
+    let open = writer
+        .block()
+        .tick_range(crate::analytics::ANALYSED_GROUP)
+        .map_or(i64::MIN, |(_, last)| last.micros());
+    let sealed = match perfy_store::seal::sealed_until(
+        writer.connection(),
+        crate::analytics::ANALYSED_GROUP,
+    ) {
+        Ok(mark) => mark.map_or(i64::MIN, |s| s.micros().saturating_sub(1)),
+        Err(_) => i64::MAX,
+    };
+    Timestamp::from_micros(open.max(sealed))
+}
 
 impl Default for LiveLoad {
     fn default() -> LiveLoad {
@@ -126,6 +151,17 @@ impl LiveLoad {
             limited: AtomicU64::new(0),
             store_disk,
             open: [AtomicI64::new(NONE_OPEN), AtomicI64::new(NONE_OPEN)],
+            floor: i64::MIN,
+        }
+    }
+
+    /// With the analysed group's last stored tick when the process started ([`stored_floor`]): an open row noted with
+    /// a start at or before it does not count ([`LiveLoad::open_rows`]).
+    #[must_use]
+    pub fn with_floor(self, floor: Timestamp) -> LiveLoad {
+        LiveLoad {
+            floor: floor.micros(),
+            ..self
         }
     }
 
@@ -141,11 +177,14 @@ impl LiveLoad {
         }
     }
 
-    /// The rows the online classifier held open at its latest note ([`LiveLoad::note_open`]; none before the first).
+    /// The rows the online classifier held open at its latest note ([`LiveLoad::note_open`]; none before the first),
+    /// those that start after the floor ([`LiveLoad::with_floor`]) only: a row that starts at or before the stored data
+    /// the process started with is in no stored second, and counted across every gap after its start it hid the
+    /// stops and engine restarts of the stored runs (item 626's fourth review, BC-3861).
     pub fn open_rows(&self) -> OpenRows {
         let [episode, session] = self.open.each_ref().map(|slot| {
             Some(slot.load(Ordering::Acquire))
-                .filter(|s| *s != NONE_OPEN)
+                .filter(|s| *s != NONE_OPEN && *s > self.floor)
                 .map(Timestamp::from_micros)
         });
         OpenRows { episode, session }

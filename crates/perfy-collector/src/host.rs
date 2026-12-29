@@ -520,7 +520,12 @@ pub fn run_with(
         .ok()
         .flatten()
         .and_then(|s| crate::relabel_worker::store_disk_model(&s, &db_path));
-    let relabel_live = Arc::new(crate::relabel_worker::LiveLoad::new(store_disk));
+    // Item 626's fourth review (BC-3861): the open rows the relabel counts start after the stored data the process
+    // starts with, read here, before the writer thread takes the writer.
+    let relabel_live = Arc::new(
+        crate::relabel_worker::LiveLoad::new(store_disk)
+            .with_floor(crate::relabel_worker::stored_floor(&writer)),
+    );
     let analytics = match &args.source {
         crate::cli::Source::Native | crate::cli::Source::Replay(_) => {
             match crate::analytics::prepare(&mut writer, &registration, registered_at) {

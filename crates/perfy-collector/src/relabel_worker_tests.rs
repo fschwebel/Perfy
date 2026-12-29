@@ -1237,6 +1237,77 @@ fn the_worker_reads_the_rows_held_open_before_it_flushes_the_writer() {
     );
 }
 
+/// Item 626's fourth review (openrows-1, BC-3861): an open row noted with a start at or before the floor (the analysed
+/// group's last stored tick when the process started) is not on the stored timeline and does not count; one after it
+/// does.
+#[test]
+fn an_open_row_that_starts_at_or_before_the_stored_data_does_not_count() {
+    let floor = Timestamp::from_secs(T0 + 3600);
+    let live = LiveLoad::default().with_floor(floor);
+    let read = |episode: i64, session: i64| {
+        live.note_open(crate::relabel::OpenRows {
+            episode: Some(Timestamp::from_secs(T0 + episode)),
+            session: Some(Timestamp::from_secs(T0 + session)),
+        });
+        live.open_rows()
+    };
+    assert_eq!(
+        [read(3599, 3600), read(3600, 3601)],
+        [
+            crate::relabel::OpenRows::default(),
+            crate::relabel::OpenRows {
+                episode: None,
+                session: Some(Timestamp::from_secs(T0 + 3601)),
+            },
+        ],
+        "(an episode before the floor, a session at it), (an episode at it, a session after it)"
+    );
+}
+
+/// Item 626's fourth review (openrows-1, BC-3861): the wall clock behind the stored records when the service starts
+/// (a reset CMOS clock before Windows Time corrects it, a date set back). The online classifier labels ticks the writer
+/// refuses and holds open rows that start before the stored data; over the store of
+/// `relabel::tests::a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait`, its session open from 00:00 to
+/// past the gap is such a row once the floor read from the store (`stored_floor`, the analysed group's sealed data to
+/// 04:15) lies after its start, as `host.rs` reads it. With that floor the worker reads the stop at the crash tail's
+/// gap and rewrites the block; before, the row kept the block pending, and in a block whose rows it was not across
+/// it hid every stop and engine restart after its start, joining rows across crashes and restarts.
+#[test]
+fn a_row_held_open_from_before_the_stored_data_does_not_keep_the_block_pending() {
+    let crate::relabel::tests::HeldAcross { dir, db, held, .. } =
+        crate::relabel::tests::held_open_across("relabel-worker-open-floor");
+    // keeps FULL: the writer only reads the floor as host.rs does and is dropped before the rig opens the store.
+    let floor = stored_floor(
+        &Writer::resume(
+            perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open"),
+            perfy_store::writer::StagePolicy::default(),
+        )
+        .expect("writer"),
+    );
+    let mut rig = Rig::open(dir, db);
+    let live = Arc::new(LiveLoad::default().with_floor(floor));
+    live.note_open(held);
+    let mut worker = rig.worker_with(Arc::new(rig.sender()), live, Arc::new(|| false));
+    let deadline = Instant::now() + STATE_WAIT;
+    let mut status = worker.status();
+    while status.totals.blocks + status.totals.not_ready == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        status = worker.status();
+    }
+    worker.stop();
+    rig.shutdown();
+    assert_eq!(
+        (
+            held.session.is_some_and(|s| s < floor),
+            status.totals.blocks,
+            status.totals.not_ready,
+        ),
+        (true, 1, 0),
+        "(a session held open from before the floor, blocks rewritten, blocks not ready) floor {floor:?} held \
+         {held:?}"
+    );
+}
+
 /// Sets one row of the label block at `start` to `bytes` zero bytes, as a damaged or tampered store holds it: the ticks
 /// row (`metric` `None`) or the chunk of the label series `metric`.
 fn oversize_label_row(db: &Path, start: Timestamp, metric: Option<&str>, bytes: usize) {
