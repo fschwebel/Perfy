@@ -105,7 +105,7 @@ pub fn d15(log: Option<&SystemLog>, unread: Option<&NotRead>, now: Timestamp) ->
     );
     let from = log.from.max(window_start);
     let to = log.to.min(now);
-    let span = format!("from {} to {}", Date::of(from), Date::of(to));
+    let span = super::date::days_text(from, to);
     let end = to.checked_add_micros(1).unwrap_or(to);
     let tallies: Vec<(SystemEvent, Tally)> = D15_KINDS
         .iter()

@@ -6,7 +6,7 @@
 //! egui_plot passes a spacer the visible bounds and `base_step_size`, the value span of `grid_spacing.min` points
 //! (8 points unless the plot changes it); the spacers below derive the scale from it.
 
-use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::format::{FormatProfile, with_unit, without_seconds};
 use crate::ui::tz::{TimeZone, civil, days_from_civil};
 use egui_plot::{GridInput, GridMark};
 use perfy_model::time::Timestamp;
@@ -328,21 +328,6 @@ pub fn time_label(
         minutes.time(t)
     } else {
         profile.time(t)
-    }
-}
-
-/// `pattern` without its seconds: `HH:mm:ss` becomes `HH:mm`, `h:mm:ss tt` becomes `h:mm tt`.
-fn without_seconds(pattern: &str) -> String {
-    match pattern.find("ss") {
-        Some(i) => {
-            let before = pattern[..i]
-                .char_indices()
-                .last()
-                .filter(|(_, c)| !c.is_ascii_alphabetic())
-                .map_or(i, |(j, _)| j);
-            format!("{}{}", &pattern[..before], &pattern[i + 2..])
-        }
-        None => pattern.to_owned(),
     }
 }
 
@@ -1698,12 +1683,5 @@ mod tests {
         assert_eq!(f(mark(0.0), &(0.0..=100.0)), "55\u{a0}°C");
         assert_eq!(f(mark(75.0), &(0.0..=100.0)), "70\u{a0}°C");
         assert_eq!(f(mark(100.0), &(0.0..=100.0)), "75\u{a0}°C");
-    }
-
-    #[test]
-    fn seconds_leave_the_time_pattern() {
-        assert_eq!(without_seconds("HH:mm:ss"), "HH:mm");
-        assert_eq!(without_seconds("h:mm:ss tt"), "h:mm tt");
-        assert_eq!(without_seconds("HH:mm"), "HH:mm");
     }
 }

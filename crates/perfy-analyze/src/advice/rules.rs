@@ -2494,11 +2494,10 @@ pub fn d4(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
         item.evidence.push(Evidence {
             source: Source::SystemLog(low.tally.last.unwrap_or(low.to)),
             value: format!(
-                "Resource-Exhaustion-Detector 2004: {}{} from {} to {}",
+                "Resource-Exhaustion-Detector 2004: {}{} {}",
                 if low.tally.exact { "" } else { "at least " },
                 low.tally.count,
-                super::date::Date::of(low.from),
-                super::date::Date::of(low.to)
+                super::date::days_text(low.from, low.to)
             ),
         });
         if item.state != State::InsufficientEvidence && !item.summary.contains(LOW_MEMORY_WORDS) {
@@ -2527,11 +2526,7 @@ impl D4LowMemory {
     /// "Windows logged a low virtual memory warning 3 times from 2026-10-23 to 2026-11-22, the last on 2026-11-20",
     /// "Windows logged no low virtual memory warning from ... to ...".
     fn clause(&self) -> String {
-        let span = format!(
-            "from {} to {}",
-            super::date::Date::of(self.from),
-            super::date::Date::of(self.to)
-        );
+        let span = super::date::days_text(self.from, self.to);
         match (self.tally.count, self.tally.last) {
             (0, _) | (_, None) => format!("Windows logged no {LOW_MEMORY_WORDS} {span}"),
             (n, Some(last)) => format!(

@@ -2113,7 +2113,16 @@ over per-section summary cards.
 - **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. The change list
   names an annotation "Note" or "Change note" (one label, T5-28) and a run's time "took" and "CPU time" (the service
   sends "wall", which Compare reads); the Bottlenecks event list and the hover text of its Events lane, Sessions &
-  events, Compare's change list and the report word them the same (`glossary::event_line`, BC-3132, item 397); empty, it says "None from 2026-09-04 to 2026-10-04" (starting at the store's first data when that is later than the period's start and the history span is known, item 570). Details holds the period
+  events, Compare's change list and the report word them the same (`glossary::event_line`, BC-3132, item 397); empty, it says "None from 2026-09-04 to 2026-10-04" (starting at the store's first data when that is later than the period's start and the history span is known, item 570);
+  when both dates are the same day of the reader's time zone, "None on 2026-12-23 (Perfy has recorded since 14:05)", the
+  part in brackets only when the store's first data lie in that day, "None on 2026-12-23" otherwise, also while the
+  store's start is not known (item 623, R-B-24, 2026-12-29, `advice::none_dates`; it read "None from 2026-12-23 to
+  2026-12-23"; the dates and the time in the user's formats; Details' "No labelled workload data ..." the same, and
+  "Period read: 2026-12-23" and the hover text of "Show in Measurements" give a one-day period as its date; no other
+  page names a range by dates alone). Tests: `ui_advice`
+  `empty_lists_of_a_one_day_store_name_the_day_and_when_perfy_began_in_both_themes`,
+  `a_one_day_period_reads_as_one_date_in_both_themes`; `advice::tests`
+  `a_one_day_sentence_follows_the_readers_time_zone`. Details holds the period
   the advice read ("Period read: 2026-09-04 to 2026-10-04", T5-25), the inventory line, "Inputs read (n)" with the
   classifier version, and the evidence of each workload Perfy has seen: the early-advice line, the sessions and time,
   "Time by state", "Time by limiting part" and the frame rate ("typical session median 60 fps; lowest 1 % low of a

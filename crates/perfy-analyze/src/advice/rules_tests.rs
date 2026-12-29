@@ -2676,6 +2676,30 @@ fn with_low_memory(mut t: Telemetry, days_ago: &[i64]) -> Telemetry {
     t
 }
 
+/// Item 623 (R-B-24): D4's sentence of a System log that begins on the day of the reading names the day once.
+#[test]
+fn d4_names_the_day_of_a_log_that_began_today_once() {
+    let s = pagefile("automatic", "?:\\pagefile.sys");
+    let mut t = with_low_memory(
+        memory_with(|m| {
+            m.detail.flat_at_limit_seconds = 3;
+            m.detail.limit_growths = 3;
+            m.detail.limit_high_max_bytes = 92 * GIB_B;
+        }),
+        &[],
+    );
+    if let Some(log) = t.system_log.as_mut() {
+        log.from = Timestamp::from_secs(NOW - 60);
+    }
+    let item = d4(Inv(Some(&s)), &t);
+    assert!(
+        item.summary
+            .contains("; Windows logged no low virtual memory warning on 2026-10-04."),
+        "{}",
+        item.summary
+    );
+}
+
 /// G-01 (REL-F10): with the System log read, D4 says what Windows' own low virtual memory warnings show where it said
 /// that Perfy does not read whether a program was refused memory, cites them as evidence and no longer lists them as
 /// missing; the warnings never change D4's state (Microsoft calls the event a normal condition: evidence, not a

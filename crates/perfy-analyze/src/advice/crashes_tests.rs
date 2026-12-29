@@ -205,6 +205,22 @@ fn only_d15s_events_of_the_last_30_days_count() {
     );
 }
 
+/// Item 623 (R-B-24): a System log that begins on the day of the reading (a new installation of Windows, a cleared log)
+/// is one day, not a range of one date to itself.
+#[test]
+fn a_log_that_began_today_names_the_day_once() {
+    let l = SystemLog {
+        from: at(NOW - 60),
+        ..log(&[])
+    };
+    let item = d15(Some(&l), None, now());
+    assert!(
+        item.summary.ends_with(" reset on 2026-11-22."),
+        "{}",
+        item.summary
+    );
+}
+
 /// A day at the store's cap counts as at least its count.
 #[test]
 fn a_day_at_the_cap_reads_as_at_least() {

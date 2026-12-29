@@ -697,22 +697,67 @@ fn without_events() -> AdviceReply {
 }
 
 /// Item 570 (BC-3528): the sentence under an empty list of changes starts where the store does while the store holds
-/// less than the period: a store of a few minutes and one of three days. In both themes.
+/// less than the period. In both themes.
 #[test]
 fn an_empty_event_list_starts_at_the_stores_first_data_in_both_themes() {
     for look in [DARK, LIGHT] {
         let p = profile(look);
         let advice = without_events();
-        // A store that began at the evaluation (a few minutes old) and one of three days.
-        for hours in [0, 3 * 24] {
-            let span = recorded_for(hours);
-            let start = span.raw.expect("a raw start");
-            let h = span_harness(advice.clone(), span, None, look);
-            assert_eq!(
-                value_of(&h, "Events"),
-                format!("None from {} to {}", p.date(start), p.date(advice.to))
-            );
-        }
+        let span = recorded_for(3 * 24);
+        let start = span.raw.expect("a raw start");
+        let h = span_harness(advice.clone(), span, None, look);
+        assert_eq!(
+            value_of(&h, "Events"),
+            format!("None from {} to {}", p.date(start), p.date(advice.to))
+        );
+    }
+}
+
+/// Item 623 (R-B-24): a store whose first data fall on the period's last date, 2 h before its end, is one day, not a
+/// range of one date to itself, with the time Perfy began, in the user's date and time formats and time zone; the same
+/// under Details without workload data. In both themes.
+#[test]
+fn empty_lists_of_a_one_day_store_name_the_day_and_when_perfy_began_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let mut advice = without_events();
+        advice.workloads.clear();
+        let span = recorded_for(2);
+        let mut h = span_harness(advice.clone(), span, None, look);
+        // 10:00 UTC is 12:00 in the tests' zone, UTC+02:00.
+        let noon = p.time_to_the_minute(span.raw.expect("a raw start"));
+        assert!(
+            noon.starts_with("12:00") && !noon.contains(":00:"),
+            "{noon}"
+        );
+        let day = format!("on {} (Perfy has recorded since {noon})", p.date(advice.to));
+        assert_eq!(value_of(&h, "Events"), format!("None {day}"));
+        open_details(&mut h);
+        assert_eq!(
+            value_of(&h, "Workloads"),
+            format!("No labelled workload data {day}")
+        );
+    }
+}
+
+/// Item 623 (R-B-24): a period of one day reads as one date wherever its dates show, without a time while the store's
+/// start is not known or is older than the day. In both themes.
+#[test]
+fn a_one_day_period_reads_as_one_date_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let p = profile(look);
+        let mut advice = without_events();
+        advice.from = perfy_model::time::Timestamp::from_secs(docs::AT - 3600);
+        let day = p.date(advice.to);
+        let older = span_harness(advice.clone(), recorded_for(40 * 24), None, look);
+        let mut unknown = reply_harness(advice, look);
+        assert_eq!(value_of(&older, "Events"), format!("None on {day}"));
+        assert_eq!(value_of(&unknown, "Events"), format!("None on {day}"));
+        open_details(&mut unknown);
+        assert_eq!(
+            value_of(&unknown, "Advice window"),
+            format!("Period read: {day}")
+        );
     }
 }
 

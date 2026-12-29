@@ -238,6 +238,11 @@ impl FormatProfile {
         apply_pattern(&self.time_pattern, &self.local(t))
     }
 
+    /// The local time of `t` without its seconds: `14:05`, `2:05 PM`.
+    pub fn time_to_the_minute(&self, t: Timestamp) -> String {
+        apply_pattern(&without_seconds(&self.time_pattern), &self.local(t))
+    }
+
     /// The local date of `t`.
     pub fn date(&self, t: Timestamp) -> String {
         apply_pattern(&self.date_pattern, &self.local(t))
@@ -282,6 +287,21 @@ impl FormatProfile {
 
 /// The sign of a negative number: U+2212 MINUS SIGN, as wide as the plus sign and never a line-break point.
 pub const MINUS: char = '\u{2212}';
+
+/// `pattern` without its seconds: `HH:mm:ss` becomes `HH:mm`, `h:mm:ss tt` becomes `h:mm tt`.
+pub(crate) fn without_seconds(pattern: &str) -> String {
+    match pattern.find("ss") {
+        Some(i) => {
+            let before = pattern[..i]
+                .char_indices()
+                .last()
+                .filter(|(_, c)| !c.is_ascii_alphabetic())
+                .map_or(i, |(j, _)| j);
+            format!("{}{}", &pattern[..before], &pattern[i + 2..])
+        }
+        None => pattern.to_owned(),
+    }
+}
 
 /// The space between a number and its unit: U+00A0 NO-BREAK SPACE, so that a line never breaks between them
 /// (UIR-24, BC-225). The bundled fonts have its glyph (`ui_shell` glyph test).
@@ -715,6 +735,13 @@ fn hour12(h: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn seconds_leave_the_time_pattern() {
+        assert_eq!(without_seconds("HH:mm:ss"), "HH:mm");
+        assert_eq!(without_seconds("h:mm:ss tt"), "h:mm tt");
+        assert_eq!(without_seconds("HH:mm"), "HH:mm");
+    }
+
     /// LAP-06: the battery's values and states in words: a discharge rate is negative watts, energies in Wh,
     /// the power source and the effective mode by name, an unknown mode code and NaN without words.
     #[test]

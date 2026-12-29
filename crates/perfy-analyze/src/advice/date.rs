@@ -144,6 +144,17 @@ fn days_in_month(year: i32, month: u8) -> u8 {
     }
 }
 
+/// The days of `from`..`to` after what happened in them: "from 2026-10-23 to 2026-11-22", "on 2026-11-22" when both lie
+/// in one day (item 623, R-B-24: a System log younger than a day read "from 2026-11-22 to 2026-11-22").
+pub fn days_text(from: Timestamp, to: Timestamp) -> String {
+    let (first, last) = (Date::of(from), Date::of(to));
+    if first == last {
+        format!("on {last}")
+    } else {
+        format!("from {first} to {last}")
+    }
+}
+
 /// A timestamp as `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn utc_text(ts: Timestamp) -> String {
     let secs = ts.micros().div_euclid(1_000_000).rem_euclid(86_400);
@@ -165,6 +176,16 @@ pub fn utc_minute_text(ts: Timestamp) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_days_of_one_date_are_named_once() {
+        let day = |d: i64, h: i64| Timestamp::from_secs((d * 24 + h) * 3600);
+        assert_eq!(days_text(day(20_730, 1), day(20_730, 23)), "on 2026-10-04");
+        assert_eq!(
+            days_text(day(20_730, 23), day(20_731, 0)),
+            "from 2026-10-04 to 2026-10-05"
+        );
+    }
 
     #[test]
     fn days_round_trip_known_dates() {

@@ -607,9 +607,8 @@ fn link_of(app: &App, reply: &AdviceReply, section: Section) -> Option<HistoryLi
     Some((
         (reply.from, reply.to),
         format!(
-            "Show the period the advice read ({} to {}) in Measurements",
-            p.date(reply.from),
-            p.date(reply.to)
+            "Show the period the advice read ({}) in Measurements",
+            period_dates(p, reply.from, reply.to)
         ),
         workload,
     ))
@@ -1491,11 +1490,7 @@ fn details_group(ui: &mut egui::Ui, app: &App, reply: &AdviceReply) {
             widgets::named_value(
                 ui,
                 "Advice window",
-                &format!(
-                    "Period read: {} to {}",
-                    p.date(reply.from),
-                    p.date(reply.to)
-                ),
+                &format!("Period read: {}", period_dates(p, reply.from, reply.to)),
                 false,
             );
             let snapshot_at = app
@@ -1545,14 +1540,12 @@ fn details_group(ui: &mut egui::Ui, app: &App, reply: &AdviceReply) {
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
                     .and_then(recording_start);
-                let from = events_period_start(reply.from, reply.to, start);
                 widgets::named_value(
                     ui,
                     "Workloads",
                     &format!(
-                        "No labelled workload data from {} to {}",
-                        p.date(from),
-                        p.date(reply.to)
+                        "No labelled workload data {}",
+                        none_dates(p, (reply.from, reply.to), start)
                     ),
                     false,
                 );
@@ -2006,6 +1999,39 @@ pub fn events_period_start(from: Timestamp, to: Timestamp, start: Option<Timesta
     }
 }
 
+/// The dates of a period: "2026-09-04 to 2026-10-04", the date alone when both are the same (item 623, R-B-24).
+fn period_dates(p: &crate::ui::format::FormatProfile, from: Timestamp, to: Timestamp) -> String {
+    let (first, last) = (p.date(from), p.date(to));
+    if first == last {
+        last
+    } else {
+        format!("{first} to {last}")
+    }
+}
+
+/// When an empty list's sentence holds (`from`..`to`, begun where the store's first data `start` lie,
+/// [`events_period_start`]): "from 2026-09-04 to 2026-10-04"; a single day as "on 2026-12-23", with "(Perfy has
+/// recorded since 14:05)" when the store's first data lie in that day, since nothing before them was recorded (item
+/// 623, R-B-24: it read "from 2026-12-23 to 2026-12-23"). No time is given while the store's start is not known.
+pub fn none_dates(
+    p: &crate::ui::format::FormatProfile,
+    (from, to): (Timestamp, Timestamp),
+    start: Option<Timestamp>,
+) -> String {
+    let from = events_period_start(from, to, start);
+    let day = p.date(to);
+    if p.date(from) != day {
+        return format!("from {}", period_dates(p, from, to));
+    }
+    match start.filter(|s| p.date(*s) == day) {
+        Some(start) => format!(
+            "on {day} (Perfy has recorded since {})",
+            p.time_to_the_minute(start)
+        ),
+        None => format!("on {day}"),
+    }
+}
+
 /// The event kinds of the change list's filter, in its order.
 pub const EVENT_KINDS: [(EventKind, &str); 3] = [
     (EventKind::Change, "Changes"),
@@ -2038,11 +2064,10 @@ fn events(ui: &mut egui::Ui, app: &mut App, reply: &AdviceReply) {
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .and_then(recording_start);
-        let from = events_period_start(reply.from, reply.to, start);
         widgets::named_value(
             ui,
             "Events",
-            &format!("{none} from {} to {}", p.date(from), p.date(reply.to)),
+            &format!("{none} {}", none_dates(p, (reply.from, reply.to), start)),
             false,
         );
         if let Some(text) = glossary::events_left_out_text(&app.profile, left_out) {
@@ -2277,6 +2302,37 @@ fn utc_stamp(b: &[u8]) -> Option<(perfy_model::time::Timestamp, usize)> {
 mod tests {
     use super::*;
     use perfy_wire::advice::{ItemConfidence, ItemCost, Line};
+
+    /// Item 623 (R-B-24): the day of an empty list's sentence is the reader's, not UTC's: at UTC+02:00, a store begun at
+    /// 23:30 UTC and a period that ends at 08:00 UTC the next date lie in one day, and one begun at 21:30 UTC in two.
+    #[test]
+    fn a_one_day_sentence_follows_the_readers_time_zone() {
+        let mut p = crate::ui::format::FormatProfile::user_custom();
+        p.zone = crate::ui::tz::TimeZone {
+            name: "test".to_owned(),
+            bias_min: -120,
+            daylight: None,
+            fallback: false,
+            windows: None,
+        };
+        let at = |s: &str| crate::cli::report::parse_utc(s).expect("time");
+        let period = (at("2026-11-23T08:00:00Z"), at("2026-12-23T08:00:00Z"));
+        let (same, before) = (at("2026-12-22T23:30:15Z"), at("2026-12-22T21:30:00Z"));
+        assert_eq!(
+            [
+                none_dates(&p, period, Some(same)),
+                none_dates(&p, period, Some(before)),
+                none_dates(&p, period, None),
+                none_dates(&p, (same, period.1), None),
+            ],
+            [
+                format!("on {} (Perfy has recorded since 01:30)", p.date(same)),
+                format!("from {} to {}", p.date(before), p.date(same)),
+                format!("from {} to {}", p.date(period.0), p.date(same)),
+                format!("on {}", p.date(same)),
+            ]
+        );
+    }
 
     /// LE-16: a capped list counts the inputs its last line stands for; UTC stamps read in local time to the second,
     /// and a text without a stamp, or with a near miss, is unchanged.
