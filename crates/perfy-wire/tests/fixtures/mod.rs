@@ -683,13 +683,29 @@ pub fn advice_status(rng: &mut Rng) -> perfy_wire::advice::AdviceStatusReply {
 /// each within its range; a count of spans left out only with a full list (now and then a full one, so that the
 /// bound is reached).
 pub fn timeline_not_read(rng: &mut Rng) -> perfy_wire::timeline::TimelineNotRead {
-    use perfy_wire::timeline::{MAX_NOT_READ, NotReadCause, NotReadSpan, TimelineNotRead};
+    use perfy_wire::timeline::{MAX_NOT_READ, TimelineNotRead};
     let reply = timeline_reply(rng);
-    let (from, to) = (reply.from.micros(), reply.to.micros());
+    let (not_read, not_read_left_out) =
+        not_read_spans(rng, (reply.from.micros(), reply.to.micros()), MAX_NOT_READ);
+    TimelineNotRead {
+        reply,
+        not_read,
+        not_read_left_out,
+    }
+}
+
+/// At most `max` valid not-read spans of `[from, to)` µs (items 531 and 585): in time order without overlap, each
+/// within the range; a count left out only with a full list (now and then a full one, so that the bound is reached).
+pub fn not_read_spans(
+    rng: &mut Rng,
+    (from, to): (i64, i64),
+    max: usize,
+) -> (Vec<perfy_wire::timeline::NotReadSpan>, u32) {
+    use perfy_wire::timeline::{NotReadCause, NotReadSpan};
     let n = if rng.chance(0.02) {
-        MAX_NOT_READ
+        max
     } else {
-        size(rng, MAX_NOT_READ)
+        size(rng, max)
     };
     // Bounds in time order, at least 2 per span: n spans fit when the range holds 2n + 1 µs.
     let room = to.saturating_sub(from);
@@ -709,15 +725,52 @@ pub fn timeline_not_read(rng: &mut Rng) -> perfy_wire::timeline::TimelineNotRead
         });
         at = b;
     }
-    let not_read_left_out = if not_read.len() == MAX_NOT_READ && rng.chance(0.5) {
+    let left_out = if not_read.len() == max && rng.chance(0.5) {
         u32v(rng)
     } else {
         0
     };
-    TimelineNotRead {
-        reply,
-        not_read,
-        not_read_left_out,
+    (not_read, left_out)
+}
+
+/// A valid not-read part of a chart reply of `envelopes` envelopes (v11, item 585): a range of at least 1 µs and, per
+/// envelope, [`not_read_spans`] within it.
+pub fn chart_not_read(rng: &mut Rng, envelopes: usize) -> ChartNotRead {
+    let from = rng.range_i64(i64::MIN, i64::MAX - 1);
+    let to = rng.range_i64(from + 1, i64::MAX);
+    ChartNotRead {
+        from: Timestamp::from_micros(from),
+        to: Timestamp::from_micros(to),
+        series: (0..envelopes)
+            .map(|_| {
+                let (spans, left_out) = not_read_spans(rng, (from, to), MAX_SERIES_NOT_READ);
+                SeriesNotRead { spans, left_out }
+            })
+            .collect(),
+    }
+}
+
+/// v11: a `SeriesData` reply and its not-read part.
+pub fn series_data_not_read(rng: &mut Rng) -> SeriesDataNotRead {
+    let data = series_data(rng);
+    let not_read = chart_not_read(rng, data.series.len());
+    SeriesDataNotRead { data, not_read }
+}
+
+/// v11: a `SeriesCoverage` reply and its not-read part.
+pub fn series_coverage_not_read(rng: &mut Rng) -> SeriesCoverageNotRead {
+    let data = series_coverage(rng);
+    let not_read = chart_not_read(rng, data.series.len());
+    SeriesCoverageNotRead { data, not_read }
+}
+
+/// A `SeriesData` reply of up to 64 envelopes.
+pub fn series_data(rng: &mut Rng) -> SeriesData {
+    SeriesData {
+        tier: pick(rng, Tier::ALL),
+        series: (0..size(rng, MAX_QUERY_IDS))
+            .map(|_| envelope(rng))
+            .collect(),
     }
 }
 
@@ -932,7 +985,9 @@ pub fn records(rng: &mut Rng) -> perfy_wire::records::Records {
 }
 
 pub fn request(rng: &mut Rng) -> Request {
-    match rng.below(27) {
+    match rng.below(29) {
+        28 => Request::QuerySeriesCoverageNotRead(series_query(rng)),
+        27 => Request::QuerySeriesNotRead(series_query(rng)),
         26 => Request::TimelineNotRead(timeline_request(rng)),
         25 => Request::QueryRecords(records_query(rng)),
         24 => Request::HistorySpan,
@@ -1145,7 +1200,9 @@ pub fn envelope(rng: &mut Rng) -> SeriesEnvelope {
 }
 
 pub fn reply(rng: &mut Rng) -> Reply {
-    match rng.below(22) {
+    match rng.below(24) {
+        23 => Reply::SeriesCoverageNotRead(Box::new(series_coverage_not_read(rng))),
+        22 => Reply::SeriesDataNotRead(Box::new(series_data_not_read(rng))),
         21 => Reply::TimelineNotRead(Box::new(timeline_not_read(rng))),
         20 => Reply::Records(records(rng)),
         19 => Reply::HistorySpan(history_span(rng)),
@@ -1171,12 +1228,7 @@ pub fn reply(rng: &mut Rng) -> Reply {
         2 => Reply::Diagnostics(diagnostics(rng)),
         3 => Reply::Catalog(catalog(rng)),
         4 => Reply::Inventory(inventory(rng)),
-        5 => Reply::SeriesData(SeriesData {
-            tier: pick(rng, Tier::ALL),
-            series: (0..size(rng, MAX_QUERY_IDS))
-                .map(|_| envelope(rng))
-                .collect(),
-        }),
+        5 => Reply::SeriesData(series_data(rng)),
         6 => Reply::Subscribed { sub_id: u64v(rng) },
         7 => Reply::Advice(Box::new(advice_reply(rng))),
         8 => Reply::Compare(Box::new(compare_reply(rng))),

@@ -2119,7 +2119,8 @@ impl Colours {
             idle: v.weak_text_color().gamma_multiply(0.2),
             unconstrained: v.text_color().gamma_multiply(0.4),
             gap: v.weak_text_color(),
-            not_read: v.weak_text_color().gamma_multiply(0.45),
+            // Item 585: Measurements' charts draw not-read time in the same grey.
+            not_read: crate::ui::pages::history::not_read_fill(v),
             filtered: v.weak_text_color().gamma_multiply(0.1),
             other: v.weak_text_color().gamma_multiply(0.7),
             tag: v.weak_text_color(),

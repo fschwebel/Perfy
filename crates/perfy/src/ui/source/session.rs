@@ -153,15 +153,25 @@ impl<S: DataSource> Session<S> {
             self.serving = Some(command.clone());
             match command {
                 Command::Query { request, query } => {
-                    let mut result = self.source.query_series(&query);
+                    // Item 585: with the spans not read from a service of protocol 11, none from an older one.
+                    let mut answer = self.source.query_series_not_read(&query);
                     let retry = Command::Query {
                         request,
                         query: query.clone(),
                     };
-                    match self.timed_out(now, &retry, &mut result, out) {
+                    let timeout = self.timed_out(now, &retry, &mut answer, out);
+                    let (result, not_read) = match answer {
+                        Ok(a) => (Ok(a.data), a.not_read.series),
+                        Err(e) => (Err(e), Vec::new()),
+                    };
+                    match timeout {
                         Timeout::Again => return Duration::ZERO,
                         Timeout::GaveUp => {
-                            out.push(Event::Series { request, result });
+                            out.push(Event::Series {
+                                request,
+                                result,
+                                not_read,
+                            });
                             return Duration::ZERO;
                         }
                         Timeout::No => {}
@@ -170,6 +180,7 @@ impl<S: DataSource> Session<S> {
                     out.push(Event::Series {
                         request,
                         result: result.clone(),
+                        not_read,
                     });
                     if lost {
                         if let Err(e) = result {
@@ -789,6 +800,7 @@ fn failed(command: Command, error: &SourceError) -> Option<Event> {
         Command::Query { request, .. } => Event::Series {
             request,
             result: e(error),
+            not_read: Vec::new(),
         },
         Command::QueryMeans { request, .. } => Event::SeriesMeans {
             request,
@@ -1736,7 +1748,8 @@ mod tests {
                 e,
                 Event::Series {
                     request: 5,
-                    result: Ok(_)
+                    result: Ok(_),
+                    ..
                 }
             )),
             "{third:?}"
@@ -1778,7 +1791,9 @@ mod tests {
         let answers: Vec<_> = all
             .iter()
             .filter_map(|e| match e {
-                Event::Series { request, result } => Some((*request, result.is_err())),
+                Event::Series {
+                    request, result, ..
+                } => Some((*request, result.is_err())),
                 _ => None,
             })
             .collect();
@@ -2009,7 +2024,9 @@ mod tests {
             let answers: Vec<bool> = out
                 .iter()
                 .filter_map(|e| match e {
-                    Event::Series { request: 7, result } => Some(result.is_ok()),
+                    Event::Series {
+                        request: 7, result, ..
+                    } => Some(result.is_ok()),
                     _ => None,
                 })
                 .collect();
@@ -2057,7 +2074,9 @@ mod tests {
         let answers: Vec<&Result<perfy_wire::ui::SeriesData, SourceError>> = out
             .iter()
             .filter_map(|e| match e {
-                Event::Series { request: 7, result } => Some(result),
+                Event::Series {
+                    request: 7, result, ..
+                } => Some(result),
                 _ => None,
             })
             .collect();
@@ -2683,6 +2702,7 @@ mod tests {
             Event::Series {
                 request: 1,
                 result: Err(e),
+                ..
             } => Some(e.kind),
             _ => None,
         });
@@ -2709,7 +2729,8 @@ mod tests {
                 e,
                 Event::Series {
                     request: 2,
-                    result: Ok(_)
+                    result: Ok(_),
+                    ..
                 }
             )),
             "{answered:?}"

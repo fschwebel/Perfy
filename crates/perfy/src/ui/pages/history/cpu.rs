@@ -943,6 +943,7 @@ mod tests {
             px: 90,
             tier: Tier::Raw,
             envelopes: std::collections::BTreeMap::new(),
+            not_read: Default::default(),
         };
         let env = perfy_wire::ui::SeriesEnvelope {
             id: SeriesId(1),
@@ -1054,6 +1055,7 @@ mod tests {
             px,
             tier: Tier::Raw,
             envelopes: std::collections::BTreeMap::new(),
+            not_read: Default::default(),
         }
     }
 

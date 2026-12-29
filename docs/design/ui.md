@@ -1169,6 +1169,29 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `without_the_collectors_gaps_the_status_line_counts_the_charts_in_both_themes`; `ui_history`
   `the_page_and_every_chart_count_the_same_gaps_in_both_themes`; `ui_power`
   `the_power_chart_gap_line_shows_only_where_it_differs_from_the_page_in_both_themes`; `gaps::tests`.
+- Not read (item 585, BC-3546, BC-977): time whose stored data the service could not read (a stored block or rollup
+  row of a series that does not decode, or a raw block moved to quarantine where the query read raw data; [ipc.md](ipc.md)
+  §6.3 v11) is not drawn as time without data. The charts' answers carry, per series, the spans not read (the window
+  asks `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` over protocol 11), cut to the answer's range, sorted,
+  merged and at most 256 per series kept whatever the pipe sent (`history::NotRead`). Where a chart shades a gap of
+  no data (cause unknown) inside a not-read span of one of its value series, that part is drawn as a solid grey, the
+  Timeline's not-read grey (the weak text colour at 45 %, item 531, `gaps::not_read_fill`), instead of the light fill
+  of no data; a gap of a known cause inside it (a sleep, a stop of the service or of recording, a crash, a full disk,
+  a clock change) keeps its own pattern, as that cause says why the time has no data (`gaps::split_not_read`,
+  `gaps::chart_shading`). A chart without a sample shades its not-read spans whole. The chart's gap line and the
+  status line count those parts apart, "Gaps in range: 1 no data (3 min 00 s), 1 not read (6 min 00 s)"
+  (`legend::chart_gap_text`; the status line from the not-read spans of the collector's witness series,
+  `navigator::page_not_read`), and a chart whose series had spans left out past the cap adds ". N older spans not read
+  are counted as no data: choose a shorter range to see them". A series' "At cursor" value inside such a span reads
+  "not read (the stored data do not decode, 13:25:00–13:31:00, 6 min 00 s)", unless a gap of a known cause holds the
+  time. The estimated wall power chart takes a column without an estimate whose middle lies in a not-read span of a
+  power input, with no gap of a known cause there, as not read. A service of protocol 10 or older sends no span: that
+  time keeps the no-data look and words, with no error. Tests: `ui_history_chart`
+  `a_block_that_does_not_decode_is_named_not_read_on_its_chart_in_both_themes`,
+  `hostile_not_read_spans_keep_the_charts_drawing`; `gaps::tests`, `history::tests`
+  `the_value_at_the_cursor_reads_not_read_inside_a_not_read_span`, `the_gap_line_counts_not_read_apart_from_no_data`;
+  `power::tests` `a_missing_column_in_a_not_read_span_of_an_input_is_not_read`; `pipe::tests`
+  `os_the_series_come_without_not_read_spans_from_an_older_service`; the gallery scene `history-chart-not-read`.
 - Cursor readout and link to Bottlenecks (N25, `pages/history/readout.rs`): the status line's last cell reads "Cursor:
   14:03:22" (the second under the pointer, with the date when the range spans days; "Cursor: point at a chart" before
   any) with the button "What limited this?" at its end. The readout keeps the latest second the pointer was on, so

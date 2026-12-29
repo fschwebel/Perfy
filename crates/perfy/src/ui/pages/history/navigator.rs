@@ -253,13 +253,19 @@ impl Navigator {
     ) -> bool {
         if let Some((_, key)) = self.page.pending.take_if(|(id, _)| *id == request) {
             self.page.answer = Some(match result {
-                Ok((data, _)) => Ok(HistoryData {
+                Ok((data, means)) => Ok(HistoryData {
                     request,
                     from: key.from,
                     to: key.to,
                     px: key.px,
                     tier: data.tier,
                     envelopes: data.series.iter().map(|e| (e.id, e.clone())).collect(),
+                    // Item 585: the spans of the witnesses whose stored data were not read.
+                    not_read: super::NotRead::of(
+                        (key.from, key.to),
+                        data.series.iter().map(|e| e.id),
+                        &means.not_read,
+                    ),
                 }),
                 Err(e) => Err(e.clone()),
             });
@@ -278,6 +284,7 @@ impl Navigator {
                     px: round.px,
                     tier: data.tier,
                     envelopes: data.series.iter().map(|e| (e.id, e.clone())).collect(),
+                    not_read: Default::default(),
                 },
                 loads: column_loads(data, means, &self.weights),
             }),
@@ -571,6 +578,15 @@ pub(super) fn request_page(app: &mut App) {
 pub(super) fn page_gaps(state: &HistoryState) -> Option<Vec<gaps::Interval>> {
     match &state.nav.page.answer {
         Some(Ok(data)) => Some(gaps::collector_lacking(data)),
+        _ => None,
+    }
+}
+
+/// Item 585: the not-read spans of the witness series in the answer [`page_gaps`] reads (`gaps::all_not_read`): the
+/// status line counts the page's gaps of no data inside them as not read. `None` when [`page_gaps`] is.
+pub(super) fn page_not_read(state: &HistoryState) -> Option<Vec<(i64, i64)>> {
+    match &state.nav.page.answer {
+        Some(Ok(data)) => Some(gaps::all_not_read([data])),
         _ => None,
     }
 }
@@ -1118,6 +1134,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            not_read: Default::default(),
         }
     }
 

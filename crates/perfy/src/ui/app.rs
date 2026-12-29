@@ -771,7 +771,11 @@ impl App {
             }
             // BC-761: no page sees a time that its arithmetic could overflow on.
             match self.model.apply(crate::ui::sane::event(event)) {
-                Some(Event::Series { request, result }) => {
+                Some(Event::Series {
+                    request,
+                    result,
+                    not_read,
+                }) => {
                     use crate::ui::pages::timeline::scores::{self, Next, Scope};
                     // Item 282: the stored record of the second Bottlenecks explains.
                     match self.timeline.accept_record(
@@ -784,7 +788,7 @@ impl App {
                             // Item 283: the score lanes of Bottlenecks, else the History page.
                             let now = self.clock.now_utc();
                             if !self.timeline.score_lanes.accept(request, &result, now) {
-                                self.history.accept(request, &result);
+                                self.history.accept(request, &result, &not_read);
                             }
                         }
                         Next::Taken => {}

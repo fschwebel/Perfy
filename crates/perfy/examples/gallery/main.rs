@@ -242,6 +242,9 @@ enum State {
     /// Full data, with the last hour's Bottlenecks answer holding spans whose stored labels were not read, next to a
     /// plain gap, and a count of older spans left out (item 531, item 594).
     NotRead,
+    /// Full data, without any sample from 10 to 13 minutes into the last hour (no data) and from 25 to 31 minutes,
+    /// whose stored data the service could not read (item 585).
+    ChartNotRead,
 }
 
 /// A user action, located on the kittest twin.
@@ -608,6 +611,17 @@ fn scenes() -> Vec<Scene> {
                 NotRead,
                 "limited-not-read",
                 "Measurements, range 1 h, the view 'What limited my machine?' over the answer with the 256 not-read spans a service sends at most: the Not recorded lane's Not read parts, named in the lane, and the count left out",
+            )
+        },
+        // Item 585: the charts' Not read look, told apart from a gap of no data.
+        Scene {
+            range: Some(RangePreset::Hour1),
+            ..scene(
+                History,
+                "history",
+                ChartNotRead,
+                "chart-not-read",
+                "Measurements, range 1 h: 3 min with no data at 10 min, and 6 min at 25 min whose stored data do not decode, drawn Not read and counted apart",
             )
         },
         scene(
@@ -1131,6 +1145,17 @@ impl DataSource for Served {
         }
         self.inner.query_series(query)
     }
+    /// Item 585: the trace's not-read spans ([`State::ChartNotRead`]); none for the label series of the hour.
+    fn query_series_not_read(
+        &mut self,
+        query: &SeriesQuery,
+    ) -> Result<perfy_wire::ui::SeriesDataNotRead, SourceError> {
+        if labels::ours(query, &self.labels) {
+            let data = labels::answer(query, &self.labels).0;
+            return Ok(perfy::ui::source::without_not_read(query, data));
+        }
+        self.inner.query_series_not_read(query)
+    }
     /// The power estimate's energy (Now's "Today", History's and Sessions' energy): without it the trait's default
     /// answered "unsupported" and the README's Now image read "Today: not available".
     fn query_series_means(
@@ -1510,6 +1535,33 @@ fn timeline_hour() -> perfy_wire::timeline::TimelineReply {
         }],
         notes: Vec::new(),
     }
+}
+
+/// The hole of [`State::ChartNotRead`], seconds into the last hour: no sample, no data.
+const CHART_HOLE_S: (i64, i64) = (600, 780);
+
+/// The span of [`State::ChartNotRead`] whose stored data the service could not read, seconds into the last hour.
+const CHART_NOT_READ_S: (i64, i64) = (1500, 1860);
+
+/// [`full_source`] of [`State::ChartNotRead`] (item 585): `live` without any sample in [`CHART_HOLE_S`] and
+/// [`CHART_NOT_READ_S`], every series with a span not read over the second, as a service of protocol 11 answers a
+/// stored block that does not decode.
+fn chart_not_read_source(mut live: Trace) -> TraceSource {
+    let t = |s: i64| Timestamp::from_secs(machine::END_S - i64::from(machine::LIVE_S) + s);
+    let inside = |at: Timestamp, (a, b): (i64, i64)| at >= t(a) && at < t(b);
+    for f in &mut live.frames {
+        if inside(f.tick, CHART_HOLE_S) || inside(f.tick, CHART_NOT_READ_S) {
+            f.samples.clear();
+        }
+    }
+    let span = perfy_wire::timeline::NotReadSpan {
+        from: t(CHART_NOT_READ_S.0),
+        to: t(CHART_NOT_READ_S.1),
+        cause: perfy_wire::timeline::NotReadCause::Undecodable,
+    };
+    let ids: Vec<_> = live.header.series.iter().map(|s| s.id).collect();
+    ids.into_iter()
+        .fold(full_source(live), |s, id| s.with_series_not_read(id, span))
 }
 
 /// The Bottlenecks answer of [`State::NotRead`] (item 594).
@@ -2135,6 +2187,9 @@ fn feed(state: State, data: &Data) -> Box<dyn Feed> {
         State::Drives => Box::new(InlineFeed::new(Served::new(full_source(drives(
             data.live.clone(),
         ))))),
+        State::ChartNotRead => Box::new(InlineFeed::new(Served::new(chart_not_read_source(
+            data.live.clone(),
+        )))),
         State::NotRead => Box::new(InlineFeed::new(Served {
             not_read: Some(timeline_not_read_hour()),
             ..Served::new(full_source(data.live.clone()))
@@ -3894,6 +3949,25 @@ mod tests {
         assert!(
             !texts_with(&h, &note).is_empty(),
             "the note under Measurements' lanes"
+        );
+    }
+
+    /// Item 585: the chart scene shows the 6 minutes not read apart from the 3 minutes of no data, in the status line
+    /// and in a chart's value at a cursor inside them.
+    #[test]
+    fn the_chart_not_read_scene_counts_the_span_not_read_apart() {
+        let data = data();
+        let mut h = twin_of("history", "chart-not-read", &data);
+        h.run_steps(5);
+        assert!(
+            !texts_with(&h, "1 not read (6\u{a0}min\u{a0}00\u{a0}s)").is_empty(),
+            "the span not read: {:?}",
+            texts_with(&h, "Gaps in range")
+        );
+        assert!(
+            !texts_with(&h, "1 no data (3\u{a0}min\u{a0}00\u{a0}s)").is_empty(),
+            "the hole: {:?}",
+            texts_with(&h, "Gaps in range")
         );
     }
 

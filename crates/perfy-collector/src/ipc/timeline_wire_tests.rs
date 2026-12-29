@@ -743,3 +743,38 @@ fn the_note_counts_the_pieces_of_one_block_as_one_block() {
         "{one:?} {two:?}"
     );
 }
+
+/// Item 585: a chart reply keeps at most `MAX_SERIES_NOT_READ` spans per series, the newest, and counts the others; the
+/// part passes the wire's checks for one envelope.
+#[test]
+fn a_chart_reply_keeps_the_newest_spans_of_a_series_up_to_its_bound() {
+    use perfy_wire::ui::{ChartNotRead, MAX_SERIES_NOT_READ, SeriesNotRead};
+    let range = (at(0), at(800));
+    let many: Vec<UnreadSpan> = (0..300).map(|i| unread(i * 2, i * 2 + 1, false)).collect();
+    let (spans, left) = not_read_spans_at_most(&many, range, MAX_SERIES_NOT_READ);
+    let first = spans.first().map(|s| s.from);
+    assert_eq!(
+        (spans.len(), left, first),
+        (MAX_SERIES_NOT_READ, 44, Some(at(88)))
+    );
+    let part = ChartNotRead {
+        from: range.0,
+        to: range.1,
+        series: vec![SeriesNotRead {
+            spans,
+            left_out: left,
+        }],
+    };
+    let reply = perfy_wire::ui::SeriesDataNotRead {
+        data: perfy_wire::ui::SeriesData {
+            tier: perfy_wire::ui::Tier::Raw,
+            series: vec![perfy_wire::ui::SeriesEnvelope {
+                id: perfy_model::identity::SeriesId(1),
+                columns: Vec::new(),
+                gaps: Vec::new(),
+            }],
+        },
+        not_read: part,
+    };
+    assert!(to_bytes(&reply).is_ok());
+}

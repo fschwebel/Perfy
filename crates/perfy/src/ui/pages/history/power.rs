@@ -248,6 +248,7 @@ pub(super) fn page_data(app: &App) -> Option<HistoryData> {
         px: round.px,
         tier,
         envelopes: std::collections::BTreeMap::new(),
+        not_read: Default::default(),
     })
 }
 
@@ -260,6 +261,8 @@ pub(super) struct PageView<'a> {
     pub pinned: bool,
     pub held: bool,
     pub gaps: &'a [Interval],
+    /// Item 585: the not-read spans of the page's witness series, counted apart in the page's gaps.
+    pub not_read: &'a [(i64, i64)],
     pub column: TimeColumn,
 }
 
@@ -347,7 +350,7 @@ fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> 
                 view.drawn = Some(Drawn {
                     replies: view.replies,
                     psu: *psu,
-                    data: plot_data(request, &answered, data, &d, s),
+                    data: plot_data(request, &answered, (data, &means.not_read), &d, s),
                 });
                 app.history.narrow_to_power(&answered, &d);
             }
@@ -359,12 +362,15 @@ fn ask(app: &mut App, range: (Timestamp, Timestamp), psu: &Psu, s: &Sources) -> 
 /// The plot's data of `data`, the answer to the query of `grid`, whose estimate is `d`: the estimate of each column
 /// with one as the line of [`WALL`] (one value per column, so no band), and each run of columns without an estimate
 /// before the last one with an estimate as a gap, named by the gap of a power input of `s` the store reported at the
-/// column's middle (sleep, the service stopped), else "no data". The line breaks at those gaps and the plot shades
-/// them as on the other charts; after the last estimate nothing is shaded (the newest column may not be answered yet).
+/// column's middle (sleep, the service stopped), else "no data". The line breaks at those gaps and the plot shades them
+/// as on the other charts; after the last estimate nothing is shaded (the newest column may not be answered yet). Item
+/// 585 (BC-3546): a column of no data whose middle lies in a span of a power input whose stored data the service did
+/// not read (`not_read`, per series of `data` in its order) is a not-read span of the estimate, drawn and counted as on
+/// the other charts.
 fn plot_data(
     request: u64,
     grid: &Grid,
-    data: &SeriesData,
+    (data, not_read): (&SeriesData, &[perfy_wire::ui::SeriesNotRead]),
     d: &Derived,
     s: &Sources,
 ) -> HistoryData {
@@ -403,6 +409,12 @@ fn plot_data(
         .filter(|e| inputs.contains(&e.id))
         .flat_map(|e| e.gaps.iter())
         .collect();
+    let inputs_not_read = super::NotRead::of(
+        (grid.from, grid.to()),
+        data.series.iter().map(|e| e.id),
+        not_read,
+    );
+    let mut unread: Vec<(i64, i64)> = Vec::new();
     let mut gaps: Vec<Gap> = Vec::new();
     let last = columns.last().map_or(0, |c| c.index);
     for c in (0..last).filter(|c| !estimated.contains(c)) {
@@ -411,6 +423,13 @@ fn plot_data(
         let middle = start.saturating_add(grid.width_us / 2);
         let reason = gaps::at(reported.iter().copied(), Timestamp::from_micros(middle))
             .map_or(GapReason::Unknown, |g| g.reason);
+        if reason == GapReason::Unknown
+            && inputs
+                .iter()
+                .any(|id| inputs_not_read.at(*id, middle).is_some())
+        {
+            unread.push((start, end));
+        }
         match gaps.last_mut() {
             Some(g) if g.to.micros() == start && g.reason == reason => {
                 g.to = Timestamp::from_micros(end);
@@ -438,6 +457,7 @@ fn plot_data(
         )]
         .into_iter()
         .collect(),
+        not_read: super::NotRead::one(WALL, unread, (grid.from, grid.to())),
     }
 }
 
@@ -630,8 +650,10 @@ fn draw(
         TITLE,
         (
             gaps::chart_lacking(&infos, data, page.gaps).as_slice(),
-            page.gaps,
+            &gaps::chart_not_read(&infos, data),
+            data.not_read.left_out,
         ),
+        (page.gaps, page.not_read),
         page.range,
         p,
     );
@@ -931,7 +953,7 @@ mod tests {
             to: at(40),
             reason: GapReason::Suspend,
         };
-        let data = plot_data(7, &grid(), &answer(vec![sleep]), &d, &sources());
+        let data = plot_data(7, &grid(), (&answer(vec![sleep]), &[]), &d, &sources());
         assert_eq!(
             (data.request, data.px, data.from, data.to),
             (7, 100, at(0), at(1000))
@@ -981,7 +1003,7 @@ mod tests {
                 gap(2, 20, 40, GapReason::Suspend),
             ],
         };
-        let data = plot_data(1, &grid(), &answer, &d, &sources());
+        let data = plot_data(1, &grid(), (&answer, &[]), &d, &sources());
         let gaps: Vec<(Timestamp, Timestamp, GapReason)> = data.envelopes[&WALL]
             .gaps
             .iter()
@@ -1008,7 +1030,7 @@ mod tests {
     #[test]
     fn the_plot_data_of_no_estimate_or_absurd_columns_is_empty() {
         let mut d = Derived::default();
-        let empty = plot_data(1, &grid(), &answer(Vec::new()), &d, &sources());
+        let empty = plot_data(1, &grid(), (&answer(Vec::new()), &[]), &d, &sources());
         assert!(empty.envelopes[&WALL].columns.is_empty());
         assert!(empty.envelopes[&WALL].gaps.is_empty());
         d.points = vec![
@@ -1022,7 +1044,7 @@ mod tests {
             ..grid()
         };
         for g in [grid(), odd] {
-            let data = plot_data(1, &g, &answer(Vec::new()), &d, &sources());
+            let data = plot_data(1, &g, (&answer(Vec::new()), &[]), &d, &sources());
             assert!(data.envelopes[&WALL].columns.is_empty(), "{g:?}");
         }
     }
@@ -1045,7 +1067,7 @@ mod tests {
             to: at(40),
             reason: GapReason::Suspend,
         };
-        let data = plot_data(1, &grid(), &answer(vec![sleep]), &d, &sources());
+        let data = plot_data(1, &grid(), (&answer(vec![sleep]), &[]), &d, &sources());
         let v = row_values(&data, &d, Some(at(15)), &p);
         assert_eq!(v.at_cursor, power::watts(&p, 400.0));
         assert_eq!(
@@ -1244,5 +1266,58 @@ mod tests {
         assert_eq!((info.id, info.desc.unit), (WALL, Unit::Watt));
         assert_eq!(info.caption(), format!("{ENTITY}: {ROW}"));
         assert_eq!(node("energy"), format!("Measurements {TITLE}: energy"));
+    }
+
+    /// Item 585 (BC-3546): a column without an estimate whose middle lies in a span of a power input whose stored data
+    /// the service did not read is a not-read span of the estimate; a column of a known cause there (a sleep) is not,
+    /// and neither is one outside the span. With a CPU power block not read from 0 to 30 s and a sleep of the card's
+    /// power from 20 to 30 s, the estimate (columns of 10 s, estimates at 0 and 60 s) is not read from 10 to 20 s only.
+    #[test]
+    fn a_missing_column_in_a_not_read_span_of_an_input_is_not_read() {
+        let d = Derived {
+            points: vec![(0, 300.0), (60_000_000, 310.0)],
+            ..Derived::default()
+        };
+        let answer = SeriesData {
+            tier: Tier::Raw,
+            series: vec![
+                SeriesEnvelope {
+                    id: SeriesId(1),
+                    columns: Vec::new(),
+                    gaps: vec![Gap {
+                        from: at(0),
+                        to: at(60),
+                        reason: GapReason::Unknown,
+                    }],
+                },
+                SeriesEnvelope {
+                    id: SeriesId(2),
+                    columns: Vec::new(),
+                    gaps: vec![Gap {
+                        from: at(20),
+                        to: at(30),
+                        reason: GapReason::Suspend,
+                    }],
+                },
+            ],
+        };
+        let not_read = [
+            perfy_wire::ui::SeriesNotRead {
+                spans: vec![perfy_wire::timeline::NotReadSpan {
+                    from: at(0),
+                    to: at(30),
+                    cause: perfy_wire::timeline::NotReadCause::Undecodable,
+                }],
+                left_out: 0,
+            },
+            perfy_wire::ui::SeriesNotRead::default(),
+        ];
+        let data = plot_data(1, &grid(), (&answer, &not_read), &d, &sources());
+        assert_eq!(
+            data.not_read.of_series(WALL),
+            [(at(10).micros(), at(20).micros())]
+        );
+        let none = plot_data(1, &grid(), (&answer, &[]), &d, &sources());
+        assert!(none.not_read.is_empty());
     }
 }

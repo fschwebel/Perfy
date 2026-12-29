@@ -70,8 +70,15 @@ pub fn shown_note(chart: &[SeriesId]) -> Option<String> {
 }
 
 impl HistoryState {
-    /// Takes the answer of a query sent by this page; `false` if the request is not ours or was superseded.
-    pub fn accept(&mut self, request: u64, result: &Result<SeriesData, SourceError>) -> bool {
+    /// Takes the answer of a query sent by this page, with per series (in the answer's order) the spans whose stored
+    /// data the service did not read (item 585, made safe to draw by [`super::NotRead::of`]); `false` if the request is
+    /// not ours or was superseded.
+    pub fn accept(
+        &mut self,
+        request: u64,
+        result: &Result<SeriesData, SourceError>,
+        not_read: &[perfy_wire::ui::SeriesNotRead],
+    ) -> bool {
         if self.picker.accept(request, result) {
             return true;
         }
@@ -84,6 +91,11 @@ impl HistoryState {
             to: round.to,
             px: round.px,
             tier: d.tier,
+            not_read: super::NotRead::of(
+                (round.from, round.to),
+                d.series.iter().map(|e| e.id),
+                not_read,
+            ),
             envelopes: d.series.into_iter().map(|e| (e.id, e)).collect(),
         });
         self.answers.insert(chart, (round, answer));

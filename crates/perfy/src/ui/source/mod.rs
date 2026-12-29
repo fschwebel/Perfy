@@ -426,6 +426,17 @@ pub trait DataSource: Send {
     fn catalog(&mut self, epoch: u64) -> Result<CatalogReply, SourceError>;
     fn inventory(&mut self) -> Result<Option<InventorySnapshot>, SourceError>;
     fn query_series(&mut self, query: &SeriesQuery) -> Result<SeriesData, SourceError>;
+    /// [`DataSource::query_series`] with, per series, the spans of the range whose stored data the service did not
+    /// read (v11, item 585). A source that cannot tell them, a service of protocol 10 or older among them, answers the
+    /// reply of [`DataSource::query_series`] without a span: the window then draws those times as gaps, as before,
+    /// with no error.
+    fn query_series_not_read(
+        &mut self,
+        query: &SeriesQuery,
+    ) -> Result<perfy_wire::ui::SeriesDataNotRead, SourceError> {
+        self.query_series(query)
+            .map(|data| without_not_read(query, data))
+    }
     /// Subscribes; returns the `sub_id`.
     fn subscribe(&mut self, selection: SeriesSelection) -> Result<u64, SourceError>;
     /// The next push, waiting up to `timeout`.
@@ -539,6 +550,9 @@ pub struct ColumnMeans {
     /// Per series, its sampling period and each column's sample count (protocol 6, POWER-COVERAGE); `None` from a
     /// service of protocol 3 to 5, which sends the means only.
     pub counts: Option<Vec<perfy_wire::ui::SampleCounts>>,
+    /// Per series, in request order, the spans of the range whose stored data the service did not read (protocol 11,
+    /// item 585, `QuerySeriesCoverageNotRead`); empty from an older service or a source that cannot tell them.
+    pub not_read: Vec<perfy_wire::ui::SeriesNotRead>,
 }
 
 impl ColumnMeans {
@@ -547,6 +561,7 @@ impl ColumnMeans {
         ColumnMeans {
             means,
             counts: None,
+            not_read: Vec::new(),
         }
     }
 }
@@ -565,8 +580,28 @@ pub fn split_coverage(c: perfy_wire::ui::SeriesCoverage) -> (SeriesData, ColumnM
         ColumnMeans {
             means,
             counts: Some(counts),
+            not_read: Vec::new(),
         },
     )
+}
+
+/// The envelopes, means, counts and not-read spans of a `QuerySeriesCoverageNotRead` reply (protocol 11, item 585).
+pub fn split_coverage_not_read(
+    c: perfy_wire::ui::SeriesCoverageNotRead,
+) -> (SeriesData, ColumnMeans) {
+    let (data, mut means) = split_coverage(c.data);
+    means.not_read = c.not_read.series;
+    (data, means)
+}
+
+/// The `QuerySeries` reply of `data` with no not-read span for any series: what a source that cannot tell them
+/// answers to [`DataSource::query_series_not_read`].
+pub fn without_not_read(
+    query: &SeriesQuery,
+    data: SeriesData,
+) -> perfy_wire::ui::SeriesDataNotRead {
+    let not_read = perfy_wire::ui::ChartNotRead::none(query.from, query.to, data.series.len());
+    perfy_wire::ui::SeriesDataNotRead { data, not_read }
 }
 
 /// Most columns of one [`Command::QueryMeans`]: twice the wire's, asked in parts of at most
@@ -643,6 +678,17 @@ pub fn query_means_in_parts(
                 for (a, b) in all_means.means.iter_mut().zip(means.means) {
                     a.extend(b);
                 }
+                // Item 585: each part's spans lie in its own columns, which follow the earlier parts'.
+                all_means.not_read = if all_means.not_read.len() == means.not_read.len() {
+                    let mut a = all_means.not_read;
+                    for (x, y) in a.iter_mut().zip(means.not_read) {
+                        x.spans.extend(y.spans);
+                        x.left_out = x.left_out.saturating_add(y.left_out);
+                    }
+                    a
+                } else {
+                    Vec::new()
+                };
                 all_means.counts = match (all_means.counts, means.counts) {
                     (Some(mut a), Some(b)) if a.len() == b.len() => {
                         for (x, y) in a.iter_mut().zip(b) {
@@ -695,10 +741,13 @@ pub enum Event {
     Lagged {
         dropped: u64,
     },
-    /// The answer to [`Command::Query`].
+    /// The answer to [`Command::Query`], with per series (in the answer's order) the spans of the range whose stored
+    /// data the service did not read from a service of protocol 11, none from an older one (item 585,
+    /// [`DataSource::query_series_not_read`]).
     Series {
         request: u64,
         result: Result<SeriesData, SourceError>,
+        not_read: Vec<perfy_wire::ui::SeriesNotRead>,
     },
     /// The answer to [`Command::QueryMeans`]: the envelopes and, in the same order, the mean of each series' columns
     /// (with their sample counts from protocol 6).
@@ -877,6 +926,7 @@ mod tests {
                         samples: vec![1, 2],
                     }]
                 }),
+                not_read: Vec::new(),
             },
         ))
     }

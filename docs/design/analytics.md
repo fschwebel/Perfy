@@ -1463,7 +1463,10 @@ before it runs as a service (AGENTS.md §6).
   minutes that hold a tick of the block, read over its whole extent, and no second in the rollups; BC-3577). Since
   protocol 10 (item 531) the pipe's `TimelineNotRead` carries those seconds and minutes as not-read spans ([ipc.md](ipc.md) §6.3), which the window
   words "Not read: the stored labels of this block do not decode" instead of a gap ([ui.md](ui.md) §3.3); with a
-  service of protocol 9 it draws them as a gap, as before. Compare ([advisor.md](advisor.md) §12.4) leaves such
+  service of protocol 9 it draws them as a gap, as before. Since protocol 11 (item 585) the chart replies carry the
+  same for every series (the stored rows that do not decode, and raw rows moved to quarantine where the query read raw
+  data; [ipc.md](ipc.md) §6.3 v11), and Measurements' charts draw and word that time "not read", not as time without
+  data ([ui.md](ui.md) §3.2, UIR-28). Compare ([advisor.md](advisor.md) §12.4) leaves such
   seconds out of a unit's coverage, limiters, mix and versions. Since item 529 a chunk the daily job moved to
   quarantine reads as one that does not decode (advisor.md §12.5a, "Blocks that do not decode"), and since item 581
   per second only at its ticks that hold no sample, so that the seconds a relabel wrote again with a value are read

@@ -444,9 +444,10 @@ impl Wire for TimelineReply {
 pub const MAX_NOT_READ: usize = 256;
 
 wire_enum! {
-    /// Why the stored labels of a span were not read (protocol 10, item 531).
+    /// Why the stored labels of a span were not read (protocol 10, item 531), or the stored data of a chart reply's
+    /// series (protocol 11, item 585).
     pub enum NotReadCause: u8, "not-read cause" {
-        /// A stored block of a label series the reply reads does not decode.
+        /// A stored block of a series the reply reads (a label series; a chart reply's series) does not decode.
         Undecodable = 1,
         /// Such a block was moved to quarantine (by the daily job or an upgrade's blob rewrite, item 529).
         Quarantined = 2,
@@ -454,7 +455,8 @@ wire_enum! {
 }
 
 /// A span `[from, to)` of a Timeline range whose stored labels were not read: the reply has no run there, although
-/// labels were stored (item 531).
+/// labels were stored (item 531). Protocol 11 (item 585): of a chart reply's range whose stored data of a series were
+/// not read: its envelope has a gap there, although data were stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotReadSpan {
     pub from: Timestamp,

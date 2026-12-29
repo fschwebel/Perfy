@@ -27,7 +27,9 @@
 //! So a pipe server keeps at most `kept_connections` times `kept_bytes` of decoded blocks: 16 MiB by default. Each
 //! series keeps the blocks of its last read of sealed blocks, also when the connection no longer asks for it (a chart
 //! taken off the page): those stay within the budget until the connection drops its blocks.
-//! `QuerySeriesMeans` and `QuerySeriesCoverage` (the window's power charts) read as before.
+//! `QuerySeriesNotRead` (protocol 11, item 585) reads as `QuerySeries`, through the same blocks.
+//! `QuerySeriesMeans`, `QuerySeriesCoverage` and `QuerySeriesCoverageNotRead` (the window's power charts) read as
+//! before.
 
 use perfy_store::kept_blocks::DecodedBlocks;
 use std::sync::atomic::{AtomicBool, Ordering};

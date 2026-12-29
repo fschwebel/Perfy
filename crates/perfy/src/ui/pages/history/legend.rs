@@ -82,6 +82,17 @@ pub fn gap_summary(
     to: Timestamp,
     profile: &FormatProfile,
 ) -> Option<String> {
+    let parts = gap_parts(gaps, from, to, profile);
+    (!parts.is_empty()).then(|| format!("Gaps in range: {}", parts.join(", ")))
+}
+
+/// The parts of [`gap_summary`]: "2 no data (40 s)", "1 sleep (2 s)", in the order of the causes.
+fn gap_parts(
+    gaps: &[Interval],
+    from: Timestamp,
+    to: Timestamp,
+    profile: &FormatProfile,
+) -> Vec<String> {
     let mut causes: BTreeMap<u8, (GapReason, usize, i64)> = BTreeMap::new();
     for &(start, end, reason) in gaps {
         let (a, b) = (start.max(from.micros()), end.min(to.micros()));
@@ -93,10 +104,7 @@ pub fn gap_summary(
         entry.1 += 1;
         entry.2 += b - a;
     }
-    if causes.is_empty() {
-        return None;
-    }
-    let parts: Vec<String> = causes
+    causes
         .values()
         .map(|(reason, count, us)| {
             format!(
@@ -105,26 +113,81 @@ pub fn gap_summary(
                 profile.duration(*us as f64 / 1e6)
             )
         })
-        .collect();
-    Some(format!("Gaps in range: {}", parts.join(", ")))
+        .collect()
 }
+
+/// Item 585: the cause of a not-read span as shown in a gap line and a cursor value.
+pub const NOT_READ_LABEL: &str = "not read";
+
+/// Item 585: why a span is not read, in a cursor value.
+pub const NOT_READ_WHY: &str = "the stored data do not decode";
 
 /// The gap line of a chart: a wrapped named value `Measurements <title>: gaps` counting the chart's gaps `gaps`
 /// (`gaps::chart_lacking`), only when it says something the status line's count of the page's gaps `page` does not
 /// (item 296: at 7 days, 3 of 6 charts repeated the page's line, E5); nothing when the chart has no gap.
+///
+/// Item 585 (BC-3546): the parts of no data inside the not-read spans `not_read` of the chart's series
+/// (`gaps::chart_not_read`) are counted apart, as "not read", not as no data ([`chart_gap_text`]); `left_out`, the
+/// count of older spans the service or the window left out, is said after them. The page's line counts the not-read
+/// spans of its witness series `page_not_read` alike.
 pub(super) fn gap_line(
     ui: &mut egui::Ui,
     title: &str,
-    (gaps, page): (&[Interval], &[Interval]),
+    (gaps, not_read, left_out): (&[Interval], &[(i64, i64)], u32),
+    (page, page_not_read): (&[Interval], &[(i64, i64)]),
     (from, to): (Timestamp, Timestamp),
     profile: &FormatProfile,
 ) {
-    let Some(text) = gap_summary(gaps, from, to, profile) else {
+    let Some(text) = chart_gap_text(gaps, (not_read, left_out), (from, to), profile) else {
         return;
     };
-    if gap_summary(page, from, to, profile).as_deref() != Some(text.as_str()) {
+    if chart_gap_text(page, (page_not_read, 0), (from, to), profile).as_deref()
+        != Some(text.as_str())
+    {
         widgets::named_value(ui, &format!("Measurements {title}: gaps"), &text, false);
     }
+}
+
+/// Item 585 (BC-3546): the text of a chart's gap line: [`gap_summary`] of `gaps` with their parts of no data inside
+/// `not_read` counted as "not read" ("Gaps in range: 1 no data (40 s), 1 not read (1 h 00 min)"), and, when `left_out`
+/// is above 0, "N older spans not read are counted as no data: choose a shorter range to see them". `None` without
+/// a gap.
+pub fn chart_gap_text(
+    gaps: &[Interval],
+    (not_read, left_out): (&[(i64, i64)], u32),
+    (from, to): (Timestamp, Timestamp),
+    profile: &FormatProfile,
+) -> Option<String> {
+    if not_read.is_empty() && left_out == 0 {
+        return gap_summary(gaps, from, to, profile);
+    }
+    let (gaps, unread) = super::gaps::split_not_read(gaps, not_read);
+    let mut parts: Vec<String> = gap_parts(&gaps, from, to, profile);
+    let (count, us) = unread
+        .iter()
+        .map(|&(a, b)| (a.max(from.micros()), b.min(to.micros())))
+        .filter(|(a, b)| a < b)
+        .fold((0usize, 0i64), |(n, t), (a, b)| {
+            (n.saturating_add(1), t.saturating_add(b - a))
+        });
+    if count > 0 {
+        parts.push(format!(
+            "{count} {NOT_READ_LABEL} ({})",
+            profile.duration(us as f64 / 1e6)
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let mut text = format!("Gaps in range: {}", parts.join(", "));
+    if left_out > 0 {
+        text.push_str(&format!(
+            ". {left_out} older {} not read {} counted as no data: choose a shorter range to see them",
+            if left_out == 1 { "span" } else { "spans" },
+            if left_out == 1 { "is" } else { "are" }
+        ));
+    }
+    Some(text)
 }
 
 /// One row of a chart's legend table: a series with the colour and dash it is drawn with.
@@ -183,7 +246,9 @@ fn column_text(
 
 /// The value of a series at time `x` of a chart's answer: the value of its pixel column, or of the nearest column with
 /// a sample within one sample period (`chart::column_at`, LE-12), "no data (<cause> <from>\u{2013}<to>, <duration>)"
-/// inside a gap (UIR-28), "no data" farther from any sample, "\u{2013}" outside the range.
+/// inside a gap (UIR-28), "no data" farther from any sample, "\u{2013}" outside the range. Item 585 (BC-3546): inside a
+/// span whose stored data the service did not read, unless a gap of a known cause (a sleep, a stop) holds `x`,
+/// "not read (the stored data do not decode, <from>\u{2013}<to>, <duration>)".
 pub fn at_cursor(
     info: &SeriesInfo,
     env: &SeriesEnvelope,
@@ -199,7 +264,19 @@ pub fn at_cursor(
     if let Some(c) = super::chart::column_at(env, data, x, period) {
         return column_text(info, profile, c.last, c.min, c.max);
     }
-    match super::gaps::at(&env.gaps, x) {
+    let gap = super::gaps::at(&env.gaps, x);
+    if gap.is_none_or(|g| g.reason == GapReason::Unknown)
+        && let Some((a, b)) = data.not_read.at(info.id, x.micros())
+    {
+        let (a, b) = (Timestamp::from_micros(a), Timestamp::from_micros(b));
+        return format!(
+            "{NOT_READ_LABEL} ({NOT_READ_WHY}, {}\u{2013}{}, {})",
+            super::chart::cursor_label(profile, a, (data.from, data.to)),
+            super::chart::cursor_label(profile, b, (data.from, data.to)),
+            profile.duration(b.micros_since(a) as f64 / 1e6)
+        );
+    }
+    match gap {
         Some(g) => format!(
             "no data ({} {}\u{2013}{}, {})",
             gap_label(g.reason),

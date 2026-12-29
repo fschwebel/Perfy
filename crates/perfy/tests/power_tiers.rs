@@ -204,6 +204,7 @@ fn ask(fx: &Fixture, q: &SeriesQuery) -> Answer {
         ColumnMeans {
             means,
             counts: Some(counts),
+            not_read: Default::default(),
         },
     ))
 }

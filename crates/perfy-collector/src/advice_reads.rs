@@ -559,14 +559,26 @@ pub(crate) fn query_known(
     px: u32,
 ) -> Result<(QueryResult, Vec<UnreadSpan>), ViewError> {
     let result = view.query_series(e.id, from, to, px)?;
-    let unread = spans(
+    let unread = envelope_unread(view, e, &result, (from, to))?;
+    Ok((result, unread))
+}
+
+/// Item 585 (BC-977): the spans of [`query_known`] for `result`, a query of `e` over `[from, to)` read another way: the
+/// chart replies of the UI pipe (`ipc::handlers::query_envelopes`), whose `QuerySeries` reads the raw tier through a
+/// connection's kept blocks. BOUND and work: [`spans`].
+pub(crate) fn envelope_unread(
+    view: &StoreView,
+    e: &SeriesEntry,
+    result: &QueryResult,
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<UnreadSpan>, ViewError> {
+    spans(
         view,
         e,
         &result.corrupt,
         (from, to),
-        Moved::Envelope(&result),
-    )?;
-    Ok((result, unread))
+        Moved::Envelope(result),
+    )
 }
 
 /// A read of a series ([`SeriesReads::read_known`]): its points and the spans of its range whose samples are unknown.

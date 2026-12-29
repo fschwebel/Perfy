@@ -3469,3 +3469,173 @@ fn d4_states_the_day_its_labels_left_out_when_the_reply_cuts_its_inputs_line() {
         e.inputs
     );
 }
+
+// Item 585 (CHART-UNDECODABLE, BC-3546, BC-977): the chart replies of the UI pipe (`QuerySeriesNotRead`,
+// `QuerySeriesCoverageNotRead`) carry, per series, the spans of the range whose stored data were not read: a stored
+// block that does not decode, and a raw block moved to quarantine where the query read raw data. Before, they carried
+// the query's columns and gaps only, so the window drew such a block as a gap of unknown cause, worded as no data.
+
+/// The chart replies of `metric` of `entity` over `[from, to)` (s) in `px` columns: the not-read form of `QuerySeries`
+/// and of `QuerySeriesCoverage`, through the pipe's handlers.
+fn chart_replies(
+    s: &Store,
+    (metric, entity): (&str, &EntityKey),
+    (from, to): (i64, i64),
+    px: u16,
+) -> (
+    perfy_wire::ui::SeriesDataNotRead,
+    perfy_wire::ui::SeriesCoverageNotRead,
+) {
+    let e = s.entry(metric, entity);
+    let q = perfy_wire::ui::SeriesQuery {
+        ids: vec![e.id],
+        from: ts(from),
+        to: ts(to),
+        px,
+    };
+    let shared = std::sync::Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+    let data = crate::ipc::handlers::query_series_not_read(&s.db, &shared, &q, None)
+        .expect("QuerySeriesNotRead");
+    let coverage = crate::ipc::handlers::query_coverage_not_read(&s.db, &shared, &q)
+        .expect("QuerySeriesCoverageNotRead");
+    (data, coverage)
+}
+
+/// The spans of the one series of a chart reply's not-read part, as (from, to) in s and the cause, with the count left
+/// out.
+fn chart_spans(
+    n: &perfy_wire::ui::ChartNotRead,
+) -> (Vec<(i64, i64, perfy_wire::timeline::NotReadCause)>, u32) {
+    let s = n.series.first().expect("one series");
+    (
+        s.spans
+            .iter()
+            .map(|x| {
+                (
+                    x.from.micros() / 1_000_000,
+                    x.to.micros() / 1_000_000,
+                    x.cause,
+                )
+            })
+            .collect(),
+        s.left_out,
+    )
+}
+
+/// The third day's first 4 h block of `mem.commit` read from raw data, the range of the charts below.
+const RAW_RANGE: (i64, i64) = (T0 + 2 * DAY, END);
+
+/// Item 585: a sealed block of `mem.commit` that does not decode gives, in both chart replies, one not-read span over
+/// the block, "does not decode", where its envelope has a gap; the store intact gives none, and the rest of each reply
+/// is that of `QuerySeries` and `QuerySeriesCoverage`.
+#[test]
+fn the_chart_replies_name_a_block_that_does_not_decode_as_not_read() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = Store::build("points-585-chart-undecodable");
+    let mem = EntityKey::memory();
+    let block = T0 + 2 * DAY;
+    let (intact, intact_coverage) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
+    assert_eq!(chart_spans(&intact.not_read), (Vec::new(), 0));
+    assert_eq!(chart_spans(&intact_coverage.not_read), (Vec::new(), 0));
+    let (data, coverage) = store.spoiled(("mem.commit", &mem, block), |s| {
+        chart_replies(s, ("mem.commit", &mem), RAW_RANGE, 2880)
+    });
+    let want = (vec![(block, LAST, NotReadCause::Undecodable)], 0);
+    assert_eq!(chart_spans(&data.not_read), want);
+    assert_eq!(chart_spans(&coverage.not_read), want);
+    assert_eq!(data.data.tier, perfy_wire::ui::Tier::Raw);
+    let envelope = data.data.series.first().expect("envelope");
+    assert!(
+        envelope
+            .gaps
+            .iter()
+            .any(|g| g.from <= ts(block + H) && ts(LAST - H) < g.to),
+        "the block reads as a gap: {:?}",
+        envelope.gaps
+    );
+    assert_eq!(
+        (data.not_read.from, data.not_read.to),
+        (ts(RAW_RANGE.0), ts(RAW_RANGE.1))
+    );
+}
+
+/// Item 585: a raw chunk of `mem.commit` moved to quarantine on a range the query reads from raw data gives one
+/// not-read span over its block, "moved to quarantine", in both chart replies.
+#[test]
+fn the_chart_replies_name_a_moved_chunk_on_a_raw_range_as_not_read() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = Store::build("points-585-chart-moved-raw");
+    let mem = EntityKey::memory();
+    let block = T0 + 2 * DAY;
+    store.quarantine_chunk("mem.commit", &mem, block);
+    let (data, coverage) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
+    let want = (vec![(block, LAST, NotReadCause::Quarantined)], 0);
+    assert_eq!(chart_spans(&data.not_read), want);
+    assert_eq!(chart_spans(&coverage.not_read), want);
+}
+
+/// Item 585: a chunk of the second day moved to quarantine after the daily job rolled that day up gives no span on a
+/// range read from the rollups: the day's stored rollup, written while the chunk decoded, holds its samples. The same
+/// range with the third day's chunk moved (read from raw data, after the rollup mark) gives its span.
+#[test]
+fn the_chart_replies_read_a_chunk_moved_on_a_rolled_up_day_from_its_rollup() {
+    use perfy_wire::timeline::NotReadCause;
+    let mem = EntityKey::memory();
+    let range = (T0, END);
+    let rolled = Store::build("points-585-chart-moved-rolled");
+    rolled.quarantine_chunk("mem.commit", &mem, DAY1);
+    let (data, coverage) = chart_replies(&rolled, ("mem.commit", &mem), range, 64);
+    assert_ne!(data.data.tier, perfy_wire::ui::Tier::Raw, "a rollup tier");
+    assert_eq!(chart_spans(&data.not_read), (Vec::new(), 0));
+    assert_eq!(chart_spans(&coverage.not_read), (Vec::new(), 0));
+    let raw = Store::build("points-585-chart-moved-raw-part");
+    raw.quarantine_chunk("mem.commit", &mem, T0 + 2 * DAY);
+    let (data, _) = chart_replies(&raw, ("mem.commit", &mem), range, 64);
+    assert_eq!(
+        chart_spans(&data.not_read),
+        (vec![(T0 + 2 * DAY, LAST, NotReadCause::Quarantined)], 0)
+    );
+}
+
+/// `query history` of `mem.commit` over the third day's first 8 h (raw samples).
+fn history_text(s: &Store) -> String {
+    let view = s.view();
+    let args = crate::cli::HistoryArgs {
+        metric: "mem.commit".to_owned(),
+        entity: Some(EntityKey::memory().as_str().to_owned()),
+        minutes: 8 * 60,
+        end: Some(ts(END)),
+    };
+    crate::query::render_history(
+        &view.series().expect("catalogue"),
+        &view.groups().expect("groups"),
+        &args,
+        ts(END),
+        &view,
+    )
+    .expect("history")
+}
+
+/// Item 585 (BC-3546): `query history` names the spans whose stored data were not read where it lists the gaps: a
+/// block that does not decode and a chunk moved to quarantine on a raw range, each with its times and cause. Before, it
+/// counted the rows that do not decode in a note and said nothing of a moved chunk, whose time read as a gap only.
+#[test]
+fn query_history_names_the_spans_not_read() {
+    let mem = EntityKey::memory();
+    let block = T0 + 2 * DAY;
+    let store = Store::build("points-585-history");
+    assert!(!history_text(&store).contains("not read"));
+    let spoiled = store.spoiled(("mem.commit", &mem, block), history_text);
+    assert!(
+        spoiled.contains("not read: 1 span(s), counted in the gaps above\n")
+            && spoiled.contains("(4 h): the stored data do not decode\n"),
+        "{spoiled}"
+    );
+    store.quarantine_chunk("mem.commit", &mem, block);
+    let moved = history_text(&store);
+    assert!(
+        moved.contains("not read: 1 span(s)")
+            && moved.contains("the stored data do not decode and were moved to quarantine"),
+        "{moved}"
+    );
+}

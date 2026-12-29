@@ -37,6 +37,10 @@ pub struct TraceSource {
     status: Option<StatusReply>,
     inventory: Option<InventorySnapshot>,
     extra_gaps: Vec<(SeriesId, Gap)>,
+    /// Item 585: spans whose stored data a store did not read, per series.
+    extra_not_read: Vec<(SeriesId, perfy_wire::timeline::NotReadSpan)>,
+    /// Item 585: those spans sent as given (hostile tests), with this count left out for each series.
+    not_read_as_sent: Option<u32>,
     pushes: VecDeque<(u64, GroupFrame)>,
     next_sub: u64,
     advice: Option<perfy_wire::advice::AdviceReply>,
@@ -98,6 +102,8 @@ impl TraceSource {
             status: None,
             inventory: None,
             extra_gaps: Vec::new(),
+            extra_not_read: Vec::new(),
+            not_read_as_sent: None,
             pushes: VecDeque::new(),
             next_sub: 1,
             advice: None,
@@ -334,6 +340,57 @@ impl TraceSource {
     pub fn with_gap(mut self, id: SeriesId, gap: Gap) -> TraceSource {
         self.extra_gaps.push((id, gap));
         self
+    }
+
+    /// Item 585: adds a span whose stored data the store did not read to a series, as a store of protocol 11 answers it
+    /// with `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead`; with [`TraceSource::with_gap`] of no data over the
+    /// same span, the answer of a block that does not decode.
+    pub fn with_series_not_read(
+        mut self,
+        id: SeriesId,
+        span: perfy_wire::timeline::NotReadSpan,
+    ) -> TraceSource {
+        self.extra_not_read.push((id, span));
+        self
+    }
+
+    /// Item 585 (AGENTS.md section 15): sends the spans of [`TraceSource::with_series_not_read`] as given, whatever
+    /// their order, length or times, with `left_out` spans left out for each series, as no service sends them.
+    pub fn with_series_not_read_as_sent(mut self, left_out: u32) -> TraceSource {
+        self.not_read_as_sent = Some(left_out);
+        self
+    }
+
+    /// Item 585: the spans added with [`TraceSource::with_series_not_read`] of each id of `query`, in its order, cut to
+    /// its range and in time order (as given with [`TraceSource::with_series_not_read_as_sent`]).
+    fn not_read_of(&self, query: &SeriesQuery) -> Vec<perfy_wire::ui::SeriesNotRead> {
+        query
+            .ids
+            .iter()
+            .map(|id| {
+                let given = self
+                    .extra_not_read
+                    .iter()
+                    .filter(|(sid, _)| sid == id)
+                    .map(|(_, s)| *s);
+                if let Some(left_out) = self.not_read_as_sent {
+                    return perfy_wire::ui::SeriesNotRead {
+                        spans: given.collect(),
+                        left_out,
+                    };
+                }
+                let mut spans: Vec<perfy_wire::timeline::NotReadSpan> = given
+                    .map(|s| perfy_wire::timeline::NotReadSpan {
+                        from: s.from.max(query.from),
+                        to: s.to.min(query.to),
+                        cause: s.cause,
+                    })
+                    .filter(|s| s.from < s.to)
+                    .collect();
+                spans.sort_by_key(|s| s.from);
+                perfy_wire::ui::SeriesNotRead { spans, left_out: 0 }
+            })
+            .collect()
     }
 
     pub fn trace(&self) -> &Trace {
@@ -689,6 +746,22 @@ impl DataSource for TraceSource {
         Ok(SeriesData { tier, series })
     }
 
+    /// Item 585: [`DataSource::query_series`] with the spans added with [`TraceSource::with_series_not_read`].
+    fn query_series_not_read(
+        &mut self,
+        query: &SeriesQuery,
+    ) -> Result<perfy_wire::ui::SeriesDataNotRead, SourceError> {
+        let data = self.query_series(query)?;
+        Ok(perfy_wire::ui::SeriesDataNotRead {
+            data,
+            not_read: perfy_wire::ui::ChartNotRead {
+                from: query.from,
+                to: query.to,
+                series: self.not_read_of(query),
+            },
+        })
+    }
+
     /// The envelopes of [`DataSource::query_series`] with the mean of each column: the mean of the items in it (raw
     /// samples, or rollup means), kept within the column's extremes; and, as protocol 6 does, each column's count of
     /// samples with the series' period.
@@ -775,6 +848,7 @@ impl DataSource for TraceSource {
             super::ColumnMeans {
                 means,
                 counts: Some(counts),
+                not_read: self.not_read_of(query),
             },
         ))
     }

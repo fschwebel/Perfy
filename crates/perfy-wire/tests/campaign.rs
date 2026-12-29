@@ -15,18 +15,19 @@ use perfy_testkit::rng::Rng;
 use perfy_wire::ui::{ClientMessage, ServerMessage};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-const CLIENT_TAGS: [u8; 27] = [
+const CLIENT_TAGS: [u8; 29] = [
     0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
-    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D,
 ];
-const SERVER_TAGS: [u8; 25] = [
+const SERVER_TAGS: [u8; 27] = [
     0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90,
-    0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0xC0, 0xC1, 0xFF,
+    0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0xC0, 0xC1, 0xFF,
 ];
-/// The protocol 7 to 10 messages (#87, #88, items 219, 479 and 531): Settings, SetRetention, SetRecording,
-/// HistorySpan, QueryRecords and TimelineNotRead requests; the Settings, HistorySpan, Records and TimelineNotRead replies.
-const CLIENT_V7_TAGS: [u8; 6] = [0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B];
-const SERVER_V7_TAGS: [u8; 4] = [0x93, 0x94, 0x95, 0x96];
+/// The protocol 7 to 11 messages (#87, #88, items 219, 479, 531 and 585): Settings, SetRetention, SetRecording,
+/// HistorySpan, QueryRecords, TimelineNotRead, QuerySeriesNotRead and QuerySeriesCoverageNotRead requests; the
+/// Settings, HistorySpan, Records, TimelineNotRead, SeriesDataNotRead and SeriesCoverageNotRead replies.
+const CLIENT_V7_TAGS: [u8; 8] = [0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D];
+const SERVER_V7_TAGS: [u8; 6] = [0x93, 0x94, 0x95, 0x96, 0x97, 0x98];
 /// The protocol 3 to 6 messages: Processes, Timeline, Explain, Health, QuerySeriesMeans (v3), Sessions (v4),
 /// AdviceStatus (v5) and QuerySeriesCoverage (v6) requests and their replies.
 const CLIENT_V3_TAGS: [u8; 8] = [0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
@@ -357,7 +358,9 @@ fn client_v7_input(rng: &mut Rng) -> Vec<u8> {
     if rng.chance(0.5) {
         random_input(rng, &CLIENT_V7_TAGS)
     } else {
-        let request = match rng.below(6) {
+        let request = match rng.below(8) {
+            7 => perfy_wire::ui::Request::QuerySeriesCoverageNotRead(fixtures::series_query(rng)),
+            6 => perfy_wire::ui::Request::QuerySeriesNotRead(fixtures::series_query(rng)),
             5 => perfy_wire::ui::Request::TimelineNotRead(fixtures::timeline_request(rng)),
             4 => perfy_wire::ui::Request::QueryRecords(fixtures::records_query(rng)),
             0 => perfy_wire::ui::Request::Settings,
@@ -385,7 +388,13 @@ fn server_v7_input(rng: &mut Rng) -> Vec<u8> {
     } else {
         let valid = ServerMessage::Reply {
             req_id: fixtures::u64v(rng),
-            reply: match rng.below(4) {
+            reply: match rng.below(6) {
+                5 => perfy_wire::ui::Reply::SeriesCoverageNotRead(Box::new(
+                    fixtures::series_coverage_not_read(rng),
+                )),
+                4 => perfy_wire::ui::Reply::SeriesDataNotRead(Box::new(
+                    fixtures::series_data_not_read(rng),
+                )),
                 0 => perfy_wire::ui::Reply::Settings(Box::new(fixtures::settings_reply(rng))),
                 1 => perfy_wire::ui::Reply::HistorySpan(fixtures::history_span(rng)),
                 2 => perfy_wire::ui::Reply::TimelineNotRead(Box::new(fixtures::timeline_not_read(
@@ -452,12 +461,13 @@ fn slow_server_v7_decoders_survive_a_million_arbitrary_inputs() {
     });
 }
 
-/// Every protocol 7 tag gets accepted inputs in its own campaign, so the canonical-form property is not vacuous.
+/// Every protocol 7 to 11 tag gets accepted inputs in its own campaign, so the canonical-form property is not vacuous
+/// (30,000 draws since item 585 added two tags of each kind: 20,000 left a tag 96 accepted inputs).
 #[test]
 fn every_v7_tag_is_accepted_in_its_campaign() {
     let mut rng = Rng::new(17);
     let mut accepted = std::collections::BTreeMap::<u8, u32>::new();
-    for _ in 0..20_000 {
+    for _ in 0..30_000 {
         let c = client_v7_input(&mut rng);
         if ClientMessage::from_payload(&c).is_ok() {
             *accepted.entry(c[0]).or_default() += 1;

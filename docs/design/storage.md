@@ -1122,7 +1122,9 @@ Resolution = max(sensor LSB, analysis step):
   the part its start falls in, so both are day boundaries the query used (item 610): the daily job writes the marks
   at midnights, and a mark off a midnight (a damaged or edited store) lies inside a day read whole from its rollup or
   left out whole. A reader tells by them whether a raw row moved to quarantine lay in data the query read raw, where
-  it reads as a gap, or in a day read from its rollup (advisor.md §12.5a). Tested:
+  it reads as a gap, or in a day read from its rollup (advisor.md §12.5a); the UI pipe's chart replies send such rows
+  and the rows of `corrupt` as spans not read since protocol 11 (item 585, [ipc.md](ipc.md) §6.3 v11), and the console
+  host's `query history` and the pipe client's `query series` list them after the gaps. Tested:
   `query_tests::a_query_names_where_it_read_rollups_and_raw_data`,
   `query_tests::a_query_names_its_parts_on_the_day_boundaries_it_read_by`.
   Gaps: on the raw tier, intervals between consecutive ticks of the group (and the range ends) longer than 1.5

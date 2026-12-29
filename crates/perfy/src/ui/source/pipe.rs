@@ -12,7 +12,9 @@
 //! v5: the Advice evaluation times; v7: the history and recording settings) then answer `Unsupported` with
 //! [`super::older_service`]'s sentence, and nothing is sent. The Timeline is asked as `TimelineNotRead` over protocol 10
 //! and as `Timeline`, without the not-read spans, over protocol 3 to 9 (item 531). The column means come with their sample counts over protocol 6 and later (`QuerySeriesCoverage`) and
-//! without them over protocol 3 to 5 (`QuerySeriesMeans`).
+//! without them over protocol 3 to 5 (`QuerySeriesMeans`). Over protocol 11 (item 585) the series and the column means
+//! are asked as `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead`, with the spans whose stored data were not read;
+//! over protocol 2 to 10 as before, without a span.
 
 use super::{DataSource, ErrorKind, SourceError, TopProcesses};
 use perfy_ipc::client::{Client, ServerCheck};
@@ -188,6 +190,8 @@ fn unexpected(what: &str, reply: &Reply) -> SourceError {
         Reply::HistorySpan(_) => "HistorySpan",
         Reply::Records(_) => "Records",
         Reply::TimelineNotRead(_) => "TimelineNotRead",
+        Reply::SeriesDataNotRead(_) => "SeriesDataNotRead",
+        Reply::SeriesCoverageNotRead(_) => "SeriesCoverageNotRead",
     };
     SourceError::new(ErrorKind::Server, &format!("{name} in reply to {what}"))
 }
@@ -251,6 +255,23 @@ impl DataSource for PipeSource {
             Reply::SeriesData(d) => Ok(d),
             other => Err(unexpected("QuerySeries", &other)),
         }
+    }
+
+    /// `QuerySeriesNotRead` over protocol 11 (item 585); over protocol 2 to 10, `QuerySeries` without a span, so that
+    /// the window keeps drawing those times as gaps and shows no error (UIR-06, BC-870: decided by the protocol that
+    /// brought the connection).
+    fn query_series_not_read(
+        &mut self,
+        query: &SeriesQuery,
+    ) -> Result<perfy_wire::ui::SeriesDataNotRead, SourceError> {
+        if self.protocol().is_some_and(|p| p >= 11) {
+            return match self.request(Request::QuerySeriesNotRead(query.clone()))? {
+                Reply::SeriesDataNotRead(d) => Ok(*d),
+                other => Err(unexpected("QuerySeriesNotRead", &other)),
+            };
+        }
+        self.query_series(query)
+            .map(|data| super::without_not_read(query, data))
     }
 
     fn subscribe(&mut self, selection: SeriesSelection) -> Result<u64, SourceError> {
@@ -349,12 +370,19 @@ impl DataSource for PipeSource {
         }
     }
 
-    /// `QuerySeriesCoverage` over protocol 6; over protocol 3 to 5, `QuerySeriesMeans` without the sample counts
-    /// (the window then marks the energies of minute and hour columns as approximate).
+    /// `QuerySeriesCoverageNotRead` over protocol 11 (item 585: with the spans not read); `QuerySeriesCoverage` over
+    /// protocol 6 to 10; over protocol 3 to 5, `QuerySeriesMeans` without the sample counts (the window then marks the
+    /// energies of minute and hour columns as approximate).
     fn query_series_means(
         &mut self,
         query: &SeriesQuery,
     ) -> Result<(SeriesData, super::ColumnMeans), SourceError> {
+        if self.protocol().is_some_and(|p| p >= 11) {
+            return match self.request(Request::QuerySeriesCoverageNotRead(query.clone()))? {
+                Reply::SeriesCoverageNotRead(c) => Ok(super::split_coverage_not_read(*c)),
+                other => Err(unexpected("QuerySeriesCoverageNotRead", &other)),
+            };
+        }
         if self.protocol().is_some_and(|p| p >= 6) {
             return match self.request(Request::QuerySeriesCoverage(query.clone()))? {
                 Reply::SeriesCoverage(c) => Ok(super::split_coverage(c)),
@@ -532,6 +560,46 @@ mod tests {
                         },
                         false,
                     ),
+                    // Item 585: the series of a query with no column, then, from protocol 11, one not-read span over
+                    // the range's first minute for each.
+                    Request::QuerySeries(q) => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::SeriesData(empty_series(&q)),
+                        },
+                        false,
+                    ),
+                    Request::QuerySeriesNotRead(q) if proto >= 11 => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::SeriesDataNotRead(Box::new(
+                                perfy_wire::ui::SeriesDataNotRead {
+                                    data: empty_series(&q),
+                                    not_read: first_minute_not_read(&q),
+                                },
+                            )),
+                        },
+                        false,
+                    ),
+                    Request::QuerySeriesCoverage(q) if proto >= 6 => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::SeriesCoverage(empty_coverage(&q)),
+                        },
+                        false,
+                    ),
+                    Request::QuerySeriesCoverageNotRead(q) if proto >= 11 => (
+                        ServerMessage::Reply {
+                            req_id,
+                            reply: Reply::SeriesCoverageNotRead(Box::new(
+                                perfy_wire::ui::SeriesCoverageNotRead {
+                                    data: empty_coverage(&q),
+                                    not_read: first_minute_not_read(&q),
+                                },
+                            )),
+                        },
+                        false,
+                    ),
                     // The protocol 7 collector before the settings step (S6) refuses the settings requests so.
                     Request::Settings
                     | Request::SetRetention { .. }
@@ -600,6 +668,119 @@ mod tests {
             per: perfy_wire::timeline::TimelinePer::Second,
             workload: None,
         }
+    }
+
+    /// A `QuerySeries` reply of `q`'s series without a column or a gap.
+    fn empty_series(q: &SeriesQuery) -> SeriesData {
+        SeriesData {
+            tier: perfy_wire::ui::Tier::Raw,
+            series: q
+                .ids
+                .iter()
+                .map(|id| perfy_wire::ui::SeriesEnvelope {
+                    id: *id,
+                    columns: Vec::new(),
+                    gaps: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// A `QuerySeriesCoverage` reply of `q`'s series without a column or a gap.
+    fn empty_coverage(q: &SeriesQuery) -> perfy_wire::ui::SeriesCoverage {
+        perfy_wire::ui::SeriesCoverage {
+            tier: perfy_wire::ui::Tier::Raw,
+            series: q
+                .ids
+                .iter()
+                .map(|id| perfy_wire::ui::CountEnvelope {
+                    id: *id,
+                    period_us: 1_000_000,
+                    columns: Vec::new(),
+                    gaps: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// Item 585: one not-read span over the first minute of `q`'s range for each of its series.
+    fn first_minute_not_read(q: &SeriesQuery) -> perfy_wire::ui::ChartNotRead {
+        let span = perfy_wire::timeline::NotReadSpan {
+            from: q.from,
+            to: q.to.min(perfy_model::time::Timestamp::from_micros(
+                q.from.micros().saturating_add(60_000_000),
+            )),
+            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+        };
+        perfy_wire::ui::ChartNotRead {
+            from: q.from,
+            to: q.to,
+            series: q
+                .ids
+                .iter()
+                .map(|_| perfy_wire::ui::SeriesNotRead {
+                    spans: vec![span],
+                    left_out: 0,
+                })
+                .collect(),
+        }
+    }
+
+    fn series_query() -> SeriesQuery {
+        SeriesQuery {
+            ids: vec![
+                perfy_model::identity::SeriesId(3),
+                perfy_model::identity::SeriesId(4),
+            ],
+            from: perfy_model::time::Timestamp::from_secs(1_790_000_000),
+            to: perfy_model::time::Timestamp::from_secs(1_790_003_600),
+            px: 60,
+        }
+    }
+
+    /// Item 585 (UIR-06, BC-870): over protocol 10 the window asks `QuerySeries` and `QuerySeriesCoverage`, which the
+    /// older service answers, and gets no not-read span and no error (the service would close the connection on the
+    /// protocol 11 requests); over protocol 11 it asks `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` and gets
+    /// the spans of each series.
+    #[test]
+    fn os_the_series_come_without_not_read_spans_from_an_older_service() {
+        let spans = |s: &mut PipeSource| {
+            let series = s
+                .query_series_not_read(&series_query())
+                .expect("series")
+                .not_read;
+            let (_, means) = s.query_series_means(&series_query()).expect("means");
+            (
+                series
+                    .series
+                    .iter()
+                    .map(|n| n.spans.len())
+                    .collect::<Vec<_>>(),
+                means
+                    .not_read
+                    .iter()
+                    .map(|n| n.spans.len())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, 10);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, 10);
+        assert_eq!(spans(&mut s), (vec![0, 0], Vec::new()));
+        assert_eq!(
+            s.status().expect("still connected").state,
+            ServiceState::Running
+        );
+        drop(s);
+        server.stop();
+        let name = perfy_ipc::name::test_name();
+        let server = old_server(&name, perfy_wire::BUILD_ID, PROTO_VERSION);
+        let mut s = source(&name);
+        assert_eq!(s.connect().expect("connects").proto_version, PROTO_VERSION);
+        assert_eq!(spans(&mut s), (vec![1, 1], vec![1, 1]));
+        drop(s);
+        server.stop();
     }
 
     /// Item 531 (UIR-06, BC-870): over protocol 9 the window asks `Timeline`, which the older service answers, and gets

@@ -1,9 +1,9 @@
 //! Message set of the UI pipe (docs/design/ipc.md §6.3, §6.4), also used by console hosts: v1 (M3a), v2 (M7b:
 //! `Annotate`, `Mark`, `Advice`, `Compare`), v3 (`Processes`, `Timeline`, `Explain`, `Health` and
 //! `QuerySeriesMeans`), v4 (`Sessions`), v5 (`AdviceStatus`), v6 (`QuerySeriesCoverage`), v7 (`Settings`,
-//! `SetRetention`, `SetRecording`), v8 (`HistorySpan`), v9 (`QueryRecords`) and v10 (`TimelineNotRead`). Each version
-//! only adds tags: the layouts of the earlier messages are unchanged, so a client of protocol 10 decodes every message
-//! of a protocol 2 to 9 server.
+//! `SetRetention`, `SetRecording`), v8 (`HistorySpan`), v9 (`QueryRecords`), v10 (`TimelineNotRead`) and v11
+//! (`QuerySeriesNotRead`, `QuerySeriesCoverageNotRead`). Each version only adds tags: the layouts of the earlier
+//! messages are unchanged, so a client of protocol 11 decodes every message of a protocol 2 to 10 server.
 //!
 //! A client message is `tag, req_id, body`; a reply is `tag, req_id, body`; a push is `tag, sub_id, body`;
 //! an error is `0xFF, optional req_id, code, detail`. Client tags are `0x01..=0x7F`, server tags
@@ -25,20 +25,21 @@ use perfy_model::status::SourceStatus;
 use perfy_model::time::Timestamp;
 use std::fmt;
 
-/// Protocol version of this build; must equal the server's exactly (§2.3). Version 2 (M7b) adds `Annotate`,
-/// `Mark`, `Advice` and `Compare`; version 3 adds `Processes`, `Timeline`, `Explain`, `Health` and
-/// `QuerySeriesMeans` (UIR-23 to UIR-40, UIR-D16); version 4 adds `Sessions` (SESSIONS-PAGE); version 5 adds
-/// `AdviceStatus` (ADVICE-BG); version 6 adds `QuerySeriesCoverage` (POWER-COVERAGE); version 7 adds `Settings`,
-/// `SetRetention` and `SetRecording` (#87, #88: the first requests that change the service's configuration); version 8
-/// adds `HistorySpan` (item 219: the oldest data per retention tier); version 9 adds `QueryRecords` (item 479, DEC-251:
-/// the highest 1-minute mean of groups of series since their component last changed); version 10 adds
-/// `TimelineNotRead` (item 531: the Timeline reply with the spans whose stored labels were not read).
-pub const PROTO_VERSION: u32 = 10;
+/// Protocol version of this build; must equal the server's exactly (§2.3). Version 2 (M7b) adds `Annotate`, `Mark`,
+/// `Advice` and `Compare`; version 3 adds `Processes`, `Timeline`, `Explain`, `Health` and `QuerySeriesMeans` (UIR-23
+/// to UIR-40, UIR-D16); version 4 adds `Sessions` (SESSIONS-PAGE); version 5 adds `AdviceStatus` (ADVICE-BG); version 6
+/// adds `QuerySeriesCoverage` (POWER-COVERAGE); version 7 adds `Settings`, `SetRetention` and `SetRecording` (#87, #88:
+/// the first requests that change the service's configuration); version 8 adds `HistorySpan` (item 219: the oldest data
+/// per retention tier); version 9 adds `QueryRecords` (item 479, DEC-251: the highest 1-minute mean of groups of series
+/// since their component last changed); version 10 adds `TimelineNotRead` (item 531: the Timeline reply with the spans
+/// whose stored labels were not read); version 11 adds `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` (item 585:
+/// the chart replies with the spans of each series whose stored data were not read).
+pub const PROTO_VERSION: u32 = 11;
 
 /// The protocol before [`PROTO_VERSION`]: its messages are a subset of this build's, with the same layouts, so a
 /// client of this build can talk to a server of that protocol by sending a `Hello` of that version (the UI does
 /// when the server states it in its refusal, with the same build id).
-pub const PREVIOUS_PROTO_VERSION: u32 = 9;
+pub const PREVIOUS_PROTO_VERSION: u32 = 10;
 
 /// The oldest protocol a client of this build still speaks after a refusal (every version from it up to
 /// [`PREVIOUS_PROTO_VERSION`] only lacks tags).
@@ -679,6 +680,13 @@ pub enum Request {
     /// `Timeline` answered with `TimelineNotRead`: the same reply and the spans of the range whose stored labels were
     /// not read (v10, item 531). Any client; one of the caller's costly store reads.
     TimelineNotRead(crate::timeline::TimelineRequest),
+    /// `QuerySeries` answered with `SeriesDataNotRead`: the same reply and, per series, the spans of the range whose
+    /// stored data were not read (v11, item 585). Any client; one of the caller's costly store reads.
+    QuerySeriesNotRead(SeriesQuery),
+    /// `QuerySeriesCoverage` answered with `SeriesCoverageNotRead`: the same reply and the spans of
+    /// [`Request::QuerySeriesNotRead`] (v11, item 585). `QuerySeriesMeans` has no such form: its reply is this one
+    /// without the counts ([`SeriesCoverage::into_means`]). Any client; one of the caller's costly store reads.
+    QuerySeriesCoverageNotRead(SeriesQuery),
 }
 
 const TAG_HELLO: u8 = 0x01;
@@ -708,6 +716,8 @@ const TAG_SET_RECORDING: u8 = 0x18;
 const TAG_HISTORY_SPAN: u8 = 0x19;
 const TAG_QUERY_RECORDS: u8 = 0x1A;
 const TAG_TIMELINE_NOT_READ: u8 = 0x1B;
+const TAG_QUERY_SERIES_NOT_READ: u8 = 0x1C;
+const TAG_QUERY_SERIES_COVERAGE_NOT_READ: u8 = 0x1D;
 
 const TAG_HELLO_ACK: u8 = 0x81;
 const TAG_STATUS_REPLY: u8 = 0x82;
@@ -731,6 +741,8 @@ const TAG_SETTINGS_REPLY: u8 = 0x93;
 const TAG_HISTORY_SPAN_REPLY: u8 = 0x94;
 const TAG_RECORDS_REPLY: u8 = 0x95;
 const TAG_TIMELINE_NOT_READ_REPLY: u8 = 0x96;
+const TAG_SERIES_DATA_NOT_READ: u8 = 0x97;
+const TAG_SERIES_COVERAGE_NOT_READ: u8 = 0x98;
 const TAG_LIVE_FRAME: u8 = 0xC0;
 const TAG_LAGGED: u8 = 0xC1;
 const TAG_ERROR: u8 = 0xFF;
@@ -772,6 +784,8 @@ impl Wire for ClientMessage {
             Request::HistorySpan => TAG_HISTORY_SPAN,
             Request::QueryRecords(_) => TAG_QUERY_RECORDS,
             Request::TimelineNotRead(_) => TAG_TIMELINE_NOT_READ,
+            Request::QuerySeriesNotRead(_) => TAG_QUERY_SERIES_NOT_READ,
+            Request::QuerySeriesCoverageNotRead(_) => TAG_QUERY_SERIES_COVERAGE_NOT_READ,
         };
         w.u8(tag);
         self.req_id.encode(w)?;
@@ -796,9 +810,10 @@ impl Wire for ClientMessage {
             Request::Compare(c) => c.encode(w),
             Request::Timeline(t) | Request::TimelineNotRead(t) => t.encode(w),
             Request::Explain { at } => at.encode(w),
-            Request::QuerySeriesMeans(query) | Request::QuerySeriesCoverage(query) => {
-                query.encode(w)
-            }
+            Request::QuerySeriesMeans(query)
+            | Request::QuerySeriesCoverage(query)
+            | Request::QuerySeriesNotRead(query)
+            | Request::QuerySeriesCoverageNotRead(query) => query.encode(w),
             Request::Sessions(s) => s.encode(w),
             Request::SetRetention { choice } => choice.encode(w),
             Request::SetRecording { on } => on.encode(w),
@@ -854,6 +869,10 @@ impl Wire for ClientMessage {
             TAG_QUERY_RECORDS => Request::QueryRecords(crate::records::RecordsQuery::decode(r)?),
             TAG_TIMELINE_NOT_READ => {
                 Request::TimelineNotRead(crate::timeline::TimelineRequest::decode(r)?)
+            }
+            TAG_QUERY_SERIES_NOT_READ => Request::QuerySeriesNotRead(SeriesQuery::decode(r)?),
+            TAG_QUERY_SERIES_COVERAGE_NOT_READ => {
+                Request::QuerySeriesCoverageNotRead(SeriesQuery::decode(r)?)
             }
             other => {
                 return Err(DecodeError::UnknownTag {
@@ -1550,6 +1569,178 @@ impl SeriesCoverage {
     }
 }
 
+/// Not-read spans of one series in a `SeriesDataNotRead` or `SeriesCoverageNotRead` reply at most (protocol 11, item
+/// 585): as many as a `TimelineNotRead` reply holds ([`crate::timeline::MAX_NOT_READ`]). At 64 series, 16,384 spans of
+/// at most 21 bytes each: about 344 KB, which a reply at every other cap leaves room for in the 16 MiB frame.
+pub const MAX_SERIES_NOT_READ: usize = 256;
+
+/// The spans of one series' range whose stored data were not read (protocol 11, item 585): a stored block of the series
+/// that does not decode, or a raw block moved to quarantine within the part of the range the query read from raw data.
+/// Its envelope has a gap there, of the cause the store gives it, although data were stored. In time order without
+/// overlap, within the reply's range; the newest [`MAX_SERIES_NOT_READ`], `left_out` counting the rest (above 0 only
+/// with a full list).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SeriesNotRead {
+    pub spans: Vec<crate::timeline::NotReadSpan>,
+    pub left_out: u32,
+}
+
+impl Wire for SeriesNotRead {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        encode_list(w, &self.spans, "not-read spans", MAX_SERIES_NOT_READ)?;
+        self.left_out.encode(w)
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(SeriesNotRead {
+            spans: decode_list(r, "not-read spans", MAX_SERIES_NOT_READ)?,
+            left_out: u32::decode(r)?,
+        })
+    }
+}
+
+/// The not-read part of a chart reply (protocol 11, item 585): the query's range and the spans of each envelope, one
+/// entry per envelope in the reply's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartNotRead {
+    pub from: Timestamp,
+    pub to: Timestamp,
+    pub series: Vec<SeriesNotRead>,
+}
+
+impl ChartNotRead {
+    /// No span for any of `envelopes` envelopes over `[from, to)`: what a source that cannot tell them gives.
+    pub fn none(from: Timestamp, to: Timestamp, envelopes: usize) -> ChartNotRead {
+        ChartNotRead {
+            from,
+            to,
+            series: vec![SeriesNotRead::default(); envelopes],
+        }
+    }
+
+    /// Checks the spans against the range and the reply's `envelopes` envelopes.
+    fn valid(&self, envelopes: usize) -> Result<(), &'static str> {
+        if self.from >= self.to {
+            return Err("the not-read range does not end after it starts");
+        }
+        if self.series.len() != envelopes {
+            return Err("not-read spans are not given once for each series envelope");
+        }
+        for s in &self.series {
+            if s.spans.iter().any(|x| x.from < self.from || x.to > self.to) {
+                return Err("a not-read span lies outside the range");
+            }
+            if !s.spans.is_sorted_by(|a, b| a.to <= b.from) {
+                return Err("not-read spans overlap or are out of order");
+            }
+            if s.left_out > 0 && s.spans.len() < MAX_SERIES_NOT_READ {
+                return Err("not-read spans are left out of a list that is not full");
+            }
+        }
+        Ok(())
+    }
+
+    fn encode(&self, w: &mut Writer, envelopes: usize) -> Result<(), EncodeError> {
+        self.valid(envelopes).map_err(EncodeError::Invalid)?;
+        self.from.encode(w)?;
+        self.to.encode(w)?;
+        encode_list(w, &self.series, "not-read series", MAX_QUERY_IDS)
+    }
+
+    fn decode(r: &mut Reader<'_>, envelopes: usize) -> Result<Self, DecodeError> {
+        let n = ChartNotRead {
+            from: Timestamp::decode(r)?,
+            to: Timestamp::decode(r)?,
+            series: decode_list(r, "not-read series", MAX_QUERY_IDS)?,
+        };
+        n.valid(envelopes).map_err(DecodeError::Invalid)?;
+        Ok(n)
+    }
+
+    /// The bytes this part encodes to: the two times as zigzag varints, then the list of each series' spans (two
+    /// times and the cause's byte each) and count left out.
+    pub fn encoded_len(&self) -> usize {
+        varint_len(zigzag(self.from.micros()))
+            .saturating_add(varint_len(zigzag(self.to.micros())))
+            .saturating_add(list_len(&self.series, |s| {
+                list_len(&s.spans, |x| {
+                    varint_len(zigzag(x.from.micros()))
+                        .saturating_add(varint_len(zigzag(x.to.micros())))
+                        .saturating_add(1)
+                })
+                .saturating_add(varint_len(u64::from(s.left_out)))
+            }))
+    }
+}
+
+/// The reply to `QuerySeriesNotRead` (protocol 11, item 585): the `QuerySeries` reply byte for byte, then the
+/// not-read part ([`ChartNotRead`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesDataNotRead {
+    pub data: SeriesData,
+    pub not_read: ChartNotRead,
+}
+
+impl Wire for SeriesDataNotRead {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.not_read
+            .valid(self.data.series.len())
+            .map_err(EncodeError::Invalid)?;
+        self.data.encode(w)?;
+        self.not_read.encode(w, self.data.series.len())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let data = SeriesData::decode(r)?;
+        let not_read = ChartNotRead::decode(r, data.series.len())?;
+        Ok(SeriesDataNotRead { data, not_read })
+    }
+}
+
+impl SeriesDataNotRead {
+    /// The bytes this reply encodes to, when it encodes ([`SeriesData::encoded_len`] and
+    /// [`ChartNotRead::encoded_len`]).
+    pub fn encoded_len(&self) -> usize {
+        self.data
+            .encoded_len()
+            .saturating_add(self.not_read.encoded_len())
+    }
+}
+
+/// The reply to `QuerySeriesCoverageNotRead` (protocol 11, item 585): the `QuerySeriesCoverage` reply byte for byte,
+/// then the not-read part ([`ChartNotRead`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesCoverageNotRead {
+    pub data: SeriesCoverage,
+    pub not_read: ChartNotRead,
+}
+
+impl Wire for SeriesCoverageNotRead {
+    fn encode(&self, w: &mut Writer) -> Result<(), EncodeError> {
+        self.not_read
+            .valid(self.data.series.len())
+            .map_err(EncodeError::Invalid)?;
+        self.data.encode(w)?;
+        self.not_read.encode(w, self.data.series.len())
+    }
+
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let data = SeriesCoverage::decode(r)?;
+        let not_read = ChartNotRead::decode(r, data.series.len())?;
+        Ok(SeriesCoverageNotRead { data, not_read })
+    }
+}
+
+impl SeriesCoverageNotRead {
+    /// The bytes this reply encodes to, when it encodes ([`SeriesCoverage::encoded_len`] and
+    /// [`ChartNotRead::encoded_len`]).
+    pub fn encoded_len(&self) -> usize {
+        self.data
+            .encoded_len()
+            .saturating_add(self.not_read.encoded_len())
+    }
+}
+
 /// A reply to one request.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -1594,6 +1785,10 @@ pub enum Reply {
     Records(crate::records::Records),
     /// v10: reply to `TimelineNotRead`.
     TimelineNotRead(Box<crate::timeline::TimelineNotRead>),
+    /// v11: reply to `QuerySeriesNotRead`.
+    SeriesDataNotRead(Box<SeriesDataNotRead>),
+    /// v11: reply to `QuerySeriesCoverageNotRead`.
+    SeriesCoverageNotRead(Box<SeriesCoverageNotRead>),
 }
 
 /// A subscription push.
@@ -1684,6 +1879,8 @@ impl Wire for ServerMessage {
                     Reply::HistorySpan(_) => TAG_HISTORY_SPAN_REPLY,
                     Reply::Records(_) => TAG_RECORDS_REPLY,
                     Reply::TimelineNotRead(_) => TAG_TIMELINE_NOT_READ_REPLY,
+                    Reply::SeriesDataNotRead(_) => TAG_SERIES_DATA_NOT_READ,
+                    Reply::SeriesCoverageNotRead(_) => TAG_SERIES_COVERAGE_NOT_READ,
                 };
                 w.u8(tag);
                 req_id.encode(w)?;
@@ -1710,6 +1907,8 @@ impl Wire for ServerMessage {
                     Reply::HistorySpan(s) => s.encode(w),
                     Reply::Records(r) => r.encode(w),
                     Reply::TimelineNotRead(t) => t.encode(w),
+                    Reply::SeriesDataNotRead(d) => d.encode(w),
+                    Reply::SeriesCoverageNotRead(c) => c.encode(w),
                 }
             }
             ServerMessage::Push { sub_id, push } => {
@@ -1852,6 +2051,20 @@ impl Wire for ServerMessage {
                     id,
                 )
             }
+            TAG_SERIES_DATA_NOT_READ => {
+                let id = u64::decode(r)?;
+                reply(
+                    Reply::SeriesDataNotRead(Box::new(SeriesDataNotRead::decode(r)?)),
+                    id,
+                )
+            }
+            TAG_SERIES_COVERAGE_NOT_READ => {
+                let id = u64::decode(r)?;
+                reply(
+                    Reply::SeriesCoverageNotRead(Box::new(SeriesCoverageNotRead::decode(r)?)),
+                    id,
+                )
+            }
             TAG_LIVE_FRAME => {
                 let id = u64::decode(r)?;
                 push(Push::Frame(GroupFrame::decode(r)?), id)
@@ -1925,10 +2138,10 @@ impl ServerMessage {
     }
 
     /// The payload's length where it is worth computing before the encoding: the replies of series columns,
-    /// `SeriesData` (up to 9.4 MB for a `perfy export` request), `SeriesMeans` and `SeriesCoverage` (up to about
-    /// 12 MB at the request caps, 64 series of 7,200 columns; the window asks up to 7,200 columns per request); 0
-    /// for the others, whose buffer grows as they are encoded. A reply beyond the cap is refused once encoded; the
-    /// hint never asks more than the cap.
+    /// `SeriesData` (up to 9.4 MB for a `perfy export` request), `SeriesMeans` and `SeriesCoverage` (up to about 12 MB
+    /// at the request caps, 64 series of 7,200 columns; the window asks up to 7,200 columns per request), and their
+    /// not-read forms (v11); 0 for the others, whose buffer grows as they are encoded. A reply beyond the cap is
+    /// refused once encoded; the hint never asks more than the cap.
     fn frame_len_hint(&self) -> usize {
         let ServerMessage::Reply { req_id, reply } = self else {
             return 0;
@@ -1937,6 +2150,8 @@ impl ServerMessage {
             Reply::SeriesData(data) => data.encoded_len(),
             Reply::SeriesMeans(means) => means.encoded_len(),
             Reply::SeriesCoverage(coverage) => coverage.encoded_len(),
+            Reply::SeriesDataNotRead(d) => d.encoded_len(),
+            Reply::SeriesCoverageNotRead(c) => c.encoded_len(),
             _ => return 0,
         };
         // The request id, the reply's tag, then the reply.

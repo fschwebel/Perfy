@@ -2511,3 +2511,106 @@ fn a_smart_temperature_reads_a_value_between_its_samples_in_both_themes() {
         assert!(empty.is_empty(), "{} of {cells}: {empty:?}", empty.len());
     }
 }
+
+/// Item 585 (BC-3546, BC-977): a block of the processors' Load whose stored data do not decode (a service of protocol
+/// 11 answers its time as a gap of no data and as a span not read) is told apart from time without data: the CPU load
+/// chart's gap line counts it as "1 not read (30 s)" beside the "no data" of the chart's start, and the Load's value at
+/// a cursor inside it reads "not read (the stored data do not decode, ...)", in both themes. Before, it was one more
+/// "no data" in the line and "no data (no data ...)" at the cursor, as a service of protocol 10 still gives it.
+#[test]
+fn a_block_that_does_not_decode_is_named_not_read_on_its_chart_in_both_themes() {
+    let trace = fixture_trace();
+    let first = trace.frames.first().expect("frames").tick;
+    let at = |s: i64| first.checked_add_micros(s * 1_000_000).expect("in range");
+    let busy = trace
+        .header
+        .series
+        .iter()
+        .find(|s| s.desc.key.metric.as_str() == "cpu.busy")
+        .expect("cpu.busy")
+        .id;
+    let mut holed = trace.clone();
+    for frame in &mut holed.frames {
+        if frame.tick >= at(30) && frame.tick < at(60) {
+            frame.samples.retain(|(id, _)| *id != busy);
+        }
+    }
+    let gap = perfy_wire::ui::Gap {
+        from: at(30),
+        to: at(60),
+        reason: perfy_wire::ui::GapReason::Unknown,
+    };
+    let span = perfy_wire::timeline::NotReadSpan {
+        from: at(30),
+        to: at(60),
+        cause: perfy_wire::timeline::NotReadCause::Undecodable,
+    };
+    let older = || TraceSource::new(holed.clone()).with_gap(busy, gap);
+    for look in [DARK, LIGHT] {
+        let read = |source: TraceSource| {
+            let mut h = source_harness(source, look);
+            open(&mut h, "Measurements");
+            h.run();
+            let line = value_of(&h, "Measurements CPU load: gaps");
+            let p = transform(&h, 0)
+                .position_from_point(&egui_plot::PlotPoint::new(x_of(at(45)), 50.0));
+            h.event(egui::Event::PointerMoved(p));
+            h.run_steps(2);
+            (
+                line,
+                value_of(&h, "Measurements CPU package 0: Load at cursor"),
+            )
+        };
+        let (line, load) = read(older().with_series_not_read(busy, span));
+        assert!(line.starts_with("Gaps in range: 1 no data ("), "{line}");
+        assert!(line.ends_with(", 1 not read (30\u{a0}s)"), "{line}");
+        assert!(
+            load.starts_with("not read (the stored data do not decode, "),
+            "{load}"
+        );
+        let (line, load) = read(older());
+        assert!(line.starts_with("Gaps in range: 2 no data ("), "{line}");
+        assert!(!line.contains("not read"), "{line}");
+        assert!(load.starts_with("no data"), "{load}");
+    }
+}
+
+/// Item 585 (AGENTS.md section 15): not-read spans as no service sends them (reversed, empty, overlapping, outside the
+/// range, at absurd times, a thousand of them, with any count left out) keep every chart of Measurements drawing, with
+/// no failure notice, in both themes.
+#[test]
+fn hostile_not_read_spans_keep_the_charts_drawing() {
+    let trace = fixture_trace();
+    let first = trace.frames.first().expect("frames").tick;
+    let last = trace.frames.last().expect("frames").tick;
+    let ids: Vec<perfy_model::identity::SeriesId> =
+        trace.header.series.iter().map(|s| s.id).collect();
+    perfy_testkit::check("history-hostile-chart-not-read", 6, |rng, case| {
+        let look = if rng.chance(0.5) { DARK } else { LIGHT };
+        let left_out = common::hostile::not_read_left_out(rng);
+        let source = common::hostile::not_read(rng, Some((first, last)))
+            .into_iter()
+            .fold(TraceSource::new(trace.clone()), |s, span| {
+                let id = ids[rng.below(ids.len() as u64) as usize];
+                s.with_series_not_read(id, span)
+            })
+            .with_series_not_read_as_sent(left_out);
+        let mut h = source_harness(source, look);
+        open(&mut h, "Measurements");
+        h.run();
+        let p = transform(&h, 0).position_from_point(&egui_plot::PlotPoint::new(
+            x_of(first.checked_add_micros(45_000_000).unwrap_or(first)),
+            50.0,
+        ));
+        h.event(egui::Event::PointerMoved(p));
+        h.run_steps(2);
+        let faults = h.state().faults_on(perfy::ui::app::Page::History).len();
+        if faults > 0 {
+            return Err(format!("case {case}: {faults} failure notices"));
+        }
+        if history_plot_frames(&h).is_empty() {
+            return Err(format!("case {case}: no chart"));
+        }
+        Ok(())
+    });
+}

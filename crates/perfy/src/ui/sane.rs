@@ -136,16 +136,35 @@ fn settings(s: &mut SettingsReply) {
     }
 }
 
+/// Item 585: the not-read spans of a chart answer move as its times do; the History page makes them safe to draw
+/// (`history::gaps::NotRead::of`).
+fn not_read_spans(not_read: &mut [perfy_wire::ui::SeriesNotRead]) {
+    for s in not_read.iter_mut().flat_map(|n| n.spans.iter_mut()) {
+        s.from = time(s.from);
+        s.to = time(s.to);
+    }
+}
+
 /// `event` with every time within the limit.
 pub fn event(mut event: Event) -> Event {
     match &mut event {
         Event::Diagnostics(d) => d.last_stage_commit = d.last_stage_commit.map(time),
         Event::Inventory(Some(i)) => i.taken_at = time(i.taken_at),
         Event::Frame(f) => f.tick = time(f.tick),
-        Event::Series { result: Ok(d), .. } => series(d),
+        Event::Series {
+            result: Ok(d),
+            not_read,
+            ..
+        } => {
+            series(d);
+            not_read_spans(not_read);
+        }
         Event::SeriesMeans {
-            result: Ok((d, _)), ..
-        } => series(d),
+            result: Ok((d, m)), ..
+        } => {
+            series(d);
+            not_read_spans(&mut m.not_read);
+        }
         Event::Processes(Ok(Some(p))) => processes(p),
         Event::Advice { result: Ok(r), .. } => advice(r),
         Event::Compare { result: Ok(r), .. } => compare(r),

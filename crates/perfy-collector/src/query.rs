@@ -336,9 +336,9 @@ pub fn render_history(
         .map_or(1_000_000, |g| g.period_us)
         .max(1);
     let px = u32::try_from((range / period).clamp(1, i64::from(HISTORY_COLUMNS))).unwrap_or(1);
-    let result = view
-        .query_series(e.id, from, to, px)
-        .map_err(ctx("query"))?;
+    // Item 585 (BC-3546): with the spans of the range whose stored data were not read, as the chart replies carry them.
+    let (result, unread) =
+        crate::advice_reads::query_known(view, e, (from, to), px).map_err(ctx("query"))?;
     let width = range / i64::from(px);
     let column_start = |index: u32| {
         let offset = i128::from(range) * i128::from(index) / i128::from(px);
@@ -405,13 +405,50 @@ pub fn render_history(
         }
     }
     out.push_str(&format!("max per column: {}\n", format::sparkline(&maxima)));
-    if !result.corrupt.is_empty() {
+    out.push_str(&not_read_text(&unread, (from, to)));
+    Ok(out)
+}
+
+/// Item 585 (BC-3546): the lines of `query history` for the spans of `[from, to)` whose stored data were not read
+/// (`advice_reads::query_known`: the stored rows that do not decode, and the raw rows moved to quarantine where the
+/// query read raw data), merged as the chart replies merge them: "not read: N span(s), counted in the gaps above", then
+/// each span with its length and cause, at most [`MAX_GAPS_LISTED`]; nothing without one. Before, the command printed a
+/// count of the rows that do not decode, and nothing for a moved row.
+fn not_read_text(
+    unread: &[crate::advice_reads::UnreadSpan],
+    range: (Timestamp, Timestamp),
+) -> String {
+    use perfy_wire::timeline::NotReadCause;
+    let (spans, left_out) =
+        crate::ipc::timeline_wire::not_read_spans_at_most(unread, range, usize::MAX);
+    if spans.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "not read: {} span(s), counted in the gaps above\n",
+        spans.len().saturating_add(left_out as usize)
+    );
+    for s in spans.iter().take(MAX_GAPS_LISTED) {
         out.push_str(&format!(
-            "note: {} stored row(s) failed to decode and read as gaps\n",
-            result.corrupt.len()
+            "  {} to {} ({}): {}\n",
+            format::utc(s.from),
+            format::utc(s.to),
+            format::span(s.to.micros_since(s.from)),
+            match s.cause {
+                NotReadCause::Undecodable => "the stored data do not decode",
+                NotReadCause::Quarantined => {
+                    "the stored data do not decode and were moved to quarantine"
+                }
+            }
         ));
     }
-    Ok(out)
+    if spans.len() > MAX_GAPS_LISTED {
+        out.push_str(&format!(
+            "  ... and {} more\n",
+            spans.len() - MAX_GAPS_LISTED
+        ));
+    }
+    out
 }
 
 fn top_by(by: TopResource) -> (TopBy, &'static str) {

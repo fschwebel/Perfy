@@ -418,7 +418,17 @@ pub fn timeline_not_read(
 /// live end, as for runs), with the count of the others.
 pub(crate) fn not_read_spans(
     unread: &[UnreadSpan],
+    range: (Timestamp, Timestamp),
+) -> (Vec<NotReadSpan>, u32) {
+    not_read_spans_at_most(unread, range, MAX_NOT_READ)
+}
+
+/// [`not_read_spans`] with at most `max` spans kept: item 585's chart replies keep
+/// [`perfy_wire::ui::MAX_SERIES_NOT_READ`] per series.
+pub(crate) fn not_read_spans_at_most(
+    unread: &[UnreadSpan],
     (from, to): (Timestamp, Timestamp),
+    max: usize,
 ) -> (Vec<NotReadSpan>, u32) {
     let mut parts: Vec<(i64, i64, bool)> = unread
         .iter()
@@ -443,7 +453,7 @@ pub(crate) fn not_read_spans(
         }
     }
     let total = merged.len();
-    keep_newest(&mut merged, MAX_NOT_READ);
+    keep_newest(&mut merged, max);
     let spans: Vec<NotReadSpan> = merged
         .into_iter()
         .map(|(a, b, q)| NotReadSpan {

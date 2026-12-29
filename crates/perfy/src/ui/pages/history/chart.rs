@@ -1419,7 +1419,8 @@ pub(super) fn plot(
     map_of: &dyn Fn(SeriesId) -> Map,
 ) -> (ChartOutput, PlotTransform) {
     let (infos, data, profile) = (view.infos, view.data, view.profile);
-    let gaps = super::gaps::chart_gaps(infos, data);
+    // Item 585: the parts of no data inside the not-read spans of the chart's series are drawn as not read.
+    let (gaps, not_read) = super::gaps::chart_shading(infos, data);
     let first_unit = infos.first().map_or(Unit::Count, |f| f.desc.unit);
     let (x0, x1) = (x_of(view.range.0), x_of(view.range.1));
     let long = x1 - x0 > 86_400.0;
@@ -1533,11 +1534,13 @@ pub(super) fn plot(
         .and_then(|item| drawn.iter().copied().find(|id| line_item(*id) == item));
     set_emphasis(ui.ctx(), view.index, Pointer::Plot, hovered);
     // UIR-28: the intervals where all series lack data, by cause, over the plot.
-    super::gaps::paint_all(ui, *transform.frame(), &gaps, |t| {
+    let x_on = |t: Timestamp| {
         transform
             .position_from_point(&PlotPoint::new(x_of(t), 0.0))
             .x
-    });
+    };
+    super::gaps::paint_all(ui, *transform.frame(), &gaps, x_on);
+    super::gaps::paint_not_read(ui, *transform.frame(), &not_read, x_on);
     let r = &response.response;
     let hover = r
         .hover_pos()
@@ -2135,6 +2138,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            not_read: Default::default(),
         }
     }
 
@@ -2168,6 +2172,7 @@ mod tests {
             px: 20,
             tier: Tier::Raw,
             envelopes: [(SeriesId(1), env.clone())].into_iter().collect(),
+            not_read: Default::default(),
         };
         (data, env, gap)
     }
@@ -2211,6 +2216,7 @@ mod tests {
                 px: 20,
                 tier: Tier::Raw,
                 envelopes: BTreeMap::new(),
+                not_read: Default::default(),
             };
             let (segments, _) = envelope_lines(&env, &data, Map::factor(1.0));
             let xs: Vec<Vec<f64>> = segments
@@ -2260,6 +2266,7 @@ mod tests {
             px: 10,
             tier: Tier::Raw,
             envelopes: BTreeMap::new(),
+            not_read: Default::default(),
         };
         let (segments, _) = envelope_lines(&env, &data, Map::factor(1.0));
         assert_eq!(segments.len(), 1, "{segments:?}");
@@ -2442,6 +2449,7 @@ mod tests {
                 px,
                 tier: Tier::Raw,
                 envelopes: BTreeMap::new(),
+                not_read: Default::default(),
             };
             let (segments, bands) = envelope_lines(&env, &data, Map::factor(1.0));
             if !env.columns.iter().any(|c| c.min < c.max) {

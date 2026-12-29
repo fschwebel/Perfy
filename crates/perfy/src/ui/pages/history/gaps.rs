@@ -3,12 +3,18 @@
 //! the same in both themes: no data a light fill, sleep a light hatch, the service stopped a flat grey, a crash or a
 //! full disk grey with a red marker at the top, and a clock change a dashed vertical line. No text is drawn inside a
 //! span: the cause and the duration are in the cursor read-out and the chart's gap line.
+//!
+//! Item 585 (BC-3546): where the service did not read the stored data of the series (a block that does not decode, or
+//! one moved to quarantine; protocol 11), the parts of no data are drawn as not read, a solid grey, the one the
+//! Timeline draws such time in (item 531), and named "not read" in the cursor read-out and the gap line.
 
 use super::HistoryData;
 use crate::ui::model::SeriesInfo;
 use eframe::egui;
+use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
-use perfy_wire::ui::{Gap, GapReason, SeriesEnvelope};
+use perfy_wire::ui::{Gap, GapReason, MAX_SERIES_NOT_READ, SeriesEnvelope, SeriesNotRead};
+use std::collections::BTreeMap;
 
 /// How a gap cause is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +411,227 @@ fn with_uncovered(counted: Vec<Interval>, (a, b): (i64, i64)) -> Vec<Interval> {
     out
 }
 
+/// Item 585 (BC-3546, BC-977): the spans of an answer's range whose stored data the service did not read (a stored
+/// block that does not decode, or a raw block moved to quarantine where the query read raw data; protocol 11), per
+/// series, in µs: cut to the answer's range, sorted, merged where they overlap or touch, at most
+/// [`MAX_SERIES_NOT_READ`] per series (the newest), whatever the pipe sent; with the count of the spans left out (by
+/// the service, or past that bound here), saturated. The envelopes have gaps there, of the cause the store gives them;
+/// a chart draws the parts of no data (cause unknown) inside them as not read ([`split_not_read`]), not as time without
+/// data.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NotRead {
+    spans: BTreeMap<SeriesId, Vec<(i64, i64)>>,
+    /// Spans the service left out past its bound, and those left out here.
+    pub left_out: u32,
+}
+
+impl NotRead {
+    /// The not-read part of an answer over `range`: one entry of `not_read` per id of `ids`, in the same order; extra
+    /// entries or ids are left out.
+    pub fn of(
+        range: (Timestamp, Timestamp),
+        ids: impl IntoIterator<Item = SeriesId>,
+        not_read: &[SeriesNotRead],
+    ) -> NotRead {
+        let mut out = NotRead::default();
+        let mut raw: BTreeMap<SeriesId, Vec<(i64, i64)>> = BTreeMap::new();
+        for (id, n) in ids.into_iter().zip(not_read) {
+            out.left_out = out.left_out.saturating_add(n.left_out);
+            raw.entry(id)
+                .or_default()
+                .extend(n.spans.iter().map(|s| (s.from.micros(), s.to.micros())));
+        }
+        for (id, list) in raw {
+            out.add(id, list, range);
+        }
+        out
+    }
+
+    /// The not-read part of a derived series `id` of an answer over `range` (the power chart's estimate): `spans` in
+    /// µs, in any order.
+    pub fn one(id: SeriesId, spans: Vec<(i64, i64)>, range: (Timestamp, Timestamp)) -> NotRead {
+        let mut out = NotRead::default();
+        out.add(id, spans, range);
+        out
+    }
+
+    /// Adds `spans` of `id`, cut to `range`, sorted, merged and bounded.
+    fn add(&mut self, id: SeriesId, spans: Vec<(i64, i64)>, (from, to): (Timestamp, Timestamp)) {
+        let (from, to) = (from.micros(), to.micros());
+        let mut list: Vec<(i64, i64)> = spans
+            .into_iter()
+            .map(|(a, b)| (a.max(from), b.min(to)))
+            .filter(|(a, b)| a < b)
+            .collect();
+        list.sort_unstable();
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(list.len());
+        for (a, b) in list {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        if merged.len() > MAX_SERIES_NOT_READ {
+            let over = merged.len() - MAX_SERIES_NOT_READ;
+            merged.drain(..over);
+            self.left_out = self
+                .left_out
+                .saturating_add(u32::try_from(over).unwrap_or(u32::MAX));
+        }
+        if !merged.is_empty() {
+            self.spans.insert(id, merged);
+        }
+    }
+
+    /// The spans of `id`, in time order without overlap.
+    pub fn of_series(&self, id: SeriesId) -> &[(i64, i64)] {
+        self.spans.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The span of `id` that holds `t` (µs), found by bisection.
+    pub fn at(&self, id: SeriesId, t: i64) -> Option<(i64, i64)> {
+        let spans = self.of_series(id);
+        let i = spans.partition_point(|s| s.1 <= t);
+        spans.get(i).copied().filter(|s| s.0 <= t)
+    }
+
+    /// Whether no series has a span.
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+}
+
+/// Item 585: the union of the not-read spans of a chart's value series ([`value_series`]: not the limits drawn with
+/// them), hidden ones included, as a gap belongs to the time range: in time order, merged where they overlap or touch.
+pub fn chart_not_read(infos: &[&SeriesInfo], data: &HistoryData) -> Vec<(i64, i64)> {
+    if data.not_read.is_empty() {
+        return Vec::new();
+    }
+    let mut all: Vec<(i64, i64)> = value_series(infos)
+        .iter()
+        .flat_map(|i| data.not_read.of_series(i.id).iter().copied())
+        .collect();
+    all.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(all.len());
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Item 585: the union of the not-read spans of every series of `answers`, in time order, merged where they overlap or
+/// touch: what the page's gaps of no data, where every witness lacks data, count as not read.
+pub fn all_not_read<'a>(answers: impl IntoIterator<Item = &'a HistoryData>) -> Vec<(i64, i64)> {
+    let mut all: Vec<(i64, i64)> = answers
+        .into_iter()
+        .flat_map(|d| d.not_read.spans.values().flatten().copied())
+        .collect();
+    all.sort_unstable();
+    let mut out: Vec<(i64, i64)> = Vec::with_capacity(all.len());
+    for (a, b) in all {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Item 585 (BC-3546): `gaps` (sorted and merged) with the parts of no data (cause unknown) inside `unread` (in time
+/// order without overlap) taken out, and those parts, merged: a chart draws them as not read. A gap of a known cause
+/// (sleep, the service stopped, a crash, a full disk, a clock change) keeps its part inside a not-read span, as that
+/// cause, not the stored data, says why the time has no data. Each gap finds the spans that meet it by bisection.
+pub fn split_not_read(
+    gaps: &[Interval],
+    unread: &[(i64, i64)],
+) -> (Vec<Interval>, Vec<(i64, i64)>) {
+    if unread.is_empty() {
+        return (gaps.to_vec(), Vec::new());
+    }
+    let mut kept: Vec<Interval> = Vec::with_capacity(gaps.len());
+    let mut read: Vec<(i64, i64)> = Vec::new();
+    for &(a, b, reason) in gaps {
+        if reason != GapReason::Unknown || a >= b {
+            kept.push((a, b, reason));
+            continue;
+        }
+        let first = unread.partition_point(|s| s.1 <= a);
+        let mut at = a;
+        for &(x, y) in unread.get(first..).unwrap_or_default() {
+            if x >= b {
+                break;
+            }
+            let (x, y) = (x.max(at), y.min(b));
+            if x > at {
+                kept.push((at, x, reason));
+            }
+            if x < y {
+                match read.last_mut() {
+                    Some(last) if last.1 >= x => last.1 = last.1.max(y),
+                    _ => read.push((x, y)),
+                }
+            }
+            at = at.max(y);
+        }
+        if at < b {
+            kept.push((at, b, reason));
+        }
+    }
+    (kept, read)
+}
+
+/// Item 585: what a chart shades: its gaps ([`chart_gaps`]) without the parts of no data inside the not-read spans of
+/// its value series, and those parts ([`split_not_read`]). A chart none of whose value series has a sample in the
+/// answer shades no gap (LA-02) but its not-read spans, whole.
+pub fn chart_shading(
+    infos: &[&SeriesInfo],
+    data: &HistoryData,
+) -> (Vec<Interval>, Vec<(i64, i64)>) {
+    let gaps = chart_gaps(infos, data);
+    let unread = chart_not_read(infos, data);
+    let sampled = value_series(infos)
+        .iter()
+        .filter_map(|i| data.envelopes.get(&i.id))
+        .any(|e| !e.columns.is_empty());
+    if sampled {
+        split_not_read(&gaps, &unread)
+    } else {
+        (gaps, unread)
+    }
+}
+
+/// Item 585: the grey of a not-read span on a chart: the Timeline's (item 531), a solid fill of the weak text colour
+/// at 45 % (`timeline::Colours::not_read`), so that the two pages draw such time alike.
+pub fn not_read_fill(visuals: &egui::Visuals) -> egui::Color32 {
+    visuals.weak_text_color().gamma_multiply(0.45)
+}
+
+/// Item 585: paints the not-read spans `unread` (µs) on `rect` in [`not_read_fill`], where `x_of` gives the screen x of
+/// an instant.
+pub fn paint_not_read(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    unread: &[(i64, i64)],
+    x_of: impl Fn(Timestamp) -> f32,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let fill = not_read_fill(ui.visuals());
+    for &(a, b) in unread {
+        let (a, b) = (
+            x_of(Timestamp::from_micros(a)),
+            x_of(Timestamp::from_micros(b)),
+        );
+        let b = b.max(a + 1.0);
+        let span = egui::Rect::from_x_y_ranges(a..=b, rect.y_range()).intersect(rect);
+        if span.is_positive() {
+            painter.rect_filled(span, 0.0, fill);
+        }
+    }
+}
+
 /// The grey of the gap patterns, at `alpha`.
 fn grey(alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(128, 128, 128, alpha)
@@ -538,6 +765,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            not_read: Default::default(),
         }
     }
 
@@ -1013,6 +1241,137 @@ mod tests {
                 GapPattern::DashedLine,
                 GapPattern::Flat
             ]
+        );
+    }
+
+    fn span(a: i64, b: i64) -> perfy_wire::timeline::NotReadSpan {
+        perfy_wire::timeline::NotReadSpan {
+            from: Timestamp::from_micros(a),
+            to: Timestamp::from_micros(b),
+            cause: perfy_wire::timeline::NotReadCause::Undecodable,
+        }
+    }
+
+    fn not_read(spans: Vec<perfy_wire::timeline::NotReadSpan>, left_out: u32) -> SeriesNotRead {
+        SeriesNotRead { spans, left_out }
+    }
+
+    /// Item 585 (AGENTS.md section 15): whatever the pipe sent, a series' not-read spans are cut to the answer's range,
+    /// sorted, merged where they overlap or touch, at most 256 (the newest) with the others counted; reversed, empty,
+    /// outside and absurd spans are left out, entries past the ids and ids past the entries are ignored.
+    #[test]
+    fn not_read_spans_are_cut_sorted_merged_and_bounded() {
+        let range = (Timestamp::from_micros(0), Timestamp::from_micros(s(100)));
+        let n = NotRead::of(
+            range,
+            [SeriesId(1), SeriesId(2)],
+            &[
+                not_read(
+                    vec![
+                        span(s(50), s(60)),
+                        span(s(-10), s(5)),
+                        span(s(55), s(70)),
+                        span(s(70), s(80)),
+                        span(s(30), s(20)),
+                        span(s(40), s(40)),
+                        span(s(200), s(300)),
+                        span(i64::MIN, i64::MIN + 1),
+                    ],
+                    2,
+                ),
+                not_read(vec![span(i64::MIN, i64::MAX)], u32::MAX),
+                not_read(vec![span(s(1), s(2))], 0),
+            ],
+        );
+        assert_eq!(
+            (
+                n.of_series(SeriesId(1)),
+                n.of_series(SeriesId(2)),
+                n.of_series(SeriesId(3)),
+                n.left_out
+            ),
+            (
+                &[(0, s(5)), (s(50), s(80))][..],
+                &[(0, s(100))][..],
+                &[][..],
+                u32::MAX
+            )
+        );
+        let many: Vec<_> = (0..300).map(|i| span(s(i) / 4, s(i) / 4 + 100)).collect();
+        let n = NotRead::of(range, [SeriesId(1)], &[not_read(many, 0)]);
+        assert_eq!(
+            (
+                n.of_series(SeriesId(1)).len(),
+                n.left_out,
+                n.of_series(SeriesId(1)).first().copied()
+            ),
+            (256, 44, Some((s(44) / 4, s(44) / 4 + 100)))
+        );
+        assert_eq!(
+            n.at(SeriesId(1), s(44) / 4 + 50),
+            Some((s(44) / 4, s(44) / 4 + 100))
+        );
+        assert_eq!(n.at(SeriesId(1), s(44) / 4 + 100), None);
+        assert_eq!(n.at(SeriesId(9), 0), None);
+    }
+
+    /// Item 585 (BC-3546): a not-read span takes the parts of no data of the gaps it meets; a gap of a known cause (a
+    /// sleep inside the block) keeps its part, and an instant (a clock change) stays.
+    #[test]
+    fn a_not_read_span_takes_the_no_data_part_of_a_gap_and_leaves_known_causes() {
+        let gaps = [
+            (s(0), s(10), GapReason::Unknown),
+            (s(20), s(30), GapReason::Unknown),
+            (s(30), s(35), GapReason::Suspend),
+            (s(35), s(50), GapReason::Unknown),
+            (s(60), s(60), GapReason::TimeStep),
+            (s(70), s(90), GapReason::Unknown),
+        ];
+        let (kept, read) = split_not_read(&gaps, &[(s(25), s(45)), (s(60), s(80))]);
+        assert_eq!(
+            (kept, read),
+            (
+                vec![
+                    (s(0), s(10), GapReason::Unknown),
+                    (s(20), s(25), GapReason::Unknown),
+                    (s(30), s(35), GapReason::Suspend),
+                    (s(45), s(50), GapReason::Unknown),
+                    (s(60), s(60), GapReason::TimeStep),
+                    (s(80), s(90), GapReason::Unknown),
+                ],
+                vec![(s(25), s(30)), (s(35), s(45)), (s(70), s(80))]
+            )
+        );
+        assert_eq!(split_not_read(&gaps, &[]), (gaps.to_vec(), Vec::new()));
+    }
+
+    /// Item 585: a chart draws the no data of a block that does not decode as not read: the span of one series is the
+    /// chart's where every value series lacks data, and a limit's span is not; a chart without a sample shades the
+    /// spans whole.
+    #[test]
+    fn a_chart_shades_the_no_data_of_a_not_read_span_as_not_read() {
+        let (tctl, htc) = (rmsdk(1, "cpu.tctl"), rmsdk(2, "cpu.htc.limit"));
+        let mut data = answer(&[
+            (1, vec![gap(40, 60, GapReason::Unknown)]),
+            (2, vec![gap(40, 60, GapReason::Unknown)]),
+        ]);
+        data.not_read = NotRead::one(SeriesId(1), vec![(s(40), s(60))], (data.from, data.to));
+        assert_eq!(
+            chart_shading(&[&tctl, &htc], &data),
+            (Vec::new(), vec![(s(40), s(60))])
+        );
+        data.not_read = NotRead::one(SeriesId(2), vec![(s(40), s(60))], (data.from, data.to));
+        assert_eq!(
+            chart_shading(&[&tctl, &htc], &data),
+            (vec![(s(40), s(60), GapReason::Unknown)], Vec::new())
+        );
+        data.not_read = NotRead::one(SeriesId(1), vec![(s(40), s(60))], (data.from, data.to));
+        for env in data.envelopes.values_mut() {
+            env.columns.clear();
+        }
+        assert_eq!(
+            chart_shading(&[&tctl, &htc], &data),
+            (Vec::new(), vec![(s(40), s(60))])
         );
     }
 }

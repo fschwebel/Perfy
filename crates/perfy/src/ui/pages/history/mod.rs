@@ -42,6 +42,7 @@ pub use context::{
     node as lanes_node, percents, session_zoom, share_node as lanes_share_node,
 };
 pub use defaults::DEFAULT_CHARTS;
+pub use gaps::{NotRead, not_read_fill};
 pub use legend::{
     LegendAction, LegendRow, RowValues, at_cursor, gap_label, in_sentence, row_values, summary,
 };
@@ -84,6 +85,9 @@ pub struct HistoryData {
     pub px: u16,
     pub tier: Tier,
     pub envelopes: BTreeMap<SeriesId, SeriesEnvelope>,
+    /// Item 585: the spans of each series whose stored data the service did not read (protocol 11), none from an
+    /// older service.
+    pub not_read: NotRead,
 }
 
 /// The History page's state.
@@ -439,7 +443,23 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 )
             });
             // Item 296: one status line for the range, the page's gaps and the cursor.
-            readout::show(ui, app, ((from, to), tier), &page_gaps, &profile);
+            // Item 585: the not-read spans of the same series, counted apart in the page's gaps.
+            let page_not_read = navigator::page_not_read(&app.history).unwrap_or_else(|| {
+                gaps::all_not_read(
+                    app.history
+                        .charts
+                        .iter()
+                        .filter_map(|c| app.history.answer(&c.series))
+                        .filter_map(|a| a.as_ref().ok()),
+                )
+            });
+            readout::show(
+                ui,
+                app,
+                ((from, to), tier),
+                (&page_gaps, &page_not_read),
+                &profile,
+            );
             // The charts keep the last answers while the collector is away (UIR-07, DEC-119).
             if let Some(note) = crate::ui::app::disconnected_note(&app.model.connection) {
                 widgets::named_value(ui, "Measurements note", &note, false);
@@ -515,6 +535,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         pinned: pointer.pinned(&app.history),
                         held: pointer.placed,
                         gaps: &page_gaps,
+                        not_read: &page_not_read,
                         column,
                     };
                     let out = power::chart(ui, app, (i, count, number, charts), spec, &page);
@@ -696,9 +717,11 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             ui,
                             &title,
                             (
-                                gaps::chart_lacking(&infos, data, &page_gaps).as_slice(),
-                                page_gaps.as_slice(),
+                                &gaps::chart_lacking(&infos, data, &page_gaps),
+                                &gaps::chart_not_read(&infos, data),
+                                data.not_read.left_out,
                             ),
+                            (&page_gaps, &page_not_read),
                             (from, to),
                             &profile,
                         );
@@ -1206,6 +1229,7 @@ mod tests {
             px: 100,
             tier: Tier::Raw,
             envelopes: [(info.id, env)].into_iter().collect(),
+            not_read: Default::default(),
         };
         (info, data)
     }
@@ -1237,6 +1261,91 @@ mod tests {
         assert_eq!(at(70.0), "no data");
         assert_eq!(at(-1.0), "\u{2013}");
         assert_eq!(at(100.0), "\u{2013}");
+    }
+
+    /// Item 585 (BC-3546): inside a span whose stored data the service did not read, the value at the cursor says
+    /// "not read" with the span, unless a gap of a known cause holds the time (the sleep keeps its words); outside it,
+    /// the gap's words stay.
+    #[test]
+    fn the_value_at_the_cursor_reads_not_read_inside_a_not_read_span() {
+        let app = app(fixture());
+        let (info, mut data) = busy_answer(&app);
+        let s = |x: i64| data.from.micros() + x * 1_000_000;
+        data.not_read = NotRead::one(
+            info.id,
+            vec![(s(30), s(55)), (s(65), s(80))],
+            (data.from, data.to),
+        );
+        let env = data.envelopes[&info.id].clone();
+        let p = FormatProfile::day_first();
+        let at = |x: i64| {
+            let t = Timestamp::from_micros(data.from.micros() + x * 1_000_000);
+            at_cursor(&info, &env, &data, t, &p)
+        };
+        let time = |x: i64| p.time(Timestamp::from_micros(data.from.micros() + x * 1_000_000));
+        assert_eq!(
+            at(70),
+            format!(
+                "not read (the stored data do not decode, {}\u{2013}{}, 15\u{a0}s)",
+                time(65),
+                time(80)
+            )
+        );
+        assert_eq!(
+            at(50),
+            format!(
+                "no data (sleep {}\u{2013}{}, 20\u{a0}s)",
+                time(40),
+                time(60)
+            )
+        );
+        assert_eq!(at(85), "no data");
+    }
+
+    /// Item 585 (BC-3546): a chart's gap line counts the no data inside its not-read spans as "not read", apart from
+    /// the no data outside them and from the gaps of known causes, and names the spans the service left out.
+    #[test]
+    fn the_gap_line_counts_not_read_apart_from_no_data() {
+        let p = FormatProfile::day_first();
+        let t = |x: i64| Timestamp::from_micros(x * 1_000_000);
+        let gaps = [
+            (
+                t(10).micros(),
+                t(20).micros(),
+                perfy_wire::ui::GapReason::Unknown,
+            ),
+            (
+                t(30).micros(),
+                t(90).micros(),
+                perfy_wire::ui::GapReason::Unknown,
+            ),
+            (
+                t(90).micros(),
+                t(95).micros(),
+                perfy_wire::ui::GapReason::Suspend,
+            ),
+        ];
+        let unread = [(t(30).micros(), t(95).micros())];
+        assert_eq!(
+            legend::chart_gap_text(&gaps, (&unread, 0), (t(0), t(100)), &p).as_deref(),
+            Some(
+                "Gaps in range: 1 no data (10\u{a0}s), 1 sleep (5\u{a0}s), 1 not read (1\u{a0}min\u{a0}00\u{a0}s)"
+            )
+        );
+        assert_eq!(
+            legend::chart_gap_text(&gaps, (&[], 0), (t(0), t(100)), &p),
+            legend::gap_summary(&gaps, t(0), t(100), &p)
+        );
+        let text =
+            legend::chart_gap_text(&gaps, (&unread, 3), (t(0), t(100)), &p).unwrap_or_default();
+        assert!(
+            text.ends_with(". 3 older spans not read are counted as no data: choose a shorter range to see them"),
+            "{text}"
+        );
+        assert_eq!(
+            legend::chart_gap_text(&[], (&unread, 0), (t(0), t(100)), &p),
+            None
+        );
     }
 
     /// LE-12: a query asks one column per physical pixel, so a 1 s series leaves columns without a sample between two
@@ -1305,6 +1414,7 @@ mod tests {
             px: 2400,
             tier: Tier::Raw,
             envelopes: std::collections::BTreeMap::new(),
+            not_read: Default::default(),
         };
         let mut empty = Vec::new();
         for source in ["nvme", "volume", "ata"] {

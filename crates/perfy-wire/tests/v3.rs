@@ -532,11 +532,11 @@ fn sample_counts_and_periods_are_bounded() {
     );
 }
 
-/// A client of protocol 10 decodes every message a protocol 2 to 9 server sends: the earlier tags keep their
+/// A client of protocol 11 decodes every message a protocol 2 to 10 server sends: the earlier tags keep their
 /// layouts (the golden frames of `golden.rs` hold the bytes), and each version's tags follow the earlier ones.
 #[test]
-fn protocols_3_to_10_only_add_tags() {
-    assert_eq!(PROTO_VERSION, 10);
+fn protocols_3_to_11_only_add_tags() {
+    assert_eq!(PROTO_VERSION, 11);
     assert_eq!(PREVIOUS_PROTO_VERSION, PROTO_VERSION - 1);
     assert_eq!(OLDEST_PROTO_VERSION, 2);
     let mut rng = perfy_testkit::rng::Rng::new(3);
@@ -557,6 +557,10 @@ fn protocols_3_to_10_only_add_tags() {
         let v8 = matches!(reply, Reply::HistorySpan(_));
         let v9 = matches!(reply, Reply::Records(_));
         let v10 = matches!(reply, Reply::TimelineNotRead(_));
+        let v11 = matches!(
+            reply,
+            Reply::SeriesDataNotRead(_) | Reply::SeriesCoverageNotRead(_)
+        );
         let tag = ServerMessage::Reply { req_id: 0, reply }
             .to_payload()
             .expect("encodes")[0];
@@ -568,5 +572,6 @@ fn protocols_3_to_10_only_add_tags() {
         assert_eq!(v8, tag == 0x94, "tag {tag:#04x}");
         assert_eq!(v9, tag == 0x95, "tag {tag:#04x}");
         assert_eq!(v10, tag == 0x96, "tag {tag:#04x}");
+        assert_eq!(v11, (0x97..=0x98).contains(&tag), "tag {tag:#04x}");
     }
 }

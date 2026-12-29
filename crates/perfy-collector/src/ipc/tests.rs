@@ -3550,3 +3550,141 @@ fn os_a_timeline_not_read_takes_one_of_the_callers_job_slots() {
     server.stop();
     assert_eq!((capped, served), ((ErrorCode::Unavailable, true), true));
 }
+
+/// Item 585 (protocol 11): any client asks `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` over the pipe and gets
+/// the `QuerySeries` and `QuerySeriesCoverage` replies with, per series, their not-read spans (none on a store intact)
+/// over the query's range; a series outside the catalogue is refused with `UnknownSeries`, and the connection stays.
+#[test]
+fn os_any_client_asks_the_chart_replies_with_their_not_read_spans() {
+    let dir = TestDir::new("ipc-chart-not-read");
+    let db = dir.join("perfy.db");
+    let mut w = Writer::resume(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    crate::analytics::tests::no_flush(&w);
+    w.register_group(GroupId(1), "1s", 1_000_000)
+        .expect("group");
+    let desc = SeriesDesc {
+        key: SeriesKey {
+            metric: MetricName::new("test.tick").expect("metric"),
+            entity: EntityKey::system(),
+            source: SourceName::new("synthetic").expect("source"),
+        },
+        unit: Unit::Count,
+        kind: SeriesKind::Gauge,
+        resolution: Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    };
+    let id = w
+        .register_series(&desc, GroupId(1), Timestamp::from_secs(0))
+        .expect("series");
+    let t0 = 1_791_100_000i64;
+    for s in 0..20 {
+        w.accept(&GroupFrame {
+            group: GroupId(1),
+            tick: Timestamp::from_secs(t0 + s),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(s as f64),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    let (server, name) = start(Limits::default(), LiveRing::default(), db.clone());
+    let mut c = client(&name);
+    let q = |ids: Vec<SeriesId>| perfy_wire::ui::SeriesQuery {
+        ids,
+        from: Timestamp::from_secs(t0),
+        to: Timestamp::from_secs(t0 + 3_600),
+        px: 360,
+    };
+    let range = (Timestamp::from_secs(t0), Timestamp::from_secs(t0 + 3_600));
+    let plain = c
+        .request(Request::QuerySeries(q(vec![id])), WAIT)
+        .expect("QuerySeries");
+    let with_spans = c
+        .request(Request::QuerySeriesNotRead(q(vec![id])), WAIT)
+        .expect("QuerySeriesNotRead");
+    match (plain, with_spans) {
+        (Reply::SeriesData(plain), Reply::SeriesDataNotRead(r)) => {
+            assert_eq!(r.data, plain);
+            assert_eq!(
+                r.not_read,
+                perfy_wire::ui::ChartNotRead::none(range.0, range.1, 1)
+            );
+        }
+        other => panic!("not the series replies: {other:?}"),
+    }
+    let plain = c
+        .request(Request::QuerySeriesCoverage(q(vec![id])), WAIT)
+        .expect("QuerySeriesCoverage");
+    let with_spans = c
+        .request(Request::QuerySeriesCoverageNotRead(q(vec![id])), WAIT)
+        .expect("QuerySeriesCoverageNotRead");
+    match (plain, with_spans) {
+        (Reply::SeriesCoverage(plain), Reply::SeriesCoverageNotRead(r)) => {
+            assert_eq!(r.data, plain);
+            assert_eq!(
+                r.not_read,
+                perfy_wire::ui::ChartNotRead::none(range.0, range.1, 1)
+            );
+        }
+        other => panic!("not the coverage replies: {other:?}"),
+    }
+    for request in [
+        Request::QuerySeriesNotRead(q(vec![SeriesId(9_999)])),
+        Request::QuerySeriesCoverageNotRead(q(vec![SeriesId(9_999)])),
+    ] {
+        let refused = c.request(request, WAIT).expect_err("unknown series");
+        assert_eq!(code(refused), ErrorCode::UnknownSeries);
+    }
+    assert!(matches!(
+        c.request(Request::Status, WAIT),
+        Ok(Reply::Status(_))
+    ));
+    server.stop();
+}
+
+/// Item 585: `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` are among the caller's costly store reads: while two
+/// store jobs of the caller still run, each is answered `Unavailable` without reaching the pool.
+#[test]
+fn os_the_chart_replies_with_not_read_spans_take_one_of_the_callers_job_slots() {
+    let dir = TestDir::new("ipc-job-slots-chart-not-read");
+    drop(
+        perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+            .expect("an empty store"),
+    );
+    let (server, name) = start(Limits::default(), LiveRing::default(), dir.join("perfy.db"));
+    let me = perfy_win::token::process_user_sid().expect("sid");
+    let q = perfy_wire::ui::SeriesQuery {
+        ids: vec![SeriesId(1)],
+        from: Timestamp::from_secs(1_790_000_000),
+        to: Timestamp::from_secs(1_790_000_000 + 3600),
+        px: 60,
+    };
+    let held = [
+        server.ctx.begin_job(&me).expect("first"),
+        server.ctx.begin_job(&me).expect("second"),
+    ];
+    let mut c = client(&name);
+    let capped: Vec<(ErrorCode, bool)> = [
+        Request::QuerySeriesNotRead(q.clone()),
+        Request::QuerySeriesCoverageNotRead(q),
+    ]
+    .into_iter()
+    .map(|request| match c.request(request, WAIT) {
+        Err(ClientError::Server(r)) => (r.code, r.detail.contains("still running")),
+        other => panic!("not a refusal: {other:?}"),
+    })
+    .collect();
+    drop(held);
+    drop(c);
+    server.stop();
+    assert_eq!(capped, [(ErrorCode::Unavailable, true); 2]);
+}

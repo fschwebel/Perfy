@@ -254,6 +254,30 @@ pub fn client() -> Vec<(&'static str, ClientMessage)> {
             ),
         ),
         (
+            "query-series-not-read",
+            msg(
+                32,
+                Request::QuerySeriesNotRead(SeriesQuery {
+                    ids: vec![SeriesId(1), SeriesId(7)],
+                    from: at(-3600),
+                    to: t0(),
+                    px: 1920,
+                }),
+            ),
+        ),
+        (
+            "query-series-coverage-not-read",
+            msg(
+                33,
+                Request::QuerySeriesCoverageNotRead(SeriesQuery {
+                    ids: vec![SeriesId(1)],
+                    from: at(-86_400),
+                    to: t0(),
+                    px: 720,
+                }),
+            ),
+        ),
+        (
             "sessions",
             msg(
                 22,
@@ -803,6 +827,99 @@ pub fn server() -> Vec<(&'static str, ServerMessage)> {
                         },
                     ],
                     not_read_left_out: 0,
+                })),
+            ),
+        ),
+        (
+            "series-data-not-read-reply",
+            reply(
+                32,
+                Reply::SeriesDataNotRead(Box::new(SeriesDataNotRead {
+                    data: SeriesData {
+                        tier: Tier::Raw,
+                        series: vec![
+                            SeriesEnvelope {
+                                id: SeriesId(1),
+                                columns: vec![Column {
+                                    index: 0,
+                                    first: 0.25,
+                                    min: 0.125,
+                                    max: 0.75,
+                                    last: 0.5,
+                                }],
+                                gaps: vec![Gap {
+                                    from: at(-1800),
+                                    to: at(-900),
+                                    reason: GapReason::Unknown,
+                                }],
+                            },
+                            SeriesEnvelope {
+                                id: SeriesId(7),
+                                columns: Vec::new(),
+                                gaps: Vec::new(),
+                            },
+                        ],
+                    },
+                    not_read: ChartNotRead {
+                        from: at(-3600),
+                        to: t0(),
+                        series: vec![
+                            SeriesNotRead {
+                                spans: vec![perfy_wire::timeline::NotReadSpan {
+                                    from: at(-1800),
+                                    to: at(-900),
+                                    cause: perfy_wire::timeline::NotReadCause::Undecodable,
+                                }],
+                                left_out: 0,
+                            },
+                            SeriesNotRead::default(),
+                        ],
+                    },
+                })),
+            ),
+        ),
+        (
+            "series-coverage-not-read-reply",
+            reply(
+                33,
+                Reply::SeriesCoverageNotRead(Box::new(SeriesCoverageNotRead {
+                    data: SeriesCoverage {
+                        tier: Tier::Minute,
+                        series: vec![CountEnvelope {
+                            id: SeriesId(1),
+                            period_us: 1_000_000,
+                            columns: vec![CountColumn {
+                                mean: MeanColumn {
+                                    column: Column {
+                                        index: 3,
+                                        first: 0.25,
+                                        min: 0.125,
+                                        max: 0.75,
+                                        last: 0.5,
+                                    },
+                                    mean: 0.375,
+                                },
+                                samples: 60,
+                            }],
+                            gaps: vec![Gap {
+                                from: at(-7200),
+                                to: at(-3600),
+                                reason: GapReason::Unknown,
+                            }],
+                        }],
+                    },
+                    not_read: ChartNotRead {
+                        from: at(-86_400),
+                        to: t0(),
+                        series: vec![SeriesNotRead {
+                            spans: vec![perfy_wire::timeline::NotReadSpan {
+                                from: at(-7200),
+                                to: at(-3600),
+                                cause: perfy_wire::timeline::NotReadCause::Quarantined,
+                            }],
+                            left_out: 0,
+                        }],
+                    },
                 })),
             ),
         ),

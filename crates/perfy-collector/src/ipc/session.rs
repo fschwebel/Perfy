@@ -447,6 +447,7 @@ fn handle(
             return Err(());
         }
     };
+    let with_spans = matches!(request, Request::QuerySeriesNotRead(_));
     let answer: Result<Reply, Refusal> = match request {
         Request::Hello(_) => {
             let _ = out.error(Some(req_id), ErrorCode::HelloRequired, "Hello came twice");
@@ -538,7 +539,10 @@ fn handle(
                     .map(|r| Reply::Compare(Box::new(r)))
             })
         }
-        Request::QuerySeries(q) => match handlers::check_query(&q) {
+        // Protocol 11 (item 585): `QuerySeriesNotRead` is `QuerySeries` from the same reads, kept blocks included, with
+        // the spans of each series whose stored data were not read.
+        Request::QuerySeries(q) | Request::QuerySeriesNotRead(q) => match handlers::check_query(&q)
+        {
             Err(r) => Err(r),
             Ok(()) => {
                 let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
@@ -547,13 +551,17 @@ fn handle(
                 let held = kept.for_request(&ctx.kept, limits, Instant::now());
                 let answer = on_pool_capped(ctx, sid, move || {
                     let read = |blocks: Option<&mut DecodedBlocks>| {
-                        handlers::query_series(&db, &shared, &q, blocks)
+                        if with_spans {
+                            handlers::query_series_not_read(&db, &shared, &q, blocks)
+                                .map(|r| Reply::SeriesDataNotRead(Box::new(r)))
+                        } else {
+                            handlers::query_series(&db, &shared, &q, blocks).map(Reply::SeriesData)
+                        }
                     };
                     match held.as_deref() {
                         Some(held) => held.read(read),
                         None => read(None),
                     }
-                    .map(Reply::SeriesData)
                 });
                 kept.after_request(Instant::now());
                 answer
@@ -618,6 +626,17 @@ fn handle(
                 let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
                 on_pool_capped(ctx, sid, move || {
                     handlers::query_coverage(&db, &shared, &q).map(Reply::SeriesCoverage)
+                })
+            }
+        },
+        // Protocol 11 (item 585): the same reads, with the spans of each series whose stored data were not read.
+        Request::QuerySeriesCoverageNotRead(q) => match handlers::check_query(&q) {
+            Err(r) => Err(r),
+            Ok(()) => {
+                let (db, shared) = (ctx.db_path.clone(), Arc::clone(&ctx.open_block));
+                on_pool_capped(ctx, sid, move || {
+                    handlers::query_coverage_not_read(&db, &shared, &q)
+                        .map(|r| Reply::SeriesCoverageNotRead(Box::new(r)))
                 })
             }
         },

@@ -73,7 +73,7 @@ per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sens
 - Messages are added by the milestone that needs them (§6.3).
 - v1: `proto_version` = 1 (v2 M7b, v3 track W, v4 the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE, v7 history
   size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479, v10
-  `TimelineNotRead`, item 531). `build_id` is 1
+  `TimelineNotRead`, item 531, v11 `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead`, item 585). `build_id` is 1
   to 64 printable ASCII characters without spaces (product version and revision). `client_kind`: 1 UI, 2 CLI, 3
   agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4) are frozen across protocol versions, so that a
   mismatch can always be decoded and reported.
@@ -540,6 +540,44 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
   (`tests/v10.rs`). The window takes any spans without failing (AGENTS.md §15): it cuts them to the range, leaves out
   the empty and reversed ones, merges the overlapping ones and keeps the newest 256 (`cache::Answered`).
 
+v11 (`proto_version` 11, item 585, BC-3546, BC-977): two read-only requests, answered with `SeriesDataNotRead` and
+`SeriesCoverageNotRead` (`perfy_wire::ui`, filled by `perfy-collector` `ipc::handlers::query_series_not_read` and
+`query_coverage_not_read`). Layout in §6.4.
+
+| Request | Fields | Rules |
+|---|---|---|
+| `QuerySeriesNotRead` | as `QuerySeries` | the rules of `QuerySeries` (the same checks and refusals, the connection's kept blocks); on the query pool, one of the caller's costly store reads; reply `SeriesDataNotRead` |
+| `QuerySeriesCoverageNotRead` | as `QuerySeries` | the rules of `QuerySeriesCoverage`; on the query pool, one of the caller's costly store reads; reply `SeriesCoverageNotRead` |
+
+- Choice: as for v10, new requests whose replies are the `QuerySeries` and `QuerySeriesCoverage` replies' bodies byte
+  for byte followed by the spans, so that the reply to a tag never depends on the connection's protocol and the
+  store is read once. `QuerySeriesMeans` has no such form: its reply is the coverage reply without the counts, and a
+  client of protocol 6 or later asks the coverage form. The window asks the v11 forms over protocol 11 and the earlier
+  requests over protocol 2 to 10 (an older service would close the connection on the new tags): there it gets no span
+  and draws that time as a gap of no data, as before, with no error (UIR-06, BC-870).
+- The spans of a series are the parts of the range whose stored data the query did not read, as
+  `advice_reads::query_known` gives them to Advice's readers (`advice_reads::envelope_unread`): the stored rows the
+  query could not decode (`QueryResult::corrupt`: a rollup row of a day, or a sealed block read for a day without
+  one), each over its whole row (a block's extent, or the day of a rollup row), and the raw rows moved to quarantine
+  (item 529) within the part of the range the query read from raw data (`QueryResult::raw_from` on, item 584), plus
+  those of a rolled-up day whose rollup holds none of their samples (every bucket over the block a gap); a raw row
+  moved after its day's rollup was written, which the query reads from that rollup, gives none. More than 64 moved rows
+  in the range give one span over the whole range (item 609). The query returns that data as gaps, whose parts and
+  causes stay as they are: the spans are sent beside them, not instead of them. Spans that overlap or touch are
+  merged, cut to the query's range, sent in time order, the newest 256 per series kept and the rest counted
+  (`timeline_wire::not_read_spans_at_most`).
+- Cost: for each series, the spans of its corrupt rows (one block end each) and one bounded read of its quarantine
+  rows in the range (`StoreView::quarantined_blocks`, at most 64 rows, through its index), on top of the query; no
+  other read of the series' data. On a store without damaged or moved rows the spans are empty.
+- Each part: the query's range (`from` < `to`, timestamps), then one entry per envelope, in the reply's order: its
+  spans (list ≤ 256 of `from` < `to` within the range, in time order without overlap, with the cause of v10: 1 a
+  stored row that does not decode, 2 one moved to quarantine) and their count left out (u32, above 0 only with 256
+  spans). The decoder refuses a range that does not end after it starts, a count of entries other than the envelopes'
+  (or above 64), and each rule of v10's spans, each with its own error (`tests/v11.rs`). The window takes any spans
+  without failing (AGENTS.md §15): it cuts them to the answer's range, leaves out the empty and reversed ones, merges
+  the overlapping ones and keeps the newest 256 per series (`history::NotRead`), and draws the parts of no data inside
+  them as not read ([ui.md](ui.md), UIR-28).
+
 - Subscriptions use a bounded queue per subscriber. A slow subscriber receives `Lagged` and never blocks the
   assembler. Results have no hole or duplicate at the seam between the live ring and the store.
 - `Explain` re-runs the classifier with tracing over raw data, which is kept 30 days ([analytics.md](analytics.md)
@@ -596,6 +634,10 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   | `0x95` | `Records` reply (v9) | groups (list of at most 4) of `since` (option of timestamp) and `record` (option of `at` (timestamp, at or after `since`) and `mean` (finite f32)). A request at every cap is a payload of at most 180 B, a reply of at most 116 B |
   | `0x1B` | `TimelineNotRead` (v10) | as `Timeline` (`0x0F`) |
   | `0x96` | `TimelineNotRead` reply (v10) | the body of the `Timeline` reply (`0x8C`) byte for byte, then not-read spans (list ≤ 256, in time order without overlap, each within the reply's range) of `from` < `to` (timestamps) and `cause` (u8: 1 does not decode, 2 moved to quarantine; any other code refused), then `not_read_left_out` (u32, above 0 only with 256 spans). 256 spans add at most 5 383 B to the `Timeline` reply, so a reply filled to every cap still fits the 16 MiB frame (`the_timeline_not_read_reply_filled_to_every_cap_fits_in_a_response_frame`) |
+  | `0x1C` | `QuerySeriesNotRead` (v11) | as `QuerySeries` (`0x06`) |
+  | `0x1D` | `QuerySeriesCoverageNotRead` (v11) | as `QuerySeries` (`0x06`) |
+  | `0x97` | `SeriesDataNotRead` reply (v11) | the body of the `SeriesData` reply (`0x86`) byte for byte, then `from` < `to` (timestamps: the query's range), then one entry per envelope in the reply's order (list ≤ 64, of exactly as many entries as envelopes): not-read spans (list ≤ 256, as in `0x96`, each within `from` to `to`) and their count left out (u32, above 0 only with 256 spans). The part adds at most about 345 KB (64 series of 256 spans of the widest times), so a reply filled to every cap still fits the 16 MiB frame (`the_replies_filled_to_every_cap_fit_in_a_response_frame`, the coverage form about 15.9 MB) |
+  | `0x98` | `SeriesCoverageNotRead` reply (v11) | the body of the `SeriesCoverage` reply (`0x92`) byte for byte, then the part of `0x97` |
   | `0x81` | `HelloAck` | the server's `proto_version` and `build_id` |
   | `0x82` | `Status` reply | service state (u8: 1 starting, 2 running, 3 stopping), `config_error`, `no_agent_in_session` (bools), sources (list ≤ 256 of source name, `SourceStatus`) |
   | `0x83` | `Diagnostics` reply | `proto_version`, `build_id`, `uptime_us`, `last_stage_commit` (option), `db_bytes`, `wal_bytes`, `quick_check` (1 not run, 2 ok, 3 failed + detail), providers (list ≤ 256 of source, status, samples, CPU µs), process CPU µs, working set, private bytes, stored samples, stored sample bytes (read from the store at most every 10 minutes, N3-CPU-DIAG, by a below-normal thread of its own off the request path, N4-F01-04: a request answers at once with the last totals, and before the first totals of a service start waits for that read instead of answering 0, next step 45, for at most 1 s, then answers 0 with the rest of the reply, N4-COL-05; the read is interrupted after 30 s, N4-DSR-F-03, and one cut short or failed stores no totals, is logged once per run of failures, N4-F01-03, and is retried 1, 2, 4 and 8 minutes later, then every 10 minutes; the service stop interrupts it and starts no other, N4-F01R-02) |
@@ -636,7 +678,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   written from the pipe's write slot (an overlapped write needs a buffer that outlives a cancelled call); after each
   write the slot keeps at most 64 KiB (`perfy_win::pipe::WRITE_KEPT`, R476-B7: it kept the largest reply, up to
   16 MiB per connection). Item 539: a UI-pipe session encodes each message after its frame prefix in one buffer
-  (`ServerMessage::to_frame`; the buffer of a `SeriesData`, `SeriesMeans` or `SeriesCoverage` reply allocated at
+  (`ServerMessage::to_frame`; the buffer of a `SeriesData`, `SeriesMeans` or `SeriesCoverage` reply, or of a v11
+  not-read form of one, allocated at
   its encoded length, the others grown as they are encoded) and hands that buffer to the slot (`Pipe::write_owned`,
   which ends a write still pending on the slot before it frees the slot's old buffer, SG1A-F10) instead of copying
   it, and drops a reply once encoded, before its frame is written; every other framed write
@@ -653,7 +696,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   V5): at most 16 MiB per connection and one connection of the pipe server at a time (the others read as before);
   dropped 60 s after the connection's last `QuerySeries` that read sealed blocks through them, as soon as a request
   leaves them empty (a chart that follows the live end reads only the open block), and when the connection ends;
-  used by one request at a time. `QuerySeriesMeans` and `QuerySeriesCoverage` read as before.
+  used by one request at a time. `QuerySeriesNotRead` (v11) reads as `QuerySeries`, through the same blocks;
+  `QuerySeriesMeans`, `QuerySeriesCoverage` and `QuerySeriesCoverageNotRead` read as before.
 - Requests are answered one at a time per connection, so `Cancel` always finds its request answered and returns
   `Ack`. `Inventory` returns the last stored snapshot, read on the query pool (since track W; before, no snapshot),
   and none before the first snapshot or while the store cannot be read: the UI refreshes it every 5 s and an error
@@ -683,7 +727,7 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   highest-priority cause of what it joins (`ipc/handlers.rs` `merge_gaps`): 7 recording stopped, 2 suspend, 5 disk
   full, 6 time step, otherwise 1 unknown; 3 service stopped and 4 crash are not told apart from unknown, and a failed
   event read gives each gap whole as unknown (`ipc/handlers.rs` `gap_reason`, `gap_parts`). `QuerySeriesMeans` and
-  `QuerySeriesCoverage` carry the same reasons.
+  `QuerySeriesCoverage`, and the v11 forms, carry the same reasons.
 - Store reads run on 4 above-normal threads with a queue of 16 (`Unavailable` when full) and a 5 s timeout
   (`Error{Timeout}`). The SQLite statements of a timed-out read are interrupted (`perfy_store::interrupt`,
   T3-F01: the caller repeats the interrupt for at most 250 ms until the job ends), and a job whose caller was
@@ -724,7 +768,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   the pool. `Timeline`, `Explain`, `Health` and `QuerySeriesMeans` run on the query pool; `Explain` holds a per-SID
   slot (`Context::begin_explain`) that the pool job releases when it ends. Costly store reads (`QuerySeries`,
   `QuerySeriesMeans`, `QuerySeriesCoverage`, `Timeline`, `Sessions`, `Compare`, `Advice`, `Explain`, `HistorySpan`,
-  `QueryRecords`, `TimelineNotRead`) also take one of 2 job slots per caller SID
+  `QueryRecords`, `TimelineNotRead`, `QuerySeriesNotRead`, `QuerySeriesCoverageNotRead`) also take one of 2 job slots
+  per caller SID
   (`Limits::jobs_per_caller`, `Context::begin_job`), released when the pool job ends, also after its request timed
   out; a third gets `Unavailable` ("2 store queries of this account are still running; retry later") without
   reaching the pool, so one caller that re-sends a slow request on its 4 connections holds at most 2 of the 4

@@ -2438,6 +2438,7 @@ mod tests {
                 &ColumnMeans {
                     means: vec![cpu.1.clone(), card.1.clone()],
                     counts,
+                    not_read: Default::default(),
                 },
                 &p,
             )

@@ -213,14 +213,19 @@ pub fn run(args: &ClientArgs, out: &mut dyn Write) -> Result<(), String> {
                 to,
                 px: QUERY_COLUMNS,
             };
-            let Reply::SeriesData(data) = request(&mut c, Request::QuerySeries(q))? else {
-                return Err("unexpected answer to QuerySeries".to_owned());
+            // Item 585: with the spans of the range whose stored data were not read (protocol 11; this client speaks
+            // the service's own protocol).
+            let Reply::SeriesDataNotRead(answer) = request(&mut c, Request::QuerySeriesNotRead(q))?
+            else {
+                return Err("unexpected answer to QuerySeriesNotRead".to_owned());
             };
+            let data = &answer.data;
             let env = data.series.first().ok_or("no envelope in the answer")?;
+            let not_read = answer.not_read.series.first().cloned().unwrap_or_default();
             w(
                 out,
                 format!(
-                    "{} {} ({}) from {} to {}: {}, {} column(s), {} gap(s)",
+                    "{} {} ({}) from {} to {}: {}, {} column(s), {} gap(s), {} span(s) not read",
                     metric,
                     e.desc.key.entity.as_str(),
                     e.desc.key.source.as_str(),
@@ -228,9 +233,13 @@ pub fn run(args: &ClientArgs, out: &mut dyn Write) -> Result<(), String> {
                     format::utc(to),
                     tier_word(data.tier),
                     env.columns.len(),
-                    env.gaps.len()
+                    env.gaps.len(),
+                    not_read.spans.len()
                 ),
             )?;
+            for line in not_read_lines(&not_read) {
+                w(out, line)?;
+            }
             let col_us = range / i64::from(QUERY_COLUMNS);
             let lsb = e.desc.resolution.lsb();
             for col in &env.columns {
@@ -284,6 +293,36 @@ pub fn run(args: &ClientArgs, out: &mut dyn Write) -> Result<(), String> {
     Ok(())
 }
 
+/// Item 585: the lines of a series' spans whose stored data were not read, as `query series` prints them after its
+/// first line: "not read <from> to <to>: the stored data do not decode" (or "... were moved to quarantine"), then the
+/// count the service left out, if any. Those spans read as gaps in the counts of the first line.
+pub(crate) fn not_read_lines(n: &perfy_wire::ui::SeriesNotRead) -> Vec<String> {
+    use perfy_wire::timeline::NotReadCause;
+    let mut lines: Vec<String> = n
+        .spans
+        .iter()
+        .map(|s| {
+            format!(
+                "not read {} to {}: {}",
+                format::utc(s.from),
+                format::utc(s.to),
+                match s.cause {
+                    NotReadCause::Undecodable => "the stored data do not decode",
+                    NotReadCause::Quarantined =>
+                        "the stored data do not decode and were moved to quarantine",
+                }
+            )
+        })
+        .collect();
+    if n.left_out > 0 {
+        lines.push(format!(
+            "{} older span(s) not read left out by the service",
+            n.left_out
+        ));
+    }
+    lines
+}
+
 /// The `diagnostics` lines of an `AdviceStatus` reply: the result's time, whether an evaluation runs, and the last
 /// evaluation's outcome, total and parts (names escaped: server text).
 pub fn advice_lines(a: &perfy_wire::advice::AdviceStatusReply) -> Vec<String> {
@@ -329,4 +368,51 @@ pub fn advice_lines(a: &perfy_wire::advice::AdviceStatusReply) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_read_lines;
+    use perfy_model::time::Timestamp;
+    use perfy_wire::timeline::{NotReadCause, NotReadSpan};
+    use perfy_wire::ui::{MAX_SERIES_NOT_READ, SeriesNotRead};
+
+    /// Item 585: `query series` prints each span not read with its times and cause, then the count left out.
+    #[test]
+    fn query_series_prints_the_spans_not_read_and_the_count_left_out() {
+        let at = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let mut n = SeriesNotRead {
+            spans: vec![
+                NotReadSpan {
+                    from: at(0),
+                    to: at(3600),
+                    cause: NotReadCause::Undecodable,
+                },
+                NotReadSpan {
+                    from: at(7200),
+                    to: at(7260),
+                    cause: NotReadCause::Quarantined,
+                },
+            ],
+            left_out: 0,
+        };
+        let lines = not_read_lines(&n);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("not read ")
+                && lines[0].ends_with(": the stored data do not decode"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].ends_with(": the stored data do not decode and were moved to quarantine"),
+            "{lines:?}"
+        );
+        n.spans = vec![n.spans[0]; MAX_SERIES_NOT_READ];
+        n.left_out = 3;
+        assert_eq!(
+            not_read_lines(&n).last().map(String::as_str),
+            Some("3 older span(s) not read left out by the service")
+        );
+        assert!(not_read_lines(&SeriesNotRead::default()).is_empty());
+    }
 }

@@ -21,10 +21,11 @@ use perfy_wire::model::MAX_DETAIL;
 use perfy_wire::processes::{MAX_IMAGE, MAX_INTERVAL_US, ProcessSnapshot};
 use perfy_wire::settings::MeasuredProfile;
 use perfy_wire::ui::{
-    CatalogEntry, CatalogReply, Column, CountColumn, CountEnvelope, DiagnosticsReply, ErrorCode,
-    Gap, GapReason, InventoryItem, InventoryKey, InventorySnapshot, MAX_GAPS, MAX_INVENTORY_ITEMS,
-    MAX_PERIOD_US, MAX_SOURCES, MeanColumn, PROTO_VERSION, ProviderDiag, QuickCheck,
-    SeriesCoverage, SeriesData, SeriesEnvelope, SeriesMeans, SeriesQuery, ServiceState,
+    CatalogEntry, CatalogReply, ChartNotRead, Column, CountColumn, CountEnvelope, DiagnosticsReply,
+    ErrorCode, Gap, GapReason, InventoryItem, InventoryKey, InventorySnapshot, MAX_GAPS,
+    MAX_INVENTORY_ITEMS, MAX_PERIOD_US, MAX_SERIES_NOT_READ, MAX_SOURCES, MeanColumn,
+    PROTO_VERSION, ProviderDiag, QuickCheck, SeriesCoverage, SeriesCoverageNotRead, SeriesData,
+    SeriesDataNotRead, SeriesEnvelope, SeriesMeans, SeriesNotRead, SeriesQuery, ServiceState,
     SourceEntry, StatusReply, Tier,
 };
 use std::path::Path;
@@ -1059,12 +1060,42 @@ pub fn query_series(
     q: &SeriesQuery,
     kept: Option<&mut DecodedBlocks>,
 ) -> Result<SeriesData, Refusal> {
-    query_envelopes(db, shared, q, kept, |id, _, columns, gaps| SeriesEnvelope {
+    query_envelopes(db, shared, q, kept, Spans::Without, series_envelope)
+        .map(|(tier, series, _)| SeriesData { tier, series })
+}
+
+/// The `QuerySeriesNotRead` reply (v11, item 585): the `QuerySeries` reply, from the same reads, with the spans of each
+/// series whose stored data were not read ([`query_envelopes`]).
+pub fn query_series_not_read(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    q: &SeriesQuery,
+    kept: Option<&mut DecodedBlocks>,
+) -> Result<SeriesDataNotRead, Refusal> {
+    query_envelopes(db, shared, q, kept, Spans::With, series_envelope).map(
+        |(tier, series, not_read)| SeriesDataNotRead {
+            data: SeriesData { tier, series },
+            not_read: ChartNotRead {
+                from: q.from,
+                to: q.to,
+                series: not_read,
+            },
+        },
+    )
+}
+
+/// A `QuerySeries` envelope: the stored columns' extremes, first and last values, and the gaps.
+fn series_envelope(
+    id: SeriesId,
+    _period_us: u64,
+    columns: &[perfy_store::m4::Column],
+    gaps: Vec<Gap>,
+) -> SeriesEnvelope {
+    SeriesEnvelope {
         id,
         columns: exact(columns, |c| Some(count_column(c)?.mean.column)),
         gaps,
-    })
-    .map(|(tier, series)| SeriesData { tier, series })
+    }
 }
 
 /// The `QuerySeriesMeans` reply (v3, UIR-D16): the `QuerySeries` envelopes with each column's mean (an f32 within
@@ -1084,15 +1115,49 @@ pub fn query_coverage(
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
 ) -> Result<SeriesCoverage, Refusal> {
-    query_envelopes(db, shared, q, None, |id, period_us, columns, gaps| {
-        CountEnvelope {
-            id,
-            period_us,
-            columns: exact(columns, count_column),
-            gaps,
-        }
-    })
-    .map(|(tier, series)| SeriesCoverage { tier, series })
+    query_envelopes(db, shared, q, None, Spans::Without, count_envelope)
+        .map(|(tier, series, _)| SeriesCoverage { tier, series })
+}
+
+/// The `QuerySeriesCoverageNotRead` reply (v11, item 585): the `QuerySeriesCoverage` reply, from the same reads, with
+/// the spans of each series whose stored data were not read ([`query_envelopes`]).
+pub fn query_coverage_not_read(
+    db: &Path,
+    shared: &Arc<SharedOpenBlock>,
+    q: &SeriesQuery,
+) -> Result<SeriesCoverageNotRead, Refusal> {
+    query_envelopes(db, shared, q, None, Spans::With, count_envelope).map(
+        |(tier, series, not_read)| SeriesCoverageNotRead {
+            data: SeriesCoverage { tier, series },
+            not_read: ChartNotRead {
+                from: q.from,
+                to: q.to,
+                series: not_read,
+            },
+        },
+    )
+}
+
+/// A `QuerySeriesCoverage` envelope: the sampling period, each column's extremes, mean and sample count, and the gaps.
+fn count_envelope(
+    id: SeriesId,
+    period_us: u64,
+    columns: &[perfy_store::m4::Column],
+    gaps: Vec<Gap>,
+) -> CountEnvelope {
+    CountEnvelope {
+        id,
+        period_us,
+        columns: exact(columns, count_column),
+        gaps,
+    }
+}
+
+/// Whether [`query_envelopes`] computes each series' not-read spans (protocol 11, item 585).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spans {
+    Without,
+    With,
 }
 
 /// The wire columns of `columns` in a list of their count's capacity (item 539: `collect` on a `filter_map` grows the
@@ -1128,22 +1193,31 @@ fn count_column(c: &perfy_store::m4::Column) -> Option<CountColumn> {
 /// One envelope per id of `q`, in request order, each from `envelope` (the id, the sampling period clamped to 1 µs
 /// to 1 h, the stored columns and the wire gaps), and the coarsest tier among the series. With `kept`, the raw tier
 /// reads the sealed blocks through it ([`query_series`]).
+///
+/// Item 585 (BC-3546, BC-977): with [`Spans::With`], also each series' spans of the range whose stored data were not
+/// read, in request order: those of the stored rows the query could not decode (`QueryResult::corrupt`) and of the raw
+/// rows moved to quarantine within the part of the range the query read from raw data (`QueryResult::raw_from`, and the
+/// rolled-up days whose rollup holds none of their samples), as `advice_reads::query_known` gives them
+/// (`advice_reads::envelope_unread`), merged where they overlap or touch and cut to the range; the newest
+/// [`MAX_SERIES_NOT_READ`] per series, with the count of the others. Their data read as gaps, which keep their causes.
+/// The extra work per series: the spans of its corrupt rows (one block end each) and one bounded read of its
+/// quarantine rows in the range (`StoreView::quarantined_blocks`, at most `MAX_MOVED_BLOCKS`).
 fn query_envelopes<E>(
     db: &Path,
     shared: &Arc<SharedOpenBlock>,
     q: &SeriesQuery,
     mut kept: Option<&mut DecodedBlocks>,
+    spans: Spans,
     mut envelope: impl FnMut(SeriesId, u64, &[perfy_store::m4::Column], Vec<Gap>) -> E,
-) -> Result<(Tier, Vec<E>), Refusal> {
+) -> Result<(Tier, Vec<E>, Vec<SeriesNotRead>), Refusal> {
     check_query(q)?;
     let view = open_shared(db, shared)?;
-    let known: Vec<SeriesId> = view
-        .series()
-        .map_err(internal)?
+    let entries = view.series().map_err(internal)?;
+    if let Some(unknown) = q
+        .ids
         .iter()
-        .map(|e| e.id)
-        .collect();
-    if let Some(unknown) = q.ids.iter().find(|id| !known.contains(id)) {
+        .find(|id| !entries.iter().any(|e| e.id == **id))
+    {
         return Err((
             ErrorCode::UnknownSeries,
             format!("series {} is not in the catalogue", unknown.0),
@@ -1151,6 +1225,10 @@ fn query_envelopes<E>(
     }
     let mut tier = Tier::Raw;
     let mut series = Vec::with_capacity(q.ids.len());
+    let mut not_read = Vec::with_capacity(match spans {
+        Spans::With => q.ids.len(),
+        Spans::Without => 0,
+    });
     for &id in &q.ids {
         let px = u32::from(q.px);
         let r = match kept.as_deref_mut() {
@@ -1176,9 +1254,23 @@ fn query_envelopes<E>(
         let period_us = u64::try_from(r.period_us)
             .unwrap_or(1)
             .clamp(1, MAX_PERIOD_US);
+        if spans == Spans::With {
+            // Every id was found in the catalogue above; one entry per envelope whatever happens.
+            let unread = match entries.iter().find(|e| e.id == id) {
+                Some(e) => crate::advice_reads::envelope_unread(&view, e, &r, (q.from, q.to))
+                    .map_err(internal)?,
+                None => Vec::new(),
+            };
+            let (spans, left_out) = super::timeline_wire::not_read_spans_at_most(
+                &unread,
+                (q.from, q.to),
+                MAX_SERIES_NOT_READ,
+            );
+            not_read.push(SeriesNotRead { spans, left_out });
+        }
         series.push(envelope(id, period_us, &r.columns, gaps));
     }
-    Ok((tier, series))
+    Ok((tier, series, not_read))
 }
 
 /// The wire reason of a stored gap cause (`ServiceStopped` and `Crash` are not told apart from `Unknown` by the
