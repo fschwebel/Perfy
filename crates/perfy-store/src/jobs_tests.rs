@@ -1071,3 +1071,53 @@ fn a_failed_daily_job_quarantines_the_corrupt_rows_its_steps_found() {
     );
     assert_eq!((failed.is_err(), quarantined), (true, 1));
 }
+
+/// Item 643 (BC-3890): the minute retention deletes whole UTC days, also from L1 rows stored at a `day` that is not a
+/// midnight (which no writer stores): with the oldest row at the first day minus 24 h plus 5 µs and another at the
+/// second day plus 5 µs, a retention of one day deletes every L1 row before its cutoff and leaves its mark at the
+/// cutoff. Before, the mark moved 24 h past the oldest row, to the first day plus 5 µs, and the first day's midnight
+/// row was kept for good, as was the row off the second day's midnight.
+#[test]
+fn the_minute_retention_deletes_whole_days_from_rows_off_midnight() {
+    let dir = TestDir::new("jobs-retention-off-midnight");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&GroupId(1)][0];
+    let days = 5;
+    for d in 0..days {
+        let f = crate::testutil::frame(
+            GroupId(1),
+            BASE + d * DAY + 12 * HOUR,
+            &[(s, Some(d as f64), SampleFlags::NONE)],
+        );
+        w.accept(&f).expect("accept");
+    }
+    let now = ts(BASE + days * DAY + HOUR);
+    w.run_daily(now, &JobPolicy::default()).expect("rollups");
+    let conn = w.connection();
+    for day in [BASE - DAY + 5, BASE + DAY + 5] {
+        conn.execute(
+            "INSERT INTO rollup (level, series, day, data) \
+             SELECT level, series, ?1, data FROM rollup WHERE level = 60 AND day = ?2",
+            (day, BASE),
+        )
+        .expect("row off midnight");
+    }
+    let policy = JobPolicy {
+        l1_days: Some(1),
+        ..JobPolicy::default()
+    };
+    w.run_daily(now, &policy).expect("retention");
+    let conn = w.connection();
+    let cutoff = BASE + (days - 1) * DAY;
+    assert_eq!(
+        (
+            count(
+                conn,
+                &format!("SELECT count(*) FROM rollup WHERE level = 60 AND day < {cutoff}")
+            ),
+            mark(conn, RETENTION_L1_KEY).expect("mark")
+        ),
+        (0, Some(ts(cutoff)))
+    );
+}

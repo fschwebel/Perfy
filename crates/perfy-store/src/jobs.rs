@@ -622,18 +622,23 @@ fn retain(
             (Level::L1.seconds(), from),
             |r| r.get(0),
         )?;
-        let Some(day) = first.filter(|d| *d < l1_cutoff) else {
+        let Some(first) = first.filter(|d| *d < l1_cutoff) else {
             break;
         };
+        // Item 643 (BC-3890): the whole UTC day of the oldest row, up to the cutoff, with the rows at a `day` that is
+        // not a midnight (which no writer stores). Before, the row's own `day` was deleted and the mark set 24 h after
+        // it: from a row at D + k µs the mark skipped the midnight row of the next day, kept for good.
+        let day = day_start(Timestamp::from_micros(first)).micros();
+        let end = day.saturating_add(DAY_US).min(l1_cutoff);
         if deadline.stop() {
             return Ok(false);
         }
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "DELETE FROM rollup WHERE level = ?1 AND day = ?2",
-            (Level::L1.seconds(), day),
+            "DELETE FROM rollup WHERE level = ?1 AND day >= ?2 AND day < ?3",
+            (Level::L1.seconds(), day, end),
         )?;
-        set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(day + DAY_US))?;
+        set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(end))?;
         failpoint::hit(failpoint::RETENTION_MID);
         tx.commit()?;
         report.l1_rows_deleted += n as u64;

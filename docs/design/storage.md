@@ -104,7 +104,7 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
 | `stage` | id (primary key; replay order), t0, t1, stage blob (§7) |
 | `raw_ticks` | group, block start, n, ticks blob; UNIQUE(group, block start) |
 | `raw_chunk` | series, block start, number of valid samples, min, max, chunk blob; UNIQUE(series, block start) |
-| `rollup` | level (60 or 3600), series, day (UTC midnight, µs), rollup blob; UNIQUE(level, series, day) |
+| `rollup` | level (60 or 3600), series, day (UTC midnight, µs), rollup blob; UNIQUE(level, series, day); a row whose day is not a midnight (a damaged store) is left unread by `rollup::load` and deleted with its UTC day by the retention (item 643) |
 | `proc_image` | interned image name (UNIQUE; name only, DEC-80) |
 | `proc_instance` | PID, CreateTime (UNIQUE with PID), image, parent PID, parent instance (ON DELETE SET NULL), first and last timestamp |
 | `proc_block` | sample group, block start (UNIQUE together), tick count, row count, process blob (§7) |

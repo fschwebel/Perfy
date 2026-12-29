@@ -571,3 +571,34 @@ fn stored_rollups_load_back_once_and_corrupt_rows_are_reported() {
     assert!(again.corrupt.is_empty());
     assert_eq!(again.days.len(), 2);
 }
+
+/// Item 643 (BC-3890): rows stored at a `day` that is not a UTC midnight (D + k µs, which no writer stores) are left
+/// unread: a load of day D gives its midnight row alone, without a corrupt row, and a load of a range that holds only
+/// such rows gives nothing. Before, the 1,000 rows of day D were all decoded and returned.
+#[test]
+fn rollup_rows_off_midnight_are_not_read() {
+    let dir = TestDir::new("rollup-off-midnight");
+    let conn = db(&dir);
+    let rollup = golden_rollup(Level::L1);
+    store(&conn, SeriesId(1), ts(DAY0), &rollup).expect("midnight row");
+    conn.execute_batch("BEGIN").expect("begin");
+    for k in 1..=1_000 {
+        store(&conn, SeriesId(1), ts(DAY0 + k), &rollup).expect("row off midnight");
+        store(&conn, SeriesId(1), ts(DAY0 + DAY_US + k), &rollup).expect("row off midnight");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    let read = |from: i64, to: i64| {
+        let r = load(&conn, SeriesId(1), Level::L1, ts(from), ts(to)).expect("load");
+        (
+            r.days.iter().map(|(d, _)| d.micros()).collect::<Vec<_>>(),
+            r.corrupt.len(),
+        )
+    };
+    assert_eq!(
+        (
+            read(DAY0, DAY0 + DAY_US),
+            read(DAY0 + DAY_US, DAY0 + 2 * DAY_US)
+        ),
+        ((vec![DAY0], 0), (vec![], 0))
+    );
+}

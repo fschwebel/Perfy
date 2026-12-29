@@ -345,7 +345,7 @@ pub(crate) enum BlockTicks {
 ///
 /// BOUND: one read of a series over the block while the reads give no point, at most one per label series; then one
 /// ticks row of at most [`perfy_store::ticks::MAX_BLOB`] bytes, or at most two rollup rows per label series and UTC day
-/// of the block ([`rollup_ticks`]).
+/// of the block, read by the day's midnight key whatever else the store holds ([`rollup_ticks`], item 643).
 pub(crate) fn block_ticks(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -423,7 +423,10 @@ fn ticks_of_row(view: &StoreView, (from, to): (i64, i64)) -> Result<BlockTicks, 
 /// BOUND: per UTC day of the block (one: a block never crosses midnight), at most two rollup rows per label series
 /// (L1, then L2 when the day holds no L1 row), each decoded and dropped before the next, of at most
 /// [`perfy_store::rollup::MAX_BLOB`] bytes; one flag per bucket of the level (1,440 at most) for the day; out, at most
-/// one stretch per bucket of the block.
+/// one stretch per bucket of the block. Item 643 (BC-3890): the day's range `[day, day + 24 h)` holds one midnight,
+/// and [`perfy_store::rollup::load`] reads only the rows whose `day` is a midnight, so a read is that of the day's
+/// key (level, series, day), one row at most; before, every row stored at a `day` inside the range (D + k µs, which no
+/// writer stores) was decoded and held, without a bound.
 fn rollup_ticks(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -479,6 +482,13 @@ fn day_buckets(
             let read = view
                 .rollups(e.id, level, a, b)
                 .map_err(ctx("label rollups"))?;
+            #[cfg(test)]
+            seam::MOST_ROLLUP_ROWS.with(|m| {
+                m.set(
+                    m.get()
+                        .max(read.days.len().saturating_add(read.corrupt.len())),
+                );
+            });
             if !read.corrupt.is_empty() {
                 return Ok(None);
             }
@@ -496,7 +506,8 @@ fn day_buckets(
     Ok(Some((Level::L1.bucket_us(), Vec::new())))
 }
 
-/// Test seam of [`block_ticks`] (item 609, review 609-robustness-1): the widest extent it read over on this thread.
+/// Test seam of [`block_ticks`] (item 609, review 609-robustness-1): the widest extent it read over on this thread;
+/// item 643: the most rollup rows one read of a label series' day held.
 #[cfg(test)]
 pub(crate) mod seam {
     use std::cell::Cell;
@@ -504,6 +515,9 @@ pub(crate) mod seam {
     thread_local! {
         /// The widest `[from, to)` (µs) [`super::block_ticks`] read the label series over on this thread.
         pub(crate) static WIDEST_BLOCK_READ: Cell<i64> = const { Cell::new(0) };
+        /// The most rollup rows, decoded or reported as corrupt, that one read of a label series at one level over a
+        /// UTC day ([`super::day_buckets`]) held on this thread.
+        pub(crate) static MOST_ROLLUP_ROWS: Cell<usize> = const { Cell::new(0) };
     }
 }
 

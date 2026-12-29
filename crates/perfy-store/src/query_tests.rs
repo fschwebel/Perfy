@@ -1454,3 +1454,23 @@ fn kept_queries_interrupted_at_each_check_leave_blocks_that_answer_right() {
         "{interrupted} interrupted requests"
     );
 }
+
+/// Item 643 (BC-3890): a minute rollup row stored at a `day` that is not a UTC midnight (a copy of day 1's row 1 µs
+/// after its midnight, which no writer stores) leaves the stored days of the series as they read without it. Before,
+/// the day merge of `query_series_in` never consumed that row, so day 2's stored row was not reached and day 2 read as
+/// one gap.
+#[test]
+fn a_rollup_row_off_midnight_leaves_the_later_days_read() {
+    let dir = TestDir::new("query-rollup-off-midnight");
+    let (w, s) = two_days(&dir);
+    let (from, to) = (BASE, BASE + 2 * DAY);
+    let before = columns(&w, s, from, to, 96, Tier::L1);
+    w.connection()
+        .execute(
+            "INSERT INTO rollup (level, series, day, data) \
+             SELECT level, series, day + 1, data FROM rollup WHERE level = 60 AND series = ?1 AND day = ?2",
+            (i64::from(s.0), BASE),
+        )
+        .expect("row off midnight");
+    assert_eq!(columns(&w, s, from, to, 96, Tier::L1), before);
+}

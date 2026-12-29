@@ -759,13 +759,25 @@ impl From<rusqlite::Error> for StoreError {
 
 /// The stored rollups of a series at one level for the days in `[from_day, to_day)`, in day order;
 /// rows that fail to decode, or whose blob is longer than [`MAX_BLOB`] (refused unread, item 518), are reported as
-/// corrupt (their days read as gaps).
+/// corrupt (their days read as gaps). Only the rows whose `day` is a UTC midnight are read ([`load`], item 643).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct StoredRollups {
     pub days: Vec<(Timestamp, Rollup)>,
     pub corrupt: Vec<CorruptRow>,
 }
 
+/// [`StoredRollups`] of `series` at `level` for the days in `[from_day, to_day)`.
+///
+/// Item 643 (BC-3890): a row whose `day` is not a UTC midnight (`day % DAY_US != 0`, which no writer stores: a damaged
+/// or crafted store) is left unread, neither decoded nor reported, and its day reads as its midnight row gives it.
+/// Before, every such row in the range was decoded and held, so the UNIQUE (level, series, day) key no longer bounded
+/// the read of one day to one row (rows at `day` = D + k µs were all decoded by a read of day D, about 115 KB each),
+/// and the day merge of [`crate::query`] never consumed such a row, so every later day of the series and level read as
+/// a gap.
+///
+/// BOUND: at most one row per UTC midnight in the range, each blob through [`MAX_BLOB`] and decoded as it is read, then
+/// dropped or kept in [`StoredRollups::days`]; a row left out costs one step of the key's index, without a read of its
+/// blob.
 pub fn load(
     conn: &Connection,
     series: SeriesId,
@@ -777,13 +789,15 @@ pub fn load(
     let mut st = conn.prepare(concat!(
         "SELECT id, day, ",
         rollup_data!("data"),
-        " FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 ORDER BY day"
+        " FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 AND day % ?5 = 0 \
+         ORDER BY day"
     ))?;
     let mut rows = st.query((
         level.seconds(),
         i64::from(series.0),
         from_day.micros(),
         to_day.micros(),
+        DAY_US,
     ))?;
     let mut out = StoredRollups::default();
     while let Some(r) = rows.next()? {

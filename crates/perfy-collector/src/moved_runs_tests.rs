@@ -748,3 +748,54 @@ fn moved_label_chunks_at_another_groups_moved_ticks_row_leave_the_label_ticks_kn
         )
     );
 }
+
+/// Item 643 (BC-3890): the ticks of a label block without raw rows come from its day's rollup row of each label series,
+/// read by the day's midnight key, whatever rows the store holds at a `day` inside the day (D + k µs, which no writer
+/// stores). With 2,000 such L1 rows of `label.state`, each holding a sample at 13:00, and its midnight row holding one
+/// at 14:00, the block keeps the minute of 14:00 only and one read of the day holds one row. Before, every row of the
+/// range was decoded and held (2,001 rows), and the minute of 13:00 counted as holding a tick.
+#[test]
+fn rollup_rows_off_the_midnight_of_a_label_day_are_not_read() {
+    use perfy_store::rollup::{Level, RollupParams, compute, store};
+    let store_ = LabelStore::build("moved-runs-643-rollup-day-key");
+    let day = T0 + DAY;
+    let block = (day + 12 * H, day + 16 * H);
+    let state = store_.series()[0].id;
+    let resolution = perfy_model::units::Resolution::new(1.0).expect("lsb");
+    let rollup_at = |t: i64| {
+        compute(
+            Level::L1,
+            ts(day),
+            &[(ts(t), 1)],
+            resolution,
+            &RollupParams::default(),
+        )
+    };
+    let conn = open(&store_.db, Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    store(&conn, state, ts(day), &rollup_at(day + 14 * H)).expect("midnight row");
+    let off = rollup_at(day + 13 * H);
+    for k in 1..=2_000 {
+        store(&conn, state, Timestamp::from_micros(day * US + k), &off).expect("row off midnight");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    drop(conn);
+    crate::timeline::seam::MOST_ROLLUP_ROWS.with(|m| m.set(0));
+    let ticks = crate::timeline::block_ticks(
+        &store_.view(),
+        &store_.series(),
+        (block.0 * US, block.1 * US),
+    )
+    .expect("ticks");
+    let most = crate::timeline::seam::MOST_ROLLUP_ROWS.with(std::cell::Cell::get);
+    assert_eq!(
+        (ticks, most),
+        (
+            crate::timeline::BlockTicks::Buckets(vec![(
+                (day + 14 * H) * US,
+                (day + 14 * H + 60) * US
+            )]),
+            1
+        )
+    );
+}

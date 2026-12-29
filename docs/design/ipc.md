@@ -527,9 +527,10 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
   second, a span with skipped ticks costs no other read;
   a block whose span holds none costs one read of a label series over the block (at most one UTC day). Per minute, one
   quarantine query per label series and one read of a label series over each block left out (at most one UTC day
-  each), then for a block without a point one ticks row or at most two rollup rows per label series, on the query pool
-  under its 5 s time-out; this cost was not measured on a release build. Spans that overlap or touch are merged, cut
-  to the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The
+  each), then for a block without a point one ticks row or at most two rollup rows per label series (the day's minute
+  and hour rows, read by their midnight key: a row stored at a `day` that is not a UTC midnight, which no writer
+  stores, is not read, item 643), on the query pool under its 5 s time-out; this cost was not measured on a release
+  build. Spans that overlap or touch are merged, cut to the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The
   per-minute `Timeline` and `query timeline` carry the note that names the first such block, as the per-second ones
   do; a note names a block's seconds left out (from its first span to its last) and counts the other blocks, not the
   spans a block is cut into.
