@@ -602,3 +602,70 @@ fn rollup_rows_off_midnight_are_not_read() {
         ((vec![DAY0], 0), (vec![], 0))
     );
 }
+
+/// Item 643 (review 643-correctness-1, BC-3890): the read of one day by its key takes as many SQLite VM steps with
+/// 2,000 rows of the series stored at `day` = D + k µs (which no writer stores) as without them, and gives the midnight
+/// row alone; the range read of [`load`] over the same day steps through each of them. Before, the reader of one day
+/// (the timeline's ticks of a label block) used the range read, whose time grew with such rows.
+#[test]
+fn a_day_read_by_its_key_takes_the_same_steps_whatever_rows_lie_off_its_midnight() {
+    use rusqlite::StatementStatus;
+    let dir = TestDir::new("rollup-day-key-steps");
+    let conn = db(&dir);
+    let rollup = golden_rollup(Level::L1);
+    store(&conn, SeriesId(1), ts(DAY0), &rollup).expect("midnight row");
+    let steps = |sql: &str, range: bool| {
+        let mut st = conn.prepare(sql).expect("prepare");
+        let rows = if range {
+            st.query((Level::L1.seconds(), 1_i64, DAY0, DAY0 + DAY_US, DAY_US))
+        } else {
+            st.query((Level::L1.seconds(), 1_i64, DAY0))
+        }
+        .expect("query");
+        let read = read_rows(rows, Level::L1).expect("read");
+        let days: Vec<i64> = read.days.iter().map(|(d, _)| d.micros()).collect();
+        (days, st.get_status(StatementStatus::VmStep))
+    };
+    let range_sql = concat!(
+        "SELECT id, day, ",
+        rollup_data!("data"),
+        " FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 AND day % ?5 = 0 \
+         ORDER BY day"
+    );
+    let (key_alone, range_alone) = (steps(DAY_SQL, false), steps(range_sql, true));
+    conn.execute_batch("BEGIN").expect("begin");
+    for k in 1..=2_000 {
+        store(&conn, SeriesId(1), ts(DAY0 + k), &rollup).expect("row off midnight");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    let (key_crafted, range_crafted) = (steps(DAY_SQL, false), steps(range_sql, true));
+    let loaded = load_day(&conn, SeriesId(1), Level::L1, ts(DAY0)).expect("load day");
+    assert_eq!(
+        (
+            key_crafted == key_alone,
+            key_alone.0 == vec![DAY0],
+            range_crafted.1 > range_alone.1 + 2_000,
+            loaded.days.len(),
+        ),
+        (true, true, true, 1),
+        "key read {key_alone:?} then {key_crafted:?}; range read {range_alone:?} then {range_crafted:?}"
+    );
+}
+
+/// Item 643: a day read by its key is that of a UTC midnight: a `day` off midnight reads nothing, also where a row is
+/// stored at that very value.
+#[test]
+fn a_day_read_off_midnight_reads_nothing() {
+    let dir = TestDir::new("rollup-day-key-off-midnight");
+    let conn = db(&dir);
+    let rollup = golden_rollup(Level::L1);
+    store(&conn, SeriesId(1), ts(DAY0), &rollup).expect("midnight row");
+    store(&conn, SeriesId(1), ts(DAY0 + 7), &rollup).expect("row off midnight");
+    let read = |day: i64| {
+        load_day(&conn, SeriesId(1), Level::L1, ts(day))
+            .expect("load day")
+            .days
+            .len()
+    };
+    assert_eq!((read(DAY0), read(DAY0 + 7)), (1, 0));
+}

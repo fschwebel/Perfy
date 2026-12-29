@@ -775,9 +775,11 @@ pub struct StoredRollups {
 /// and the day merge of [`crate::query`] never consumed such a row, so every later day of the series and level read as
 /// a gap.
 ///
-/// BOUND: at most one row per UTC midnight in the range, each blob through [`MAX_BLOB`] and decoded as it is read, then
-/// dropped or kept in [`StoredRollups::days`]; a row left out costs one step of the key's index, without a read of its
-/// blob.
+/// BOUND: at most one row per UTC midnight in the range held, each blob through [`MAX_BLOB`] and decoded as it is read,
+/// then dropped or kept in [`StoredRollups::days`]. Time: one step of the key's index per row of the series and level
+/// stored in the range, a row left out included (the midnight filter is checked row by row, without a read of its
+/// blob), so the rows of a crafted store at `day` = D + k µs still add one step each; a reader of one day reads it by
+/// its key ([`load_day`]).
 pub fn load(
     conn: &Connection,
     series: SeriesId,
@@ -792,13 +794,50 @@ pub fn load(
         " FROM rollup WHERE level = ?1 AND series = ?2 AND day >= ?3 AND day < ?4 AND day % ?5 = 0 \
          ORDER BY day"
     ))?;
-    let mut rows = st.query((
+    let rows = st.query((
         level.seconds(),
         i64::from(series.0),
         from_day.micros(),
         to_day.micros(),
         DAY_US,
     ))?;
+    read_rows(rows, level)
+}
+
+/// The query of [`load_day`]: the row of the key (level, series, day).
+const DAY_SQL: &str = concat!(
+    "SELECT id, day, ",
+    rollup_data!("data"),
+    " FROM rollup WHERE level = ?1 AND series = ?2 AND day = ?3"
+);
+
+/// [`StoredRollups`] of `series` at `level` for the UTC day that starts at `day`, read by its key (level, series, day);
+/// nothing when `day` is not a UTC midnight.
+///
+/// Item 643 (review 643-correctness-1, BC-3890): the reader of one day (`timeline` in perfy-collector, the ticks of a
+/// label block whose raw rows are gone) read it with [`load`] over `[day, day + 24 h)`, which holds one row but steps
+/// through every index entry of the range, so rows of a crafted store at `day` = D + k µs made each read take time in
+/// proportion to their number (about 20 ms per read at 3 × 10^5 such rows, measured with SQLite 3.50.4 outside the
+/// bundled build), and a per-minute timeline repeats that read for each block left out.
+///
+/// BOUND: one search of the UNIQUE key's index, whatever else the series and level hold, and at most one row, its blob
+/// through [`MAX_BLOB`] and decoded as it is read.
+pub fn load_day(
+    conn: &Connection,
+    series: SeriesId,
+    level: Level,
+    day: Timestamp,
+) -> rusqlite::Result<StoredRollups> {
+    if day.micros().rem_euclid(DAY_US) != 0 {
+        return Ok(StoredRollups::default());
+    }
+    let mut st = conn.prepare(DAY_SQL)?;
+    let rows = st.query((level.seconds(), i64::from(series.0), day.micros()))?;
+    read_rows(rows, level)
+}
+
+/// The rows of a query of `rollup` selecting `id, day` and [`rollup_data!`], decoded one at a time ([`StoredRollups`]).
+fn read_rows(mut rows: rusqlite::Rows<'_>, level: Level) -> rusqlite::Result<StoredRollups> {
     let mut out = StoredRollups::default();
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;

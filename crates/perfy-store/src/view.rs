@@ -566,18 +566,17 @@ impl StoreView {
             .map_err(ViewError::Job)
     }
 
-    /// The stored numeric rollups of `series` at `level` for the UTC days in `[from_day, to_day)`, rows that do not
-    /// decode reported ([`crate::rollup::load`]; item 592, the ticks of a label block once its raw rows are deleted).
-    pub fn rollups(
+    /// The stored numeric rollup of `series` at `level` for the UTC day that starts at `day`, read by its key, a row
+    /// that does not decode reported ([`crate::rollup::load_day`]; item 592, the ticks of a label block once its raw
+    /// rows are deleted). Item 643 (review 643-correctness-1): before, a range read over the day
+    /// ([`crate::rollup::load`]), whose time grew with the rows of a crafted store inside the day.
+    pub fn rollup_day(
         &self,
         series: SeriesId,
         level: crate::rollup::Level,
-        from_day: Timestamp,
-        to_day: Timestamp,
+        day: Timestamp,
     ) -> Result<crate::rollup::StoredRollups, ViewError> {
-        Ok(crate::rollup::load(
-            &self.conn, series, level, from_day, to_day,
-        )?)
+        Ok(crate::rollup::load_day(&self.conn, series, level, day)?)
     }
 
     /// The process instances of `ids` ([`proc_query::instances`]).

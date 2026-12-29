@@ -358,8 +358,9 @@ pub(crate) enum BlockTicks {
 /// (item 646) the quarantine queries of [`ticks_row_moved`]: one existence test of a moved ticks row starting in the
 /// block, and only when it finds one, at most one listing per label series of at most
 /// [`crate::advice_reads::MAX_MOVED_BLOCKS`] + 1 moved blocks; then one ticks row of at most
-/// [`perfy_store::ticks::MAX_BLOB`] bytes, or at most two rollup rows per label series and UTC day of the block, read by
-/// the day's midnight key whatever else the store holds ([`rollup_ticks`], item 643).
+/// [`perfy_store::ticks::MAX_BLOB`] bytes, or at most two rollup reads per label series and UTC day of the block, each
+/// one search of the key (level, series, midnight) holding at most one row, whatever else the store holds
+/// ([`rollup_ticks`], item 643).
 pub(crate) fn block_ticks(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -438,10 +439,11 @@ fn ticks_of_row(view: &StoreView, (from, to): (i64, i64)) -> Result<BlockTicks, 
 /// BOUND: per UTC day of the block (one: a block never crosses midnight), at most two rollup rows per label series
 /// (L1, then L2 when the day holds no L1 row), each decoded and dropped before the next, of at most
 /// [`perfy_store::rollup::MAX_BLOB`] bytes; one flag per bucket of the level (1,440 at most) for the day; out, at most
-/// one stretch per bucket of the block. Item 643 (BC-3890): the day's range `[day, day + 24 h)` holds one midnight,
-/// and [`perfy_store::rollup::load`] reads only the rows whose `day` is a midnight, so a read is that of the day's
-/// key (level, series, day), one row at most; before, every row stored at a `day` inside the range (D + k µs, which no
-/// writer stores) was decoded and held, without a bound.
+/// one stretch per bucket of the block. Item 643 (BC-3890): each read is that of the day's key (level, series, day)
+/// ([`StoreView::rollup_day`]), one search of the key's index and one row at most, whatever rows the store holds at a
+/// `day` inside the day (D + k µs, which no writer stores); before, a range read over `[day, day + 24 h)` decoded and
+/// held every such row, and once it kept only the midnight row, it still stepped through each of them (review
+/// 643-correctness-1).
 fn rollup_ticks(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -455,7 +457,7 @@ fn rollup_ticks(
         if next <= day {
             break;
         }
-        let Some((bucket, held)) = day_buckets(view, series, day, next)? else {
+        let Some((bucket, held)) = day_buckets(view, series, day)? else {
             return Ok(BlockTicks::Unreadable);
         };
         let mut start = day;
@@ -479,23 +481,22 @@ fn rollup_ticks(
     })
 }
 
-/// [`rollup_ticks`] of one UTC day `[day, next)` (µs): the bucket length of the level read (µs) and, for each bucket of
-/// the day, whether a label series holds a valid sample there (no bucket held when the day has no rollup row of
-/// either level); `None` when a rollup row of the level read does not decode.
+/// [`rollup_ticks`] of the UTC day that starts at `day` (µs): the bucket length of the level read (µs) and, for each
+/// bucket of the day, whether a label series holds a valid sample there (no bucket held when the day has no rollup row
+/// of either level); `None` when a rollup row of the level read does not decode.
 fn day_buckets(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
     day: i64,
-    next: i64,
 ) -> Result<Option<(i64, Vec<bool>)>, String> {
-    let (a, b) = (Timestamp::from_micros(day), Timestamp::from_micros(next));
+    let a = Timestamp::from_micros(day);
     for level in Level::ALL {
         let mut held = vec![false; level.rows()];
         let mut stored = false;
         for e in series {
             crate::advice_cmd::checkpoint()?;
             let read = view
-                .rollups(e.id, level, a, b)
+                .rollup_day(e.id, level, a)
                 .map_err(ctx("label rollups"))?;
             #[cfg(test)]
             seam::MOST_ROLLUP_ROWS.with(|m| {
