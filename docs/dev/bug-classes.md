@@ -757,6 +757,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-12-06 (item 477): the PowerShell step skipped for a file its tests read (R477-F2), folder-walking tests not
     selected (F4), hex-dump goldens not decoded by leakcheck (F6), "every page" sweeps without an assertion (F8), `os_`
     tests that passed when their provider did not start (F12) (fixed).
+  - 2026-12-29 (item 634, 503ea5ab): the source scan of `crates/perfy-store/src/labels_tests.rs` walks a folder and was
+    in neither walker list of `gatescope.rs`; it is listed in `NOT_WALKERS`, since it reads its own package's sources
+    only (`gatescope::tests::every_folder_walking_test_is_listed` failed without it) (fixed).
 
 ### BC-22 Counter semantics assumed across device classes
 
@@ -1888,6 +1891,22 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     SG2-55's 2 minutes, with a nextest limit of 300 s, and the file's shared cap on steps that hold a process start went
     from 10 s to 60 s. With each worker starting 6 s late in a scratch edit, 4 of 4 runs failed before and none of 4
     after; with 11 s, 9 of the file's 10 tests before and none after.
+  - item 601 (527782e6, 0a59f129), 2026-12-29: perfy-collector
+    `a_hung_reading_called_50_times_leaves_one_thread_and_the_next_reads_once_it_ends` and
+    `reload_forwards_a_changed_configuration_and_keeps_it_when_rejected` asserted another thread's step without waiting
+    for it (2 of 6 whole-crate runs each before, none of 3 after);
+    `os_a_squatter_taking_the_instances_stops_the_running_host` used clients that left before the host's thread ran (4
+    of 15 runs alone before, none after); `replay_at_the_recorded_pace_takes_the_trace_duration` did not allow the
+    documented skipped tick (1 of 9 whole-crate runs) and now runs the replay again.
+  - item 601 (58e12fd4), 2026-12-29: perfy-collector
+    `workload_cmd::tests::a_full_day_left_out_of_the_memory_need_still_leaves_out_the_short_days` failed in two gates
+    ("the lanes did not finish the tick"): `providers::replay::IDLE_WAIT` gave a tick 10 s, while a lane that meets the
+    full lane queue waits for the delivery of up to 4,096 messages at the pace of the store's commits (27.3 s with the
+    writer slowed by 2 ms a frame). It is 60 s, tied to the queue's size by a test, and the test replays 540 ticks
+    instead of 7,500.
+  - item 601 (9afad3ac), 2026-12-29: perfy-collector `tests/settings.rs`
+    `os_a_stop_survives_a_restart_and_a_start_resumes_recording` allowed 1 s between the stop's answer and the last
+    tick, and a full gate gave a tick after 1.8 s (now measured from the moment the sources read as stopped).
 
 ### BC-91 Retry without backoff on a condition that can persist
 
@@ -2530,9 +2549,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     lines as one status line).
   - Item 298 2026-11-16: the legend of Measurements' lanes item lists every limiter share while there are at most
     six, else the five largest and "Other (n)", in whole percentages that add up to 100, the largest remainders
-    taking the points the rounding down left (`context::percents`, `context::shares`). Tests:
-    `ui::pages::history::context::tests::the_percentages_add_up_to_100`,
-    `the_legend_lists_every_share_or_an_other_share`; `ui_history_lanes`
+    taking the points the rounding down left (`context::shares`; the rule was `context::percents`, since item 623
+    `perfy_analyze::shares::listed`). Tests:
+    `perfy_analyze::shares::tests::a_list_that_covers_its_whole_adds_up_to_100`,
+    `ui::pages::history::context::tests::the_legend_lists_every_share_or_an_other_share`; `ui_history_lanes`
     `more_than_six_shares_end_with_an_other_share_in_both_themes`.
   - Item 299 2026-11-16: the open instance above, the line of limiter shares of "What limited my machine?" (item
     296's one line, `limiters::line`: at most six shares, those under 0.5 % left out, neither counted), left the
@@ -2546,6 +2566,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     mid-word with no mark (fixed: the broker sends the changes only, with "..." at the end when cut,
     `supervisor::stop_detail`; the window labels them "What changed"); `supervisor::tests::
     a_stop_detail_is_the_changes_with_a_marked_cut`.
+  - item 623 (8bbbbcdc), 2026-12-29, fixed: Bottlenecks' visible period still left out, without a count, a share that
+    rounds to 0 % (a drive that limited 2 s of 411, A-08 of the live text audit of 2026-12-23); every share above zero
+    has its row and a small one reads "under 1 %" (`perfy_analyze::shares::listed`).
 
 ### BC-136 Result shown against the current inputs instead of the inputs of its request
 
@@ -4400,6 +4423,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - LUI-11 2026-10-10: `pages/advice.rs` and `cli/report.rs` workload evidence lines (fixed).
   - 2026-10-10: the Sensors health card wrote the collector's CPU share as "0.0 %" (fixed: `health::cpu_share`).
+  - item 623 (8bbbbcdc), 2026-12-29, fixed: Measurements' legend wrote "0 %" for a drive that limited 2 s of 411; it
+    reads "under 1 %" ("under 0.1 %" in lists of tenths;
+    `shares::tests::a_share_above_zero_without_a_point_reads_under_1`).
 
 ### BC-320 A default taken from the latest event of a list that mixes noise with changes
 
@@ -4450,6 +4476,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-10-10: the Sensors health card stated the database size beside the Storage card (fixed).
   - N4-TLS-10 2026-11-01: the S3a, S3b preconditions of `scripts/dev/scenarios.ps1` stated the delay and window
     length as literals (fixed).
+  - item 623's review (531e21e8), 2026-12-29, fixed: an opened session on Sessions & events gave its limited share twice
+    from two roundings ("Limited 62 %" above "Limited by: GPU 63 %"), and so did Advice and `perfy report` in tenths
+    (`shares::split`, BC-2302).
+  - item 623 (d47e7b1d), 2026-12-29, fixed: Bottlenecks' visible period and strips and Measurements' legend rounded
+    limiters and states as one list, the sessions the limiters first, so a limiter read 62 % on one page and 63 % on
+    another; `shares::one_list`.
 
 ### BC-360 A range ending now asked once and never again
 
@@ -5775,6 +5807,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `migrate::tests::a_newer_blob_stops_the_migration_and_is_not_quarantined`.
 - **Instances**:
   - 2026-10-12: T4-F02 (fixed).
+  - item 529 (5247b86c), 2026-12-29, fixed: `migrate::Blob::read` failed the plan and the whole blob rewrite on a stage
+    or process row whose value is no blob; it is moved to quarantine as one that does not decode
+    (`migrate::tests::one_damaged_row_does_not_stop_the_blob_rewrite`). A row whose record does not read still ends both
+    at that row (storage.md section 13).
 
 ### BC-702 A size checked by a later decoder, after the columns it bounds were allocated
 
@@ -6465,6 +6501,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Instances**:
   - 2026-10-13: track S follow-up 5 (fixed on `wt/n1-f3`); `migrate_cmd::describe` listed a newer blob as "to rewrite".
   - 2026-10-13: freeze review I5, N2 track SVC: `Plan::to_rewrite` counted a blob newer than this build (fixed).
+  - item 529 (5247b86c), 2026-12-29, fixed: `Plan::undecodable` also counts the rows that SQLite refuses to write again
+    (BC-3977), which the rewrite leaves with their older blob, so they are no work to do.
 
 ### BC-803 A continuation flag kept only in memory, lost at every restart
 
@@ -6540,10 +6578,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     cool-start clock, peak VRAM, parked flags, Windows game list and System log lines and kept the optional ones
     (559-tests-1). Fixed: the optional lines are written just before the platform facts line, so the cut takes first the
     events notes that are not read back, then the optional lines. Test:
-    `advice_points_tests::the_advice_reply_cuts_only_the_optional_inputs_lines` (fails without the fix). Open (next step
-    next step 653): the notes read back, which `advice_wire::reply` appends after the paragraph, keep their place
-    too, so the replayed week's 15 lines plus two such notes still lose the paragraph's last two required lines (the
-    rest of finding notes-1 of the security review of the advice track, 2026-12-23).
+    `advice_points_tests::the_advice_reply_cuts_only_the_optional_inputs_lines` (fails without the fix). Kept (next step
+    653, closed on 2026-12-29 without a change: the cut is rare and the list says how many lines it leaves out): the
+    notes read back, which `advice_wire::reply` appends after the paragraph, keep their place too, so the replayed
+    week's 15 lines plus two such notes still lose the paragraph's last two required lines (the rest of finding notes-1
+    of the security review of the advice track, 2026-12-23).
   - item 611 (722a5477, then 201b6257 after its review), 2026-12-29, from finding inputs-1 of the security review of
     items 611 and 559 (2026-12-28): with item 559's order the cap cut first the only lines that named H1-01's days left
     out and D4's labels days left out, so a reply over the cap showed X.memory's typical daily peak, or its "No RAM
@@ -9398,6 +9437,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_tile_estimates_the_wall_power_from_the_cpu_and_the_graphics_card_in_both_themes`.
 - **Instances**:
   - LD-06 2026-10-16: the Power tile's lines and its hover text's DC split.
+  - item 623 (8bbbbcdc), 2026-12-29, fixed: Bottlenecks rounded each share of the visible period alone, so its workloads
+    read 60 + 32 + 9 = 101 %, while Measurements' legend added up to 100 (A-08 of the live text audit of 2026-12-23):
+    `perfy_analyze::shares::listed`, now the rule of both pages and of the other lists of shares; `ui_history_lanes`
+    `both_pages_give_the_same_shares_in_both_themes`.
+  - item 623's review (531e21e8), 2026-12-29, fixed: the states and the limiters of one time were rounded each on its
+    own (BC-322): `shares::split` makes Limited the sum of its limiters; `ui_sessions`
+    `an_opened_sessions_states_and_limiters_agree_in_both_themes`.
+  - item 623 (d47e7b1d), 2026-12-29, fixed: Bottlenecks' visible period and strips and Measurements' legend rounded
+    limiters and states as one list, the sessions the limiters first, so a limiter read 62 % on one page and 63 % on
+    another; `shares::one_list`.
 
 ### BC-2303 A cursor the readout names that the charts no longer draw
 
@@ -15956,6 +16005,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `each_kind_of_error_names_the_part_that_failed`). Left then: while the window ran, every failure got the driver
     advice (decision D2 of next step 266; fixed by item 266, 46bbaf40: `ui::start::again` gives the driver advice only
     after an OpenGL error or a panic in the graphics crates, BC-3511).
+  - item 623's review (aa529350), 2026-12-29, fixed: the reason of a closed Not checked row on Components named the
+    device or its driver as what failed ("Network adapters failed unexpectedly") when Perfy's own reading had hung or
+    panicked; the subject is that reading (`source_names::reading`;
+    `no_closed_rows_reason_says_that_a_device_or_its_driver_failed`).
 
 ### BC-3073 A live value shown from its latest sample without its age
 
@@ -19085,6 +19138,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     windows (`inventory::Pace`, the note limits of `ipc/mod.rs`, `ipc/ring.rs`, `analytics.rs`, `settings_control.rs`),
     not caches of reads; `kept_blocks::DecodedBlocks` refuses when full; `proc_catalogue::evict` evicts by time. No
     other instance.
+  - item 631 (ff98a564), 2026-12-29, fixed: `sealed_label_days` kept a day without a sealed row, so requests over months
+    to come filled its 8 MiB with empty days newer than today's.
 
 ### BC-3324 A gap named for its whole length after an event that explains a part of it
 
@@ -20959,6 +21014,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Instances**:
   - item 518 (eff7d229), 2026-12-21: `quarantine::move_row`, every origin (fixed). Checked, not affected: `proc_jobs`
     (`proc_day`) and `proc_catalogue` copy `INTEGER PRIMARY KEY` ids only.
+  - item 635 (503ea5ab), 2026-12-29, fixed, the same damage met by a typed read: `Writer::replay_stage` read
+    `stage.data` with `get::<Vec<u8>>`, so data stored as a text failed `Writer::resume` at every start, and
+    `proc_query::for_each_sealed` read `proc_block.data` the same way, which failed the day's process aggregates at
+    every run; a stage row whose data is no blob is moved to quarantine at the start (the readers' rebuild of the open
+    block counts it as skipped), a process block is a corrupt row. Regression tests: perfy-store
+    `writer::seal_tests::damaged_stage_rows_are_quarantined_at_the_start`,
+    `jobs::tests::damaged_process_blocks_leave_the_daily_job_and_the_raw_retention_going`.
 
 ### BC-3427 A refused stored row returned as a read error, which the caller retries as transient
 
@@ -21602,6 +21664,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `compare-game-then-build`, `heavy-week` and `compare-raise-14-plain` (2 tests each, 4 min). Checked: the other
     waits of 120 s or more in tests (`ipc/tests.rs` `slow_while_marked`) stand for a slow scan that the test
     interrupts, not for a state it waits for.
+  - item 601 (2505f816), 2026-12-29: the relabel worker tests get 300 s, so `live-f10d` holds a run for at most 137 min
+    (47 tests of 60 s, 18 of 300 s).
 
 ### BC-3453 A per-member unknown path for a span whose members only the unreadable row lists
 
@@ -22429,6 +22493,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 543's review (4f8dccbb), 2026-12-22, fixed: `RowsCopy`.
   - Checked and left: `sealed_label_days::Entry::new` and `timeline::cache::answer_bytes` already count capacities and
     per-item containers (BC-3393).
+  - item 631 (ff98a564), 2026-12-29, fixed: perfy-store `KeptTicks::bytes` and `KeptColumn::bytes` left out what an
+    entry takes beside its blobs, ticks and samples (a block of one tick counted 26 bytes and takes about 200).
 
 ### BC-3499 Intervals merged when they touch at a point that holds data
 
@@ -22502,18 +22568,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   Remote Desktop.
 - **Search**: `rg -n "driver|restart the computer|install" crates/perfy/src/ui --type rust`, looking at failure texts
   and the conditions that choose them.
-- **Prevention**: `ui::start::notice` takes `Situation { service, remote }` (`perfy_win::session::is_remote_session`)
-  and gives the Remote Desktop text only for egui_glow's version error (`ui::start::OPENGL_VERSION_ERROR`). Other remote
-  graphics failures keep the driver advice. The graphics text names the virtual machine's 3D acceleration.
+- **Prevention**: `ui::start::notice` takes `Situation { service, remote, machine }`
+  (`perfy_win::session::is_remote_session`; the machine by the firmware's names, `perfy_win::smbios`), asks the
+  machine before the session, and states a cause only for egui_glow's version error
+  (`ui::start::OPENGL_VERSION_ERROR`). Other remote graphics failures keep the driver advice. VirtualBox and VMware
+  get their own 3D setting, Hyper-V the compatibility pack.
 - **Regression test**: default tier. perfy
   `ui::start::tests::a_renderer_whose_graphics_did_not_start_in_remote_desktop_names_the_session`,
   `a_remote_session_changes_only_the_box_of_graphics_that_did_not_start`,
   `a_remote_graphics_failure_other_than_the_opengl_version_keeps_the_driver_advice` (fails when every graphics failure
-  gets the Remote Desktop text), `the_opengl_version_error_is_egui_glows`.
+  gets the Remote Desktop text), `the_opengl_version_error_is_egui_glows`,
+  `graphics_that_did_not_start_in_hyper_v_name_the_compatibility_pack_in_both_sessions`.
 - **Instances**:
   - 2026-12-22 (item 266, 46bbaf40): the start-failure box in Remote Desktop (fixed).
   - 2026-12-22 (review of item 266, d6a0bc1b): the Remote Desktop cause was stated, and the driver advice dropped, for
     every graphics failure in a remote session (fixed: only egui_glow's version error).
+  - 2026-12-29 (item 266, d05102af): a Hyper-V enhanced session and Windows Sandbox count as Remote Desktop sessions, so
+    the box sent the user to the PC's own screen, which has no OpenGL 2 there either (fixed: the machine is asked before
+    the session).
 
 ### BC-3511 Advice for a panic chosen without knowing where it happened
 
@@ -23174,9 +23246,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     rollups leave it out while the quarantine row stays (review 581-correctness-1: with the tick rule, the per-minute
     timeline and the cross scan stopped naming a block that a relabel had written again, whose seconds no rollup holds).
     Residual: ticks the relabel writes with no value or flag (an IDLE second's workload, every series of an unlabelled
-    second) stay not read, since no stored record tells them from ticks of a chunk no longer stored (next step
-    next step 606). Checked and left: the envelope readers of item 584 (`query_known`) read no label series,
-    which only the relabel writes again.
+    second) stay not read, since no stored record tells them from ticks of a chunk no longer stored (next step 606,
+    closed on 2026-12-29 without a change: it takes a damaged block, and a stored mark would be a format change for a
+    cosmetic error). Checked and left: the envelope readers of item 584 (`query_known`) read no label series, which only
+    the relabel writes again.
   - Checked and left: perfy-store `label_rollup::quarantined_spans`. The rollups of a day are written once, and
     `write_day_if_whole` refuses a day with a quarantined row, so no rollup is written after such a rewrite.
 
@@ -23672,8 +23745,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     deadline tests.
   - review of item 596 (a862db42), 2026-12-23, fixed: `WAIT` went from 120 s to 60 s, and `assert_waiting` was added to
     `wait_for`, `wait_reads`, `quiet`, `timed_answer`, `live_answer` and the facts loop after a resume.
-  - Open (next step 601): the short caps (`from_secs(2|5|10)`) of `relabel_worker_tests.rs` (6) and `ipc/tests.rs` (12)
-    were counted but not read for this class; `handlers.rs` has none.
+  - item 601 (2505f816), 2026-12-29, fixed: perfy-collector `the_stop_interrupts_the_totals_scan_and_starts_no_other`
+    gave the below-normal scan thread 50 ms to begin (failed 3 of 3 whole-crate runs beside 64 busy processes on 32
+    logical processors); `relabel_worker_tests.rs` `STATE_WAIT` of 25 s (three tests failed 2 or 3 of 3 runs; passes
+    took up to about 55 s) is 120 s, with a nextest limit of 300 s for the module, and the two idle-stop tests' first
+    listing uses it. None of 3 runs failed after. The other short caps of `ipc/tests.rs` did not fail in 9 runs and are
+    unchanged.
 
 ### BC-3669 A counter that grows into a request's argument leaves the window where the request means what the test wants
 
@@ -23833,6 +23910,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     boundary were fixed by the restart rule (d2cbf427; see BC-3721).
   - Residual: a row longer than `MAX_TAIL` past the block is replaced by its truncated copy (documented in analytics.md
     section 11.3 and TM-93, not run).
+  - item 615 (f6996818, taken out by ee0281f2), 2026-12-29: a stored session or episode that begins in a block whose
+    input does not decode stays beside the relabel's own row of the same seconds. The replay's rows were first cut to
+    the time that no such row covers; the second review found relabelled seconds left in no row (a row that begins
+    before the replay's first second was taken as staying, and its own block's plan deleted it). Residual: seconds in
+    two rows, stated in analytics.md section 11.3 and TM-93 (next step 700).
 
 ### BC-3710 One stored row split into an unbounded number of spans, each checked against every span held
 
@@ -23899,9 +23981,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Open (next step 636): `timeline::minute_unread` keeps the single first-block cursor so that each
     minute is visited once; its doc comment states the minutes it misses where blocks of different extents overlap (a
     damaged store).
-  - Open (next step 615): the recompute's per-second checks against every unread block of its read
-    (`recompute::Labelled::steps`, `StoredReferences::at`, the version step of `relabel::plan_block_with`), up to 8,192
-    rows moved to quarantine per read, were not changed (item 609's report).
+  - item 615 (f6996818), 2026-12-29, fixed: the recompute's per-second checks against every unread block of its read
+    (`recompute::Labelled::steps`, `StoredReferences::at`, the version step of `relabel::plan_block_with`): a read
+    holds each block once and at most 64 per series, past which its range is one unread block.
+  - item 631 (ff98a564), 2026-12-29, fixed: `GapCauses::full_spans` walked every overlapping disk-full episode for
+    each gap (50,000 episodes and 20,000 gaps: 18.2 s, now 3.8 ms), and `put_columns` walked the list of the
+    blocks touched for each kept block.
 
 ### BC-3711 An uncapped stored TEXT copied into every result its row gives
 
@@ -23916,9 +24001,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   In a SELECT with GROUP BY or DISTINCT, a TEXT or BLOB column that appears as a bare column or as an argument of
   `substr` is held whole by the sorter for every matching row: look for `GROUP BY` statements whose SELECT list reads a
   free-text column.
-- **Prevention**: read the text already cut (`substr(reason, 1, REASON_CHARS)`, 240 characters, the length the Inputs
-  entries keep). In a GROUP BY or DISTINCT, group or deduplicate on the key columns and the id only, then fetch the cut
-  text of each returned id by rowid (a subquery joined on the id; `quarantine::raw_blocks_of` since item 624).
+- **Prevention**: read the text already cut (240 characters, `REASON_CHARS`, the length the Inputs entries keep), since
+  items 633 and 635 through `quarantine::reason_data!`, which tests the length first (BC-3745) and cuts by bytes
+  (BC-3803). In a GROUP BY or DISTINCT, group or deduplicate on the key columns and the id only, then fetch the cut text
+  of each returned id by rowid (a subquery joined on the id; `quarantine::raw_blocks_of` since item 624).
 - **Regression test**: default tier, perfy-store
   `quarantine::tests::the_moved_blocks_of_a_series_are_read_once_each_up_to_their_bound` (`raw_blocks_of` and `rows_in`
   cut a 1 MiB reason to 240 characters); perfy-collector
@@ -23960,10 +24046,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     cut.
   - Checked and left: `raw_rows_of_groups` (LIMIT 8,192 with `more` already) and `raw_rows_in` (label rollups, one pass
     per row with no recomputation per block).
-  - Open (next step 615), read in the code while drafting item 609's record (not run): perfy-collector
-    `recompute::corrupt_blocks` walks every point of its read (`moved_chunk_ticks`) for each moved chunk of the series
-    whose start and end it has not listed yet (from `recompute::quarantined_rows`, up to 8,192 rows per read), and keeps
-    the ticks found for each.
+  - item 615 (f6996818), 2026-12-29, fixed: perfy-collector `recompute::corrupt_blocks` walked every point of its read
+    for each moved chunk of the series and kept the ticks found for each (up to 8,192 rows per read).
 
 ### BC-3713 A read that reports a mark as the boundary of a part it reads in whole units
 
@@ -24172,11 +24256,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     `relabel::delete_replaced_rows` is kept and now reads the end index in batches of 4,096 rows, each index entry at
     most once (BC-3746); `the_single_search_deletes_the_rows_of_the_per_run_delete` runs it in random batches of 1, 2,
     3, 7 or 4,096 rows.
-  - Open (next step 632), from the security review of items 628, 624, 597 and 612 (rewrite-1, confirmed Low),
-    2026-12-28: a crafted `sqlite_stat1` row that marks `episode_end` or `workload_session_end` as unordered turns each
-    batch of item 628's `relabel::delete_replaced_rows` into a full scan and sort, (rows / 4,096) scans in one
-    transaction on the writer thread (12.8 s at 10^6 rows against 0.84 s for item 614's single search under the same
-    statistic); `db::schema_objects` skips every `sqlite_%` object, so the open accepts such a file.
+  - item 632 (8d09f8c4), 2026-12-29, stated and left (DEC-261, BC-3800), from the security review of items 628, 624, 597
+    and 612 (rewrite-1, confirmed Low): a `sqlite_stat1` row that marks `episode_end` or `workload_session_end` as
+    unordered, which only another program or a crafted file writes, turns each batch of item 628's
+    `relabel::delete_replaced_rows` into a full scan and sort, (rows / 4,096) scans in one transaction on the writer
+    thread (12.8 s at 10^6 rows against 0.84 s for item 614's single search under the same statistic); the service logs
+    such tables once per UTC day.
   - item 629 (d247c7f7), 2026-12-28, fixed: perfy-collector `relabel::Restarts::between` scanned every stored start in
     [next, last + 1 s + merge gap] at each gap of the stepped seconds. That is up to 131,072 rows per gap, and a gap at
     every step on dense sub-second ticks: about 100 s of CPU per plan (estimated by the review). Each gap now takes two
@@ -24300,10 +24385,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 
 ### BC-3745 A stored text read whole before its length is checked
 
-- **Class**: a read of the store selects a TEXT column directly (`get::<String>`, or `get_ref` then `as_str` or its
-  bytes), or measures it with `length(col)` or `length(CAST(col AS BLOB))`. SQLite then loads the whole value, up to its
-  limit of 10^9 bytes, before any Rust check or before `length` applies, even where the writer never writes more than a
-  known number of bytes. This is the text form of BC-3327.
+- **Class**: a read of the store selects a TEXT value directly (`get::<String>`, or `get_ref` then `as_str` or its
+  bytes), cuts it with `substr(col, 1, n)`, or measures it with `length(col)` or `length(CAST(col AS BLOB))`, in a TEXT
+  column or in a column of another declared type (a TEXT in a BLOB or INTEGER column of a damaged or crafted file, since
+  STRICT is checked only on write). SQLite then loads the whole value, up to its limit of 10^9 bytes, before any Rust
+  check or before `substr` or `length` applies, even where the writer never writes more than a known number of bytes.
+  This is the text form of BC-3327.
 - **Seen in**: the security review of items 607 and 614 (relabel-5, Info), 2026-12-23: `episode.entity` read uncapped by
   `relabel::delete_replaced_rows`, `relabel::row_spans` and `labels::episodes`. Item 628's review, 2026-12-28:
   `stats::history_profile_of` summed `length(CAST(entity AS BLOB))`. The writer refuses entities longer than
@@ -24311,14 +24398,22 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: `rg -n "entity|\bname\b|stable_key|source|symbol|reason" crates/perfy-store/src --glob '!*tests*'` in
   SELECT lists outside the `#[cfg(test)]` modules, and `rg -n "length\(|CAST\(" crates/perfy-store/src --glob
   '!*tests*'`. Then check each TEXT column (schema in db.rs: unit.symbol, metric.name, entity.stable_key,
-  sample_group.name, series.source, job_state.name, quarantine.reason, proc_image.name, episode.entity) for a cap:
-  `octet_length` or `substr`.
-- **Prevention**: select the column through a macro that reads its length first (`labels::entity_data!`: NULL past the
-  cap, from the record header), and measure a text's size with `octet_length(col)`, which also reads the header. Tie the
-  number in the macro to the constant in `capped::tests::every_cap_written_as_a_number_is_its_kinds_cap`. Treat NULL as
-  a row that does not decode, or as a key nothing matches.
-- **Regression test**: default tier, perfy-store `relabel::tests::an_oversized_entity_is_refused_without_being_read`
-  (9 MiB entity, 8 MiB heap limit, own process; covers the three reads and the history profile).
+  sample_group.name, series.source, job_state.name, quarantine.reason, proc_image.name, episode.entity) for a length
+  test read from the record header (`octet_length`, `typeof`): `substr` alone loads the whole value before it cuts it.
+  In quarantine.rs, check every column a reader names outside `quarantine::column_data!` and `reason_data!`.
+- **Prevention**: select the column through a macro that reads its length first, from the record header
+  (`labels::entity_data!`: NULL past the cap; `quarantine::reason_data!`: the reason's length in place of a reason
+  longer than 3,840 bytes; `quarantine::column_data!`: an empty value in place of a text or blob longer than 16 bytes).
+  Measure every size the store takes, of a TEXT column and of a BLOB column alike, with `octet_length(col)`, which also
+  reads the header. Tie the numbers in the macros to their constants in
+  `capped::tests::every_cap_written_as_a_number_is_its_kinds_cap`. Treat NULL as a row that does not decode, or as a key
+  nothing matches.
+- **Regression test**: default tier, perfy-store `relabel::tests::an_oversized_entity_is_refused_without_being_read` (9
+  MiB entity, 8 MiB heap limit, own process; covers the three reads and the history profile);
+  `quarantine::tests::a_reason_of_several_mib_is_not_read` and `a_long_text_in_another_column_is_not_read` (texts of 12
+  and 9 MiB, 8 MiB heap limit); `stats::tests::a_text_value_in_a_blob_column_is_summed_without_being_read` and
+  `proc_query::tests::a_text_value_in_a_process_block_is_named_without_being_read` (a 3 MiB TEXT, 2 MiB heap limit); the
+  source scan `labels::tests::no_shipped_query_measures_a_stored_column_with_length`.
 - **Instances**:
   - item 628 (cbfb8348), 2026-12-28, fixed: `relabel::delete_replaced_rows`, `relabel::row_spans`, `labels::episodes`.
   - item 628's review (bb905dcf), 2026-12-28, fixed: `stats::history_profile_of` (`length(CAST(entity AS BLOB))`
@@ -24328,12 +24423,15 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     source, metric name), `label_rollup::read_inputs` (metric name, entity stable key), `proc_query::instances` and
     `instances_at` (process image names) and `relabel::apply` (metric names). Refusing an over-long catalogue name drops
     a series or an image from every view, which needs its own design.
-  - Open (next step 633), from the security review of items 628, 624, 597 and 612 (quarantine-1), 2026-12-28:
-    `quarantine.reason` is not capped: `substr(reason, 1, 240)` in `quarantine::rows_in`, `raw_blocks_of`,
-    `raw_rows_of_groups` and `raw_rows_in` loads the whole value before it cuts it.
-  - Open (next step 634), same review (stats-1): the size sums of `stats::efficiency` and `stats::history_profile_of`
-    measure BLOB columns with `length()`, which reads a TEXT stored in such a column whole (STRICT is checked only on
-    write).
+  - item 633 (503ea5ab), 2026-12-29, fixed, from the security review of items 628, 624, 597 and 612 (quarantine-1):
+    `quarantine::rows_in`, `raw_blocks_of` and `raw_rows_of_groups` read the reason through `reason_data!` and the
+    quarantine's other columns through `column_data!`; `raw_rows_in` is removed. With them the statements over
+    `job_state` that test a name by its prefix (`migrate::clear_position`, `relabel::delete_stale_kept_marks`), which
+    leave a name longer than 128 bytes unread, and the kept-mark key of a ticks row, built only from integers.
+  - item 634 (503ea5ab), 2026-12-29, fixed, same review (stats-1): `octet_length()` in every size sum of
+    `stats::efficiency`, `stats::history_profile_of` and `format_stats`, and in the block length of
+    `proc_query::sealed_blocks`.
+  - Left: a key that SQLite's b-tree compares is loaded whole whatever the guard (BC-3813).
 
 ### BC-3746 Ids collected for every row a pass acts on, before it acts, on the writer thread
 
@@ -24355,17 +24453,25 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   reading the next. Seek each page exactly: the same end by id, then the later ends. A row-value `(a, id) > (?, ?)` is
   seeked by `a` only, so ties are read again. Refuse a row whose key is not strictly greater than the last one read
   (SQLITE_CORRUPT), so each entry is read at most once and the loop ends. State the bound in the comment and the threat
-  model.
+  model. Where every row is needed, walk the table with one statement: a search by row number trusts the order of
+  the numbers.
 - **Regression test**: default tier, perfy-store `relabel::tests::the_rows_to_replace_are_deleted_in_batches`; the
   differential test `the_single_search_deletes_the_rows_of_the_per_run_delete` with batches of 1 to 7 rows;
-  `relabel::tests::a_damaged_end_index_ends_the_delete` (two swapped index records, batches of 4).
+  `relabel::tests::a_damaged_end_index_ends_the_delete` (two swapped index records, batches of 4);
+  `stage_rows::tests::one_damaged_stage_row_number_costs_no_other_row`,
+  `jobs::tests::one_damaged_series_number_leaves_no_other_series_without_its_rollups`; slow tier
+  `slow_every_bit_of_every_stage_row_number`.
 - **Instances**:
   - item 628 (cbfb8348), 2026-12-28, fixed: `relabel::delete_replaced_rows`.
   - item 628's review (bb905dcf), 2026-12-28, fixed: the same loop's progress check (`relabel::out_of_order`).
   - Checked and left: `relabel::row_spans` keeps at most `ROW_SPANS_MAX` rows per table (LIMIT, one query).
     `labels::episodes` and `labels::sessions` keep at most `MAX_ROWS` (LIMIT).
-  - Open (next step 631): the other keyset-paged loops of perfy-store (`migrate::rewrite_pass`,
-    `jobs::series_batch`, `Writer::replay_stage`) were not checked for the progress condition.
+  - item 631 (3fbf95f7), 2026-12-29, fixed: `Writer::replay_stage` and `shared_open::extend` (now one walk,
+    `stage_rows::for_each`), `jobs::series_batch` (now `series_of_day`), `migrate::rewrite_pass` (`next_ids`).
+    One flipped bit of a row number made them skip sound rows, take rows twice or never end. 2f8aca88: a
+    refused row that the search misses is reported. 4ff87029 (second review): the walk goes on with
+    `cell_size_check` off from the first damage on, since SQLite otherwise refused the page again once it had
+    left the cache; a series that the search does not find no longer stops the rollups.
 
 ### BC-3747 A stored text read as a Rust String fails the whole read on bytes that are not UTF-8
 
@@ -24377,16 +24483,20 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: String reads (`get::<_, String>`, a `String` field filled by `r.get(n)?`) of the TEXT columns listed in
   BC-3745.
 - **Prevention**: read through `get_ref`, decode with `std::str::from_utf8`, and leave the row out (corrupt) on failure.
+  A text that is only shown (a quarantine reason, an image name) may be decoded lossily instead
+  (`quarantine::reason_at`, `typed::text_at`), but not a text used to find or match a row (BC-3805).
 - **Regression test**: default tier, perfy-store
   `labels::tests::an_episode_whose_entity_is_not_utf8_is_left_out_and_the_others_read`.
 - **Instances**:
   - item 628 (cbfb8348), 2026-12-28, fixed: `labels::episodes`.
-  - Open (next step 630): the String reads of BC-3745's open instance.
-  - Open (next step 635), from the security review of items 628, 624, 597 and 612 (quarantine-2, predating them),
-    2026-12-28: `quarantine::block_row` and `rows_in` read the reason as a String and `ts` and `block_end` as integers,
-    so one damaged quarantine row fails the whole read; through `raw_rows_in` in `label_rollup::write_day` the day's
-    label rollup fails on every pass, its mark stays, and `jobs::retain` keeps every raw day from that day on until the
-    disk fills.
+  - item 635 (503ea5ab), 2026-12-29, fixed, from the security review of items 628, 624, 597 and 612 (quarantine-2):
+    `quarantine::block_row` and `rows_in` read the reason lossily (their integer columns: BC-3804), so a damaged
+    quarantine row no longer stops the day's label rollups and, through their mark, the raw retention. Regression test:
+    `label_rollup::tests::a_quarantine_reason_that_is_not_utf8_leaves_the_label_rollup_and_the_raw_retention_going`.
+  - item 635 (503ea5ab, 28747edc), 2026-12-29, fixed: `proc_query::instances` (the image name, lossily) and
+    `label_rollup::read_inputs` (the metric name, from the copy that is UTF-8: BC-3805).
+  - Open (next step 630): the other String reads of BC-3745's open instance; `catalogue::load` fails the writer's start
+    on a metric name or an entity key that is not UTF-8.
 
 ### BC-3751 A store cap that keeps the oldest rows under a caller that keeps the newest
 
@@ -24577,8 +24687,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     cross scan takes as the block unreadable.
   - Checked and left: `advice_drive::day_fills` (a fixed number of queries of one series); `NotReadSeries`'s one extent
     per series (proportional to the catalogue already in memory).
-  - Open (next step 615): `recompute::stored_references` gathers the `CorruptBlock`s of every `label.clock.reference`
-    series of the layout's package entity (one per catalogue source) over a relabel block.
+  - item 615 (f6996818), 2026-12-29, fixed: `recompute::stored_references` gathered the `CorruptBlock`s of every
+    `label.clock.reference` series of the layout's package entity (one per catalogue source) over a relabel block;
+    it holds at most 256 over every source.
 
 ### BC-3780 A source's health judged by one kind of output when the source delivers another
 
@@ -24846,6 +24957,245 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 623 (af6d88c9), 2026-12-28, fixed: the accessible names of the Components rows' nodes and Now's Hardware
     support notice named the components "Board sensors" and "Cooler" under the rows "BIOS and board" and "Cooling"; both
     now take `Component::title`, the row's title (BC-3838).
+
+### BC-3800 Query-plan bounds that trust whatever planner statistics the store file holds
+
+- **Class**: a stated cost (reads per rewrite, linear batches) assumes the plans SQLite makes without statistics.
+  Another program that runs ANALYZE or PRAGMA optimize writes `sqlite_stat1` and `sqlite_stat4` into the file, SQLite
+  loads them with the schema on every connection, and one row there (for example `unordered`) moves a statement to a
+  scan or a sort. The remedies can cost more than the plans: a refusal stops the service or its reads (BC-3934), and a
+  `DROP TABLE` frees the pages that the table's b-tree names, which in a damaged or planted schema row are another
+  table's.
+- **Numbering**: the message of 503ea5ab also names BC-3808, BC-3809, BC-3933 and BC-3944 to BC-3946, classes of the
+  removal and of the refusal texts of planner statistics that 8d09f8c4 takes out; they have no entry and their numbers
+  are not used again.
+- **Seen in**: the security review of items 628, 624, 597 and 612 (rewrite-1, confirmed Low), 2026-12-28:
+  `db::schema_objects` skipped every `sqlite_%` object, and each batch of `relabel::delete_replaced_rows` scanned or
+  sorted its table, (rows / 4,096) scans per rewrite.
+- **Search**: `rg -n "ANALYZE|optimize|sqlite_stat" crates --glob '!*tests*'` (the store must run neither), then each
+  document that states a cost by its plan (storage.md sections 2 and 11, analytics.md section 11.3, the threat model):
+  does it name the statistics as an exception?
+- **Prevention**: accept every object whose name SQLite reserves in the schema check (but BC-3801's index), and refuse
+  no store for the content of its statistics. Leave the tables there and log them once per UTC day
+  (`db::planner_statistics`, `writer_thread::State::look_for_statistics`). A removal would need a check of the whole
+  file first.
+- **Regression test**: default tier, perfy-store `db::tests::a_store_with_planner_statistics_opens_and_keeps_them`,
+  `writer_thread::tests::planner_statistics_are_reported_once_per_day_and_left_in_the_store`.
+- **Instances**:
+  - item 632 (8d09f8c4), 2026-12-29: the tables stay, whatever they hold, and are logged (DEC-261).
+  - Residual, stated in storage.md section 2, analytics.md section 11.3 and TM-91: under a crafted `sqlite_stat1` row,
+    the relabel's delete of 2,000 rows in batches of 64 ran 16,608 full-scan steps and 64 sorts, none without it.
+
+### BC-3801 A schema check that skips every name reserved to SQLite
+
+- **Class**: a check of a file's schema objects leaves out every name that starts with `sqlite_`. An index planted under
+  such a name with `writable_schema`, with its own SQL text, then passes the check, and SQLite loads it and serves reads
+  from it.
+- **Seen in**: item 632, 2026-12-28: `db::schema_objects` left out every name that starts with `sqlite_`; an index
+  planted as `sqlite_hidden` passed the check and SQLite planned with it (`SEARCH episode USING COVERING INDEX
+  sqlite_hidden`, quick_check ok, SQLite 3.50.4).
+- **Search**: `rg -n "LIKE 'sqlite" crates --glob '!*tests*'`, every filter on the names that start with `sqlite_`.
+- **Prevention**: refuse an index with an SQL text under a reserved name: SQLite writes none for the index of a UNIQUE
+  constraint, and no flipped bit turns the NULL there into a text. Read nothing else of SQLite's own rows, so that no
+  damaged bit there fails an open (BC-3934).
+- **Regression test**: default tier, perfy-store `db::tests::a_planted_index_under_a_reserved_name_is_refused`,
+  `a_damaged_bit_in_the_schema_row_of_an_automatic_index_fails_no_open`.
+- **Instances**: item 632 (503ea5ab, 8d09f8c4), 2026-12-29, fixed: `db::schema_objects`.
+
+### BC-3803 A cut by characters with substr is no bound on a text that is not UTF-8
+
+- **Class**: SQLite's `substr(text, 1, n)` counts characters without checking UTF-8: a byte from 0xC0 and every
+  continuation byte (0x80-0xBF) after it count as one character. A crafted or damaged value is then one "character" of
+  any length, and a cut meant to bound what a reader or SQLite's sorter holds returns the whole value.
+- **Seen in**: item 635, 2026-12-28: `substr(x, 1, 240)` of x'c0' followed by 100,000 bytes 0x80 returned all 100,001
+  bytes (SQLite 3.50.4), in the quarantine readers' reason cut.
+- **Search**: `rg -n "substr\(" crates --glob '!*tests*'` on TEXT columns. Prefix comparisons such as `substr(name, 1,
+  length(?)) = ?` are no bound; they need a length test before them (BC-3745).
+- **Prevention**: cut bytes with `substr(CAST(col AS BLOB), 1, 4 * n)`, decode in Rust (lossily, or with `from_utf8` and
+  leave the row out), then keep n characters.
+- **Regression test**: default tier, perfy-store
+  `quarantine::tests::the_readers_hold_one_whole_reason_at_a_time_when_it_is_not_utf8` (8 MiB heap limit, 16 reasons of
+  1 MiB: every reader failed out of memory with the cut by characters). These reasons are past item 633's length test
+  and read as their length, so no test fails if the cut by characters comes back for a reason of at most 3,840 bytes.
+- **Instances**: item 635 (503ea5ab), 2026-12-29, fixed: `quarantine::rows_in`, `raw_blocks_of`, `raw_rows_of_groups`
+  (`quarantine::reason_data!`, `reason_at`).
+
+### BC-3804 An INTEGER column of a STRICT table read with get::<i64> fails the whole read on a value of another type
+
+- **Class**: STRICT is checked on write only. A damaged file can hold a real, a text, a blob or NULL in an INTEGER
+  column (one flipped bit of a value's serial type, 6 to 7 for a real), and a WHERE comparison can still select the row
+  (a real compares as a number; a text is greater than every number). `get::<i64>` then returns `InvalidColumnType` and
+  `?` fails the whole read, where one row should be left out.
+- **Seen in**: item 635, 2026-12-28 and 2026-12-29: the quarantine readers, the raw, process, mark and next-day reads of
+  the daily job, the retention's days, the seal marks, epoch, series times and stage rows of `Writer::resume`, and
+  `ProcCatalogue::intern`. Through the marks that cap the raw cutoff (`jobs::retain`) the raw retention stopped for
+  good; a damaged seal mark or stage row stopped the service's start; a damaged `proc_instance.last_ts` dropped every
+  frame that listed the instance.
+- **Search**: `rg -n "r\.get\(|row\.get\(|get::<_, i64>|get::<_, Option<i64>>" crates/perfy-store/src`, for reads of
+  stored times, days, ids, counts and marks on the paths of the daily job, the retention, the relabel and the writer's
+  start.
+- **Prevention**: read through `typed::integer_at`. A raw or process row of another type is a corrupt row
+  (`typed::not_integer`, moved to quarantine by the daily job); a time of another type names no time, never the floor of
+  a real (BC-3961); a daily mark of another type is no mark, and the step that starts again keeps the stored rows of a
+  day whose raw rows do not all decode; a seal mark or a series' time is derived from the stored blocks
+  (`seal::derived_sealed_until`, `catalogue::derived_span`).
+- **Regression test**: default tier, perfy-store
+  - `jobs::tests::a_ticks_row_start_stored_as_a_real_leaves_the_daily_job_and_the_raw_retention_going`,
+    `chunk_row_starts_stored_as_reals_leave_the_daily_job_and_the_raw_retention_going`,
+    `damaged_process_blocks_leave_the_daily_job_and_the_raw_retention_going`, `marks_that_became_reals_are_set_anew`;
+  - `label_rollup::tests::a_quarantine_start_that_is_no_integer_leaves_the_label_rollup_and_the_raw_retention_going`,
+    `retention::tests::times_stored_as_reals_leave_the_history_pass_going`,
+    `quarantine::tests::damaged_quarantine_rows_are_read_lossily_or_left_out`;
+  - `writer::seal_tests::a_seal_mark_that_is_not_an_integer_is_derived_from_the_stored_blocks`,
+    `damaged_series_times_and_epoch_leave_the_start_and_the_commits_going`,
+    `damaged_stage_rows_are_quarantined_at_the_start`,
+    `writer::proc_tests::an_instance_whose_stored_last_time_is_a_real_keeps_the_frames_that_list_it`.
+- **Instances**:
+  - item 635 (503ea5ab, 28747edc), 2026-12-29, fixed: `quarantine::rows_in`, `raw_blocks_of`, `raw_rows_of_groups`,
+    `raw_place`; `reader::block_rows`; `label_rollup::rows_unchanged`, `records`, `next_label_day`;
+    `proc_query::for_each_sealed`, `instances`, `proc_jobs::next_proc_day`; `jobs::mark`, `next_raw_day`, `retain`;
+    `retention::days_before`, `recording_in_force`; `relabel::block_end`, `migrate::rewrite_pass`; `seal::sealed_until`,
+    `writer::bump_epoch`, `Writer::replay_stage`, `catalogue::load` (the series' times), `ProcCatalogue::intern`.
+  - Open (next step 691): the other columns of `catalogue::load`, `load_groups` and `register` at the
+    writer's start; `reader::series_meta`, `rollup::series_params` and `compact::compactable_groups` on the daily job's
+    path; `proc_query::instances_at`; the event readers' `ts`.
+  - Checked and left: `compact::compact_group_day` reads its keys with `get::<i64>`; the compaction does not run while a
+    key of the raw tables is damaged (BC-3931).
+
+### BC-3805 A lossily decoded text used to find or match a stored row
+
+- **Class**: a stored TEXT is decoded lossily (U+FFFD in place of each invalid byte), and the decoded string is then
+  bound to find the same row (`WHERE name = ?`) or compared with a known name. A damaged name equals neither, so the row
+  is passed over without an error, and what is written from the read lacks it.
+- **Seen in**: the security reviews of item 635, 2026-12-28 and 2026-12-29: process aggregates keyed by the image name
+  that `proc_query::instances` decodes lossily (proc-1, confirmed Medium): no `proc_day` row was written for a name that
+  is not UTF-8 while the mark moved past the day, and the raw retention then deleted the process blocks. Label rollups
+  whose inputs were matched by the lossy metric name (normal-2, confirmed Low): a damaged `label.state` made the job
+  store label rollups without a bucket.
+- **Search**: callers of `typed::text_at` and of `from_utf8_lossy` in crates/perfy-store/src whose result is bound back
+  into SQL, compared with a name, or used as a map key that is joined back to a table.
+- **Prevention**: key by the row id, and keep the lossy text for display only. Where the name decides what a row is,
+  take it from the copy that is UTF-8 (the record or the index entry), and fail the read when neither is, so that the
+  step's mark stays.
+- **Regression test**: default tier, perfy-store
+  `jobs::tests::an_image_name_that_is_not_utf8_leaves_the_daily_job_and_the_raw_retention_going` (compares the stored
+  `proc_day` rows with those of an undamaged store),
+  `label_rollup::tests::a_label_name_damaged_in_one_copy_is_read_from_the_other`.
+- **Instances**:
+  - item 635 (503ea5ab), 2026-12-29, fixed before the integration: `proc_jobs::aggregate_day` keys an image by
+    `proc_image.id` (`proc_query::instance_images`).
+  - item 635 (28747edc), 2026-12-29, fixed before the integration: `label_rollup::read_inputs` (`label_series_rows`).
+
+### BC-3806 An update of a STRICT row that holds a damaged value fails
+
+- **Class**: SQLite checks the types of every column of a STRICT row it rewrites, not only of the changed ones. And
+  `max()`, `min()` or `+ 1` applied to a damaged value can give a value the column refuses: a text, which SQLite orders
+  after every number, or a real that is not a whole number. An UPDATE or upsert of such a row then fails at every run.
+- **Seen in**: item 635's tests, 2026-12-29: `catalogue::extend_spans` (`max(coalesce(last_ts, ?3), ?3)` kept a text, so
+  every stage commit failed), `catalogue::register` (`max(last_seen, ...)` of the entity, at every start),
+  `writer::bump_epoch` (`done_until + 1` on a real, so `Writer::resume` failed), `seal::set_sealed_until` (`max()` kept
+  a text mark for good), and a text `proc_instance.pid` that failed the retention's `ON DELETE SET NULL` of a child
+  instance's parent ("cannot store TEXT value in INTEGER column proc_instance.pid").
+- **Search**: `rg -n "= max\(|= min\(|SET .* \+ 1|ON DELETE SET NULL|UPDATE " crates/perfy-store/src`, then, for each
+  statement, whether the row it rewrites can hold a value of another type.
+- **Prevention**: `CASE WHEN typeof(col) = 'integer' THEN <combine> ELSE <new value> END` for the column written. The
+  other columns of the row have no rule yet (open below).
+- **Regression test**: default tier, perfy-store
+  `writer::seal_tests::damaged_series_times_and_epoch_leave_the_start_and_the_commits_going`.
+- **Instances**:
+  - item 635 (503ea5ab), 2026-12-29, fixed: `catalogue::extend_spans`, `catalogue::register` (`entity.last_seen`),
+    `writer::bump_epoch`, `seal::set_sealed_until`.
+  - Open (next step 692): the seal's update of a running instance's `last_ts`, the retention's `ON DELETE
+    SET NULL` of a child instance's parent and the span update of a series, when another column of the row is damaged.
+
+### BC-3807 A damaged row skipped without being reported corrupt
+
+- **Class**: a read passes over a row because one of its columns has another type (a `continue`, a WHERE filter on that
+  column, or a range the damaged value falls outside of), without reporting it as corrupt. Nothing moves the row to
+  quarantine, the step's mark moves past it, and either the retention deletes it with its day or it stays for good: the
+  data is missing without a word.
+- **Seen in**: the security review of items 632, 635, 633 and 634 (proc-1), 2026-12-28: `proc_query::for_each_sealed`
+  skipped a process block whose `sample_group` was not a u16 integer. Item 635's review, 2026-12-29: one flipped
+  serial-type bit turns a block start into a real of about 8.8e-309, below every range the steps read and below the
+  retention's mark.
+- **Search**: `let ... else { continue; }` after a `typed::integer_at` in the store's reads, and reads that select by a
+  column, or by a range of a column, that a damaged row can hold as another type.
+- **Prevention**: push a `CorruptRow` (`typed::not_integer`) for each key column that is not of its type, and search the
+  tables by type for the rows that no range covers (`quarantine::stray_rows`, once per UTC day, at most 256 rows per
+  table; its failure fails no step).
+- **Regression test**: default tier, perfy-store
+  `jobs::tests::a_process_block_whose_group_is_not_an_integer_is_reported_corrupt`,
+  `rows_whose_start_no_range_meets_are_found_and_quarantined_by_the_daily_job`.
+- **Instances**:
+  - item 635 (503ea5ab, 28747edc), 2026-12-29, fixed: `proc_query::for_each_sealed`; the rows of `raw_ticks`,
+    `raw_chunk` and `proc_block` whose block start, group or series is not an integer.
+  - Left: a damaged value that only the record holds is not met by that search, which reads the unique index as the
+    range reads do; the daily check of the keys compares the records (`key_repair`, BC-3931).
+  - Open (next step 692): an instance whose `proc_instance.image` names no image leaves its rows out of
+    the process aggregates.
+
+### BC-3812 An aggregate or comparison over an INTEGER column that reads a stored TEXT whole, or fails on a stored REAL
+
+- **Class**: STRICT checks a column's type only on write, and the open runs no `quick_check`, so a damaged or crafted
+  file can hold a TEXT of up to 10^9 bytes, or a REAL, in an INTEGER column. `sum()`, `count(DISTINCT ...)`, `min()`,
+  `max()` and comparisons load a TEXT whole. `min()` or `sum()` over a REAL gives a REAL, on which `get::<i64>` fails
+  the whole reply. `sum()` over valid huge counts raises "integer overflow".
+- **Seen in**: the security review of items 632, 635, 633 and 634 (quarantine-1 and stats-1 of its reads area, confirmed
+  Low), 2026-12-28: `stats::tier_span`, `quarantine::holds_sealed_rows`, the history retention over `quarantine.ts` and
+  the totals of `stats::efficiency` and `recording_share`. Item 633's review, 2026-12-29: `stats::oldest_history_event`,
+  the history pass over `session.end_ts` and the overflow of the totals' `sum()`.
+- **Search**: `rg -n "sum\(|min\(|max\(|count\(DISTINCT" crates/perfy-store/src --glob '!*tests*'`; then each INTEGER
+  column in a WHERE, ON or ORDER BY clause that no index on that column serves. For `stats::tier_span`, also that each
+  table the history pass of retention.rs deletes by time has a term.
+- **Prevention**:
+  - A time: `typed::time_data!` inside the aggregate when no index orders the column, `typed::is_time!` as a condition
+    when one does, which keeps the walk of the index; read with `typed::integer_at`.
+  - A count: `stats::integer_of` and `day_of`, summed with `total()` and read by `stats::count_at`.
+  - The quarantine's columns: `quarantine::column_data!`.
+- **Regression test**: default tier, perfy-store
+  - `stats::tests::a_text_value_in_an_integer_column_is_left_out_of_the_totals_unread`,
+    `a_text_value_in_a_tick_count_leaves_the_recording_share_going`,
+    `tick_counts_past_the_integer_range_are_summed_without_failing`;
+  - `stats::tests::the_history_span_takes_the_quarantine_times_as_the_retention_compares_them`,
+    `the_tier_span_reads_no_text_in_a_time_that_no_index_orders`, `the_tier_span_leaves_a_real_time_out`,
+    `the_history_span_starts_at_an_older_system_log_event`;
+  - `quarantine::tests::a_long_text_in_the_time_or_origin_is_not_read_by_the_sealed_rows_test`,
+    `retention::tests::the_history_pass_reads_no_long_text_of_the_quarantine`,
+    `the_history_pass_reads_no_long_text_in_a_session_end`; perfy
+    `ui::pages::advice::tests::the_recorded_time_leaves_out_the_imported_system_log_events`.
+- **Instances**:
+  - item 633 (503ea5ab, 28747edc), 2026-12-29, fixed: every term of `stats::tier_span`, `oldest_history_event`,
+    `quarantine::holds_sealed_rows`, the history pass over `quarantine.ts` and `session.end_ts`, the totals of
+    `stats::efficiency` and `recording_share`.
+  - item 633 (503ea5ab), 2026-12-29, fixed, found with it (span-1, confirmed Low, older code): `stats::tier_span` left
+    out `system_event`, which the history pass deletes by its time, so the window sent a shortening that deleted these
+    events without a question; Advice counts the time recorded from the raw and minute tiers only, as the first read
+    imports the System-log events of the 30 days before the install.
+  - Open (next step 693): `event.kind` is compared as stored (`event::RANGE_CAPPED_SQL`,
+    `RECORDING_NEAR_SQL`, `last_recording_change_read`, `RETENTION_CHANGES_SQL`, `record::CHANGES_SQL`,
+    `retention::recording_in_force`, the history pass's `kind <> 6` and `stats::oldest_history_event`).
+
+### BC-3813 A guarded column read that a b-tree seek, walk or delete loads whole anyway
+
+- **Class**: a guard (`octet_length`, `typeof`) keeps a scan from loading a long stored value, but SQLite's b-tree
+  compares a whole key on a seek and on the delete of the row next to it, and a walk of an index loads the whole entry
+  it reaches, to read the row id at its end. A TEXT in a key column is then loaded whole whatever the guard:
+  `job_state.name`, `rollup.day`, `event.ts`.
+- **Seen in**: item 633's tests, 2026-12-29: an update or delete of the `job_state` row next to a 9 MiB name failed out
+  of memory under an 8 MiB heap limit, and so did `count(DISTINCT day)` over a TEXT `rollup.day`. Item 633's review
+  (SQLite 3.50.4, 2 MiB heap limit): `SELECT id FROM event ORDER BY ts LIMIT n` failed once the walk reached a 3 MiB
+  TEXT `ts`, and the totals' join of chunks to ticks failed on a 3 MiB TEXT `raw_ticks.block_start`.
+- **Search**: the TEXT keys and the unique indexes of db.rs (`job_state.name`, `UNIQUE (level, series, day)`, `UNIQUE
+  (series, block_start)`, `UNIQUE (sample_group, block_start)`, `event_ts`), and each statement that seeks, walks or
+  deletes by them.
+- **Prevention**: a statement leaves such a value unread only when it scans and neither seeks, nor walks the index to
+  it, nor deletes next to it. Do not claim that a guard covers a key column; state the residual (storage.md section 4).
+- **Regression test**: none; the limit is SQLite's. The tests keep the long value away from the compared or deleted
+  entry, with a comment that says why
+  (`migrate::tests::a_long_job_state_name_is_not_read_when_the_saved_position_is_cleared`).
+- **Instances**: open (next step 693), recorded by item 633 (503ea5ab), 2026-12-29: `job_state.name`
+  (`jobs::mark`, `set_mark`, the seal marks), `rollup.day`, `raw_ticks.block_start` (the totals' join), `event.ts`
+  (`stats::oldest_history_event`).
 
 ### BC-3818 A caveat that changes an item's conclusion written only in a line the reply's cap cuts first
 
@@ -25412,8 +25762,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     (`CLOCK_PACKAGES_MAX`).
   - Left, stated as a residual: the label points of a range, one per sample a series read returns, which follows the
     samples stored and is never a moved row multiplied by the series.
-  - Open (next step 615): `recompute::stored_references`, a read's bound times the `label.clock.reference` series of the
-    layout's package entity, one per catalogue source.
+  - item 615 (f6996818), 2026-12-29, fixed: `recompute::stored_references`, a read's bound times the
+    `label.clock.reference` series of the layout's package entity, one per catalogue source (now 256 in all).
 
 ### BC-3881 A reader that takes the first of several entries of one series
 
@@ -25672,6 +26022,100 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     console host without `--broker-pipe`, and the factory failures of perfy-collector `runtime.rs`, `main.rs` and
     `service.rs`.
 
+### BC-3930 A loop of moves or deletes over reported rows that stops at the first failed one
+
+- **Class**: a loop applies one write per reported row (a move to quarantine, a delete) and returns the first error with
+  `?`. One row whose write always fails then keeps every row after it in place, at every pass that reports them again.
+  Related to BC-701 (a walk that stops for good at one bad row); here the rows were already found and only the write
+  fails.
+- **Seen in**: the security review of the fixes of items 635, 632 and 633 (stray-1, confirmed Low), 2026-12-29:
+  `Writer::quarantine` stopped at the first failed `quarantine::move_row`, so one row with a damaged copy of its key,
+  whose move always fails (BC-3931), kept every corrupt row after it in place.
+- **Search**: `rg -n "for row in rows|for .* in .*corrupt" crates/perfy-store/src`, then every loop body that writes
+  with `?`; `rg -n "move_row" crates`.
+- **Prevention**: record the failure, go on with the next row, and report the rows not written with their reason
+  (`damaged_key::LeftRows`, `JobReport::left`). Do not fail a job whose own work is done.
+- **Regression test**: default tier, perfy-store
+  `jobs::tests::a_row_that_cannot_be_moved_leaves_the_other_corrupt_rows_moved`,
+  `a_daily_job_with_a_row_that_cannot_be_moved_reports_it_and_succeeds`,
+  `writer_thread::tests::a_corrupt_row_that_cannot_be_moved_is_named_and_is_no_failed_write`.
+- **Instances**:
+  - item 635 (503ea5ab), 2026-12-29, fixed: `Writer::quarantine_rows` tries every row, and `Writer::run_daily` reports
+    the rows not moved without failing the job; `migrate::rewrite_pass` ended at the first move that met a damaged key
+    and now goes on.
+  - item 635 (28747edc), 2026-12-29: a row that cannot be moved is named in the day's line of the rows left with its
+    reason and no longer sets the writer's last error, by which the Health page shows "Writes failed".
+  - Checked and left: a move that fails for another reason still ends the blob rewrite until the next start, and the
+    move of a stage row at the writer's start still fails the start, as before.
+
+### BC-3931 One damaged copy of an indexed key that fails every delete of its row
+
+- **Class**: SQLite stores an indexed key in the table's record and in each index entry. One flipped bit in one copy
+  (serial type 6 to 7, or 9 to 8) leaves them different. A delete by row id, or an UPDATE of an indexed column, builds
+  the index key from the record, does not find it, and fails with SQLITE_CORRUPT_INDEX (extended code 779), and its
+  whole transaction with it. A read by key takes the key from the entry, so the row may read whole meanwhile. `PRAGMA
+  quick_check` misses a damaged entry. When the damaged record holds the key of another row, the delete does not fail:
+  in a unique index of NOT NULL columns SQLite looks for the key without the row id, and removes that other row's entry,
+  which no read by key finds any more.
+- **Seen in**: item 635, 2026-12-29: the moves to quarantine, the raw, L1 and history retention, the day compaction, the
+  relabel's deletes and the adoption `UPDATE proc_instance SET parent` in every stage commit and seal.
+- **Search**: `rg -n "DELETE FROM" crates/perfy-store/src` and every UPDATE that sets an indexed column. Each must go
+  through `damaged_key::whole_or_by_row` (`Pass::delete`, `Pass::delete_id`) or `damaged_key::change_row`, treat code
+  779 as a row that stays (the moves), wait for the repair (the compaction), or be listed as not covered in storage.md
+  section 10 (the minute retention and the passes of a bounded history, the relabel, the Ryzen Master repair).
+- **Prevention**: leave the row in place, go on with the others, and report it (`damaged_key::LeftRows`, one line per
+  UTC day, with the reason). Select a row by either copy of its key, since one of them puts it in the range and the
+  other one does not. Use a savepoint per row: the failure can come after other index entries of the row were removed.
+  Try each row once, in the order of the ids, with the deadline asked in between. Never answer the failure with
+  `REINDEX` (BC-3960). Decide a move to quarantine from the records (`quarantine::stays`). Run no delete of rows that
+  are not expired (the compaction) while a key of the table is damaged (`KeyCheck::compacts`). Damage tests change one
+  copy only (`testutil::flip_key_bit` on the closed file), never through SQL.
+- **Regression test**: default tier, perfy-store
+  `damaged_key::tests::a_row_that_either_copy_of_its_start_puts_in_the_day_is_named_when_it_stays`,
+  `the_rows_that_stay_neither_repeat_nor_run_without_an_end`, `every_delete_of_the_raw_retention_goes_row_by_row`;
+  `key_damage_tests::a_damaged_copy_of_a_block_key_costs_no_more_than_before`;
+  `jobs::tests::a_ticks_row_whose_index_entry_alone_is_damaged_leaves_the_raw_retention_going`,
+  `a_chunk_row_whose_record_alone_is_damaged_leaves_the_raw_retention_going`,
+  `a_process_block_whose_record_alone_is_damaged_leaves_the_raw_retention_going`,
+  `an_instance_whose_image_index_entry_alone_is_damaged_leaves_the_raw_retention_going`,
+  `a_row_whose_index_entry_alone_is_damaged_stays_and_the_other_corrupt_rows_are_moved`,
+  `a_row_whose_record_alone_is_damaged_stays_and_reads`,
+  `a_chunk_row_whose_damaged_key_stays_keeps_the_days_in_their_blocks_and_ends_no_job`,
+  `the_blob_rewrite_goes_past_a_row_whose_record_alone_is_damaged`, `the_rows_left_are_reported_once_per_utc_day`;
+  `writer::proc_tests::an_adoption_that_meets_a_damaged_parent_entry_leaves_the_commit_going`; perfy-collector
+  `host::store_watch_tests::the_store_watch_logs_the_rows_left_once_per_day`. Slow tier:
+  `key_damage_tests::slow_no_damaged_bit_costs_more_than_before` and
+  `slow_the_jobs_hide_nothing_that_reads_beside_a_key_not_repaired`.
+- **Instances**:
+  - item 635 (503ea5ab, 28747edc), 2026-12-29, fixed: `jobs::retain` (raw rows), `proc_jobs::delete_day`,
+    `quarantine::move_row_within`, `migrate::rewrite_pass`, `compact::compact_days_within` (not run while a key is
+    damaged), `ProcCatalogue::write_spans`.
+  - Left (storage.md section 10): the minute retention (`jobs::retain`), `retention::run_pass` and
+    `retention::delete_unnamed_images`, which end with the error at every run as before (b546470a, BC-3967); the
+    relabel's deletes (the block keeps its old labels, as before) and the Ryzen Master repair's update of
+    `raw_chunk.id`.
+
+### BC-3934 A defensive refusal at open that turns a harmless or damaged part into a full stop
+
+- **Class**: an open refuses the whole store for an object or a value that the service does not need, or whose damage it
+  tolerates elsewhere. The service then fails at every restart and nothing is recorded or read, where the same store
+  without the check starts. Each column the check reads is one more value whose damage stops the start.
+- **Seen in**: the security review of 503ea5ab (item 632; statsstart-1, confirmed Medium, statsstart-2 and statsreads-1,
+  confirmed Low), 2026-12-29: the schema check read `type` and `tbl_name` of SQLite's automatic-index rows, so one
+  flipped bit there failed every open; a statistics table that differed from the one ANALYZE writes was a foreign
+  object; and every read was refused while a damaged file held statistics. Commit cf1b17cc, the build before, opened and
+  read each of these stores.
+- **Search**: `rg -n "SchemaMismatch|ForeignDatabase|return Err" crates/perfy-store/src/db.rs`, then, for each refusal,
+  which single damaged bit of a genuine store meets it, and whether the store would serve without it.
+- **Prevention**: refuse only what would serve wrong data and what no single damaged bit of a genuine store gives
+  (BC-3801's planted index); read no other column; log the rest and go on (AGENTS.md section 15). Test the check by
+  flipping every bit of the values it could read.
+- **Regression test**: default tier, perfy-store
+  `db::tests::a_damaged_bit_in_the_schema_row_of_an_automatic_index_fails_no_open`,
+  `a_store_with_planner_statistics_opens_and_keeps_them`.
+- **Instances**: item 632 (8d09f8c4), 2026-12-29, fixed before the integration: `db::schema_objects`, the writing and
+  the read-only opens.
+
 ### BC-3940 A word merge of a long table row at an integration that misplaces or duplicates words
 
 - **Class**: the integrations merge the threat model's long rows (TM-91 and TM-93, one line of more than 30,000
@@ -25717,3 +26161,355 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: `pipe.rs` `Op::cancel` (1,465,373 cancelled overlapped reads, worst 0.27 ms); `hid.rs`
     `transfer` (on the source's own watched agent thread, not measured on a device).
   - Open (next step 685): `frametiming/supervisor.rs` `stop_child` joins its readers without a limit.
+
+### BC-3960 An index rebuilt from records that were not checked
+
+- **Class**: a statement fails on an index entry that differs from its row, and the code answers with `REINDEX`, which
+  copies the key of every record, right or wrong. When the record is the damaged copy, the right key existed only in the
+  index and is lost: a row that every read found is found by none. A check that looks only at whether the record's key
+  is free or well formed has the same effect. A rebuild also frees the pages of the old index as its cells name them: a
+  damaged cell can name a page of another table.
+- **Seen in**: the security review of item 635 (keys-1, keys-2), 2026-12-29: 4 h of every series of a group lost to the
+  raw reads, and to the rollups of that day.
+- **Search**: `rg -n "REINDEX" crates`: one place, `key_repair::write`.
+- **Prevention**: compare every row of the table first; rebuild only when every entry reads and the right copy of each
+  one that differs is proven, correct the damaged records in the same transaction, and check before the COMMIT that the
+  index holds exactly the keys and row ids expected. Compare the result with the build before for every single damage,
+  not for chosen ones.
+- **Regression test**: default tier, perfy-store
+  `key_repair::tests::a_table_with_one_key_not_proven_is_left_and_the_others_are_repaired`,
+  `a_record_with_the_key_of_another_row_and_an_entry_are_repaired_together`,
+  `a_kill_in_the_middle_of_a_repair_changes_nothing`; slow tier
+  `slow_two_random_damages_cost_nothing_that_was_read_before_the_check`.
+- **Instances**:
+  - item 635 (8c8870c9, 28747edc), 2026-12-29: an index is rebuilt only inside the proven repair (`key_repair::write`);
+    the rebuild at a failure was found by the review and never reached main.
+
+### BC-3961 A delete by range that trusts an index entry
+
+- **Class**: a DELETE over a range of an indexed column removes the rows whose index entries lie in the range. For a
+  table with a foreign key SQLite compares each entry with its record (code 779); for one without, it deletes the row
+  without comparing, so a damaged entry removes an intact row of any other time. A real of about 8.8e-309 (an integer's
+  serial type 6 to 7) read as a time floors to 0 and names the day 1970-01-01, whose delete finds such an entry.
+- **Seen in**: item 635, 2026-12-29: `retention::days_before` took a real at its floor, so that the history pass would
+  have deleted a recent episode, session, label rollup or System-log event whose entry alone was damaged. Before item
+  635 the read failed instead.
+- **Search**: `rg -n "integer_at|get::<_, i64>|r.get\(" crates/perfy-store/src`, then whether a time read with another
+  type's value (a floor, a cast) reaches a delete, and `rg -n "INDEXED BY" crates/perfy-store/src`.
+- **Prevention**: a stored time that is not an integer names no time (`typed::integer_at`, `typed::time_data!`), in the
+  reads, the marks and the retentions alike.
+- **Regression test**: default tier, perfy-store
+  `retention::tests::a_recent_row_whose_index_entry_is_a_real_is_not_deleted_by_the_history_pass`,
+  `stats::tests::the_tier_span_leaves_a_real_time_out`.
+- **Instances**: item 635 (503ea5ab, 28747edc), 2026-12-29, fixed before the integration. Left: an entry changed to
+  another integer in an expired day is deleted with it, as before item 635.
+
+### BC-3962 A write in a transaction whose read met a corrupt entry
+
+- **Class**: a read inside an explicit transaction meets an entry or a page that does not read and the code handles the
+  error; SQLite has set `SQLITE_CorruptRdOnly` for the transaction, so every later write and the COMMIT fail with
+  SQLITE_CORRUPT (code 11), whichever table they change.
+- **Seen in**: item 635, 2026-12-29: the first version of the repair compared the index inside its transaction, and
+  `REINDEX` then failed.
+- **Search**: `rg -n "DatabaseCorrupt|is_corrupt" crates/perfy-store/src`, then whether the handled read runs between a
+  BEGIN and a write.
+- **Prevention**: read before the transaction, and check in it that what it wrote is what the reads expected.
+- **Regression test**: default tier,
+  `compact::tests::an_index_page_that_does_not_read_stops_the_compaction_and_not_the_daily_job`; slow tier,
+  `key_damage_tests::slow_no_damaged_bit_costs_more_than_before` (serial-type bits 4 to 7 of an entry).
+- **Instances**: item 635 (8c8870c9), 2026-12-29, fixed before the integration.
+
+### BC-3963 A proof from data that a later step moves
+
+- **Class**: a repair takes "it is out of its place" (an order, a neighbour, a count) as proof that a value is the
+  damaged one. Rows written after the damage were placed by the damaged value, so that the right one is now out of
+  place. The test damages a store and repairs it with nothing written in between, where the premise still holds; the
+  program always writes in between.
+- **Seen in**: item 635 (finding keyrepair-1 of the review of 8c8870c9), 2026-12-29: `key_repair::decide` took a
+  record's key for the damaged copy because it did not lie between its neighbours. The block sealed after a damage of a
+  series' newest entry stands before that entry; the repair then wrote the damaged series into the record, and the right
+  copy was gone. Main left both copies. And finding repair-final-3: another row that holds the record's key counted as
+  proof that the record is damaged, while a relabel that did not find the row had stored that other one since.
+- **Search**: each `Right::Entry` in `key_repair.rs`; in other repairs, each comparison with a neighbour, a `max(id)` or
+  a count: which writes happen between the damage and the check?
+- **Prevention**: take a stored value as damaged only from facts that no later write changes (the catalogue, the shape
+  of a block start, an intact row stored before it that holds the key, the rows written in the same transaction); leave
+  it undecided otherwise. Run the damage tests in the order of the service, with blocks sealed between the damage and
+  the check.
+- **Regression test**: default tier, perfy-store
+  `key_repair::tests::a_key_that_nothing_proves_is_left_whatever_was_sealed_after_the_damage`,
+  `a_damaged_entry_is_repaired_after_it_misled_the_blocks_sealed_after_it`,
+  `a_key_held_by_a_row_stored_later_proves_nothing`; `key_damage_tests` (none, one and three seals, a relabel).
+- **Instances**: item 635 (28747edc, b546470a), 2026-12-29, fixed before the integration.
+
+### BC-3964 Maintenance work on the recording thread whose time was measured on another layout
+
+- **Class**: a step on the writer thread runs whole, without the job's deadline and without looking at a stop, on the
+  ground of a measurement whose rows lie in the order in which the step reads them, in the file cache. In a store the
+  rows lie in the order in which they were written, so each read takes another page, on a disk hundreds of times longer;
+  a step that cannot succeed runs again each day.
+- **Seen in**: item 635 (findings keyrepair-2 and -4, operation-2 and -3), 2026-12-29: the comparison and the rebuild of
+  the key repair (2.1 s for 1,000,000 chunks stated from one series of one-byte blobs, written in the order of the
+  index), one scan of the quarantine per row, and 44 MB of sort memory per 1,000,000 rows that no document named.
+- **Search**: `rg -n "execute_batch|REINDEX|NOT INDEXED" crates/perfy-store/src`, and every loop over a table reached
+  from `jobs::steps` that does not ask `Deadline::stop`.
+- **Prevention**: go on under the job's deadline from call to call, looking at the clock at least every few hundred
+  rows; put what must run whole under a limit that interrupts the statement and rolls back (`interrupt::limited`), at a
+  stop too, with a check in the loops between the statements; remember for some days that a step cannot succeed. Measure
+  on rows laid out as the program writes them, on a file outside the cache (opened unbuffered in between), and state the
+  time, the longest pass and the memory.
+- **Regression test**: default tier, perfy-store
+  `key_repair::tests::a_repair_past_its_time_limit_changes_nothing_and_rests`,
+  `a_stop_ends_a_repair_with_nothing_changed`, `a_check_past_its_deadline_goes_on_in_the_next_call`,
+  `a_block_sealed_during_the_comparison_starts_it_again`; slow tier
+  `slow_bench_key_check_of_a_store_laid_out_by_the_jobs`.
+- **Instances**: item 635 (28747edc), 2026-12-29, fixed before the integration.
+
+### BC-3965 One text or one result for two different failures
+
+- **Class**: a list of failures takes every error of a step, and its one text states a cause that holds for some of them
+  only (a read error reported as damaged data); or the line is the same on a later day, and the log, which drops
+  repeats, hides the second event; or a passing condition (a busy file, a full disk, a failed read, a row stored between
+  two passes) counts as the day's result or as damage.
+- **Seen in**: item 635 (findings keyrepair-5, operation-4 and -5), 2026-12-29: "the keys of table X in the store file
+  are damaged and were not repaired" for an I/O error or a catalogue that did not read; the same repair on a later day
+  was not logged; a file locked for a second used up the day's repair.
+- **Search**: each `Vec<(.., String)>` of errors in a report, and each `StoreWatch` field compared without its day.
+- **Prevention**: one variant and one text per case, each true for every error that reaches it; the UTC day with every
+  daily line; a transient error tried again a stated number of times before it counts.
+- **Regression test**: default tier, perfy-store
+  `key_repair::tests::the_line_tells_damaged_keys_from_a_check_that_failed`,
+  `a_damaged_catalogue_is_not_reported_as_damaged_keys`, `a_full_disk_does_not_use_up_the_days_repair`,
+  `a_busy_file_does_not_use_up_the_days_repair`, `a_repair_waits_while_the_disk_is_full`,
+  `a_walk_that_meets_an_error_is_tried_again`, `a_block_sealed_during_the_walk_of_a_sound_store_is_no_damage`,
+  `damaged_key::tests::a_note_alone_does_not_call_the_file_damaged`; perfy-collector
+  `host::store_watch_tests::the_store_watch_logs_the_key_repairs_once_per_line_and_day`.
+- **Instances**: item 635 (28747edc, b546470a), 2026-12-29, fixed before the integration.
+
+### BC-3966 A read added for a rare case whose failure ends the common one
+
+- **Class**: a job whose steps are kept apart (a failed one does not stop the others) reads a value for one of them, or
+  for a check added later, before the first step and with `?`. One damaged row then ends every run before any step. The
+  same inside a step: a table that matters only after a loss (a mark gone, rows stored already) is read on every normal
+  day.
+- **Seen in**: item 635 (finding operation-1), 2026-12-29: `jobs::steps` read the `rollup` and `compact` marks for the
+  check of the keys; 7 of the 8 bits of the serial type of either mark stopped the rollups, the compaction, the
+  aggregates and the retention for good, where main stops one or two steps. The class of BC-700 and of finding keys-3 of
+  the review r2e2. And finding repair-final-2: `proc_jobs::aggregate_days_within` read the quarantine for every day, so
+  a row of it that does not read stopped the process aggregates for good.
+- **Search**: each `?` in `jobs::steps`, `jobs::run_daily_into` and `Writer::run_daily` before the first `settle`.
+- **Prevention**: read it inside the step that owns it, through `settle`; what a check needs of it falls back to the
+  case that checks more. Test the cheap condition that makes a read needed first (the day has stored rows already).
+- **Regression test**: slow tier, `key_damage_tests::slow_no_damaged_bit_costs_more_than_before` (every bit of the marks
+  `rollup`, `compact`, `proc_day`, `label_rollup`, `daily` and `seal/1`); default tier
+  `jobs::tests::a_mark_that_does_not_read_stops_its_own_step_only`,
+  `a_quarantine_that_does_not_read_leaves_the_process_aggregates_going`.
+- **Instances**: item 635 (28747edc, b546470a), 2026-12-29, fixed before the integration: `jobs::steps`,
+  `proc_jobs::aggregate_days_within`.
+
+### BC-3967 Work listed from the rows, with a row that stays, under a budget
+
+- **Class**: a pass lists its units of work from the rows still stored, not from a mark, and stops at a time budget
+  after at least one unit. A row that the pass leaves in place (a damaged key, a refused delete) then puts its unit
+  first in every call; when that unit takes the budget, the next one is never reached. The job stays pending, runs again
+  at once and never ends, without an error or a log line.
+- **Seen in**: item 635 (finding repair-final-1), 2026-12-29: `retention::run_pass` with a bounded history. One flipped
+  bit in the key of an hour rollup made the row by row delete scan the whole `rollup` table in each call. The comparison
+  with the build before ran the default policy only, which has no history passes, and each job in one call.
+- **Search**: each loop that asks `Deadline::stop` in `perfy-store`: does its next call start after the units done (a
+  mark, a cursor), also for a unit whose rows stayed? `jobs::retain` goes by its marks.
+- **Prevention**: go by a mark or a cursor, or end with the error at a unit that cannot be finished. Run the damage
+  tests under every kind of policy (bounded history, a budget of zero) and count the jobs that end.
+- **Regression test**: default tier, perfy-store
+  `jobs::tests::a_damaged_key_of_an_expired_row_lets_the_job_end_in_every_tier`,
+  `key_damage_tests::a_damaged_copy_of_a_block_key_costs_no_more_than_before`; slow tier
+  `key_damage_tests::slow_no_damaged_bit_costs_more_than_before` (bounded history, one unit of work per call).
+- **Instances**: item 635 (28747edc), 2026-12-29, fixed before the integration (b546470a). Left as in the build before,
+  in storage.md as a residual: an entry of the hour rollups' index that names a series or a row that does not exist,
+  over which the delete passes without an error (11 of the damaged bits measured); only a day that takes the whole
+  budget of 200 ms then blocks the next one.
+
+### BC-3970 A notation shown to the reader whose key is only in a design document
+
+- **Class**: a page shows text in a notation (tags, symbols, formulas) that only a design document defines, so the
+  reader cannot read it.
+- **Seen in**: the live text audit of 2026-12-23 (A-19), item 623: the [PAL], [MS], [G], [P], S~ and "ramp a..b" of the
+  Explain trace on Bottlenecks, defined in analytics.md only.
+- **Search**: raw texts of the analysis shown as they are (`rg -n "monospace\(\)" crates/perfy/src/ui`). For each
+  notation, check for a key on the same screen.
+- **Prevention**: a key beside the text, tied by a test to the tags the code writes.
+- **Regression test**: default tier, perfy `timeline::tests::the_trace_key_names_the_tags_the_code_writes`,
+  `a_trace_holds_what_its_key_explains`; `ui_timeline`
+  `the_opened_trace_has_the_key_of_its_notation_above_it_in_both_themes`.
+- **Instances**:
+  - item 623 (4872399d), 2026-12-29, fixed: `timeline::TRACE_KEY`, one line above the unfolded trace.
+  - Kept: `perfy-collector query explain` prints the same trace without a key.
+
+### BC-3971 A state whose cause is known, shown without it in the compact form
+
+- **Class**: a list row shows a state word, and the cause shows only once the row is opened. The function that picks the
+  row's reason has no arm for that state.
+- **Seen in**: the live text audit of 2026-12-23 (R-B-15), item 623: `components::reason` returned nothing for Not
+  checked.
+- **Search**: functions that choose a row's reason from a state (`rg -n "fn reason" crates/perfy/src/ui/pages`). Check
+  that each state gives a line or is documented as having none, and that what the line says of the row's values comes
+  from those values, not from the state of a source.
+- **Prevention**: an exhaustive `match` over the state, and a short reason made together with the full line; "partly
+  read" or "not read" is decided when the row is drawn, by the test of its key values (`values::shows_a_value`).
+- **Regression test**: default tier, `ui_support` `a_not_checked_row_says_why_until_it_is_open_in_both_themes`,
+  `a_not_checked_row_is_partly_read_only_beside_a_current_value_in_both_themes`;
+  `ui::support::tests::every_cause_of_a_not_checked_component_gives_one_sentence_of_its_open_row`.
+- **Instances**:
+  - item 623 (570961c9), 2026-12-29, fixed: `components::reason`.
+  - item 623's review (4bf2a30d), 2026-12-29, fixed: the new line took "Partly read now" or "Not read now" from the
+    state of the row's sources, so it said "Not read now" beside a fan speed that a Degraded PawnIO still gave, and
+    "Partly read now" on a row without a value; the open row's line of a Degraded source had the same fault
+    (`support::degraded_values`).
+
+### BC-3972 A range of one day written with both of its ends
+
+- **Class**: a sentence writes "from A to B" with dates only. When both ends fall on one day it reads "from D to D".
+- **Seen in**: the live text audit of 2026-12-23 (R-B-24), item 623: Advice on a store a few hours old read "None from
+  2026-12-23 to 2026-12-23".
+- **Search**: `rg -n "\{\w*\} to \{\w*\}" crates` where the arguments are dates (`\.date\(`, `Date::of`), and the dates
+  of single events beside such a range.
+- **Prevention**: `advice::none_dates` and `period_dates` in the window, `advice::date::days_text` in the analysis, with
+  `date::one_day` for the events of the range. The day is the reader's in the window, UTC in the analysis.
+- **Regression test**: default tier, `ui_advice`
+  `empty_lists_of_a_one_day_store_name_the_day_and_when_perfy_began_in_both_themes`,
+  `a_one_day_period_reads_as_one_date_in_both_themes`; perfy-analyze `the_days_of_one_date_are_named_once`,
+  `the_events_of_a_log_that_began_today_name_the_day_once`, `d4_names_the_day_of_a_log_that_began_today_once`.
+- **Instances**:
+  - item 623 (f16fb0ad), 2026-12-29, fixed: Advice's empty lists, "Period read", the hover text of "Show in
+    Measurements", D4 and D15 on a System log younger than a day.
+  - item 623's review (531e21e8), 2026-12-29, fixed: D4 and D15 repeated the day of a one-day log beside its events ("1
+    stop error (on 2026-11-22) ... on 2026-11-22").
+  - Already correct: `workload_history::range_text` (LE-27), `EpisodeDays::measured_text`, the trend sentences (each
+    half holds at least two days).
+
+### BC-3976 A statement that validates a whole table fails for one damaged row or page
+
+- **Class**: a schema step, or another statement that every start must pass, makes SQLite validate every row of a table
+  (ALTER TABLE ADD COLUMN on a STRICT table or one with a CHECK runs `pragma_quick_check`). One value of a wrong type, a
+  NULL, a broken CHECK or a damaged page fails it, at every start, for data the service does not need. A record that
+  does not read passes it without an error and then fails each reader of the table.
+- **Seen in**: item 529's step from v2 to v3, 2026-12-29: of the 2,104 single bits of two quarantine root pages, 896
+  failed it with `store-migrate-failed` at every start, while the installer refuses a downgrade, and 235 left a row on
+  which every reader of raw rows failed.
+- **Search**: `rg -n "ALTER TABLE|CREATE (UNIQUE )?INDEX|quick_check|REINDEX|VACUUM" crates/perfy-store/src`; for each
+  statement of `SCHEMA_STEPS` or of a start, ask what one damaged row, one unreadable record, one damaged page and one
+  read error of the disk do to it.
+- **Prevention**: the plain statement first, then a read that every record parses. On a refusal or SQLITE_CORRUPT from
+  these statements alone, a second transaction renames the table, which reads no page of it, and copies what reads from
+  a read-only connection; never a repair in place. The old table is dropped only when its pages are sound, no page or
+  record failed the first way, every row was copied, and each damaged row had one damaged value, restored from its
+  bytes; when in doubt it stays. A read error is no damage: SQLite ends the transaction by itself after one, so check
+  `is_autocommit` before `user_version` and before COMMIT, fail, and leave the file unchanged. While a damaged table
+  stays, run no incremental vacuum and check the other tables one by one.
+- **Regression test**: default tier, perfy-store `quarantine_step::tests::`
+  `a_store_moves_with_bits_of_its_quarantine_root_flipped`, `a_row_whose_record_does_not_read_is_left_in_the_old_table`,
+  `a_record_that_reads_with_other_values_keeps_the_old_table`,
+  `a_quarantine_page_that_does_not_read_is_set_aside_with_its_table`,
+  `a_read_error_in_any_read_fails_the_step_and_leaves_the_file_unchanged`,
+  `a_step_whose_transaction_ends_or_does_not_commit_replaces_no_table`; perfy-collector
+  `host::fault_tests::os_a_host_started_on_a_v2_store_with_a_damaged_quarantine_serves`; slow tier, every bit:
+  `slow_a_store_moves_with_any_one_bit_of_its_quarantine_root_flipped`.
+- **Instances**:
+  - item 529 (5247b86c), 2026-12-29, fixed: the step to v3. Its earlier forms, never on main, repaired the table in
+    place and went on after a read error, which could leave a store that no build opens; dropped the old table when a
+    flipped bit in a record's header had made a row read with other values; and read the whole index of `raw_ticks`
+    only for a mark, so that a sector there could fail the step.
+  - item 529 (5247b86c), 2026-12-29, fixed: the daily repair of the keys took the absence of a raw row, which only the
+    table set aside still held, as the proof of a key (`key_repair::beside`, `quarantine_step::may_hold`; test
+    `key_repair::tests::a_row_that_a_quarantine_set_aside_may_hold_proves_no_key`).
+  - Checked: the steps to v1 and v2 read no row.
+  - Open (next step 695): a page of the table that never reads still fails every start.
+  - Open (next step 696): of two rows damaged in two particular ways, one is copied with other
+    values and the old table is dropped.
+
+### BC-3977 An UPDATE refused for a damaged value in a column it does not set
+
+- **Class**: an UPDATE (or the DO UPDATE of an upsert) of a STRICT table checks the type of every column of the row, so
+  a value of a wrong type in a column the statement does not name refuses it, each time. A pass or a commit that ends at
+  the error never gets past that row.
+- **Seen in**: item 529, 2026-12-29, `migrate::rewrite_pass`: "cannot store REAL value in INTEGER column
+  proc_block.row_count" ended the blob rewrite in every run.
+- **Search**: `rg -n "UPDATE |DO UPDATE" crates/perfy-store/src`; for each, what a SQLITE_CONSTRAINT_DATATYPE of one row
+  ends.
+- **Prevention**: the refusal concerns one row: leave it, count it and go on, or set the damaged column in the same
+  statement.
+- **Regression test**: default tier, perfy-store `migrate::tests::one_damaged_row_does_not_stop_the_blob_rewrite`.
+- **Instances**:
+  - item 529 (5247b86c), 2026-12-29, fixed: the blob rewrite leaves such a row with its older blob, which every build
+    decodes.
+  - Open (next step 697): the stage commit's update of a live `proc_instance` row; the upsert of
+    `entity.last_seen` when `first_seen` is damaged (that entity's series are refused).
+
+### BC-3980 A side table that says what is missing, whose read error fails every read of the data it annotates
+
+- **Class**: a table lists the parts of the data that are unknown and is empty in an ordinary store. Each reader passes
+  its read error on, so one damaged page of it fails reads over ranges it says nothing about. It differs from BC-3043 in
+  that falling back to "nothing listed" would read unknown data as good (BC-977).
+- **Seen in**: security review quarantine-readers-1, 2026-12-29: `quarantine` since schema v3. The label rollup of every
+  daily job failed, and with it the raw retention, and so did every Timeline, Advice, Compare and Explain request.
+- **Search**: the readers of `quarantine` (`rg -n "quarantine::|quarantined" crates/perfy-store/src
+  crates/perfy-collector/src`) and of any table that annotates another.
+- **Prevention**: a second record of the same fact, written in the same transaction (here the move's event). Around it,
+  what is no longer stored counts as unknown. Pass on interrupts, a busy database and other errors. An I/O error may be
+  gone at the next read: only an answer that is not stored takes it as damage, while a job that stores its answer fails
+  and reads again at its next pass. Report the table once per day.
+- **Regression test**: default tier, perfy-store `quarantine_events::tests`,
+  `label_rollup::tests::a_quarantine_page_that_does_not_read_leaves_the_label_rollup_and_the_raw_retention_going`;
+  perfy-collector `compare_cmd::tests::a_quarantine_page_that_does_not_read_changes_no_answer`.
+- **Instances**:
+  - item 635 (eaac0174), 2026-12-29, fixed: the readers of `quarantine`.
+  - second review (4ff87029), 2026-12-29, fixed: one I/O error counted as a damaged table, and the daily job stored the
+    day's label rollups without hours that were never moved.
+
+### BC-3981 A read that can meet a damaged page made inside a write transaction
+
+- **Class**: a tolerated SQLITE_CORRUPT inside an explicit transaction makes SQLite refuse every later write of that
+  transaction, so the fallback changes nothing and the commit fails.
+- **Seen in**: item 635's quarantine readers, 2026-12-29: the daily label rollup read the quarantine table inside its
+  write transaction, and went on without it only to fail at its commit.
+- **Search**: tolerated store errors inside a `Transaction` (`rg -n "is_damage|does_not_read|is_corrupt_index"
+  crates/perfy-store/src`).
+- **Prevention**: read before the transaction, or roll back and run it again without the statement
+  (`Writer::seal_inner`).
+- **Regression test**: default tier, perfy-store
+  `label_rollup::tests::a_quarantine_page_that_does_not_read_leaves_the_label_rollup_and_the_raw_retention_going`,
+  `stage_rows::tests::one_damaged_stage_row_number_costs_no_other_row`.
+- **Instances**: item 631 (3fbf95f7; the seal) and item 635 (eaac0174; `label_rollup::completed_day`, `relabel::apply`,
+  `rmsdk_repair::apply_day`), 2026-12-29, fixed.
+
+### BC-3982 A delete of a damaged row that damages the row beside it
+
+- **Class**: SQLite takes a cell's size and its overflow page from the length of the row number's varint. A flipped bit
+  that makes the number a byte longer or shorter gives a wrong size, and the delete frees a byte of the neighbouring
+  cell, or pages of another table.
+- **Seen in**: item 631's test of every bit of every stage row number, 2026-12-29: moving a refused last stage row to
+  quarantine made the row before it unreadable at the next insert.
+- **Search**: `rg -n "move_row|DELETE FROM .* WHERE id" crates/perfy-store/src`.
+- **Prevention**: delete a row that does not decode only when its number fits between its neighbours', or has 9 bytes,
+  which no flipped bit gives one of the writer's numbers (`stage_rows::number_fits`); otherwise leave it and log it.
+- **Regression test**: default tier, perfy-store
+  `stage_rows::tests::one_damaged_stage_row_number_costs_no_other_row`; slow tier
+  `slow_every_bit_of_every_stage_row_number`.
+- **Instances**:
+  - item 631 (3fbf95f7, 4ff87029), 2026-12-29, fixed: the writer's replay of the stage rows.
+  - Open (next step 699): the moves of the other tables, and a damaged payload size.
+
+### BC-3983 A retry that works only while a cache still holds what the first attempt loaded
+
+- **Class**: a second attempt after an error goes through because the first one left its data in a cache, so it works at
+  the sizes that a test uses and fails at every size above the cache.
+- **Seen in**: security review stagewalk-1, 2026-12-29 (perfy-store `stage_rows::for_each`): `cell_size_check` refuses a
+  page each time SQLite loads it. The walk's second try passed while the page was in the page cache, and with more than
+  about 480 pages of stage rows every start failed.
+- **Search**: second attempts after an SQLite error, with
+  (`rg -n "failed_at|once more|try again|TRIES" crates/perfy-store/src`).
+- **Prevention**: change the condition that failed (here, the check off from the first damage on) instead of asking
+  again, and test the retry with a cache smaller than the data (`PRAGMA cache_size`, 4 pages).
+- **Regression test**: default tier, perfy-store `stage_rows::tests`; slow tier
+  `slow_every_bit_of_every_stage_row_number`.
+- **Instances**: item 631 (4ff87029), 2026-12-29, fixed before the integration.
