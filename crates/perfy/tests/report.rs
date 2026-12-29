@@ -928,6 +928,61 @@ fn os_a_replayed_week_gives_the_report_golden_through_the_pipe() {
     golden("report-replayed-week.md", &text);
 }
 
+/// The line that the box of a window without OpenGL gives (item 266, `ui::start::REPORT_COMMAND`), run by Windows
+/// PowerShell as a user pastes it: the quoted program path runs, `$HOME` names the user's profile folder (here a
+/// folder of the test's own) and the report lands there under the name the box gives. Only the program (the binary
+/// under test for the installed one) and the pipe differ.
+#[test]
+fn os_the_start_failure_boxs_line_writes_the_report_from_windows_powershell() {
+    let dir = TempDir::new("report-box-line");
+    let data = dir.0.join("data");
+    keep_everything(&data);
+    let name = perfy_ipc::name::test_name();
+    let mut host = Command::new(collector_exe())
+        .arg("--console")
+        .arg("--data-dir")
+        .arg(&data)
+        .args(["--pipe", &name, "--source", "none", "--interval-s", "3600"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the collector starts");
+    wait_for(&mut host, "listening", Duration::from_secs(30));
+    let line = format!(
+        "{} --pipe {name}",
+        perfy::ui::start::REPORT_COMMAND.replace(
+            r"C:\Program Files\Perfy\perfy.exe",
+            env!("CARGO_BIN_EXE_perfy")
+        )
+    );
+    // `$HOME` follows USERPROFILE. If it did not, the line would write in the real profile: it does not run then.
+    let home = dir.0.display().to_string();
+    let line = format!("if ($HOME -ne '{home}') {{ throw 'another profile folder' }}; {line}");
+    let root = std::env::var("SystemRoot").expect("the Windows folder");
+    let out = Command::new(format!(
+        r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe"
+    ))
+    .env("APPDATA", dir.0.join("appdata"))
+    .env("USERPROFILE", &home)
+    .args(["-NoProfile", "-NonInteractive", "-Command", &line])
+    .stdin(Stdio::null())
+    .output()
+    .expect("PowerShell starts");
+    if let Some(stdin) = host.stdin.as_mut() {
+        let _ = writeln!(stdin, "q");
+    }
+    let _ = host.wait();
+    let written = std::fs::read_to_string(dir.0.join(perfy::ui::start::REPORT_FILE));
+    assert!(
+        written
+            .as_ref()
+            .is_ok_and(|report| report.starts_with("# Perfy report\n")),
+        "{written:?}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// DEC-248: the agent lists its GPU libraries as ok whether or not their vendor's GPU exists; an advice report of an
 /// Intel and NVIDIA computer said `adlx: ok` and `adl: ok`. The appendix's sources now say `not used: no AMD GPU` (or
 /// `no NVIDIA GPU`) from the inventory's GPU vendor IDs, as the Hardware support card asks a library only for a GPU of

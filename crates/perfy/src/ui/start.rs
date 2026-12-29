@@ -7,18 +7,20 @@
 //! can do, whether Perfy's service keeps recording, and the error as a technical detail. [`run_window`] runs eframe
 //! and records how far the window got ([`Stage`]); [`outcome`] makes the line and the box from the stage, the part
 //! that failed ([`Part`]), where a panic happened ([`Origin`], from the source file that the panic hook of
-//! [`record_panics`] recorded) and the state of the PC ([`Situation`]: the service, a Remote Desktop session). The
-//! tests run them with stand-ins for eframe's run, for the queries and for the box.
+//! [`record_panics`] recorded) and the state of the PC ([`Situation`]: the service, a Remote Desktop session, a
+//! virtual machine). The tests run them with stand-ins for eframe's run, for the queries and for the box.
 //!
 //! The refusal of the OpenGL library override ([`override_refusal`]) comes before eframe: it gets a box only when the
 //! process has no standard error ([`has_std_error`]), as a Start-menu start has none.
 //!
-//! The window has one renderer, eframe's glow (OpenGL) backend: the `wgpu` feature is off (ui.md section 8), so no
-//! second renderer is tried.
+//! The window has one renderer, eframe's glow (OpenGL) backend: the `wgpu` feature is off (ui.md section 8, DEC-262),
+//! so no second renderer is tried. The box of graphics that did not start therefore has to get the user to a working
+//! OpenGL ([`graphics_start`]) and, until then, to a report without the window ([`REPORT_COMMAND`]).
 
 use crate::ui::GL_LIBRARY_OVERRIDE;
 use crate::ui::source_names::TECHNICAL_DETAIL;
 use perfy_model::sanitize::{self, Redaction};
+use perfy_win::smbios::Table;
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -44,6 +46,24 @@ pub const OPENGL_VERSION_ERROR: &str = "egui_glow requires opengl 2.0+";
 
 /// Perfy's issue page, where the box of a window stopped by a panic in Perfy's code asks the user to report it.
 pub const ISSUE_PAGE: &str = "https://github.com/fschwebel/Perfy/issues";
+
+/// The line that the box of graphics that did not start gives for a report without the window, while the service runs:
+/// for PowerShell (a quoted program path needs `&` there), as `perfy.exe` is not on PATH. `$HOME` is the user's
+/// profile folder, which always exists (Documents can have moved to OneDrive); `--out` takes only an absolute path to
+/// a new file, and a `.txt` file opens in Notepad.
+pub const REPORT_COMMAND: &str =
+    r#"& "C:\Program Files\Perfy\perfy.exe" report --out "$HOME\Perfy-report.txt""#;
+
+/// The file that [`REPORT_COMMAND`] writes in the user's profile folder.
+pub const REPORT_FILE: &str = "Perfy-report.txt";
+
+/// Where Windows 11's Settings app lists the drivers that Windows Update does not install by itself, under its Windows
+/// Update page, by the names the pages show.
+const DRIVER_UPDATES: &str = "Advanced options, Optional updates, Driver updates";
+
+/// Microsoft's OpenGL on Direct3D 12, by its name in the Microsoft Store: it serves programs that use OpenGL 3.3 and
+/// earlier on a PC without an OpenGL driver, and is not used where a driver has its own OpenGL (ui.md section 1.3).
+const COMPATIBILITY_PACK: &str = "\"OpenCL, OpenGL, and Vulkan Compatibility Pack\"";
 
 /// How far the window got before its run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,29 +411,75 @@ impl Service {
     }
 }
 
+/// SMBIOS type 1, "System Information", and the offsets of its manufacturer and product name (string numbers). The
+/// serial number (0x07) and the UUID (0x08) of the same structure are not read.
+const SYSTEM_INFORMATION: u8 = 1;
+const SYSTEM_MANUFACTURER: usize = 0x04;
+const SYSTEM_PRODUCT: usize = 0x05;
+
+/// The virtual machine that Windows runs in, when its firmware names one whose way to OpenGL 2 the box can give.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Machine {
+    VirtualBox,
+    VMware,
+    /// Hyper-V, which Windows Sandbox and Azure use too.
+    HyperV,
+    /// A PC, another virtual machine, or a firmware table that cannot be read.
+    Other,
+}
+
+impl Machine {
+    /// The machine that this PC's SMBIOS table names (`GetSystemFirmwareTable`: a copy of a table that Windows keeps,
+    /// open to every user).
+    pub fn query() -> Machine {
+        perfy_win::smbios::table().map_or(Machine::Other, |table| Machine::of(&table))
+    }
+
+    /// The machine that `table` names in its first "System Information" structure.
+    pub fn of(table: &Table) -> Machine {
+        let Some(system) = table.of_kind(SYSTEM_INFORMATION).next() else {
+            return Machine::Other;
+        };
+        let maker = system.string(SYSTEM_MANUFACTURER).unwrap_or_default();
+        match system.string(SYSTEM_PRODUCT).unwrap_or_default() {
+            "VirtualBox" => Machine::VirtualBox,
+            "Virtual Machine" if maker == "Microsoft Corporation" => Machine::HyperV,
+            // "VMware Virtual Platform", or "VMware20,1" with the virtual hardware's version.
+            product if product.starts_with("VMware") => Machine::VMware,
+            _ => Machine::Other,
+        }
+    }
+}
+
 /// The state of the PC that the box speaks of, read only once the window failed ([`outcome`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Situation {
     /// Perfy's service.
     pub service: Service,
     /// Whether this process runs in a Remote Desktop session, where Windows can give the window its OpenGL 1.1 alone.
+    /// The enhanced session of a Hyper-V virtual machine and Windows Sandbox are such sessions too.
     pub remote: bool,
+    /// The virtual machine that Windows runs in.
+    pub machine: Machine,
 }
 
 impl Situation {
-    /// The service's state ([`Service::query`]) and the session's (`perfy_win::session::is_remote_session`).
+    /// The service's state ([`Service::query`]), the session's (`perfy_win::session::is_remote_session`) and the
+    /// machine ([`Machine::query`]).
     pub fn query() -> Situation {
         Situation {
             service: Service::query(),
             remote: perfy_win::session::is_remote_session(),
+            machine: Machine::query(),
         }
     }
 
-    /// On the PC's own screen, with the service in `service`'s state.
+    /// On a PC's own screen, with the service in `service`'s state.
     pub fn local(service: Service) -> Situation {
         Situation {
             service,
             remote: false,
+            machine: Machine::Other,
         }
     }
 }
@@ -650,52 +716,140 @@ pub fn outcome(
     })
 }
 
+/// `steps` numbered in the order to follow them, one paragraph.
+fn numbered(steps: &[String]) -> String {
+    let lines: Vec<String> = (1_u32..)
+        .zip(steps)
+        .map(|(n, step)| format!("{n}. {step}"))
+        .collect();
+    lines.join("\n")
+}
+
+/// The first two paragraphs of the box for graphics that did not start: what happened, and what to do, the most
+/// likely step first. `old_opengl`: egui_glow refused an OpenGL older than 2.0 ([`OPENGL_VERSION_ERROR`]), the one
+/// failure whose cause is known. Any other can come from a driver that serves the session, so its text states no
+/// cause, and leaves out the compatibility pack, which Windows does not use where a driver has its own OpenGL.
+fn graphics_start(old_opengl: bool, situation: Situation) -> (String, String) {
+    let needs = "OpenGL 2 or newer, a graphics feature that";
+    let open = format!("open {SHORTCUT} again from the Start menu");
+    let pack = format!("install the free {COMPATIBILITY_PACK} from the Microsoft Store");
+    match situation.machine {
+        // On its own screen and in an enhanced session alike, so the session does not matter here.
+        Machine::HyperV if old_opengl => {
+            return (
+                format!(
+                    "The Perfy window cannot open: it needs {needs} Hyper-V normally does not provide, and Hyper-V \
+                     Manager has no setting for it."
+                ),
+                numbered(&[
+                    format!("In this virtual machine, {pack}, which can add the missing OpenGL."),
+                    format!("Open {SHORTCUT} again from the Start menu."),
+                ]),
+            );
+        }
+        _ if old_opengl && situation.remote => {
+            return (
+                format!(
+                    "The Perfy window cannot open in this Remote Desktop session: it needs {needs} Windows does not \
+                     provide in this session."
+                ),
+                format!(
+                    "Open {SHORTCUT} from the Start menu on the PC's own screen, not through Remote Desktop."
+                ),
+            );
+        }
+        _ => {}
+    }
+    let source = match situation.machine {
+        _ if situation.remote => "Windows may not provide in a Remote Desktop session",
+        Machine::VirtualBox => "VirtualBox normally provides only with 3D acceleration on",
+        Machine::VMware => "VMware normally provides only with 3D acceleration on",
+        Machine::HyperV | Machine::Other => "normally comes with the graphics card's driver",
+    };
+    let what = if old_opengl {
+        format!(
+            "The Perfy window cannot open: it needs {needs} {source}. Windows has only an older version here."
+        )
+    } else {
+        format!(
+            "The Perfy window could not open, because its graphics did not start. It needs {needs} {source}."
+        )
+    };
+    let mut steps = Vec::new();
+    if situation.remote {
+        steps.push(format!(
+            "Open {SHORTCUT} on the PC's own screen, not through Remote Desktop. If the window does not open there \
+             either, follow the next steps."
+        ));
+    }
+    let restarted = format!("Start the virtual machine, then {open}.");
+    match situation.machine {
+        Machine::VirtualBox => steps.extend([
+            "In this virtual machine, install VirtualBox's Guest Additions (menu Devices, Insert Guest Additions CD \
+             Image)."
+                .to_owned(),
+            "Shut down the virtual machine, select it in VirtualBox, open Settings, Display, Screen and turn on 3D \
+             Acceleration (click Expert if it is not listed)."
+                .to_owned(),
+            restarted,
+        ]),
+        Machine::VMware => steps.extend([
+            "In this virtual machine, install the latest VMware Tools (in VMware Workstation, menu VM, Install \
+             VMware Tools)."
+                .to_owned(),
+            "Shut down the virtual machine, open its Settings, Hardware, Display in VMware Workstation and select \
+             \"Accelerate 3D graphics\"."
+                .to_owned(),
+            restarted,
+        ]),
+        Machine::HyperV | Machine::Other => {
+            steps.extend([
+                format!(
+                    "In Settings, Windows Update, click \"Check for updates\", then install the graphics driver \
+                     listed under {DRIVER_UPDATES}. If none is listed, get it from the website of your PC's or \
+                     graphics card's maker."
+                ),
+                format!("Restart the PC, then {open}."),
+            ]);
+            if old_opengl {
+                steps.push(format!(
+                    "If the window still cannot open, {pack} and open {SHORTCUT} again."
+                ));
+            }
+        }
+    }
+    (what, numbered(&steps))
+}
+
 /// The box for a run that ended at `stage` on `failure`: what happened, what the user can do, what Perfy's service
 /// does meanwhile, and the failure's text as a technical detail ([`detail`]). Only a failure of the graphics while the
-/// renderer starts is put down to the graphics, and egui_glow's version error in a Remote Desktop session to the
-/// session ([`OPENGL_VERSION_ERROR`]); a window that stopped while it ran gets the advice of [`again`]; the service
-/// is said to keep recording only while it has a process.
+/// renderer starts is put down to the graphics ([`graphics_start`]), and egui_glow's version error to a missing
+/// OpenGL 2 ([`OPENGL_VERSION_ERROR`]); a window that stopped while it ran gets the advice of [`again`]; the service
+/// is said to keep recording only while it has a process, and only then does the box of graphics that did not start
+/// give the line for a report without the window ([`REPORT_COMMAND`]), which the service answers.
 pub fn notice(
     stage: Stage,
     failure: &Failure,
     situation: Situation,
     redaction: &Redaction,
 ) -> Notice {
-    let driver = "the latest driver for your graphics card, from Windows Update or from the website of your PC's \
-                  or graphics card's maker";
     let open = format!("Open {SHORTCUT} again from the Start menu.");
+    let no_graphics = (stage, failure.part) == (Stage::Renderer, Part::Graphics);
     let (what, todo) = match (stage, failure.part) {
-        // Only egui_glow's version error proves the cause; another graphics failure in a Remote Desktop session can
-        // come from a driver that serves the session, so its box keeps the driver advice after the session's step.
-        (Stage::Renderer, Part::Graphics)
-            if situation.remote && failure.text.contains(OPENGL_VERSION_ERROR) =>
-        {
-            (
-                "The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 \
-                 graphics here.",
-                format!("Open {SHORTCUT} on the PC's own screen."),
-            )
+        (Stage::Renderer, Part::Graphics) => {
+            graphics_start(failure.text.contains(OPENGL_VERSION_ERROR), situation)
         }
-        (Stage::Renderer, Part::Graphics) if situation.remote => (
-            "The Perfy window could not start, because its graphics (OpenGL) did not start.",
-            format!(
-                "In a Remote Desktop session, Windows can give it no OpenGL 2 graphics: open {SHORTCUT} on the PC's \
-                 own screen. If the window does not start there either, install {driver}, then open {SHORTCUT} \
-                 again from the Start menu."
-            ),
-        ),
-        (Stage::Renderer, Part::Graphics) => (
-            "The Perfy window could not start, because its graphics (OpenGL) did not start.",
-            format!(
-                "Install {driver}. In a virtual machine, turn on its 3D graphics acceleration, if it has that \
-                 setting. Then open {SHORTCUT} again from the Start menu."
-            ),
-        ),
-        (Stage::Renderer | Stage::Application, _) => ("The Perfy window could not start.", open),
+        (Stage::Renderer | Stage::Application, _) => {
+            ("The Perfy window could not start.".to_owned(), open)
+        }
         (Stage::Running, part) => (
-            "The Perfy window stopped.",
+            "The Perfy window stopped.".to_owned(),
             match again(part, failure.origin) {
-                Again::Driver => format!("{open} If the window stops again, install {driver}."),
+                Again::Driver => format!(
+                    "{open} If the window stops again, install the latest driver for your graphics card, from the \
+                     website of your PC's or graphics card's maker or from Settings, Windows Update, \
+                     {DRIVER_UPDATES}."
+                ),
                 Again::Report => format!(
                     "{open} If the window stops again, report the problem on Perfy's issue page on GitHub, \
                      {ISSUE_PAGE}, with the technical detail below (Ctrl+C copies the text of this box)."
@@ -705,20 +859,30 @@ pub fn notice(
         ),
     };
     let service = match situation.service {
-        Service::Running => Some(
-            "Perfy's service does not need the window: it will keep recording in the background.",
-        ),
+        Service::Running => {
+            let records = "Perfy's service does not need the window: it will keep recording in the background.";
+            Some(if no_graphics {
+                format!(
+                    "{records} To write a report to {REPORT_FILE} in your user folder, open Windows PowerShell from \
+                     the Start menu, paste the next line (Ctrl+C copies the text of this box) and press \
+                     Enter:\n{REPORT_COMMAND}"
+                )
+            } else {
+                records.to_owned()
+            })
+        }
         Service::NotRunning => Some(
             "The Perfy service is not running, so nothing is being recorded. Start it in Services (service \
-             \"Perfy\") or restart the computer.",
+             \"Perfy\") or restart the computer."
+                .to_owned(),
         ),
         Service::Unknown => None,
     };
     let detail = format!("{TECHNICAL_DETAIL}: {}", detail(&failure.text, redaction));
     let paragraphs: Vec<&str> = [
-        Some(what),
+        Some(what.as_str()),
         Some(todo.as_str()),
-        service,
+        service.as_deref(),
         Some(detail.as_str()),
     ]
     .into_iter()
@@ -833,47 +997,314 @@ mod tests {
         }
     }
 
-    /// The graphics did not start on the PC's own screen (S-F13: a driver without OpenGL 2, a virtual machine without
-    /// 3D acceleration): the box says so, names the graphics driver, a virtual machine's 3D acceleration and the
-    /// Start-menu shortcut, and that the service records on.
+    /// egui_glow's refusal of Windows' own OpenGL 1.1, and a graphics failure whose cause is not known.
+    const OLD_OPENGL: &str = "OpenGL: egui_glow requires opengl 2.0+.";
+    const OTHER_GRAPHICS: &str = "OpenGL: the context could not be made current";
+
+    /// The service's paragraph of the box of graphics that did not start, while the service runs.
+    const RECORDS_AND_REPORT: &str = "Perfy's service does not need the window: it will keep recording in the background. \
+         To write a report to Perfy-report.txt in your user folder, open Windows PowerShell from the Start menu, paste \
+         the next line (Ctrl+C copies the text of this box) and press Enter:\n\
+         & \"C:\\Program Files\\Perfy\\perfy.exe\" report --out \"$HOME\\Perfy-report.txt\"";
+
+    /// The driver steps on a PC.
+    const DRIVER_STEP: &str = "In Settings, Windows Update, click \"Check for updates\", then install the graphics \
+         driver listed under Advanced options, Optional updates, Driver updates. If none is listed, get it from the \
+         website of your PC's or graphics card's maker.";
+
+    /// The box of graphics that did not start with `error`, the service running.
+    fn no_graphics(error: &str, remote: bool, machine: Machine) -> String {
+        let situation = Situation {
+            service: Service::Running,
+            remote,
+            machine,
+        };
+        notice(
+            Stage::Renderer,
+            &failed(Part::Graphics, error),
+            situation,
+            &redaction(),
+        )
+        .text
+    }
+
+    /// The whole box: what happened, the steps, the service's paragraph and the technical detail.
+    fn whole(what: &str, steps: &str, error: &str) -> String {
+        format!("{what}\n\n{steps}\n\n{RECORDS_AND_REPORT}\n\nTechnical detail: {error}")
+    }
+
+    /// Windows has only its own OpenGL 1.1 on the PC's own screen (S-F13: no graphics driver, or one without OpenGL
+    /// 2): the box says what the window needs and gives the driver's steps, then Microsoft's compatibility pack, which
+    /// serves a PC without an OpenGL driver.
     #[test]
     fn a_renderer_whose_graphics_did_not_start_names_the_graphics_driver() {
         assert_eq!(
-            text(
-                Stage::Renderer,
-                failure(Part::Graphics, "OpenGL: egui_glow requires opengl 2.0+.")
-            ),
-            "The Perfy window could not start, because its graphics (OpenGL) did not start.\n\n\
-             Install the latest driver for your graphics card, from Windows Update or from the website of your PC's \
-             or graphics card's maker. In a virtual machine, turn on its 3D graphics acceleration, if it has that \
-             setting. Then open Perfy again from the Start menu.\n\n\
-             Perfy's service does not need the window: it will keep recording in the background.\n\n\
-             Technical detail: OpenGL: egui_glow requires opengl 2.0+."
+            text(Stage::Renderer, failure(Part::Graphics, OLD_OPENGL)),
+            whole(
+                "The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that normally comes with \
+                 the graphics card's driver. Windows has only an older version here.",
+                &format!(
+                    "1. {DRIVER_STEP}\n\
+                     2. Restart the PC, then open Perfy again from the Start menu.\n\
+                     3. If the window still cannot open, install the free \"OpenCL, OpenGL, and Vulkan \
+                     Compatibility Pack\" from the Microsoft Store and open Perfy again."
+                ),
+                OLD_OPENGL
+            )
+        );
+    }
+
+    /// Another graphics failure on the PC's own screen: the box states no cause, and leaves out the compatibility
+    /// pack, which Windows does not use where a driver has its own OpenGL.
+    #[test]
+    fn a_graphics_failure_of_unknown_cause_gives_the_driver_steps_without_a_cause() {
+        assert_eq!(
+            text(Stage::Renderer, failure(Part::Graphics, OTHER_GRAPHICS)),
+            whole(
+                "The Perfy window could not open, because its graphics did not start. It needs OpenGL 2 or newer, a \
+                 graphics feature that normally comes with the graphics card's driver.",
+                &format!(
+                    "1. {DRIVER_STEP}\n2. Restart the PC, then open Perfy again from the Start menu."
+                ),
+                OTHER_GRAPHICS
+            )
+        );
+    }
+
+    /// A VirtualBox virtual machine: its Guest Additions and its 3D setting, not the graphics card's driver.
+    #[test]
+    fn graphics_that_did_not_start_in_virtualbox_name_its_3d_setting() {
+        assert_eq!(
+            no_graphics(OLD_OPENGL, false, Machine::VirtualBox),
+            whole(
+                "The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that VirtualBox \
+                 normally provides only with 3D acceleration on. Windows has only an older version here.",
+                "1. In this virtual machine, install VirtualBox's Guest Additions (menu Devices, Insert Guest \
+                 Additions CD Image).\n\
+                 2. Shut down the virtual machine, select it in VirtualBox, open Settings, Display, Screen and turn \
+                 on 3D Acceleration (click Expert if it is not listed).\n\
+                 3. Start the virtual machine, then open Perfy again from the Start menu.",
+                OLD_OPENGL
+            )
+        );
+    }
+
+    /// A VMware virtual machine: VMware Tools and its 3D setting.
+    #[test]
+    fn graphics_that_did_not_start_in_vmware_name_its_3d_setting() {
+        assert_eq!(
+            no_graphics(OLD_OPENGL, false, Machine::VMware),
+            whole(
+                "The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that VMware normally \
+                 provides only with 3D acceleration on. Windows has only an older version here.",
+                "1. In this virtual machine, install the latest VMware Tools (in VMware Workstation, menu VM, \
+                 Install VMware Tools).\n\
+                 2. Shut down the virtual machine, open its Settings, Hardware, Display in VMware Workstation and \
+                 select \"Accelerate 3D graphics\".\n\
+                 3. Start the virtual machine, then open Perfy again from the Start menu.",
+                OLD_OPENGL
+            )
+        );
+    }
+
+    /// A Hyper-V virtual machine has no 3D setting to look for: the box says so and names the compatibility pack. Its
+    /// enhanced session is a Remote Desktop session, where the PC's own screen would not help: the same box.
+    #[test]
+    fn graphics_that_did_not_start_in_hyper_v_name_the_compatibility_pack_in_both_sessions() {
+        let expected = whole(
+            "The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that Hyper-V normally does \
+             not provide, and Hyper-V Manager has no setting for it.",
+            "1. In this virtual machine, install the free \"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the \
+             Microsoft Store, which can add the missing OpenGL.\n\
+             2. Open Perfy again from the Start menu.",
+            OLD_OPENGL,
+        );
+        assert_eq!(
+            [false, true].map(|remote| no_graphics(OLD_OPENGL, remote, Machine::HyperV)),
+            [expected.clone(), expected]
         );
     }
 
     /// In a Remote Desktop session Windows gives the window its OpenGL 1.1 alone, so a driver cannot help: the box
-    /// says so and sends the user to the PC's own screen, without the driver advice.
+    /// says so and sends the user to the PC's own screen, without the driver advice, and gives the report's line to
+    /// who cannot use that screen.
     #[test]
     fn a_renderer_whose_graphics_did_not_start_in_remote_desktop_names_the_session() {
-        let remote = Situation {
-            service: Service::Running,
-            remote: true,
-        };
-        let shown = notice(
-            Stage::Renderer,
-            &failed(Part::Graphics, "OpenGL: egui_glow requires opengl 2.0+."),
-            remote,
-            &redaction(),
-        );
         assert_eq!(
-            shown.text,
-            "The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 \
-             graphics here.\n\n\
-             Open Perfy on the PC's own screen.\n\n\
-             Perfy's service does not need the window: it will keep recording in the background.\n\n\
-             Technical detail: OpenGL: egui_glow requires opengl 2.0+."
+            no_graphics(OLD_OPENGL, true, Machine::Other),
+            whole(
+                "The Perfy window cannot open in this Remote Desktop session: it needs OpenGL 2 or newer, a graphics \
+                 feature that Windows does not provide in this session.",
+                "Open Perfy from the Start menu on the PC's own screen, not through Remote Desktop.",
+                OLD_OPENGL
+            )
         );
+    }
+
+    /// The firmware's "System Information" with `strings`, whose first two are the manufacturer and the product name.
+    fn firmware(kind: u8, strings: &[&str]) -> Table {
+        Table {
+            major: 3,
+            minor: 0,
+            structures: vec![perfy_win::smbios::Structure {
+                kind,
+                handle: 1,
+                formatted: vec![kind, 6, 1, 0, 1, 2],
+                strings: strings.iter().map(|s| (*s).to_owned()).collect(),
+            }],
+        }
+    }
+
+    /// The machine comes from the firmware's manufacturer and product name; a PC, a product that only shares
+    /// Hyper-V's name, a missing string and a table without the structure name none.
+    #[test]
+    fn the_firmware_names_the_virtual_machine() {
+        let system = |maker, product| Machine::of(&firmware(1, &[maker, product]));
+        assert_eq!(
+            [
+                system("innotek GmbH", "VirtualBox"),
+                system("VMware, Inc.", "VMware Virtual Platform"),
+                system("VMware, Inc.", "VMware20,1"),
+                system("Microsoft Corporation", "Virtual Machine"),
+                system("Example Corp.", "Virtual Machine"),
+                system("Microsoft Corporation", "Surface Laptop"),
+                Machine::of(&firmware(1, &["VMware, Inc."])),
+                Machine::of(&firmware(2, &["innotek GmbH", "VirtualBox"])),
+            ],
+            [
+                Machine::VirtualBox,
+                Machine::VMware,
+                Machine::VMware,
+                Machine::HyperV,
+                Machine::Other,
+                Machine::Other,
+                Machine::Other,
+                Machine::Other,
+            ]
+        );
+    }
+
+    /// The report's line is given only while the service, which answers it, runs, and only for graphics that did not
+    /// start: opening the window again is the advice of the others.
+    #[test]
+    fn the_reports_line_is_given_only_while_the_service_runs() {
+        let given = |stage, part, service| {
+            notice(
+                stage,
+                &failed(part, OLD_OPENGL),
+                Situation::local(service),
+                &redaction(),
+            )
+            .text
+            .contains(REPORT_COMMAND)
+        };
+        assert_eq!(
+            [
+                given(Stage::Renderer, Part::Graphics, Service::Running),
+                given(Stage::Renderer, Part::Graphics, Service::NotRunning),
+                given(Stage::Renderer, Part::Graphics, Service::Unknown),
+                given(Stage::Renderer, Part::Window, Service::Running),
+                given(Stage::Running, Part::Graphics, Service::Running),
+            ],
+            [true, false, false, false, false]
+        );
+    }
+
+    /// The report's line names the program where the installer puts it, and asks the CLI for a redacted advice report
+    /// in a new file of the user's profile folder, under the name the text gives.
+    #[test]
+    fn the_reports_line_matches_the_installer_and_the_cli() {
+        let (program, arguments) = REPORT_COMMAND
+            .strip_prefix("& \"")
+            .and_then(|rest| rest.split_once("\" "))
+            .expect("a quoted program, then its arguments");
+        let arguments: Vec<String> = arguments
+            .replace("$HOME", r"C:\Users\ann")
+            .split(' ')
+            .map(|word| word.trim_matches('"').to_owned())
+            .collect();
+        let parsed = crate::cli::report::parse(arguments.get(1..).unwrap_or_default());
+        let wxs = include_str!("../../../../installer/perfy.wxs");
+        let folder = wxs
+            .split_once("<StandardDirectory Id=\"ProgramFiles64Folder\">")
+            .is_some_and(|(_, rest)| {
+                rest.trim_start()
+                    .starts_with("<Directory Id=\"INSTALLFOLDER\" Name=\"Perfy\">")
+            });
+        let core = wxs
+            .split_once("<ComponentGroup Id=\"CoreComponents\" Directory=\"INSTALLFOLDER\">")
+            .and_then(|(_, rest)| rest.split_once("</ComponentGroup>"))
+            .is_some_and(|(core, _)| core.contains("<File Id=\"PerfyExe\" Name=\"perfy.exe\""));
+        assert_eq!(
+            (
+                program,
+                arguments.first().map(String::as_str),
+                parsed.map(|a| (a.out, a.redact, a.hardware, a.at.is_none())),
+                folder,
+                core,
+            ),
+            (
+                format!(r"{}\perfy.exe", crate::ui::local::INSTALL_DIR).as_str(),
+                Some("report"),
+                Ok((
+                    Some(format!(r"C:\Users\ann\{REPORT_FILE}")),
+                    true,
+                    false,
+                    true
+                )),
+                true,
+                true,
+            )
+        );
+    }
+
+    /// The lines that `text` takes in a message box, whose text is about 54 characters wide (measured at 150 %
+    /// scaling, 2026-12-29: 482 of 641 pixels), wrapped between words at 52.
+    fn wrapped_lines(text: &str) -> usize {
+        text.split('\n')
+            .map(|line| {
+                let mut lines = 1;
+                let mut width = 0;
+                for word in line.split(' ').map(|word| word.chars().count()) {
+                    if width > 0 && width + 1 + word > 52 {
+                        lines += 1;
+                        width = word;
+                    } else {
+                        width += word + usize::from(width > 0);
+                    }
+                }
+                lines
+            })
+            .sum()
+    }
+
+    /// Every box of graphics that did not start is at most 10 lines before the technical detail, as written, and fits
+    /// with the longest detail on the smallest display that Windows 11 supports (720 pixels high at 100 %): 34 lines
+    /// of 15.3 pixels, beside the box's frame and the taskbar.
+    #[test]
+    fn the_boxes_of_graphics_that_did_not_start_stay_short() {
+        let longest = "OpenGL: egui_glow requires opengl 2.0+ ".to_owned() + &"detail ".repeat(100);
+        let other = "OpenGL: ".to_owned() + &"detail ".repeat(100);
+        let mut tallest = (0, 0);
+        for machine in [
+            Machine::Other,
+            Machine::HyperV,
+            Machine::VirtualBox,
+            Machine::VMware,
+        ] {
+            for (remote, error) in [
+                (false, &longest),
+                (true, &longest),
+                (false, &other),
+                (true, &other),
+            ] {
+                let text = no_graphics(error, remote, machine);
+                let before = text.split("Technical detail").next().unwrap_or_default();
+                let written = before.lines().filter(|line| !line.is_empty()).count();
+                tallest = (tallest.0.max(written), tallest.1.max(wrapped_lines(&text)));
+            }
+        }
+        assert!(tallest.0 <= 10 && tallest.1 <= 34, "{tallest:?}");
     }
 
     /// A Remote Desktop session changes only the box of graphics that did not start: a window that did not start
@@ -894,6 +1325,7 @@ mod tests {
                     Situation {
                         service: Service::Running,
                         remote,
+                        machine: Machine::Other,
                     },
                     &redaction(),
                 )
@@ -908,27 +1340,19 @@ mod tests {
     /// session's step but states no cause, and keeps the driver advice.
     #[test]
     fn a_remote_graphics_failure_other_than_the_opengl_version_keeps_the_driver_advice() {
-        let remote = Situation {
-            service: Service::Unknown,
-            remote: true,
-        };
-        let shown = notice(
-            Stage::Renderer,
-            &failed(
-                Part::Graphics,
-                "OpenGL: the context could not be made current",
-            ),
-            remote,
-            &redaction(),
-        );
         assert_eq!(
-            shown.text,
-            "The Perfy window could not start, because its graphics (OpenGL) did not start.\n\n\
-             In a Remote Desktop session, Windows can give it no OpenGL 2 graphics: open Perfy on the PC's own \
-             screen. If the window does not start there either, install the latest driver for your graphics card, \
-             from Windows Update or from the website of your PC's or graphics card's maker, then open Perfy again \
-             from the Start menu.\n\n\
-             Technical detail: OpenGL: the context could not be made current"
+            no_graphics(OTHER_GRAPHICS, true, Machine::Other),
+            whole(
+                "The Perfy window could not open, because its graphics did not start. It needs OpenGL 2 or newer, a \
+                 graphics feature that Windows may not provide in a Remote Desktop session.",
+                &format!(
+                    "1. Open Perfy on the PC's own screen, not through Remote Desktop. If the window does not open \
+                     there either, follow the next steps.\n\
+                     2. {DRIVER_STEP}\n\
+                     3. Restart the PC, then open Perfy again from the Start menu."
+                ),
+                OTHER_GRAPHICS
+            )
         );
     }
 
@@ -1006,7 +1430,8 @@ mod tests {
             ),
             (
                 "panic: failed to find a matching configuration for creating glutin config",
-                "The Perfy window could not start, because its graphics (OpenGL) did not start.",
+                "The Perfy window could not open, because its graphics did not start. It needs OpenGL 2 or newer, a graphics \
+                 feature that normally comes with the graphics card's driver.",
                 true,
                 "The Perfy window could not start.",
             )
@@ -1042,7 +1467,8 @@ mod tests {
             ),
             "The Perfy window stopped.\n\n\
              Open Perfy again from the Start menu. If the window stops again, install the latest driver for your \
-             graphics card, from Windows Update or from the website of your PC's or graphics card's maker.\n\n\
+             graphics card, from the website of your PC's or graphics card's maker or from Settings, Windows Update, \
+             Advanced options, Optional updates, Driver updates.\n\n\
              Perfy's service does not need the window: it will keep recording in the background.\n\n\
              Technical detail: OpenGL: [7d0] The pixel format is invalid."
         );
@@ -1104,8 +1530,8 @@ mod tests {
     #[test]
     fn a_window_stopped_in_its_graphics_keeps_the_driver_advice_and_its_window_gets_none() {
         let driver = "Open Perfy again from the Start menu. If the window stops again, install the latest driver \
-                      for your graphics card, from Windows Update or from the website of your PC's or graphics \
-                      card's maker.";
+                      for your graphics card, from the website of your PC's or graphics card's maker or from \
+                      Settings, Windows Update, Advanced options, Optional updates, Driver updates.";
         let open = "Open Perfy again from the Start menu.";
         assert_eq!(
             [
@@ -1705,7 +2131,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "The Perfy window could not start, because its graphics (OpenGL) did not start.",
+                "The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that normally comes with \
+                 the graphics card's driver. Windows has only an older version here.",
                 "The Perfy window could not start.",
                 "The Perfy window stopped.",
                 "The Perfy window stopped.",

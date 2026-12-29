@@ -188,12 +188,15 @@ its error on standard error, which nobody read, and ended (S-F13 of the
 
   | Stage and part | First line | Advice |
   |---|---|---|
-  | The renderer, and egui_glow's painter refused an OpenGL older than 2.0 ("egui_glow requires opengl 2.0+", `ui::start::OPENGL_VERSION_ERROR`), in a Remote Desktop session | The Perfy window cannot start in this Remote Desktop session, because Windows gives it no OpenGL 2 graphics here. | Open Perfy on the PC's own screen |
-  | The renderer, and another graphics failure (glutin's display, pixel-format search, context or surface, another painter error, or eframe's panic of a failed pixel-format search) in a Remote Desktop session, which a driver that serves the session can cause | The Perfy window could not start, because its graphics (OpenGL) did not start. | In a Remote Desktop session, Windows can give it no OpenGL 2 graphics: open Perfy on the PC's own screen; if the window does not start there either, install the latest driver, then open Perfy again from the Start menu |
-  | The renderer, and any graphics failure, on the PC's own screen | The Perfy window could not start, because its graphics (OpenGL) did not start. | Install the latest driver for the graphics card (Windows Update or the maker's website); in a virtual machine, turn on its 3D graphics acceleration, if it has that setting; then open Perfy again from the Start menu |
+  | The renderer, and egui_glow's painter refused an OpenGL older than 2.0 ("egui_glow requires opengl 2.0+", `ui::start::OPENGL_VERSION_ERROR`), on the PC's own screen | The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that normally comes with the graphics card's driver. Windows has only an older version here. | The driver (Settings, Windows Update, "Check for updates", then Advanced options, Optional updates, Driver updates; else the maker's website); restart the PC and open Perfy again from the Start menu; if the window still cannot open, the "OpenCL, OpenGL, and Vulkan Compatibility Pack" of the Microsoft Store |
+  | The same refusal in a Remote Desktop session | The Perfy window cannot open in this Remote Desktop session: it needs OpenGL 2 or newer, a graphics feature that Windows does not provide in this session. | Open Perfy from the Start menu on the PC's own screen |
+  | The same refusal in a Hyper-V virtual machine, in either session | The Perfy window cannot open: it needs OpenGL 2 or newer, a graphics feature that Hyper-V normally does not provide, and Hyper-V Manager has no setting for it. | The compatibility pack, then open Perfy again from the Start menu |
+  | The renderer, and another graphics failure (glutin's display, pixel-format search, context or surface, another painter error, or eframe's panic of a failed pixel-format search) on the PC's own screen | The Perfy window could not open, because its graphics did not start. It needs OpenGL 2 or newer, a graphics feature that normally comes with the graphics card's driver. | The driver's steps and the restart, without the pack |
+  | The same failure in a Remote Desktop session, which a driver that serves the session can cause | The Perfy window could not open, because its graphics did not start. It needs OpenGL 2 or newer, a graphics feature that Windows may not provide in a Remote Desktop session. | The PC's own screen first; if the window does not open there either, the driver's steps and the restart |
+  | Any of these on the own screen of a VirtualBox or VMware virtual machine | As above, with "a graphics feature that VirtualBox (VMware) normally provides only with 3D acceleration on" | The Guest Additions (VMware Tools) in the virtual machine; its 3D setting, with the virtual machine shut down; start it and open Perfy again from the Start menu. For the other failure in a Remote Desktop session into it, these steps follow the PC's own screen |
   | The renderer, and another part failed: the window or its event loop (winit; on WGL, glutin-winit creates the window before OpenGL, and eframe reports its failure as `NoGlutinConfigs`, told apart by its winit source), or a panic that names no part | The Perfy window could not start. | Open Perfy again from the Start menu |
   | The application creator (it starts the data thread) | The Perfy window could not start. | Open Perfy again from the Start menu |
-  | After it: the window ran, and the graphics failed (an OpenGL error such as a failed buffer swap, or a panic in eframe, egui_glow, glow or glutin) | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, install the latest driver |
+  | After it: the window ran, and the graphics failed (an OpenGL error such as a failed buffer swap, or a panic in eframe, egui_glow, glow or glutin) | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, install the latest driver (the maker's website, or the same Settings page) |
   | The window ran, and a panic happened in Perfy's own crates or in another crate (egui, egui_plot, the standard library) | The Perfy window stopped. | Open Perfy again from the Start menu; if the window stops again, report the problem on Perfy's issue page on GitHub, https://github.com/fschwebel/Perfy/issues (`ui::start::ISSUE_PAGE`, the page of the hardware-support form), with the technical detail (Ctrl+C copies the box's text) |
   | The window ran, and the window failed (a winit error, or a panic in winit or egui-winit) | The Perfy window stopped. | Open Perfy again from the Start menu |
 
@@ -202,6 +205,45 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   OpenGL 1.1 alone, and eframe then fails with "OpenGL: egui_glow requires opengl 2.0+.", which no driver changes.
   Only that error proves the cause: a vendor driver or the policy that gives a Remote Desktop session the graphics
   card serves the session's OpenGL itself, so another graphics failure there keeps the driver advice.
+
+  The graphics boxes (2026-12-29, DEC-262) have to get the user to a working OpenGL, as the window has no second
+  renderer. Each says what is missing, then gives the steps, the most likely first, with the names that the user sees;
+  steps are separated by commas, never by ">", which PowerShell would read as a redirection in a pasted text:
+  - The driver: the names are those of Windows 11's Settings app (read from its strings in `MusUpdateHandlers1.dll`,
+    build 26300) and of "Automatically get recommended and updated hardware drivers" (support.microsoft.com), which
+    also asks for a restart.
+  - The compatibility pack is Microsoft's OpenGL on Direct3D 12. Its Microsoft Store page (9NQPSL29BFFF, updated
+    2026-09-02): it lets more apps "run on a Windows 10 or Windows 11 PC that doesn't have these hardware drivers
+    installed by default" and supports "OpenGL version 3.3 and earlier". Windows 11's own `opengl32.dll` names the
+    package. With a native OpenGL driver the pack is not used (devblogs.microsoft.com/directx, 2020-11-17), so only the
+    box of the version error names it. Perfy's window on the pack has not been measured.
+  - The virtual machine (`ui::start::Machine`) comes from the manufacturer and the product name of the SMBIOS table
+    (`perfy_win::smbios::table`, `GetSystemFirmwareTable`: Windows' copy, open to every user), read only once the
+    window failed; the serial number and the UUID in the same structure are not read. An unreadable table, a PC and
+    any other virtual machine get the PC's steps.
+  - VirtualBox: with the Guest Additions and 3D acceleration, "Windows guests also have OpenGL 4.1 support"
+    (VirtualBox 7.2 user guide, "Guest Additions" and "Display Settings"; the settings that the Basic experience level
+    leaves out are listed under Expert). VMware Workstation: with the latest VMware Tools and "Accelerate 3D
+    graphics" (Workstation Pro 25H2, "Configure Display Settings for a Virtual Machine", techdocs.broadcom.com), the
+    guest's driver supports the OpenGL 3.3, 4.1 and 4.3 compatibility profiles (17.0, "Prepare the Host System to Use
+    3D Accelerated Graphics"). Both settings need the virtual machine shut down.
+  - Hyper-V: a virtual machine without a GPU of its own shows the "Microsoft Hyper-V Video" adapter paired with
+    Windows' software renderer ("GPU paravirtualization", learn.microsoft.com). RemoteFX 3D adapters are gone
+    (KB4570006), and a GPU is assigned with PowerShell or Windows Admin Center on Windows Server ("Partition and
+    assign GPUs to a virtual machine in Hyper-V"), so the box says that Hyper-V Manager has no setting. Its enhanced
+    session uses the Remote Desktop Protocol (techcommunity.microsoft.com, Virtualization blog), as Windows Sandbox
+    does ("Use and configure Windows Sandbox", learn.microsoft.com), so "the PC's own screen" would send that user
+    nowhere: the machine is asked before the session.
+  - While the service runs, the box gives the line that writes a report without the window
+    (`ui::start::REPORT_COMMAND`): `& "C:\Program Files\Perfy\perfy.exe" report --out "$HOME\Perfy-report.txt"`, for
+    Windows PowerShell. `perfy report` uses no OpenGL: run on 0.3.135 from a standard, not elevated,
+    PowerShell on 2026-12-29, it wrote 28 kB in 4 to 17 s with no window and no graphics driver library loaded. The
+    file is in the profile folder, as Documents can have moved to OneDrive; an existing file is refused, never
+    overwritten.
+  - Length: at most 10 lines as written before the technical detail. A message box shows about 54 characters a line:
+    with a one-line detail and the blank lines, 16 to 25 lines and a box 386 to 524 pixels high at 100 % scaling
+    (measured 2026-12-29 at 150 %).
+
   Where a panic happened (`ui::start::Origin`): `perfy.exe` installs a panic hook (`ui::start::record_panics`, called
   by `ui::start::run_window` before eframe's run, once per process) that records the source file and line of each panic on the panicking thread (`ui::start::PanicSite`), then
   calls the default hook (the line on standard error stays). winit catches a panic of a window message's handler and raises it again with
@@ -223,8 +265,9 @@ its error on standard error, which nobody read, and ended (S-F13 of the
 
   The box then says what Perfy's service does meanwhile, from the Service Control Manager's answer for the service
   `Perfy` (`ui::start::Service::query`, `SERVICE_QUERY_STATUS` only): with a process, "Perfy's service does not need
-  the window: it will keep recording in the background."; without one (stopped, or not installed), that nothing is
-  being recorded and how to start it, in the words of the window's connection notice; without an answer, nothing.
+  the window: it will keep recording in the background.", followed in the graphics boxes by the report's line; without one
+  (stopped, or not installed), that nothing is being recorded and how to start it, in the words of the window's
+  connection notice; without an answer, nothing.
   It ends with the error as a technical detail: eframe's error in short words (`ui::start::reason`, labelled by
   `ui::start::label`; the text of a failed pixel-format search writes out the whole configuration template), each
   Rust source location cut to its crate's part as a panic's place is (winit writes the full path of its source
@@ -256,7 +299,7 @@ its error on standard error, which nobody read, and ended (S-F13 of the
   decision is `ui::check_environment(override_set, std_error)`, which `ui::run` calls with the variable's presence
   and `has_std_error`. A start from a terminal or a script has a handle and keeps standard error alone; `tests/cli.rs` runs the binary into the refusal with a
   pipe, which a box would keep waiting. A release build's `--pipe` refusal (a command line) shows no box.
-- One renderer: eframe's glow backend. The `wgpu` feature is off (§8), so no second renderer is tried.
+- One renderer: eframe's glow backend. The `wgpu` feature is off (§8, DEC-262), so no second renderer is tried.
 - Lost context: eframe reports none. eframe 0.37 creates its OpenGL context without robustness attributes (glutin's
   default `Robustness::NotRobust`; `context_attributes_to_try` in its glow integration sets none). "The default value
   for WGL_CONTEXT_RESET_NOTIFICATION_STRATEGY_ARB is WGL_NO_RESET_NOTIFICATION_ARB" (`WGL_ARB_create_context_robustness`
@@ -273,13 +316,16 @@ its error on standard error, which nobody read, and ended (S-F13 of the
 - Tests: `ui::start::tests`: the texts by stage, part, origin, session and service state, the advice after a stop
   for each part and origin, the origin of a panic's file, the hook's record (a panic in Perfy's code, another
   thread's panic) and its installation by `run_window`, the Remote Desktop box of egui_glow's version error against
-  another graphics failure, the issue page, the override's refusal with and without standard error, its box and
+  another graphics failure, the boxes of a virtual machine and the firmware's strings that name it, the report's line
+  against the installer's layout and the CLI's parser, the length of the graphics boxes, the issue page, the
+  override's refusal with and without standard error, its box and
   `check_environment`'s choice, the run with stand-ins for eframe's run
   (where it failed, and a closed window that asks nothing), every kind of eframe's error, the detail's source
   locations, profile folders and bound, the line and the box of `report`, the shortcut's name. `perfy-win`
   `dialog::tests`: the decision of `can_show`, a window station of the process's own, `error_box` on a hidden
   desktop (it returns without a box), the removal of the raw input; `session::tests`: the console session is not a
-  Remote Desktop session. No test shows a box that someone could see
+  Remote Desktop session. `tests/report.rs` `os_the_start_failure_boxs_line_writes_the_report_from_windows_powershell`
+  runs the report's line in Windows PowerShell against a console host. No test shows a box that someone could see
   ([testing.md](../dev/testing.md) section 1).
 
 ## 2. DataSource
@@ -3085,7 +3131,7 @@ egui_kittest = { version = "=0.37.0", default-features = false }
 | `default_fonts` | on | rendering does not depend on the Windows build's fonts; needs the crate-scoped licence exceptions OFL-1.1 and Ubuntu-font-1.0 for `epaint_default_fonts` (texts in THIRD-PARTY-NOTICES and About). Loading Segoe UI at runtime was rejected because rendering would vary with the Windows build. PG-09: the bundled fonts have no Chinese, Japanese or Korean glyphs, so on a display language of those (`perfy_win::locale::ui_language`) the window appends one Windows font last to the proportional and monospace families (`ui::fonts`): `msyh.ttc` (else `simsun.ttc`), `msjh.ttc` (else `mingliub.ttc`), `YuGothM.ttc` (else `msgothic.ttc`), `malgun.ttf`, read by full path under the Windows folder (`GetSystemWindowsDirectoryW`), at most 64 MiB, and installed only when egui parses it; otherwise, and for every other language, the bundled fonts alone. The kittest harness keeps the bundled fonts |
 | `monochrome_emoji_fonts` (egui) | on | egui 0.37 moved Noto Emoji and the emoji icon font out of `default_fonts` (item 352); on, the symbols and emoji Inter lacks are drawn as before, from the same `epaint_default_fonts` crate (no other crate). A character no font has is drawn as a box (`MissingGlyphPolicy::Tofu`, set by the window) |
 | `glow` | on | OpenGL backend; keeps wgpu and its dx12/vulkan/gles/metal stack out of the tree |
-| `wgpu` | off | larger tree; GPU-driver-dependent images |
+| `wgpu` | off | larger tree; GPU-driver-dependent images; not taken as a fallback for a PC without OpenGL 2 either (DEC-262, §1.3) |
 | `x11`, `wayland` | off | not Windows |
 | `links` | off | pulls `webbrowser`, which launches programs; links go through the allow-list (§9) |
 | `persistence` | off | not needed; the theme preference is stored by Perfy (§4) |
