@@ -180,6 +180,120 @@ fn the_console_host_writes_the_state_and_client_events() {
     assert_eq!(err.matches(&admitted).count(), 1, "{err}");
 }
 
+/// The longest the console host's refusal output is awaited (BC-2891): a loaded PC delays a helper, a run that
+/// passes this is hung.
+#[cfg(feature = "rmsdk")]
+const REFUSAL_CAP: Duration = Duration::from_secs(60);
+
+/// A child's output pipe read on its own thread, so a test waits for a line to appear instead of sleeping a
+/// fixed time (BC-2891) and the child never blocks on a full pipe.
+struct OutputTap {
+    bytes: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl OutputTap {
+    fn start(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(AtomicBool::new(false));
+        let (sink, flag) = (Arc::clone(&bytes), Arc::clone(&ended));
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&chunk[..n]);
+            }
+            flag.store(true, Ordering::Release);
+        });
+        Self {
+            bytes,
+            ended,
+            reader,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes.lock().unwrap()).into_owned()
+    }
+
+    /// Polls until `found` accepts the text read so far (true), the pipe ends (false unless the whole text is
+    /// accepted) or `cap` passes (false).
+    fn wait_for(&self, cap: Duration, found: impl Fn(&str) -> bool) -> bool {
+        let end = Instant::now() + cap;
+        loop {
+            let ended = self.ended.load(std::sync::atomic::Ordering::Acquire);
+            if found(&self.text()) {
+                return true;
+            }
+            if ended || Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits for the pipe to end (the child has exited) and returns everything read.
+    fn finish(self) -> String {
+        let Self { bytes, reader, .. } = self;
+        let _ = reader.join();
+        let bytes = bytes.lock().unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+#[test]
+fn an_output_tap_returns_as_soon_as_the_text_appears_and_keeps_what_follows() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let tap = OutputTap::start(reader);
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        writer.write_all(b"before\nrefused\n").unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        writer.write_all(b"after\n").unwrap();
+    });
+    let start = Instant::now();
+    assert!(tap.wait_for(Duration::from_secs(60), |t| t.contains("refused")));
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+    late.join().unwrap();
+    assert_eq!(tap.finish(), "before\nrefused\nafter\n");
+}
+
+#[test]
+fn an_output_tap_gives_up_at_its_cap_when_the_text_never_comes() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    let tap = OutputTap::start(reader);
+    let start = Instant::now();
+    assert!(!tap.wait_for(Duration::from_millis(400), |t| t.contains("refused")));
+    assert!(start.elapsed() >= Duration::from_millis(400));
+    drop(writer);
+    assert_eq!(tap.finish(), "");
+}
+
+#[test]
+fn an_output_tap_stops_waiting_when_the_pipe_ends_without_the_text() {
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let tap = OutputTap::start(reader);
+    writer.write_all(b"other\n").unwrap();
+    drop(writer);
+    let start = Instant::now();
+    assert!(!tap.wait_for(Duration::from_secs(60), |t| t.contains("refused")));
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(tap.finish(), "other\n");
+}
+
 /// SG3B-F02 (BC-78, BC-79): the broker built with `rmsdk`, under its own mitigation set, starts the real
 /// helper on its inherited channel; the helper removes its privileges, sets the COM preset (ole32 resolved at run
 /// time) and refuses a folder of two non-DLL files in a user-writable folder (the loader checks the folder and
@@ -212,15 +326,23 @@ fn the_rmsdk_broker_starts_a_helper_that_refuses_an_unverified_folder() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_secs(10));
-    let _ = child.stdin.as_mut().unwrap().write_all(b"q\n");
-    let out = child.wait_with_output().unwrap();
-    let _ = std::fs::remove_dir_all(sdk.parent().unwrap());
-    let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{text}");
-    assert!(
+    // Both pipes are read on threads from the start (a full pipe would stall the child), and the refusal is
+    // awaited, not slept for: a loaded PC can delay the helper by any time, the cap only ends a hung run.
+    let stdout = OutputTap::start(child.stdout.take().unwrap());
+    let stderr = OutputTap::start(child.stderr.take().unwrap());
+    let refused = |text: &str| {
         text.contains("rmsdk: Unavailable (UnsafeDirectoryAcl)")
-            || text.contains("rmsdk: Unavailable (HashNotAllowListed)"),
+            || text.contains("rmsdk: Unavailable (HashNotAllowListed)")
+    };
+    stdout.wait_for(REFUSAL_CAP, refused);
+    let _ = child.stdin.as_mut().unwrap().write_all(b"q\n");
+    let status = child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(sdk.parent().unwrap());
+    let text = stdout.finish();
+    let _ = stderr.finish();
+    assert!(status.success(), "{status}: {text}");
+    assert!(
+        refused(&text),
         "the helper did not reach the loader's refusal: {text}"
     );
     assert!(!text.contains("COM security"), "{text}");
