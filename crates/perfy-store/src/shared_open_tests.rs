@@ -13,9 +13,13 @@ use crate::writer::{StagePolicy, Writer};
 use perfy_model::frame::SampleFlags;
 use perfy_testkit::{TestDir, check};
 use std::path::Path;
+use std::sync::Condvar;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 const G1: GroupId = GroupId(1);
+/// How long the writer waits for a read of its last commit: a hang guard, below nextest's limit of 120 s.
+const READ_CAP: Duration = Duration::from_secs(60);
 
 type Samples = BTreeMap<GroupId, Vec<(Timestamp, Vec<(SeriesId, ChunkSample)>)>>;
 
@@ -629,8 +633,50 @@ fn a_row_committed_after_the_snapshots_reads_is_skipped_and_not_kept() {
     );
 }
 
+/// The writer's commits and the readers' reads of them, so that the writer can wait for a read of its last commit.
+#[derive(Default)]
+struct ReadTurns {
+    /// The commits announced so far, and the most of them that the snapshot of a finished read held.
+    turns: Mutex<(u64, u64)>,
+    read: Condvar,
+}
+
+impl ReadTurns {
+    /// The announced commits: a snapshot taken after this call holds them all.
+    fn committed(&self) -> u64 {
+        self.turns.lock().expect("turns").0
+    }
+
+    /// A read ended whose snapshot was taken after `committed` announced commits.
+    fn read_of(&self, committed: u64) {
+        let mut turns = self.turns.lock().expect("turns");
+        turns.1 = turns.1.max(committed);
+        self.read.notify_all();
+    }
+
+    /// Announces a commit and waits until a read of it ended; false after `cap`, or once `stopped`.
+    fn commit_and_wait(&self, cap: Duration, stopped: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + cap;
+        let mut turns = self.turns.lock().expect("turns");
+        turns.0 += 1;
+        while turns.1 < turns.0 {
+            if stopped() || Instant::now() >= end {
+                return false;
+            }
+            turns = self
+                .read
+                .wait_timeout(turns, Duration::from_millis(100))
+                .expect("turns")
+                .0;
+        }
+        true
+    }
+}
+
 /// Four readers on their own connections read the shared copy while the writer commits and seals: each
-/// read equals a rebuild of the reader's own snapshot.
+/// read equals a rebuild of the reader's own snapshot. Every 100 ticks (20 commits) the writer waits until a
+/// reader has read its last commit (item 639, BC-87): the shared copy then holds a version, so the reads of the
+/// next such commit extend it, however late the scheduler runs the readers. In between, nobody waits.
 #[test]
 fn four_readers_and_the_writer_at_the_same_time() {
     let dir = TestDir::new("shared-open-threads");
@@ -641,14 +687,17 @@ fn four_readers_and_the_writer_at_the_same_time() {
     let boundary = BASE + 4 * HOUR;
     let shared = SharedOpenBlock::new();
     let done = AtomicBool::new(false);
-    let reads = std::thread::scope(|scope| {
+    let turns = ReadTurns::default();
+    let (in_turn, reads) = std::thread::scope(|scope| {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
                     let mut n = 0u64;
                     while !done.load(Ordering::Relaxed) || n == 0 {
+                        let committed = turns.committed();
                         let conn = snapshot(&db);
                         agree(&shared, &conn).expect("agree");
+                        turns.read_of(committed);
                         n += 1;
                     }
                     n
@@ -656,20 +705,26 @@ fn four_readers_and_the_writer_at_the_same_time() {
             })
             .collect();
         let mut rng = perfy_testkit::Rng::new(11);
+        let mut in_turn = true;
         for i in -600..300 {
             let tick = boundary + i * SECOND;
             accept(&mut w, &mut rng, G1, tick, &ids);
-            if i % 50 == 0 {
-                std::thread::yield_now();
+            if in_turn && i % 100 == 0 {
+                w.stage().expect("stage");
+                // A reader ends before `done` only when it failed: the join below reports it.
+                in_turn =
+                    turns.commit_and_wait(READ_CAP, || readers.iter().any(|r| r.is_finished()));
             }
         }
         w.stage().expect("stage");
         done.store(true, Ordering::Relaxed);
-        readers
+        let reads: Vec<u64> = readers
             .into_iter()
             .map(|r| r.join().expect("reader"))
-            .collect::<Vec<u64>>()
+            .collect();
+        (in_turn, reads)
     });
+    assert!(in_turn, "no read of a commit ended within {READ_CAP:?}");
     assert_eq!(w.sealed_blocks(), 1);
     assert!(reads.iter().all(|n| *n > 0), "{reads:?}");
     let stats = shared.stats();
