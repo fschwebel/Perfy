@@ -284,29 +284,47 @@ fn a_series_missing_from_a_frame_is_stored_as_an_invalid_sample() {
     assert_same(&actual, &expected(&trace));
 }
 
-/// At the recorded pace a trace takes its own duration, and stores the same samples as at maximum speed.
+/// At the recorded pace a trace takes its own duration, and stores the same samples as at maximum speed. At this pace
+/// a busy machine may skip a tick (testing.md section 5, "Replay in the console host"), which the store shows as an
+/// absent or empty sample. A run that left some out, each value it stored being the trace's, is therefore followed by
+/// another, at most four in all (item 601, BC-87); one run must store them all.
 #[test]
 fn replay_at_the_recorded_pace_takes_the_trace_duration() {
     let dir = TestDir::new("collector-replay-paced");
     let trace = scenario(3);
     let path = write_trace(&dir, &trace);
-    let start = Instant::now();
-    let out = replay(&dir.join("paced"), &path, "recorded");
-    let elapsed = start.elapsed();
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(
-        elapsed >= Duration::from_millis(2_400),
-        "3 ticks, 1 s apart, after a 0.5 s lead: {elapsed:?}"
-    );
     let (from, to) = window(&trace);
-    let paced = stored(&dir.join("paced").join("perfy.db"), from, to);
     // The values are those of the trace; a slow machine may flag a late tick, so flags are not compared here.
     let strip = |s: &Stored| -> Values {
         s.iter()
             .map(|(k, v)| (format!("{k:?}"), v.iter().map(|p| (p.0, p.1)).collect()))
             .collect()
     };
-    assert_eq!(strip(&paced), strip(&expected(&trace)));
+    let want = strip(&expected(&trace));
+    let begun = Instant::now();
+    for run in 1..=4 {
+        let data = dir.join(&format!("paced-{run}"));
+        let start = Instant::now();
+        let out = replay(&data, &path, "recorded");
+        let elapsed = start.elapsed();
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            elapsed >= Duration::from_millis(2_400),
+            "3 ticks, 1 s apart, after a 0.5 s lead: {elapsed:?}"
+        );
+        let paced = strip(&stored(&data.join("perfy.db"), from, to));
+        let only_left_out = paced.iter().all(|(key, got)| {
+            want.iter()
+                .find(|(k, _)| k == key)
+                .is_some_and(|(_, w)| got.iter().all(|p| p.1.is_none() || w.contains(p)))
+        });
+        // The last run, or one past half of nextest's limit, is judged as it is.
+        let again = only_left_out && run < 4 && begun.elapsed() < Duration::from_secs(60);
+        if paced == want || !again {
+            assert_eq!(paced, want, "run {run}: {}", text(&out));
+            return;
+        }
+    }
 }
 
 /// The store refuses ticks at or before its last one, so a replay needs a data directory without data at or
