@@ -1091,19 +1091,15 @@ before it runs as a service (AGENTS.md §6).
     `a_quarantined_process_block_keeps_its_labels_after_the_daily_job`). The quarantine keeps no group: a
     quarantined block at a start where the analysed group has a stored block is another group's, one at another
     start counts as the analysed group's (process rows come from the 1 s group alone).
-  - A stored row that begins at a second such a block leaves out stays (N3R-F03), also when it runs on past the block
-    into seconds that are relabelled. The replay starts there with nothing open, so its own session or episode of the
-    same key begins at a relabelled second; it was stored beside the older row, the same seconds in two rows for good,
-    counted twice by the readers that add rows up (security review recompute-2, BC-3700). The rewrite's rows of a key
-    are now cut to the time that no such row covers (`relabel_staying::StayingRows`, from the rows the plan reads for
-    the restart rule, 32 bytes a row more, 4 MiB at the bound): the replay's session is ended where the stored one ends,
-    or where one begins within it, so that the rest is a session of its own seconds, and an episode is split. A part
-    shorter than a session (60 s) or an episode (10 s) is dropped, as the classifier drops one. The stored row keeps
-    what the older version said of the seconds it covers, while their labels are of this version. Two limits: a row of
-    another key is not cut (an older GAME session beside a BUILD session of this version), and the part of a row past
-    a stored one that ends after the block is in no row, since it begins at no second of the block. Test
-    `a_relabel_after_a_kept_block_stores_no_row_beside_one_that_runs_on_from_it`: F10d with the 00:00 process block
-    undecodable stores no second row from 04:00 to 04:23, and with the older rows ending at 04:10 its own from there.
+  - Known limit (security review recompute-2, BC-3700): a stored row that begins at a second such a block leaves out
+    stays (N3R-F03), also when it runs on past the block into seconds that are relabelled. The replay starts there with
+    nothing open, so its own session or episode begins at a relabelled second and is stored beside the older row: those
+    seconds lie in two rows for good, and the readers that add rows up count them twice. Leaving the replay's rows out
+    where a stored one covers them needs to know which stored rows stay, and a row that begins before the replay's
+    first second is not read by it: taken as staying by mistake, it is deleted by the plan of its own block, and the
+    relabelled seconds are in no row. A second counted twice, beside a damaged block and after a classifier raise, was
+    chosen over one that is lost. Test `a_relabel_after_a_kept_block_leaves_no_relabelled_second_without_a_row`: F10d
+    with the 00:00 process block undecodable keeps the older GAME session to 04:23 and stores its own from 04:00.
   - A stored block of the analysed group in which the samples of a series whose values can change the labels do not
     decode (item 528, BC-977) is such a block too for the relabel: its seconds get no input (`recompute::NotRead`, the
     replay steps over them and the relabel keeps their labels), with the same consequences for the replay and the

@@ -4423,35 +4423,18 @@ fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
     );
 }
 
-/// The rows of `rows` (start, end, version) that overlap a later one of the list.
-fn overlaps(rows: &[(Timestamp, Timestamp, u32)]) -> usize {
-    rows.iter()
-        .enumerate()
-        .map(|(i, a)| {
-            rows.iter()
-                .skip(i + 1)
-                .filter(|b| a.0 < b.1 && b.0 < a.1)
-                .count()
-        })
-        .sum()
-}
-
-/// Security review recompute-2 (BC-3700), the mirrored case of
+/// Security review recompute-2 (BC-3700), a known limit (analytics.md section 11.3), the mirrored case of
 /// [`an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled`]: F10d's aged store with the process
 /// block of 00:00 undecodable, the block before the one that is relabelled. The GAME session and the episodes of the
-/// older version begin in the kept block and run on to 04:23, so they stay. The replay starts cold at 04:00: its own
-/// session and episode began there, at a relabelled second, and were stored beside the older ones, 23 minutes in two
-/// rows for good. The rewrite now stores no row over the seconds the older ones cover. When the older rows end at
-/// 04:10 instead, its rows begin there: every second lies in one row, and the session's counts are those of its own
-/// 797 seconds.
+/// older version begin in the kept block and run on to 04:23, so they stay. The replay starts cold at 04:00, and its own
+/// session and episode are stored beside them: every relabelled GAME second is in a session of this version, also when
+/// the older rows end at 04:10.
 #[test]
-fn a_relabel_after_a_kept_block_stores_no_row_beside_one_that_runs_on_from_it() {
-    let block = at(4 * 3600);
-    let ends = [None, Some(at(4 * 3600 + 600))];
-    let found: Vec<_> = ends
+fn a_relabel_after_a_kept_block_leaves_no_relabelled_second_without_a_row() {
+    let found: Vec<_> = [None, Some(at(4 * 3600 + 600))]
         .into_iter()
         .map(|end| {
-            let dir = TestDir::new("relabel-staying");
+            let dir = TestDir::new("relabel-kept-before");
             let db = f10d_live(&dir, false);
             age(&db);
             corrupt_proc_block(&db, ANALYSED_GROUP, at(0));
@@ -4468,49 +4451,30 @@ fn a_relabel_after_a_kept_block_stores_no_row_beside_one_that_runs_on_from_it() 
             let aged = row_spans(&db);
             let stats = relabel_all(&db);
             let (episodes, sessions) = row_spans(&db);
-            let new = |rows: &[(Timestamp, Timestamp, u32)]| -> Vec<(Timestamp, Timestamp)> {
+            let of = |rows: &[(Timestamp, Timestamp, u32)], new: bool| -> Vec<_> {
                 rows.iter()
-                    .filter(|r| r.2 == NOW)
-                    .map(|r| (r.0, r.1))
+                    .filter(|r| (r.2 == NOW) == new)
+                    .copied()
                     .collect()
             };
-            let kept = |rows: &[(Timestamp, Timestamp, u32)]| {
-                rows.iter()
-                    .filter(|r| r.2 != NOW)
-                    .copied()
-                    .collect::<Vec<_>>()
-            };
-            let seconds: Vec<u32> = rows(&db)
-                .1
+            let new = of(&sessions, true);
+            let game: Vec<bool> = labels(&db, at(4 * 3600), at(4 * 3600 + 1397))
                 .iter()
-                .filter(|s| s.version == NOW)
-                .map(|s| s.seconds)
+                .filter(|l| {
+                    l.version == Some(NOW)
+                        && l.workload == Some(perfy_analyze::workload::Workload::Game)
+                })
+                .map(|l| new.iter().any(|s| s.0 <= l.t && l.t < s.1))
                 .collect();
             (
                 (stats.relabelled, stats.kept),
-                (kept(&episodes), kept(&sessions)) == aged,
-                overlaps(&sessions),
-                (new(&episodes), new(&sessions)),
-                seconds,
+                (of(&episodes, false), of(&sessions, false)) == aged,
+                (of(&episodes, true).len(), new.len()),
+                (game.len() > 1300, game.contains(&false)),
             )
         })
         .collect();
-    let end = at(4 * 3600 + 1397);
-    let from = at(4 * 3600 + 600);
-    assert!(from > block && end > from);
-    assert_eq!(
-        found,
-        [
-            ((1397, 1500), true, 0, (Vec::new(), Vec::new()), Vec::new()),
-            (
-                (1397, 1500),
-                true,
-                0,
-                (vec![(from, end)], vec![(from, end)]),
-                vec![797]
-            ),
-        ]
-    );
+    assert_eq!(found, [((1397, 1500), true, (1, 1), (true, false)); 2]);
 }
 
 /// Item 513 (513-correctness-1, BC-3401): the next daily job moves the undecodable 04:00 process block to quarantine

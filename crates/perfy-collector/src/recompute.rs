@@ -922,10 +922,6 @@ pub struct InputStream {
     /// The ticks (µs) of those seconds, kept only when [`InputStream::keep_left_out`] asked for them: at most one per
     /// second the stream reads.
     left_out: Option<HashSet<i64>>,
-    /// The stretches of those seconds (µs, the first and the last), in time order: consecutive seconds left out make
-    /// one ([`InputStream::left_out_at`]). At most one per block that does not decode and hole in its ticks, or, for
-    /// seconds whose thinning is unknown ([`Cause::Thinning`]), one per second the stream reads.
-    left_out_runs: Vec<(i64, i64)>,
     /// Item 528 (BC-3404): the analysed group's blocks whose chunk of a series no label depends on does not decode
     /// (`Layout::feeds_labels`), read without it, which Explain names. One per metric and block start, in the order
     /// found: at most the metrics `feeds_labels` leaves out (three) per block the stream reads.
@@ -1081,7 +1077,6 @@ impl InputStream {
                 keep: None,
                 not_read: Vec::new(),
                 left_out: None,
-                left_out_runs: Vec::new(),
                 series_unread: Vec::new(),
                 unplaced: Vec::new(),
                 unplaced_noted: 0,
@@ -1699,26 +1694,7 @@ impl InputStream {
         if let Some(ticks) = &mut self.left_out {
             ticks.insert(t.micros());
         }
-        match self.left_out_runs.last_mut() {
-            Some(run) if run.1.saturating_add(1_000_000) == t.micros() => run.1 = t.micros(),
-            _ => self.left_out_runs.push((t.micros(), t.micros())),
-        }
         add_to_runs(&mut self.not_read, block, cause, t);
-    }
-
-    /// Whether the second `t` is one the slices read so far left out ([`InputStream::next`]).
-    pub(crate) fn left_out_at(&self, t: Timestamp) -> bool {
-        let runs = &self.left_out_runs;
-        let after = runs.partition_point(|(first, _)| *first <= t.micros());
-        after
-            .checked_sub(1)
-            .and_then(|i| runs.get(i))
-            .is_some_and(|(_, last)| t.micros() <= *last)
-    }
-
-    /// The seconds the slices read so far left out, one entry per run of them with one block and one cause.
-    pub(crate) fn not_read(&self) -> &[NotRead] {
-        &self.not_read
     }
 
     /// The ticks (µs) of `[from, to)` off the IDLE process grid whose stored label is IDLE with a confidence above 0:

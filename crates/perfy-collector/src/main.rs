@@ -72,7 +72,6 @@ mod read_turns;
 mod recompute;
 mod recompute_moved;
 mod relabel;
-mod relabel_staying;
 mod relabel_worker;
 mod replay;
 mod runtime;

@@ -17,8 +17,7 @@
 
 use crate::analytics::{ANALYSED_GROUP, episode_row, session_row};
 use crate::label_feed::{Fed, LabelFeed};
-use crate::recompute::{Cause, FactsLeftOut, InputStream, References};
-use crate::relabel_staying::StayingRows;
+use crate::recompute::{FactsLeftOut, InputStream, References};
 use perfy_analyze::ClassifierConfig;
 use perfy_analyze::engine::LabelEngine;
 use perfy_analyze::pipeline::{Episode, Settled, TickLabel};
@@ -30,7 +29,6 @@ use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
 use perfy_store::chunk::ChunkSample;
 use perfy_store::kept_blocks::DecodedBlocks;
-use perfy_store::labels::EpisodeRow;
 use perfy_store::open_column::PackedColumn;
 use perfy_store::relabel::{self as store, LabelSeries, Patch, Rewrite};
 use perfy_store::view::StoreView;
@@ -708,9 +706,6 @@ struct Replay<'a> {
     /// Whether the last second stepped was look-ahead only, of a tail that ended its run of ticks: a crash's tail
     /// (item 626; a tail cut by its length inside a run of ticks is not one, item 626's review).
     after_tail: bool,
-    /// The stored rows that start at a second the replay left out: they stay, and the replay's rows are cut to the
-    /// time they do not cover.
-    staying: StayingRows,
 }
 
 impl Replay<'_> {
@@ -802,15 +797,6 @@ impl Replay<'_> {
                     self.unlabelled += 1;
                 }
             }
-            if !self.staying.is_empty()
-                && let (Some(w), Some(since)) =
-                    (self.sessions.open_workload(), self.sessions.open_since())
-                && self
-                    .staying
-                    .ends_session(store::session_key(w.code()), since, t)
-            {
-                self.ended.extend(self.sessions.finish());
-            }
             self.ended.extend(self.sessions.observe(&input, &label));
         }
         self.episodes.extend(self.engine.take_episodes());
@@ -887,38 +873,6 @@ impl Replay<'_> {
         self.engine.push(input, &mut settled);
         self.replayed += 1;
         self.record(settled, host)
-    }
-
-    /// The parts of the stored form `e` of an episode that no stored row that stays covers ([`StayingRows`]), each
-    /// from a relabelled second of the block on and as long as an episode is at least. An episode beside no such row is
-    /// given as it is.
-    fn uncovered(&self, e: EpisodeRow) -> Vec<EpisodeRow> {
-        let key = store::episode_key(e.resource, &e.entity);
-        let parts = self.staying.uncovered(false, key, (e.start, e.end));
-        if parts.first() == Some(&(e.start, e.end)) {
-            return vec![e];
-        }
-        let block = self.block;
-        parts
-            .into_iter()
-            .filter_map(|(from, end)| {
-                let i = block.ticks.partition_point(|t| *t < from);
-                let start = *block
-                    .ticks
-                    .iter()
-                    .zip(&self.relabelled)
-                    .skip(i)
-                    .find(|(_, relabelled)| **relabelled)?
-                    .0;
-                let seconds = end.micros_since(start) / SECOND_US;
-                (seconds >= perfy_analyze::pipeline::EPISODE_MIN_SECONDS).then(|| EpisodeRow {
-                    start,
-                    end,
-                    sustained: e.sustained && seconds >= perfy_analyze::pipeline::SUSTAINED_SECONDS,
-                    ..e.clone()
-                })
-            })
-            .collect()
     }
 
     /// Whether a row that starts at `start` belongs to the block: it starts at a relabelled second.
@@ -1070,8 +1024,8 @@ pub(crate) fn plan_block_with(
             .saturating_add(perfy_analyze::session::MERGE_GAP_SECONDS * SECOND_US)
             .saturating_add(SECOND_US),
     );
-    let stored_rows = view.row_spans(w, rows_to).map_err(ctx("stored rows"))?;
-    let restarts = Restarts::new(&stored_rows).with_open(open);
+    let restarts =
+        Restarts::new(&view.row_spans(w, rows_to).map_err(ctx("stored rows"))?).with_open(open);
     drop(view);
 
     let layout = stream.layout().clone();
@@ -1111,7 +1065,6 @@ pub(crate) fn plan_block_with(
         restarts,
         gap_after: None,
         after_tail: false,
-        staying: StayingRows::new(stored_rows),
     };
     let mut steps = 0usize;
     let mut tail_done = false;
@@ -1120,19 +1073,6 @@ pub(crate) fn plan_block_with(
         let to = Timestamp::from_micros(from.micros().saturating_add(SLICE)).min(limit);
         let view = sealed(db)?;
         let inputs = stream.next(&view, to)?;
-        // The seconds before the replay's first are not read. When its first seconds were left out, so are those of
-        // their block from its start on, for a cause that holds for the whole block.
-        let block_left_out = (from == w)
-            .then(|| stream.not_read().first())
-            .flatten()
-            .filter(|n| {
-                !matches!(n.cause, Cause::Thinning { .. })
-                    && inputs.first().is_none_or(|i| i.t > n.first)
-            })
-            .map(|n| n.block);
-        r.staying.read_until(to, |t| {
-            stream.left_out_at(t) || (t < w && block_left_out.is_some_and(|b| b <= t))
-        });
         let read = stream
             .read_series(&view, labels.version, from, to)
             .map_err(ctx("label versions"))?;
@@ -1220,18 +1160,12 @@ pub(crate) fn plan_block_with(
         .iter()
         .filter(|e| r.owns(e.start))
         .filter_map(|e| episode_row(e, &layout))
-        .flat_map(|e| r.uncovered(e))
-        .filter(EpisodeRow::valid)
+        .filter(perfy_store::labels::EpisodeRow::valid)
         .collect();
     let sessions: Vec<_> = r
         .ended
         .iter()
         .filter(|s| r.owns(s.start))
-        // The sessions of the replay end where a stored one that stays begins or ends (`Replay::record`).
-        .filter(|s| {
-            let key = store::session_key(s.workload.code());
-            !r.staying.uncovered(true, key, (s.start, s.end)).is_empty()
-        })
         .map(|s| session_row(s, &layout))
         .filter(perfy_store::labels::SessionRow::valid)
         .collect();

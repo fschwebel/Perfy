@@ -266,11 +266,6 @@ impl SessionTracker {
         self.open.as_ref().map(|o| Timestamp::from_micros(o.start))
     }
 
-    /// The workload of the open session, if one is open.
-    pub fn open_workload(&self) -> Option<Workload> {
-        self.open.as_ref().map(|o| o.workload)
-    }
-
     /// Ends the open session (the collector stops, or the trace ends).
     pub fn finish(&mut self) -> Option<Session> {
         self.close()
