@@ -2744,7 +2744,11 @@ pub(crate) fn power_state(
     let mut reading = |e: Option<&SeriesEntry>, keep: &dyn Fn(f64) -> bool| match e {
         Some(e) => {
             let (r, unread) = newest_where(view, e, from, to, keep)?.split();
-            not_read.add(&e.metric, "sys", &unread);
+            not_read.add(
+                &e.metric,
+                perfy_analyze::advice::inputs::POWER_STATE_ENTITY,
+                &unread,
+            );
             Ok::<_, String>(r.map(|(at, value)| PowerReading { at, value }))
         }
         None => Ok(None),

@@ -761,6 +761,16 @@ pub struct Telemetry {
     pub not_read: Vec<NotRead>,
 }
 
+/// Item 645 (BC-3881): the entity of the [`NotRead`] entries of D18's power state, which reads the newest readings of
+/// `power.ac`, `power.saver` and `power.effective_mode` over the last hours of the store.
+pub const POWER_STATE_ENTITY: &str = "sys";
+
+/// Item 645 (BC-3881): the entity of the [`NotRead`] entry of D13's read of `power.ac` over its window (the last 7
+/// days, the window [`AcPower`] counts). The entry of D18's newest reading ([`POWER_STATE_ENTITY`]) names the same
+/// metric over a shorter window, and the collector appends it first: a rule that reads one of the two by its metric
+/// alone gets the other's seconds.
+pub const AC_WINDOW_ENTITY: &str = "window";
+
 /// Item 530 (BC-977): a stored series of a day-0 input with readings that could not be read: a stored block of it in
 /// the window read does not decode. The input leaves those readings out (of its peaks, sums and counts; a newest
 /// reading they may hold is not passed), so it can show what the readings read show, never that something did not
@@ -774,7 +784,9 @@ pub struct NotRead {
     pub metric: String,
     /// The series' entity as the inputs name it: the model of a disk (never its serial), `mem`, `sys` or `cpu/pkg0`;
     /// for a network interface, which the inputs do not name, empty, or `#` and the series' catalogue number where
-    /// each interface is an entry of its own (`net.link.rx`, one per adapter for D19). As the inputs carry it, not
+    /// each interface is an entry of its own (`net.link.rx`, one per adapter for D19). Item 645 (BC-3881): two
+    /// reads of one series, over windows of their own, are two entries told apart by this name, never by their order
+    /// ([`POWER_STATE_ENTITY`] and [`AC_WINDOW_ENTITY`] for `power.ac`). As the inputs carry it, not
     /// sanitised (review 530-correctness-4): a rule compares it with the model of its own input (`DiskSummary::model`,
     /// `DriveHealth::model`), and the texts are sanitised where they are written, as the rules' other texts.
     pub entity: String,

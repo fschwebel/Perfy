@@ -1355,6 +1355,13 @@ fn the_cpu_telemetry_leaves_out_and_names_what_it_could_not_read() {
     let on_ac = power.telemetry.ac.expect("power source").on_ac_seconds;
     assert!(on_ac < ac.on_ac_seconds, "{on_ac}");
     assert_eq!(power.ac_not_read.seconds().seconds, 86_400);
+    // Item 645 (BC-3881): the entry is D13's own, told apart from D18's entry of the same metric by its entity.
+    let entries = power.ac_not_read.entries();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(
+        entries[0].entity,
+        perfy_analyze::advice::inputs::AC_WINDOW_ENTITY
+    );
     // D12: the integrated GPU in use on the store intact (its busy hours on the second day); with that day's 3D samples
     // spoiled, the others show almost no work, and D12 says that whether it is needed is not known. Before, it advised
     // giving back the reservation.

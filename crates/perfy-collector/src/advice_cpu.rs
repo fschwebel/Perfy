@@ -30,7 +30,7 @@ use crate::advice_cmd::checkpoint;
 use crate::advice_reads::{NotReadSeries, UnreadSlots, UnreadSpan};
 use perfy_analyze::advice::CpuTelemetry;
 use perfy_analyze::advice::inputs::{
-    AcPower, IGPU_BUSY_DAY_SECONDS, IGPU_BUSY_SHARE, IgpuUse, PowerLimitSummary,
+    AC_WINDOW_ENTITY, AcPower, IGPU_BUSY_DAY_SECONDS, IGPU_BUSY_SHARE, IgpuUse, PowerLimitSummary,
 };
 use perfy_analyze::advice::rules::Inv;
 use perfy_analyze::label::State;
@@ -382,7 +382,8 @@ pub(crate) fn ac_power(
     let mut ac = AcPower::default();
     for (from, to) in days(now) {
         let (values, unread) = read(view, e, from, to)?;
-        not_read.add(&e.metric, &e.entity, &unread);
+        // Item 645 (BC-3881): named apart from D18's entry of the same metric (`power_state`).
+        not_read.add(&e.metric, AC_WINDOW_ENTITY, &unread);
         for (_, v) in values {
             if v == 1.0 {
                 ac.on_ac_seconds = ac.on_ac_seconds.saturating_add(per);

@@ -1658,7 +1658,10 @@ fn d13_takes_no_power_source_for_battery_from_readings_not_read() {
         intact.summary
     );
     let mut unread = games.clone();
-    unread.not_read = vec![unread_day("power.ac", "sys")];
+    unread.not_read = vec![unread_day(
+        "power.ac",
+        crate::advice::inputs::AC_WINDOW_ENTITY,
+    )];
     let item = d13(Inv(Some(&laptop)), &unread, Some(&read));
     assert_eq!(item.state, State::Advised, "{}", item.summary);
     assert!(
@@ -1679,6 +1682,57 @@ fn d13_takes_no_power_source_for_battery_from_readings_not_read() {
         on_battery_seconds: 2 * 86_400,
     };
     let item = d13(Inv(Some(&laptop)), &unread, Some(&long));
+    assert!(
+        item.summary.contains("ran on battery most of the time"),
+        "{}",
+        item.summary
+    );
+}
+
+/// Item 645 (BC-3881): D18's read of the newest `power.ac` readings (the last 24 h) and D13's read over its 7 days are
+/// two entries of one metric, D18's first in the list. D13 adds the seconds of its own read to the AC seconds: with
+/// 2 days on battery read, 4 h not read in D18's window and 7 days not read in D13's, the AC time that may be hidden
+/// outnumbers the battery time read, so D13 does not conclude that the laptop ran on battery. Before, it took D18's
+/// 4 h, the first entry, and concluded that it did.
+#[test]
+fn d13_adds_the_seconds_not_read_of_its_own_window_not_of_the_first_power_ac_entry() {
+    use crate::advice::inputs::{AC_WINDOW_ENTITY, AcPower, POWER_STATE_ENTITY};
+    let laptop = with(
+        HYBRID,
+        &[
+            ("power.plan", "Power saver"),
+            ("power.plan_guid", ""),
+            ("system.lid", "yes"),
+        ],
+    );
+    let read = AcPower {
+        on_ac_seconds: 0,
+        on_battery_seconds: 2 * 86_400,
+    };
+    let entry = |entity: &str, seconds: u64| {
+        let mut n = unread_day("power.ac", entity);
+        n.seconds = seconds;
+        n
+    };
+    let mut both = with_games(3600);
+    both.not_read = vec![
+        entry(POWER_STATE_ENTITY, 4 * 3600),
+        entry(AC_WINDOW_ENTITY, 7 * 86_400),
+    ];
+    let item = d13(Inv(Some(&laptop)), &both, Some(&read));
+    assert!(!item.summary.contains("ran on battery"), "{}", item.summary);
+    assert_eq!(item.state, State::Advised, "{}", item.summary);
+    assert!(
+        item.missing
+            .iter()
+            .any(|m| m.starts_with("telemetry power.ac: 168 h of readings could not be read")),
+        "{:?}",
+        item.missing
+    );
+    // D18's entry alone is not D13's: its window is shorter and its seconds are not in the read D13 counts.
+    let mut only_d18 = with_games(3600);
+    only_d18.not_read = vec![entry(POWER_STATE_ENTITY, 7 * 86_400)];
+    let item = d13(Inv(Some(&laptop)), &only_d18, Some(&read));
     assert!(
         item.summary.contains("ran on battery most of the time"),
         "{}",

@@ -6,7 +6,7 @@
 //! which the caller passes with [`super::evaluate_with`].
 
 use super::cpus::{self, CpuMatch, CpuVendor};
-use super::inputs::{AcPower, IgpuUse, NotRead, PowerLimitSummary, Telemetry};
+use super::inputs::{AC_WINDOW_ENTITY, AcPower, IgpuUse, NotRead, PowerLimitSummary, Telemetry};
 use super::lookback::{CPU_DAYS, WORKLOAD_DAYS};
 use super::rules::{
     BALANCED_GUID, Gather, Inv, NOT_READ, cpu_row, cpu_vendor, is_laptop, note_laptop,
@@ -534,7 +534,9 @@ pub fn d13(inv: Inv<'_>, telemetry: &Telemetry, ac: Option<&AcPower>) -> Item {
     // on battery" needs the battery seconds read to outnumber the AC seconds read plus them. Otherwise the power source
     // is not known, as when it is not recorded.
     let efficiency = mode.is_some_and(is_efficiency_mode);
-    let ac_unread = telemetry.not_read_of(&["power.ac"], None);
+    // Item 645 (BC-3881): the entry of the read over the window `AcPower` counts, not D18's (a shorter window, first in
+    // the list): the seconds added to the AC seconds are those of the window they are compared with.
+    let ac_unread = telemetry.not_read_of(&["power.ac"], Some(AC_WINDOW_ENTITY));
     let on_battery = ac.filter(|a| {
         is_laptop(inv)
             && match ac_unread {

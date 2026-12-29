@@ -193,8 +193,9 @@ pub fn d18(inv: Inv<'_>, telemetry: &Telemetry, items: &[Item]) -> Item {
         .not_read_of(&["power.effective_mode"], None)
         .or(state_failed)
         .filter(|_| mode.is_none());
+    // Item 645 (BC-3881): D18's own entry (the newest readings), not D13's read over the 7-day window.
     let ac_unread = telemetry
-        .not_read_of(&["power.ac"], None)
+        .not_read_of(&["power.ac"], Some(super::inputs::POWER_STATE_ENTITY))
         .or(state_failed)
         .filter(|_| ac.is_none());
     if plan.is_none() && saver.is_none() && mode.is_none() {

@@ -322,6 +322,23 @@ fn a_newest_reading_that_could_not_be_read_is_never_one_not_recorded() {
     plain(&item);
 }
 
+/// Item 645 (BC-3881): D13's entry of `power.ac` (its 7-day window) is not D18's newest reading: it stays out of D18's
+/// missing inputs, also when it is the only entry of the metric.
+#[test]
+fn d18_reads_its_own_power_ac_entry_not_d13s_window() {
+    let laptop = snap(&[("power.plan", "Power saver"), ("system.chassis", "laptop")]);
+    let mut source = power(1.0, 0.0, None);
+    let mut window = unread("power.ac");
+    window.entity = crate::advice::inputs::AC_WINDOW_ENTITY.to_owned();
+    source.not_read = vec![window];
+    let item = eval(&laptop, &source);
+    assert!(
+        !item.missing.iter().any(|m| m.contains("could not be read")),
+        "{:?}",
+        item.missing
+    );
+}
+
 /// Item 558 (BC-3443): a read of the power state that failed whole passes no reading; D18 says that the readings could
 /// not be read, never that they are not recorded or that there is no recent reading, in each of its paths.
 #[test]
