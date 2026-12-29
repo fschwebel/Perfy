@@ -47,6 +47,14 @@ fn wait_sources(c: &mut Client, stopped: bool) -> Vec<SourceStatus> {
     }
 }
 
+/// The PC's time, as the host stamps its ticks.
+fn now() -> Timestamp {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970");
+    Timestamp::from_micros(i64::try_from(now.as_micros()).expect("a time in range"))
+}
+
 /// The ticks of the frames a new subscription receives within `window` (the ring's backlog, then live frames).
 fn ticks_within(c: &mut Client, window: Duration) -> Vec<Timestamp> {
     let sub = match c
@@ -120,13 +128,16 @@ fn os_a_stop_survives_a_restart_and_a_start_resumes_recording() {
         panic!("not stopped: {stopped:?}");
     };
     wait_sources(&mut c, true);
+    let reported = now();
     assert!(agent_is_sent_away(&host), "the agent is sent away");
-    // Only the backlog of the ring: nothing ticks after the stop (the tick in progress at most).
+    // Only the backlog of the ring. The runtime handles the stop after the request's answer, and the sources read as
+    // stopped only once it has: nothing ticks after that, nor later than the second after the stop when the runtime
+    // is that quick (a busy PC took 1.8 s, item 601, BC-87).
     let held = ticks_within(&mut c, Duration::from_secs(3));
     let last = held.iter().max().copied().unwrap_or(since);
     assert!(
-        last.micros() <= since.micros() + 1_000_000,
-        "a frame at {last:?} after the stop at {since:?}"
+        last.micros() <= reported.micros().max(since.micros() + 1_000_000),
+        "a frame at {last:?} after the stop at {since:?}, reported at {reported:?}"
     );
     let file = std::fs::read_to_string(host.dir.join("data").join("settings.toml")).unwrap();
     assert!(file.contains("recording = false"), "{file}");
@@ -146,15 +157,7 @@ fn os_a_stop_survives_a_restart_and_a_start_resumes_recording() {
         "the agent is sent away after the restart"
     );
 
-    let restarted_at = perfy_model::time::Timestamp::from_micros(
-        i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_micros(),
-        )
-        .unwrap(),
-    );
+    let restarted_at = now();
     let on = settings(&mut c, Request::SetRecording { on: true });
     assert_eq!(on.recording, Recording::On);
     wait_sources(&mut c, false);
