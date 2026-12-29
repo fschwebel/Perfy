@@ -1844,7 +1844,8 @@ fn memory_need(
                 .map(|c| (c.index, pick(c)))
                 .collect::<BTreeMap<u32, f64>>();
             // The minutes the spans cover, for the day-length rule (the spans lie inside the day read); `None` when
-            // the read gave no span.
+            // the read gave no span. Item 585: a raw block's span covers the time its group's ticks row holds ticks,
+            // not the block's extent, which runs to the day's end after a shutdown, unless those ticks are unknown.
             let unread_minutes = spans
                 .iter()
                 .map(|s| s.to.saturating_sub(s.from).max(0) / 60_000_000)

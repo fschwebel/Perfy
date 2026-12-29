@@ -1367,17 +1367,19 @@ struct DayLeftOut {
 }
 
 /// Items 611 and 559: `days` days of memory pressure (700 s a day from 10:00 UTC, commit 93 % of 88 GiB), each after
-/// `idle` minutes from 09:00 with one idle base second each, on 2 x 32 GiB of DDR5, with the third day's
-/// `mem.commit` chunk (08:00 to 12:00, or the day's once compacted) moved to quarantine, evaluated the day after the
-/// last; the reply's Inputs lines take the notes of an events read over both of its caps with refused rows (two of
-/// them read back, so kept), which passes their cap of 16. Returns what the reply says of the day, and the day.
-fn reply_with_a_day_left_out(name: &str, days: i64, idle: i64) -> (DayLeftOut, Date) {
+/// `idle.0` minutes from 09:00 (`idle.1` on the third day) with one idle base second each, on 2 x 32 GiB of DDR5, with
+/// the third day's `mem.commit` chunk (the 4 h block from 08:00, whose extent runs to the day's end, or the day's block
+/// once compacted) moved to quarantine, evaluated the day after the last; the reply's Inputs lines take the notes of an
+/// events read over both of its caps with refused rows (two of them read back, so kept), which passes their cap of 16.
+/// Returns what the reply says of the day, and the day.
+fn reply_with_a_day_left_out(name: &str, days: i64, idle: (i64, i64)) -> (DayLeftOut, Date) {
     let dir = TestDir::new(name);
     let f5 = traces::f5();
     let base = fixture_common::base(0);
+    let idle_minutes = |d: i64| if d == 2 { idle.1 } else { idle.0 };
     // One second a minute is a minute of memory data for the day-length rule, at a sixtieth of the replay's frames.
     let mut inputs: Vec<SecondInput> = (0..days)
-        .flat_map(|d| (0..idle).map(move |m| (d, m)))
+        .flat_map(|d| (0..idle_minutes(d)).map(move |m| (d, m)))
         .flat_map(|(d, m)| hold(&base, d * DAY + 9 * 3600 + m * 60, 1))
         .collect();
     inputs.extend(daily(&f5[0], days, 700, "blender.exe"));
@@ -1450,7 +1452,7 @@ fn reply_with_a_day_left_out(name: &str, days: i64, idle: i64) -> (DayLeftOut, D
 /// Inputs line named it, and the reply showed the peak of the other days with no word of the day left out.
 #[test]
 fn x_memory_states_the_day_left_out_of_a_sized_peak_when_the_reply_cuts_its_inputs_line() {
-    let (read, date) = reply_with_a_day_left_out("workload-ram-left-out-sized", 4, 50);
+    let (read, date) = reply_with_a_day_left_out("workload-ram-left-out-sized", 4, (50, 50));
     assert_eq!(
         read,
         DayLeftOut {
@@ -1464,12 +1466,17 @@ fn x_memory_states_the_day_left_out_of_a_sized_peak_when_the_reply_cuts_its_inpu
     );
 }
 
-/// Items 611 and 559: with the only day long enough to give a peak left out (six days of 700 s of memory pressure,
-/// the third day's chunk moved: that day counts as a day of 60 minutes or more, review 611-correctness-1), no peak is
-/// known; the reply cuts the Inputs line that says so, and X.memory's evidence names the day with the missing peaks.
+/// Items 611 and 559: with the only day long enough to give a peak left out, no peak is known; the reply cuts the
+/// Inputs line that says so, and X.memory's evidence names the day with the missing peaks. Six days of 700 s of memory
+/// pressure (12 minutes of memory data each), the third day also with 50 idle minutes before them and its chunk moved:
+/// the block's ticks give 62 minutes not read, so that day counts as a day of 60 minutes or more and the shorter days
+/// are left out (review 611-correctness-1). Item 585 cut the moved chunk's span to its block's ticks: without the idle
+/// minutes the day counts 12 minutes, as short as the others, which then size the peak
+/// (`a_short_day_left_out_of_the_memory_need_leaves_the_other_short_days_their_peaks`); before item 585 the span ran
+/// over the block's extent to the day's end (960 minutes) whatever its ticks, and this test needed no idle minutes.
 #[test]
 fn x_memory_states_the_day_left_out_of_a_peak_not_known_when_the_reply_cuts_its_inputs_line() {
-    let (read, date) = reply_with_a_day_left_out("workload-ram-left-out-unsized", 6, 0);
+    let (read, date) = reply_with_a_day_left_out("workload-ram-left-out-unsized", 6, (0, 50));
     assert_eq!(
         read,
         DayLeftOut {
@@ -2698,6 +2705,59 @@ fn a_full_day_left_out_of_the_memory_need_still_leaves_out_the_short_days() {
         ),
         (None, vec![Date::of(Timestamp::from_secs(T0))], true),
         "{text}"
+    );
+}
+
+/// Items 611 and 585: a day left out counts for the day-length rule by the minutes its block held ticks, not by the
+/// block's extent. Two days of memory data, the first with 10 minutes, the second with 5 minutes after a boot: intact,
+/// neither has 60 minutes and both give a peak. With the first day's `mem.commit` block spoiled, that day is left out;
+/// its span covers the block's 600 ticks, the last holding the query's gap join of 60 s (659 s, 10 minutes not read),
+/// so it is no day of 60 minutes or more, and the short day still gives the peak, the need sized from the other days.
+/// Before item 585 the span ran over the block's extent, from 08:00 to the day's end (960 minutes), so the day counted
+/// as one of 60 minutes or more and no need was sized.
+#[test]
+fn a_short_day_left_out_of_the_memory_need_leaves_the_other_short_days_their_peaks() {
+    let base = fixture_common::base(0);
+    let mut inputs = hold(&base, 10 * 3600, 600);
+    inputs.extend(hold(&base, DAY + 10 * 3600, 300));
+    let dir = TestDir::new("workload-memory-need-short-day-left-out");
+    let view = replayed(&dir, &inputs);
+    let now = Timestamp::from_secs(T0 + DAY + 12 * 3600);
+    let entries = view.series().expect("catalogue");
+    let from = Timestamp::from_micros(now.micros() - WORKLOAD_DAYS * DAY_US);
+    let need = |view: &StoreView| {
+        let shared = crate::advice_cmd::StressHours::default();
+        memory_need(view, &entries, from, now, &shared).expect("read")
+    };
+    let (intact, _) = need(&view);
+    assert_eq!(intact.map(|p| p.n), Some(2), "both short days give a peak");
+    drop(view);
+    let db = dir.join("data").join(crate::datadir::DB_FILE);
+    let spoiled: usize = (0..6)
+        .map(|b| {
+            crate::relabel::tests::spoil_chunks(
+                &db,
+                "mem.commit",
+                Timestamp::from_secs(T0 + b * 4 * 3600),
+            )
+        })
+        .sum();
+    assert!(spoiled > 0, "the first day's mem.commit chunks");
+    let view = StoreView::open(&db).expect("view");
+    let (peaks, read) = need(&view);
+    assert_eq!(
+        (
+            peaks.map(|p| p.n),
+            read.days_left_out,
+            read.left_out_need,
+            read.not_read.seconds,
+        ),
+        (
+            Some(1),
+            vec![Date::of(Timestamp::from_secs(T0))],
+            LeftOutNeed::Sized,
+            659,
+        )
     );
 }
 
