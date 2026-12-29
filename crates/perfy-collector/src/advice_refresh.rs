@@ -372,25 +372,39 @@ mod tests {
     }
 
     /// N3L-F01: 50 evaluations while a reading hangs start no second reading (one thread in all), each uses the
-    /// stored snapshot; once the hung reading ends, the next evaluation reads again.
+    /// stored snapshot; once the hung reading ends, the next evaluation reads again. Item 601 (BC-87): the first
+    /// evaluation gives up after 20 ms, before a loaded PC has run the reading's thread, so the test waits until that
+    /// reading has begun; the last evaluation, which wants its reading, waits for it up to 60 s.
     #[test]
     fn a_hung_reading_called_50_times_leaves_one_thread_and_the_next_reads_once_it_ends() {
         let (calls, release) = (
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicBool::new(false)),
         );
-        let refresh = refresher(blocking(&calls, &release), Duration::from_millis(20));
+        let mut refresh = refresher(blocking(&calls, &release), Duration::from_millis(20));
         let previous =
             Snapshot::new(Timestamp::from_secs(STORED), x3d("stopped")).expect("snapshot");
-        let stored = (0..50)
-            .filter(|_| matches!(refresh.refresh(&previous), Refreshed::Stored(_)))
-            .count();
+        let evaluate_stored = |n: usize| {
+            (0..n)
+                .filter(|_| matches!(refresh.refresh(&previous), Refreshed::Stored(_)))
+                .count()
+        };
+        let first = evaluate_stored(1);
+        let start = Instant::now();
+        while calls.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stored = first + evaluate_stored(49);
         assert_eq!(
             (stored, calls.load(Ordering::SeqCst), refresh.running()),
             (50, 1, 1)
         );
         release.store(true, Ordering::SeqCst);
         assert!(ended(&refresh), "the released reading did not end");
+        Arc::get_mut(&mut refresh)
+            .expect("the test alone holds the refresher")
+            .limits
+            .wait = Duration::from_secs(60);
         assert!(matches!(refresh.refresh(&previous), Refreshed::Fresh(_)));
         assert_eq!((calls.load(Ordering::SeqCst), refresh.running()), (2, 0));
     }

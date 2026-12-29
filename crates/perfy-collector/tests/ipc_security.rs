@@ -203,7 +203,10 @@ fn os_a_squatter_before_start_stops_the_host() {
 }
 
 /// ipc.md §3 rule 4: a squatter that takes every remaining instance slot of the name makes the next instance
-/// creation fail; the running host logs the squatter's PID and exits with an error.
+/// creation fail; the running host logs the squatter's PID and exits with an error. The host creates the next instance
+/// once a client that is still there has landed on its own, among those of the squatter, so each client stays and new
+/// ones come until the host exits (at most [`common::LOAD_WAIT`]). Item 601 (BC-87): clients that left at once could be
+/// gone before a loaded PC had run the host's thread, which then listens on the same instance again.
 #[test]
 fn os_a_squatter_taking_the_instances_stops_the_running_host() {
     let mut host = Host::start("ipc-squat-running");
@@ -213,7 +216,7 @@ fn os_a_squatter_taking_the_instances_stops_the_running_host() {
         squatted.push(p);
     }
     assert!(!squatted.is_empty());
-    // The squatter serves its instances, so clients that land there come and go.
+    // The squatter serves its instances: a client that lands there stays connected.
     let quit = Arc::new(AtomicBool::new(false));
     let threads: Vec<_> = squatted
         .into_iter()
@@ -229,9 +232,11 @@ fn os_a_squatter_taking_the_instances_stops_the_running_host() {
             })
         })
         .collect();
+    let mut clients = Vec::new();
     let start = Instant::now();
-    while host.child.try_wait().expect("try_wait").is_none() && start.elapsed() < WAIT {
-        let _ = Pipe::open_client(&host.name, Duration::from_millis(200));
+    while host.child.try_wait().expect("try_wait").is_none() && start.elapsed() < common::LOAD_WAIT
+    {
+        clients.extend(Pipe::open_client(&host.name, Duration::from_millis(200)));
         std::thread::sleep(Duration::from_millis(20));
     }
     let (status, stderr) = host.wait_exit(WAIT);

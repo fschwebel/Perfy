@@ -2962,7 +2962,8 @@ pub(crate) mod tests {
             broker_pipe: None,
             source: crate::cli::Source::None,
             interval_s: 3600,
-            duration_s: Some(30),
+            // Longer than the script takes, so that its stop ends the run.
+            duration_s: Some(100),
             record: None,
             capture: crate::capture::CaptureArgs::default(),
             frame_target: None,
@@ -2970,6 +2971,17 @@ pub(crate) mod tests {
         let (send, commands) = mpsc::channel();
         let shared = SharedOut::default();
         let host_out = shared.clone();
+        let forwarded = {
+            let seen = Arc::clone(&seen);
+            move || {
+                seen.lock()
+                    .expect("lock")
+                    .iter()
+                    .filter(|s| **s == Seen::Event(RuntimeEvent::ConfigChanged))
+                    .count()
+            }
+        };
+        let changes = forwarded.clone();
         let script = std::thread::spawn(move || {
             let steps: [(&str, HostCommand); 4] = [
                 ("config_version = 1\n", HostCommand::Reload),
@@ -2996,7 +3008,14 @@ pub(crate) mod tests {
                     "no answer to reload {answered}: {}",
                     shared.text()
                 );
-                if !text.is_empty() {
+                if text.is_empty() {
+                    // Item 601 (BC-87): the provider's thread takes the change after the host's answer, and a stop
+                    // drops an event it has not taken. Without one within 20 s, the count below fails.
+                    let asked = std::time::Instant::now();
+                    while changes() == 0 && asked.elapsed() < Duration::from_secs(20) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else {
                     std::fs::write(&file, text).expect("config");
                 }
                 send.send(command).expect("send");
@@ -3023,13 +3042,7 @@ pub(crate) mod tests {
                 && out.contains("line 4, column 1: unknown key `size` in [log]"),
             "{out}"
         );
-        let changes = seen
-            .lock()
-            .expect("lock")
-            .iter()
-            .filter(|s| **s == Seen::Event(RuntimeEvent::ConfigChanged))
-            .count();
-        assert_eq!(changes, 1, "only the changed file is forwarded: {out}");
+        assert_eq!(forwarded(), 1, "only the changed file is forwarded: {out}");
     }
 
     /// The host logs to `<data-dir>\logs`: the start and stop events, the configuration, and a provider that
