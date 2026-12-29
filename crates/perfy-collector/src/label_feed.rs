@@ -163,7 +163,7 @@ mod tests {
     /// 322 (review L3, BC-3024): an unlabelled run longer than [`RUN_END_SECONDS`] after a labelled second is
     /// stepped as a tail whatever follows, for the relabel (whose silence ends the run there) and Explain alike.
     #[test]
-    fn an_unlabelled_run_longer_than_the_run_end_is_a_crash_tail() {
+    fn an_unlabelled_run_longer_than_the_run_end_is_stepped_as_a_tail() {
         let run = RUN_END_SECONDS + 1;
         let mut seconds = vec![(1, true)];
         seconds.extend((2..2 + run).map(|t| (t, false)));

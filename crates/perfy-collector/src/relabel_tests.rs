@@ -1335,10 +1335,10 @@ fn widen_label_block(db: &Path, start: Timestamp, n: usize) {
 /// Item 613 (BC-3856; columns-1 of the security review of 2026-12-28): a label block with more ticks than a day of the
 /// 1 s grid ([`LABEL_BLOCK_TICKS`], a damaged or tampered store) is refused as a block that cannot be relabelled, so
 /// its labels are kept, before its replay holds a label column for its relabelled seconds; one of a day's ticks is
-/// not. Before, a block of up to 2^20 ticks was replayed, its label columns up to 1 848 567 904 bytes.
+/// planned (a rewrite). Before, a block of up to 2^20 ticks was replayed, its label columns up to 1 848 567 904 bytes.
 #[test]
 fn a_label_block_with_more_ticks_than_a_day_keeps_its_labels() {
-    let refused = |n: usize| {
+    let planned = |n: usize| {
         let dir = TestDir::new("relabel-wide-block");
         let db = f10d_live(&dir, false);
         age(&db);
@@ -1347,30 +1347,80 @@ fn a_label_block_with_more_ticks_than_a_day_keeps_its_labels() {
         let mut w = writer(&db);
         let mut host = TestHost::new(&mut w);
         match plan_block(&db, start, NOW, &ClassifierConfig::default(), &mut host) {
-            Err(PlanError::Block(e)) => e.contains(&format!("more than the {LABEL_BLOCK_TICKS}")),
-            _ => false,
+            Err(PlanError::Block(e))
+                if e.contains(&format!("more than the {LABEL_BLOCK_TICKS}")) =>
+            {
+                "refused".to_owned()
+            }
+            Ok(Planned::Rewrite(..)) => "rewrite".to_owned(),
+            other => format!("{other:?}"),
         }
     };
     assert_eq!(
-        (refused(LABEL_BLOCK_TICKS + 1), refused(LABEL_BLOCK_TICKS)),
-        (true, false)
+        (planned(LABEL_BLOCK_TICKS + 1), planned(LABEL_BLOCK_TICKS)),
+        ("refused".to_owned(), "rewrite".to_owned())
     );
+}
+
+/// Stamps every other tick of the label block at `start` of the store at `db` with this build's version (its
+/// `label.version` chunk rewritten in place), so that a plan relabels every other second and keeps the samples of the
+/// seconds between them: each changed chunk of the rewrite then holds samples, with a validity that alternates.
+fn refresh_every_other_second(db: &Path, start: Timestamp) {
+    let (labels, _) = label_block_of(db, start);
+    let current = store::stored_sample(labels.version_resolution, Some(f64::from(NOW)));
+    let key = (i64::from(labels.version.0), start.micros());
+    let conn = open(db, Access::ReadWrite).expect("open");
+    let data: Vec<u8> = conn
+        .query_row(
+            "SELECT data FROM raw_chunk WHERE series = ?1 AND block_start = ?2",
+            key,
+            |r| r.get(0),
+        )
+        .expect("version chunk");
+    let samples: Vec<ChunkSample> = perfy_store::chunk::decode_chunk(&data)
+        .expect("decode")
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            if i % 2 == 1 && s.value.is_some() {
+                current
+            } else {
+                s
+            }
+        })
+        .collect();
+    let values = || samples.iter().filter_map(|s| s.value);
+    conn.execute(
+        "UPDATE raw_chunk SET data = ?1, min_value = ?2, max_value = ?3 WHERE series = ?4 AND block_start = ?5",
+        (
+            perfy_store::chunk::encode_chunk(&samples).expect("chunk"),
+            values().min(),
+            values().max(),
+            key.0,
+            key.1,
+        ),
+    )
+    .expect("version row");
 }
 
 /// Item 613 (BC-3739; columns-2 of the security review of 2026-12-28): the plan holds the new label chunks of its
 /// rewrite, one for each label series of the catalogue whose chunk changes, and refuses as a block that cannot be
 /// relabelled (its labels kept) a plan whose new chunks take more than their bound ([`PlanLimits::rewrite_max`],
-/// [`REWRITE_CHUNKS_HELD`] in a shipped build). Here the first block the relabel plans in the aged F10d store, with
-/// 100 label series added whose chunks hold values at the relabelled seconds (each a new chunk without a sample, a
-/// slot of the rewrite): planned at the bytes its rewrite takes, refused one byte below; the store's own series take
-/// far less than [`REWRITE_CHUNKS_HELD`] (2 871 bytes, measured). Before, nothing counted them: a crafted store of
-/// 10 000 series whose samples change at the relabelled seconds made a plan hold about 110 MB.
+/// [`REWRITE_CHUNKS_HELD`] in a shipped build). Here the first block the relabel plans in the aged F10d store: its own
+/// series take 2 871 bytes (the figure analytics.md section 14 and TM-93 quote); with every other second of the block
+/// kept at this build's version and 100 label series added whose chunks hold values at every second, each crafted
+/// series gives a new chunk whose samples alternate between unset and kept, and the plan counts at least a validity
+/// bitmap of the block's ticks for each beside the slots of the rewrite (item 613's review: with every second
+/// relabelled each crafted chunk was emptied, a slot without bytes, so the test passed without the chunks' bytes
+/// counted); planned at the bytes its rewrite takes, refused one byte below. Before, nothing counted them: a crafted
+/// store of 10 000 series whose samples change at the relabelled seconds made a plan hold about 110 MB.
 #[test]
 fn a_plan_whose_new_label_chunks_exceed_their_bound_keeps_its_labels() {
     let dir = TestDir::new("relabel-rewrite-bound");
     let db = f10d_live(&dir, false);
     age(&db);
     let start = *pending_starts(&db).first().expect("a block");
+    // The rewrite's bytes, and those of the slots of its chunks' vector.
     let plan = |rewrite_max: usize| {
         let mut w = writer(&db);
         let mut host = TestHost::new(&mut w);
@@ -1386,24 +1436,32 @@ fn a_plan_whose_new_label_chunks_exceed_their_bound_keeps_its_labels() {
             &mut host,
             limits,
         ) {
-            Ok(Planned::Rewrite(_, stats)) => {
-                Ok(usize::try_from(stats.rewrite_bytes).expect("bytes"))
-            }
+            Ok(Planned::Rewrite(rewrite, stats)) => Ok((
+                usize::try_from(stats.rewrite_bytes).expect("bytes"),
+                rewrite.chunks.capacity() * std::mem::size_of::<store::NewChunk>(),
+            )),
             Err(PlanError::Block(e)) if e.starts_with("label chunks") => Err(()),
             other => panic!("{other:?}"),
         }
     };
+    let (aged, _) = plan(REWRITE_CHUNKS_HELD).expect("planned");
+    refresh_every_other_second(&db, start);
     let own = plan(REWRITE_CHUNKS_HELD).expect("planned");
     assert_eq!(add_label_series(&db, 100, true), 100);
     let crafted = plan(REWRITE_CHUNKS_HELD).expect("planned");
+    let ticks = label_block_of(&db, start).1.ticks.len();
+    let blobs = |(bytes, slots): (usize, usize)| bytes - slots;
+    let added = blobs(crafted) - blobs(own);
     assert_eq!(
         (
-            own < REWRITE_CHUNKS_HELD / 1000 && crafted > own,
-            plan(crafted),
-            plan(crafted - 1)
+            aged,
+            added >= 100 * ticks.div_ceil(8),
+            plan(crafted.0).map(|p| p.0),
+            plan(crafted.0 - 1)
         ),
-        (true, Ok(crafted), Err(())),
-        "rewrite bytes: {own} for the store's own series, {crafted} with the 100 added"
+        (2_871, true, Ok(crafted.0), Err(())),
+        "rewrite bytes and slots: {own:?} for the store's own series, {crafted:?} with the 100 added; {added} bytes of \
+         chunks for {ticks} ticks"
     );
 }
 
@@ -4459,7 +4517,7 @@ fn restart_by_scan(
         return Restart::None;
     }
     let stop = last.micros().saturating_add(SECOND_US);
-    let after = before.map_or(i64::MIN, |b| b.micros().saturating_add(SECOND_US));
+    let after = before.map(|b| b.micros().saturating_add(SECOND_US));
     let shown = |table: usize| {
         let gap = gaps[table];
         let mut ends: HashMap<u64, Vec<i64>> = HashMap::new();
@@ -4476,7 +4534,8 @@ fn restart_by_scan(
                 ends.get(&r.key).is_some_and(|e| {
                     let i = e.partition_point(|end| *end <= stop);
                     i.checked_sub(1).and_then(|i| e.get(i)).is_some_and(|end| {
-                        *end > after && r.start.micros().saturating_sub(*end) <= gap
+                        after.is_none_or(|after| *end > after)
+                            && r.start.micros().saturating_sub(*end) <= gap
                     })
                 })
             })
@@ -4635,6 +4694,36 @@ fn a_row_without_a_later_start_of_its_key_is_told_from_one_at_the_earliest_time(
             (Restart::None, Restart::None),
             (Restart::Engine, Restart::Engine)
         ]
+    );
+}
+
+/// Item 613's review (BC-3857): at the first gap of a replay (no previous gap), the window of row ends opens at the
+/// earliest time, so a row that ends at `i64::MIN` is in it: its key's next row, starting at the gap's next second
+/// within the merge gap, shows an engine restart (which only a generated gap gives). Before, `i64::MIN` stood for
+/// "no previous gap" and the window, which drops the rows that end at or before its opening, left that row out: no
+/// restart, in the rule and in its reference scan alike.
+#[test]
+fn a_row_that_ends_at_the_earliest_time_is_in_the_window_of_the_first_gap() {
+    let span = |start: i64, end: i64| store::RowSpan {
+        session: false,
+        key: 0,
+        start: Timestamp::from_micros(start),
+        end: Timestamp::from_micros(end),
+    };
+    let rows = [
+        span(i64::MIN, i64::MIN),
+        span(i64::MIN + SECOND_US, i64::MIN + 2 * SECOND_US),
+    ];
+    let (last, next) = (
+        Timestamp::from_micros(i64::MIN),
+        Timestamp::from_micros(i64::MIN + SECOND_US),
+    );
+    assert_eq!(
+        (
+            Restarts::new(&rows).between(None, last, next, false),
+            restart_by_scan(&rows, None, last, next, false)
+        ),
+        (Restart::Engine, Restart::Engine)
     );
 }
 

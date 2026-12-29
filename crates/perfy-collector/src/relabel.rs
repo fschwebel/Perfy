@@ -151,7 +151,8 @@ const _: () = assert!(
 /// about 14 MB, estimated from the chunk codec (`perfy_store::for64`) at this build's resolutions for the 146 label
 /// series at their widest (a score or the confidence 11 bits a sample at 0.001, a role 3 bits, the tag bitset 45
 /// bits, the reference clock 15 bits, and a validity bitmap each); the first block planned in the aged F10d test
-/// store takes 2 871 bytes, and 15 351 with 100 label series added that the rewrite empties
+/// store takes 2 871 bytes; with every other second of it kept at this build's version, 3 100, and 53 380 with 100
+/// label series added whose new chunks alternate between unset and kept samples, 37 800 bytes of them chunks
 /// (`relabel::tests::a_plan_whose_new_label_chunks_exceed_their_bound_keeps_its_labels`). Before, a crafted store of
 /// 10 000 label series, each with a chunk whose samples change at the relabelled seconds, made a plan hold about
 /// 110 MB of new chunks (the security review of 2026-12-28). What a plan holds per label series of the catalogue
@@ -523,12 +524,14 @@ impl RowIndex {
         self.earliest_start.get(i).is_some_and(|s| *s <= last)
     }
 
-    /// Whether a row ends after `after` and at most at `stop` with a row of its key starting at `next` or later, at
-    /// most the merge gap after that end (µs).
-    fn split(&self, after: i64, stop: i64, next: i64, reads: &mut u64) -> bool {
+    /// Whether a row ends after `after` (`None`: from the earliest time on) and at most at `stop` with a row of its key
+    /// starting at `next` or later, at most the merge gap after that end (µs).
+    fn split(&self, after: Option<i64>, stop: i64, next: i64, reads: &mut u64) -> bool {
         let n = self.ends.len();
         let (mut l, mut r) = (
-            self.ending_by(after, reads).saturating_add(n),
+            after
+                .map_or(0, |after| self.ending_by(after, reads))
+                .saturating_add(n),
             self.ending_by(stop, reads).saturating_add(n),
         );
         let node = |j: usize, reads: &mut u64| {
@@ -643,7 +646,9 @@ impl Restarts {
             return Restart::None;
         }
         let stop = last.saturating_add(SECOND_US);
-        let after = before.map_or(i64::MIN, |b| b.micros().saturating_add(SECOND_US));
+        // No gap since the replay began: the window opens at the earliest time, with a row that ends at `i64::MIN`
+        // (item 613's review, BC-3857: `i64::MIN` for none left such a row out).
+        let after = before.map(|b| b.micros().saturating_add(SECOND_US));
         if !self.across(1, last, next, reads)
             && (crash_tail || sessions.split(after, stop, next, reads))
         {

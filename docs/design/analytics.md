@@ -1022,9 +1022,9 @@ before it runs as a service (AGENTS.md §6).
     unlabelled seconds that a labelled one follows in the run are a gap, and an unlabelled run longer than 76 s
     (`label_feed::RUN_END_SECONDS`, the relabel's silence; Explain reads that far past its look-ahead) is
     stepped as a tail whatever follows; inside a run of ticks it is no crash's tail for the relabel's restart rule
-    (`label_feed::Fed::crash`; Determinism, above). A drop in the last seconds of a run, at any gap after it, reads as a crash's
-    tail, so the replay settles the seconds before it with more samples than the online classifier did, and the
-    relabel reads a stop at that gap unless a stored row is across it (Determinism, above). A second
+    (`label_feed::Fed::crash`; Determinism, above). A drop in the last seconds of a run, at any gap after it, reads
+    as a crash's tail, so the replay settles the seconds before it with more samples than the online classifier did,
+    and the relabel reads a stop at that gap unless a stored row is across it (Determinism, above). A second
     the idle gate cannot judge has no label online either and is stepped, so a short stall (LV-SR-03) carries the
     state across in the replays as online. A labelled second of a stored `label.version` block that does not decode
     (item 528, BC-977) is stepped, its version unknown, as Explain steps every second of a store without the series:
@@ -1180,9 +1180,9 @@ before it runs as a service (AGENTS.md §6).
   those of an older version, and those of the current version (or a later one) that a replay row of the same key
   overlaps in time (sessions: the workload; episodes: the resource and the entity), the same episode or session
   derived again, unless the row ends after the block's last tick + 1 µs and every replay row of its key ends before
-  it (kept, next point) (deleted in the block: the rows that start in runs of relabelled seconds, which never reach past the
-  block's last tick and never cross a gap of more than the label group's period between two stored labels, so the
-  rows that start at kept seconds, at seconds of the current version or in a gap stay, N3R-F03, N3R-F17; past the
+  it (kept, next point) (deleted in the block: the rows that start in runs of relabelled seconds, which never reach
+  past the block's last tick and never cross a gap of more than the label group's period between two stored labels,
+  so the rows that start at kept seconds, at seconds of the current version or in a gap stay, N3R-F03, N3R-F17; past the
   block's last tick only a row of the current version or a later one that a replay row of its key contains in time,
   item 626: the replay's rows end at most 24 h past the block, `relabel::MAX_TAIL`, and the older-version rows past
   the block, the rows of other keys and the rows that run on past the replay's stay, those of a later block gone
@@ -1223,8 +1223,9 @@ before it runs as a service (AGENTS.md §6).
   relabelled, so deleting it left its seconds past the replay's row in no row (a VRAM episode of 23:30 to 00:40
   against a replay's row of 23:30 to 23:58: 42 minutes, 40 of them in the next block, whose labels still showed the
   limit; perfy-store test `a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays`). It stays beside
-  the replay's row, its seconds up to that row's end stored twice, the cost item 626 accepts past the block. Ending the replay's episodes and session at every gap before a
-  relabelled second was not taken: a gap is also a run of seconds the online queue dropped (the online classifier
+  the replay's row, its seconds up to that row's end stored twice, the cost item 626 accepts past the block. Ending
+  the replay's episodes and session at every gap before a relabelled second was not taken: a gap is also a run of
+  seconds the online queue dropped (the online classifier
   continued through it), and a restart of the analytics thread after a caught panic (`Online::restart`) ends the live
   episodes without a gap, so the plan cannot tell from the gap alone what the live classifier did. The stored rows,
   read only at a gap of the stepped seconds, show a stop or an engine restart there (items 607, 626 and 627); an
@@ -1789,11 +1790,15 @@ Verification:
   writes (12 614 400 bytes of samples at one byte a sample, about 20 MB at the 1.6 bytes measured, about 26 MB with
   every sample at its widest at this build's resolutions: 2 bytes for a score, a role or the confidence, 3 for the
   reference clock, 7 for the tag bitset) and exceed it only with most samples at 8 bytes or more, such as values
-  clamped at alternate ends of the quantum range, which needs label series whose stored scale is tampered with; the
-  worst cases of a damaged or tampered store (the columns' 155 182 816 bytes, the facts'
-  54.2 MB, the rewrite's 32 MiB, the old chunks' 25 608 248 bytes, the rows' 4 227 072 bytes) add up to about
-  2.7 times DEC-81 if they coincide; each is bounded and none grows with the store. The measured private bytes of
-  honest stores are in the next item.
+  clamped at alternate ends of the quantum range, which needs label series whose stored scale is tampered with. The
+  worst cases of a damaged or tampered store, each bounded and none growing with the store, are held in two phases.
+  During the replay: the columns' 155 182 816 bytes, the facts' 54.2 MB, the kept blocks' 32 MiB, the block state's
+  20 827 316 bytes (1 641 600 of per-tick state for 86 400 ticks, the ticks row and the `label.version` chunk at
+  their size caps) and the restart rule's rows, 4 227 072 bytes: about 268 MB, 2.7 times DEC-81, if they all reach
+  their caps at once. After the replay, the facts and the kept blocks freed: the columns, the block state, the rows,
+  the old chunks' 25 608 248 bytes, the rewrite's 32 MiB and the rewrite's copy of the ticks row (8 478 744 bytes at
+  its cap): about 248 MB, 2.5 times DEC-81 (the `label.version` chunk counted in both the block state and the old
+  chunks). The measured private bytes of honest stores are in the next item.
 - RELABEL private bytes with Advice evaluations, before and after item 563 (2026-12-22): release console hosts of the
   commit before the item and of the item, side by side, each on its own copy of the 7-day store of
   `slow_relabel_measure_store` (604 464 s, 7 day blocks; the reference machine's series) with `--pipe` and the idle
