@@ -737,13 +737,14 @@ fn item(key: &str, what: impl Into<String>) -> Item<'_> {
     }
 }
 
-/// The cause `why` of `source` after "Not read now: " (item 623, R-B-15): its first sentence, with the source's name
-/// where it says "It" (the row's name stands above, so "It" would read as the component), and with its first letter in
-/// lower case unless it starts with a name. The line of the open row holds `why` whole.
+/// The cause `why` of `source` after "Not read now: " (item 623, R-B-15): its first sentence, with Perfy's reading of
+/// the source ([`source_names::reading`]) where it says "It" (the row's name stands above, so "It" would read as the
+/// component, and the source's name as the device or driver that failed), and with its first letter in lower case
+/// unless it starts with a name. The line of the open row holds `why` whole.
 fn short_cause(source: &str, why: &str) -> String {
     let first = why.split_inclusive(". ").next().unwrap_or(why).trim_end();
     if let Some(rest) = first.strip_prefix("It ") {
-        return format!("{} {rest}", source_names::component(source));
+        return format!("{} {rest}", source_names::reading(source));
     }
     let word = first.split(' ').next().unwrap_or_default();
     if matches!(word, "A" | "Another" | "No" | "The" | "This") {
@@ -1738,11 +1739,9 @@ pub const KRAKEN_SILENT: &str =
 
 fn cooler(b: &mut Builder<'_>) {
     // The Cooling row also shows the board's fans, which the board's rule judges: while they are read, a missing cooler
-    // leaves the row read in part (`Row::why_not_checked`).
-    b.read = matches!(
-        got(b.input, "pawnio", &|m| m == "board.fan.speed"),
-        Got::Delivers | Got::Degraded { .. }
-    );
+    // leaves the row read in part (`Row::why_not_checked`). A Degraded source may give no fan speed, although the
+    // catalogue keeps the series.
+    b.read = got(b.input, "pawnio", &|m| m == "board.fan.speed") == Got::Delivers;
     let g = b.need(
         "kraken",
         &|m| m.starts_with("cooler."),
@@ -3147,13 +3146,68 @@ mod tests {
             [
                 Some("Partly read now: the Perfy agent is not running in this session."),
                 Some("Not read now: the Perfy agent is not running in this session."),
-                Some("Not read now: PawnIO stopped responding; Perfy retries it."),
+                Some(
+                    "Not read now: Perfy's reading through PawnIO stopped responding; Perfy retries it."
+                ),
                 None,
             ]
         );
     }
 
-    /// Item 623 (R-B-15): without the agent, a Cooling row that shows the board's fans is read in part, not "not read".
+    /// Review of item 623: whatever source is in whatever passing state, the reason of a closed row says what Perfy's
+    /// reading, the agent, the user or another program did: "the AMD graphics driver failed unexpectedly" and "Network
+    /// adapters stopped responding" named the driver or the device as what failed. The two states whose sentence is
+    /// about the device by what it gives, the cooler that sends no report and the driver that repeats a sample, keep it.
+    #[test]
+    fn no_closed_rows_reason_says_that_a_device_or_its_driver_failed() {
+        let sources: BTreeSet<String> = [
+            this_machine(),
+            intel_without_broker(),
+            apu_without_discrete_gpu(),
+        ]
+        .iter()
+        .flat_map(|i| assess(i).rows)
+        .flat_map(|r| r.sources)
+        .chain(["nvml", "d3dkmt", "battery", "presentmon"].map(str::to_owned))
+        .collect();
+        let mut wrong = Vec::new();
+        for source in &sources {
+            assert_ne!(
+                source_names::reading(source),
+                source_names::reading("a source of a later version"),
+                "{source} has no words of its own"
+            );
+            for reason in PASSING {
+                for session in [
+                    AgentSession::Console,
+                    AgentSession::Other,
+                    AgentSession::ConsoleHost,
+                ] {
+                    let Got::NotNow(why) = classify(session, source, reason) else {
+                        panic!("{source} {reason:?} is a passing state");
+                    };
+                    let cause = short_cause(source, &why);
+                    if ![
+                        "Perfy's reading ",
+                        "the Perfy agent is not running ",
+                        "no Perfy agent is ",
+                        "no user is signed in.",
+                        "another monitoring tool held ",
+                        "a read failed once; ",
+                    ]
+                    .iter()
+                    .any(|subject| cause.starts_with(subject))
+                    {
+                        wrong.push(format!("{source} {reason:?}: {cause}"));
+                    }
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// Item 623 (R-B-15): without the agent, a Cooling row that shows the board's fans is read in part, not "not read";
+    /// a Degraded PawnIO, which may give no fan speed, does not count (review).
     #[test]
     fn a_cooling_row_with_the_boards_fans_is_read_in_part_without_the_agent() {
         let mut input = this_machine();
@@ -3167,6 +3221,17 @@ mod tests {
         assert_eq!(
             why(&assess(&input), Component::Cooler),
             Some("Partly read now: the Perfy agent is not running in this session.")
+        );
+        input.statuses.as_mut().expect("statuses").insert(
+            "pawnio".to_owned(),
+            SourceStatus::Degraded {
+                reason: ReasonCode::Contended,
+                detail: String::new(),
+            },
+        );
+        assert_eq!(
+            why(&assess(&input), Component::Cooler),
+            Some("Not read now: the Perfy agent is not running in this session.")
         );
     }
 
@@ -3235,16 +3300,15 @@ mod tests {
                         let (head, cause) = why.split_once(": ").expect("a head");
                         assert!(matches!(head, "Not read now" | "Partly read now"), "{what}");
                         assert!(cause.ends_with('.') && !cause.contains(". "), "{what}");
+                        let reading = source_names::reading(source);
                         assert!(
                             cause.starts_with(|c: char| c.is_lowercase())
-                                || cause.starts_with(&source_names::component(source)),
+                                || cause.starts_with(reading),
                             "{what}"
                         );
                         // The words after the subject stand in the open row's line.
                         let tail = cause.split_once(' ').map_or(cause, |(_, t)| t);
-                        let tail = cause
-                            .strip_prefix(&source_names::component(source))
-                            .unwrap_or(tail);
+                        let tail = cause.strip_prefix(reading).unwrap_or(tail);
                         assert!(r.lines.iter().any(|l| l.text.contains(tail)), "{what}");
                     }
                 }

@@ -1889,9 +1889,12 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
 - **Why a row is Not checked** (item 623, R-B-15, 2026-12-29; `support::Row::why_not_checked`): one short line, made
   with the line of What Perfy reads that says it in full, so the two never differ: "Not read now: the Perfy agent is
   not running in this session.", or "Partly read now: ..." when another source of what the row shows is read (the
-  GPU's load by Windows' counters, the board's fans under Cooling). It is the first sentence of the first passing
-  state's cause, a source named where the
-  sentence says "It" ("Not read now: PawnIO stopped responding; Perfy retries it."); before the first status "Not
+  GPU's load by Windows' counters, the board's fans under Cooling while PawnIO is Ok). It is the first sentence of the
+  first passing state's cause, with Perfy's reading as its subject where the sentence says "It"
+  (`source_names::reading`: "Not read now: Perfy's reading of the network adapters stopped responding; Perfy retries
+  it."), never the device, its driver or a part of Windows, which did not fail (review of item 623: "Network adapters
+  failed unexpectedly"; `support::tests` `no_closed_rows_reason_says_that_a_device_or_its_driver_failed`); before the
+  first status "Not
   known yet: waiting for the service's status.", without an inventory "Not known yet: the service has not sent an
   inventory.", for a source that an older service does not have "Not known: this version of the service does not report
   ..."; no line when nothing known says why. Opened, the row leaves it to What Perfy reads. Before, the closed row gave

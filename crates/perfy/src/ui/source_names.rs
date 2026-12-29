@@ -219,7 +219,7 @@ pub const REPAIR_PERFY: &str = "repair Perfy: in Settings > Apps > Installed app
 /// The software a vendor source loads, as the reason sentences name it (item 496, W-07: "the vendor component" named
 /// none): the AMD and NVIDIA sources load their graphics driver's library, PresentMon is installed by Perfy's setup;
 /// "this component" without a source, else the source's display name.
-pub(crate) fn component(id: &str) -> String {
+fn component(id: &str) -> String {
     match id {
         "pawnio" => "PawnIO".to_owned(),
         // Item 623 (A-17, R-B-21): the display name of About's Sources table and Explain, not the product name.
@@ -229,6 +229,33 @@ pub(crate) fn component(id: &str) -> String {
         "presentmon" => "PresentMon".to_owned(),
         "" => "this component".to_owned(),
         other => display_name(other),
+    }
+}
+
+/// Perfy's reading of the source `id` inside a sentence, for what the reading did ("Perfy's reading of the network
+/// adapters stopped responding"): the state of a source is that of Perfy's own reading, so that no text says that the
+/// device, its driver or the part of Windows it goes through failed (review of item 623).
+pub(crate) fn reading(id: &str) -> &'static str {
+    match id {
+        "pdh-cpu" => "Perfy's reading of the CPU's load and clocks",
+        "nt-proc" => "Perfy's reading of the processes",
+        "emi" => "Perfy's reading of the CPU's power",
+        "rmsdk" => "Perfy's reading through the Ryzen Master SDK",
+        "pawnio" => "Perfy's reading through PawnIO",
+        "pdh" => "Perfy's reading of Windows' GPU and disk counters",
+        "adlx" | "adl" => "Perfy's reading through the AMD graphics driver",
+        "nvml" => "Perfy's reading through the NVIDIA graphics driver",
+        "d3dkmt" => "Perfy's reading of the GPU's temperature",
+        "pdh-mem" => "Perfy's reading of the memory use",
+        "pdh-tz" => "Perfy's reading of the ACPI thermal zones",
+        "kraken" => "Perfy's reading of the AIO cooler",
+        "nvme" => "Perfy's reading of the NVMe drives' health",
+        "ata" => "Perfy's reading of the SATA drives' health",
+        "iphlp" => "Perfy's reading of the network adapters",
+        "wlan" => "Perfy's reading of the Wi-Fi signal",
+        "battery" => "Perfy's reading of the battery",
+        "presentmon" => "Perfy's reading of the frame times",
+        _ => "Perfy's reading",
     }
 }
 
