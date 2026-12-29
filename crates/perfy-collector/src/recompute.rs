@@ -527,10 +527,26 @@ pub(crate) fn undecodable_blocks(
 ) -> Result<Vec<UnreadBlock>, String> {
     // The widest span first: the group's span needs the catalogue, read only when something is found.
     let lower = Timestamp::from_micros(from.micros().saturating_sub(BLOCK_DAY_US));
-    let quarantined = view
-        .quarantined(Origin::ProcBlock, lower, to)
+    let read = view
+        .quarantined(Origin::ProcBlock, lower, to, MAX_QUARANTINED_PROCESS_BLOCKS)
         .map_err(ctx("quarantined process rows"))?;
-    if corrupt.is_empty() && quarantined.is_empty() {
+    // Item 633 (BC-3745): the blocks not read start at or after the last one read, so their seconds are unknown from
+    // there to the end of the range.
+    let rest = read.more.then(|| {
+        let start = read.rows.last().map_or(lower, |q| q.ts);
+        UnreadBlock {
+            start,
+            end: to.max(start),
+            cause: Unread::Quarantined(format!(
+                "more than {MAX_QUARANTINED_PROCESS_BLOCKS} process blocks of {} to {} were moved to quarantine; \
+                 those from this one on were not read",
+                crate::format::utc(lower),
+                crate::format::utc(to)
+            )),
+        }
+    });
+    let quarantined = read.rows;
+    if corrupt.is_empty() && quarantined.is_empty() && rest.is_none() {
         return Ok(Vec::new());
     }
     let span = analysed_span(view)?;
@@ -557,8 +573,22 @@ pub(crate) fn undecodable_blocks(
     out.sort_by_key(|b| b.start);
     // Two quarantined blocks at one start (groups the quarantine does not tell apart): one block of seconds.
     out.dedup_by_key(|b| b.start);
+    // The seconds not read replace the blocks they cover from their start on.
+    if let Some(rest) = rest {
+        out.retain(|b| b.start < rest.start);
+        out.push(rest);
+    }
     Ok(out)
 }
+
+/// The most process blocks moved to quarantine that one read of [`undecodable_blocks`] takes (item 633, BC-3745). The
+/// quarantine keeps no group, so it counts the blocks of every group. A read covers its range and the day before it
+/// (the recompute's slices of at most 30 min, Advice's reads of at most 4 h, `advice_cmd::STRESS_BLOCK_HOURS`), so
+/// with blocks of at least 4 h, each moved once, it meets at most 8 blocks of each group. Each row read holds at
+/// most about 1 KB (a reason of at most `perfy_store::quarantine::REASON_CHARS` characters), about 1 MB for the read.
+/// Past it, the seconds from the last block read to the end of the range are one unknown block. Only a damaged or
+/// tampered file holds more.
+pub(crate) const MAX_QUARANTINED_PROCESS_BLOCKS: usize = 1_024;
 
 /// The stored process rows of the analysed group over `[from, to)`, by tick (µs), in the form the mapper takes. A
 /// block whose rows are unknown gives no rows here; [`InputStream`] leaves its seconds out

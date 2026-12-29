@@ -607,14 +607,18 @@ impl StoreView {
         Ok(proc_query::sealed_blocks(&self.conn, group, from, to)?)
     }
 
-    /// The rows of `origin` moved to quarantine whose data starts in `[from, to)` ([`crate::quarantine::rows_in`]).
+    /// The rows of `origin` moved to quarantine whose data starts in `[from, to)`, at most `max` of them
+    /// ([`crate::quarantine::rows_in`], item 633).
     pub fn quarantined(
         &self,
         origin: crate::quarantine::Origin,
         from: Timestamp,
         to: Timestamp,
-    ) -> Result<Vec<crate::quarantine::Quarantined>, ViewError> {
-        Ok(crate::quarantine::rows_in(&self.conn, origin, from, to)?)
+        max: usize,
+    ) -> Result<crate::quarantine::QuarantinedRead, ViewError> {
+        Ok(crate::quarantine::rows_in(
+            &self.conn, origin, from, to, max,
+        )?)
     }
 
     /// Whether a row of `origin` moved to quarantine starts in `[from, to)`, without reading the rows

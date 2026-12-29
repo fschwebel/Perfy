@@ -2047,8 +2047,10 @@ over per-section summary cards.
   recorded for 3 days so far; workload advice needs more days of use." ("1 day"), under a day "Perfy has recorded
   for less than a day so far; workload advice needs a few days of use.", and with a history size that keeps fewer
   days than that "The history size in Settings keeps 1 week; workload advice looks at the last 30 days." The days
-  are whole days from the store's oldest data (the service's `HistorySpan`, protocol 8: the oldest raw sample when
-  it lies within a day of the oldest rollup, which is dated by its UTC day) to the advice's evaluation. The page asks
+  are whole days from the store's oldest samples (the service's `HistorySpan`, protocol 8: the oldest raw sample when
+  it lies within a day of the oldest minute rollup, which is dated by its UTC day; not the history tier, which holds
+  the System-log events the first read imports from the 30 days before the install, item 633) to the advice's
+  evaluation. The page asks
   for the span once per connection while its list is empty and the window holds none (Settings asks for it while it
   is shown; one store-wide read per connection, item 219's review L2); without a span (an older service, an error)
   the empty list keeps its first line only. The count's hover text says how the list is ordered, the setup checks

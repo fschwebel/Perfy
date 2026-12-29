@@ -991,3 +991,262 @@ fn every_test_writer_commits_without_a_flush_or_says_why_not() {
         "call no_flush after each writer below, or mark it `// keeps FULL: <reason>` on its line or the 3 lines above (docs/dev/testing.md section 4)"
     );
 }
+
+/// Item 635 (reviews stray-1 and delete-1, BC-3931): flips the low bit of the serial type of column `column` in the
+/// record of row `rowid` of the b-tree `btree` (a table, or an index, whose records end with the rowid) in the closed
+/// store at `path`: 6 (an 8-byte integer) becomes 7 (a real of about 8.8e-309), 9 (the integer 1) becomes 8 (the
+/// integer 0). Only that copy of the key changes, as one flipped bit on disk does: SQLite keeps a key in the table's
+/// record and in each index entry, and an SQL update (`loosened`) rewrites both. The store's other connections must be
+/// closed; its log is checkpointed first. Returns the old serial type.
+pub fn flip_serial_type(path: &Path, btree: &str, rowid: i64, column: usize) -> u64 {
+    let (mut file, page_size, root) = file_and_root(path, btree);
+    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    let (header, n) = varint(&file, record);
+    let mut at = record + n;
+    let mut col = 0;
+    while at < record + header as usize {
+        let (serial, n) = varint(&file, at);
+        if col == column {
+            assert!(
+                n == 1 && matches!(serial, 6..=9),
+                "serial type {serial} of column {column} in {btree}"
+            );
+            file[at] ^= 1;
+            std::fs::write(path, &file).expect("write");
+            return serial;
+        }
+        at += n;
+        col += 1;
+    }
+    panic!("no column {column} in the record of row {rowid} of {btree}");
+}
+
+/// Item 635 (reviews rebuild-1 and rebuild-4, BC-3931): flips bit `bit` (0 the lowest) of the stored integer of column
+/// `column` in the record of row `rowid` of the b-tree `btree` (as [`flip_serial_type`]) in the closed store at `path`:
+/// the value becomes another integer, as one flipped bit on disk leaves it, in that copy of the key only. The column
+/// must hold an integer of 1 to 8 bytes (serial types 1 to 6; 0 and 1 have no bytes). The store's other connections must
+/// be closed; its log is checkpointed first. Returns the new value.
+pub fn flip_integer_bit(path: &Path, btree: &str, rowid: i64, column: usize, bit: u32) -> i64 {
+    let (mut file, page_size, root) = file_and_root(path, btree);
+    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    let (header, n) = varint(&file, record);
+    let mut at = record + n;
+    let mut body = record + header as usize;
+    let mut col = 0;
+    while at < record + header as usize {
+        let (serial, n) = varint(&file, at);
+        if col == column {
+            assert!(
+                matches!(serial, 1..=6),
+                "serial type {serial} of column {column} in {btree}"
+            );
+            let bytes = &mut file[body..body + serial_size(serial)];
+            let at = bytes.len() - 1 - bit as usize / 8;
+            bytes[at] ^= 1 << (bit % 8);
+            let sign = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+            let flipped = bytes.iter().fold(sign, |v, b| (v << 8) | i64::from(*b));
+            std::fs::write(path, &file).expect("write");
+            return flipped;
+        }
+        body += serial_size(serial);
+        at += n;
+        col += 1;
+    }
+    panic!("no column {column} in the record of row {rowid} of {btree}");
+}
+
+/// Item 635: makes the record of row `rowid` of `table` in the closed store at `path` unreadable: its header length
+/// becomes 16256 bytes, longer than the record, so that every read of a column of the row fails with SQLITE_CORRUPT
+/// (and no other row changes). The record must be shorter than 16256 bytes.
+pub fn break_record_header(path: &Path, table: &str, rowid: i64) {
+    let (mut file, page_size, root) = file_and_root(path, table);
+    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    assert!(file[record] < 0x80, "a one-byte header length");
+    // A first serial type below 0x80 follows: the varint 0xFF, x reads (0x7F << 7) | x, at least 16256.
+    file[record] = 0xFF;
+    std::fs::write(path, &file).expect("write");
+}
+
+/// Item 635: makes the last leaf page of the b-tree `btree` of the closed store at `path` one that does not read (a page
+/// type SQLite does not know).
+pub fn break_last_leaf(path: &Path, btree: &str) {
+    let (mut file, page_size, mut page) = file_and_root(path, btree);
+    loop {
+        let base = (page as usize - 1) * page_size;
+        if !matches!(file[base], 0x02 | 0x05) {
+            file[base] = 0xFF;
+            std::fs::write(path, &file).expect("write");
+            return;
+        }
+        page = u32::from_be_bytes([
+            file[base + 8],
+            file[base + 9],
+            file[base + 10],
+            file[base + 11],
+        ]);
+    }
+}
+
+/// The file offset of the record of row `rowid` in the b-tree whose root is `page` (SQLite file format, section
+/// "B-tree Pages"): a table leaf cell's key, or the last column of an index record.
+fn find_record(file: &[u8], page_size: usize, page: u32, rowid: i64) -> Option<usize> {
+    let base = (page as usize - 1) * page_size;
+    let header = if page == 1 { base + 100 } else { base };
+    let kind = file[header];
+    let interior = matches!(kind, 0x02 | 0x05);
+    let cells = usize::from(u16::from_be_bytes([file[header + 3], file[header + 4]]));
+    let pointers = header + if interior { 12 } else { 8 };
+    let child =
+        |at: usize| u32::from_be_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+    for c in 0..cells {
+        let cell = base
+            + usize::from(u16::from_be_bytes([
+                file[pointers + 2 * c],
+                file[pointers + 2 * c + 1],
+            ]));
+        match kind {
+            0x05 => {
+                if let Some(found) = find_record(file, page_size, child(cell), rowid) {
+                    return Some(found);
+                }
+            }
+            0x0D => {
+                let (_, n) = varint(file, cell);
+                let (key, m) = varint(file, cell + n);
+                if key as i64 == rowid {
+                    return Some(cell + n + m);
+                }
+            }
+            0x02 | 0x0A => {
+                let mut at = cell;
+                if kind == 0x02 {
+                    if let Some(found) = find_record(file, page_size, child(cell), rowid) {
+                        return Some(found);
+                    }
+                    at += 4;
+                }
+                let (_, n) = varint(file, at);
+                if record_rowid(file, at + n) == Some(rowid) {
+                    return Some(at + n);
+                }
+            }
+            _ => panic!("b-tree page type {kind}"),
+        }
+    }
+    if interior {
+        return find_record(file, page_size, child(header + 8), rowid);
+    }
+    None
+}
+
+/// The last column of the record at `record`, when it is an integer (an index record's rowid).
+fn record_rowid(file: &[u8], record: usize) -> Option<i64> {
+    let (header, n) = varint(file, record);
+    let mut at = record + n;
+    let mut body = record + header as usize;
+    let mut last = None;
+    while at < record + header as usize {
+        let (serial, n) = varint(file, at);
+        last = Some((serial, body));
+        body += serial_size(serial);
+        at += n;
+    }
+    let (serial, at) = last?;
+    match serial {
+        8 => Some(0),
+        9 => Some(1),
+        1..=6 => {
+            let mut v: i64 = if file[at] & 0x80 != 0 { -1 } else { 0 };
+            for b in &file[at..at + serial_size(serial)] {
+                v = (v << 8) | i64::from(*b);
+            }
+            Some(v)
+        }
+        _ => None,
+    }
+}
+
+/// The size of a value of SQLite serial type `serial`.
+fn serial_size(serial: u64) -> usize {
+    match serial {
+        0 | 8..=11 => 0,
+        1..=4 => serial as usize,
+        5 => 6,
+        6 | 7 => 8,
+        n => ((n - 12) / 2) as usize,
+    }
+}
+
+/// SQLite's varint at `at`: its value and its length.
+fn varint(file: &[u8], at: usize) -> (u64, usize) {
+    let mut v = 0u64;
+    for k in 0..8 {
+        let c = file[at + k];
+        v = (v << 7) | u64::from(c & 0x7F);
+        if c & 0x80 == 0 {
+            return (v, k + 1);
+        }
+    }
+    ((v << 8) | u64::from(file[at + 8]), 9)
+}
+
+/// Which bytes of a column [`flip_key_bit`] changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPart {
+    /// Its serial type in the record header.
+    Type,
+    /// Its value.
+    Value,
+}
+
+/// Item 635 (BC-3931): flips bit `bit` (0 the lowest) of the serial type or of the value of column `column` in the
+/// record of row `rowid` of the b-tree `btree` (a table, or an index, whose records end with the rowid) in the closed
+/// store at `path`, as one flipped bit on disk does: only that copy of the key changes. A bit past the end of the value
+/// changes nothing (0 and 1 have no bytes). The store's other connections must be closed; its log is checkpointed first.
+pub fn flip_key_bit(path: &Path, btree: &str, rowid: i64, column: usize, part: KeyPart, bit: u32) {
+    let (mut file, page_size, root) = file_and_root(path, btree);
+    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    let (header, n) = varint(&file, record);
+    let mut at = record + n;
+    let mut body = record + header as usize;
+    let mut col = 0;
+    while at < record + header as usize {
+        let (serial, n) = varint(&file, at);
+        if col == column {
+            match part {
+                KeyPart::Type => file[at + n - 1] ^= 1 << bit,
+                KeyPart::Value if (bit as usize) < 8 * serial_size(serial) => {
+                    file[body + serial_size(serial) - 1 - bit as usize / 8] ^= 1 << (bit % 8);
+                }
+                KeyPart::Value => {}
+            }
+            std::fs::write(path, &file).expect("write");
+            return;
+        }
+        body += serial_size(serial);
+        at += n;
+        col += 1;
+    }
+    panic!("no column {column} in the record of row {rowid} of {btree}");
+}
+
+/// The bytes of the closed store at `path` after a checkpoint of its log, its page size and the root page of `btree`.
+fn file_and_root(path: &Path, btree: &str) -> (Vec<u8>, usize, u32) {
+    let root: u32 = {
+        let conn = Connection::open(path).expect("open");
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .expect("checkpoint");
+        conn.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
+            [btree],
+            |r| r.get(0),
+        )
+        .expect("root page")
+    };
+    let file = std::fs::read(path).expect("read");
+    let page_size = match u16::from_be_bytes([file[16], file[17]]) {
+        1 => 65_536,
+        n => usize::from(n),
+    };
+    (file, page_size, root)
+}

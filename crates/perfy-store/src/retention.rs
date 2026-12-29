@@ -33,11 +33,15 @@
 //! keeps what the longer of the old and the new policy keeps ([`Grace`], [`policy_in_force`]). An Undo, a change
 //! back before `not_before`, therefore deletes nothing that the old policy keeps. [`pending_deletion`] tells the window what a change will delete and when.
 
+use crate::damaged_key::{LeftRows, change_row, delete_rows, whole_or_by_row};
 use crate::event::EventKind;
 use crate::failpoint;
 use crate::jobs::{JobError, JobPolicy, START_AFTER_MIDNIGHT_US, mark, set_mark};
+use crate::quarantine::column_data;
 use crate::rollup::{DAY_US, Level, day_start};
+use crate::typed::time_data;
 use perfy_model::time::Timestamp;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, Statement, TransactionBehavior};
 use std::collections::BTreeSet;
 
@@ -112,8 +116,21 @@ const HISTORY: Pass = Pass {
         "SELECT end_ts FROM episode WHERE end_ts < ?1",
         "SELECT end_ts FROM workload_session WHERE end_ts < ?1",
         "SELECT ts FROM event WHERE ts < ?1 AND kind <> 6 AND id IS NOT :keep",
-        "SELECT end_ts FROM session WHERE end_ts < ?1",
-        "SELECT ts FROM quarantine WHERE ts < ?1",
+        // Review 633-robustness-2 (BC-3812): the session end, which no index orders, through `time_data!`: a text
+        // there was read whole.
+        concat!(
+            "SELECT end_ts FROM session WHERE ",
+            time_data!("end_ts"),
+            " < ?1"
+        ),
+        // Item 633 (BC-3745): the quarantine's time through `column_data!`, which reads no long text.
+        concat!(
+            "SELECT ",
+            column_data!("ts"),
+            " FROM quarantine WHERE ",
+            column_data!("ts"),
+            " < ?1"
+        ),
         "SELECT ts FROM system_event WHERE ts < ?1",
     ],
     delete: &[
@@ -121,8 +138,20 @@ const HISTORY: Pass = Pass {
         "DELETE FROM episode WHERE end_ts >= ?1 AND end_ts < ?2",
         "DELETE FROM workload_session WHERE end_ts >= ?1 AND end_ts < ?2",
         "DELETE FROM event WHERE ts >= ?1 AND ts < ?2 AND kind <> 6 AND id IS NOT :keep",
-        "DELETE FROM session WHERE end_ts >= ?1 AND end_ts < ?2",
-        "DELETE FROM quarantine WHERE ts >= ?1 AND ts < ?2",
+        concat!(
+            "DELETE FROM session WHERE ",
+            time_data!("end_ts"),
+            " >= ?1 AND ",
+            time_data!("end_ts"),
+            " < ?2"
+        ),
+        concat!(
+            "DELETE FROM quarantine WHERE ",
+            column_data!("ts"),
+            " >= ?1 AND ",
+            column_data!("ts"),
+            " < ?2"
+        ),
         "DELETE FROM system_event WHERE ts >= ?1 AND ts < ?2",
     ],
     keeps_recording_state: true,
@@ -145,7 +174,12 @@ fn recording_in_force(conn: &Connection, cutoff: i64) -> rusqlite::Result<Option
     ))?;
     let mut rows = st.query((cutoff, kind))?;
     while let Some(r) = rows.next()? {
-        if crate::event::stored(r.get(1)?, kind, r.get_ref(2)?).is_ok() {
+        // A row whose time is not an integer, which only a damaged file holds, is no change in force (item 635,
+        // BC-3804): read with `get::<i64>`, it failed the history pass on every daily run.
+        let ValueRef::Integer(ts) = r.get_ref(1)? else {
+            continue;
+        };
+        if crate::event::stored(ts, kind, r.get_ref(2)?).is_ok() {
             return r.get(0).map(Some);
         }
     }
@@ -189,7 +223,14 @@ fn days_before(
         bind(&mut st, &[cutoff], keep)?;
         let mut rows = st.raw_query();
         while let Some(r) = rows.next()? {
-            days.insert(day_start(Timestamp::from_micros(r.get(0)?)).micros());
+            // Item 635 (BC-3804): a real, which only a damaged file holds (about 8.8e-309 after one flipped bit of a
+            // time's serial type), names no day: the time may be read from the index entry of an intact row of any
+            // day, and the delete of 1970-01-01 would remove that row, since a delete of a table without foreign
+            // keys does not compare the entry with the record. The row stays. A text, a blob or NULL is never below
+            // the cutoff in SQLite's order.
+            if let Some(t) = crate::typed::integer_at(r, 0)? {
+                days.insert(day_start(Timestamp::from_micros(t)).micros());
+            }
         }
     }
     Ok(days)
@@ -197,11 +238,13 @@ fn days_before(
 
 /// Runs `pass` up to `cutoff`: one transaction per UTC day with rows, committed with the mark, until `deadline`
 /// (asked before each day). Returns the days and the rows deleted, and false when the deadline passed before the
-/// last day (the next call lists the days that are left from the rows).
+/// last day (the next call lists the days that are left from the rows). A row whose delete meets an index entry that
+/// does not match it stays and goes to `left` (item 635, BC-3931, [`crate::damaged_key`]).
 fn run_pass(
     conn: &Connection,
     pass: &Pass,
     cutoff: i64,
+    left: &mut LeftRows,
     deadline: &crate::jobs::Deadline,
 ) -> Result<(u64, u64, bool), JobError> {
     let (mut days, mut rows) = (0u64, 0u64);
@@ -215,24 +258,33 @@ fn run_pass(
             return Ok((days, rows, false));
         }
         let end = day.saturating_add(DAY_US);
-        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        for sql in pass.delete {
-            let mut st = tx.prepare(sql)?;
-            bind(&mut st, &[day, end], keep)?;
-            rows = rows.saturating_add(st.raw_execute()? as u64);
-        }
-        let done = mark(&tx, pass.key)?.map_or(end, |m| m.micros().max(end));
-        set_mark(&tx, pass.key, Timestamp::from_micros(done))?;
-        failpoint::hit(pass.point);
-        tx.commit()?;
+        let deleted = whole_or_by_row(|by_row| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let mut deleted = 0u64;
+            for sql in pass.delete {
+                let n = delete_rows(&tx, sql, |st| bind(st, &[day, end], keep), by_row, left)?;
+                deleted = deleted.saturating_add(n);
+            }
+            let done = mark(&tx, pass.key)?.map_or(end, |m| m.micros().max(end));
+            set_mark(&tx, pass.key, Timestamp::from_micros(done))?;
+            failpoint::hit(pass.point);
+            tx.commit()?;
+            Ok(deleted)
+        })?;
+        rows = rows.saturating_add(deleted);
         days = days.saturating_add(1);
         deadline.worked();
     }
     Ok((days, rows, true))
 }
 
-/// Deletes the image names that no instance and no process aggregate names, except `keep`.
-fn delete_unnamed_images(conn: &Connection, keep: &BTreeSet<i64>) -> rusqlite::Result<u64> {
+/// Deletes the image names that no instance and no process aggregate names, except `keep`; one whose delete meets an
+/// index entry that does not match it stays and goes to `left` (item 635, BC-3931).
+fn delete_unnamed_images(
+    conn: &Connection,
+    keep: &BTreeSet<i64>,
+    left: &mut LeftRows,
+) -> rusqlite::Result<u64> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let unnamed: Vec<i64> = {
         let mut st = tx.prepare(
@@ -245,7 +297,10 @@ fn delete_unnamed_images(conn: &Connection, keep: &BTreeSet<i64>) -> rusqlite::R
     {
         let mut delete = tx.prepare("DELETE FROM proc_image WHERE id = ?1")?;
         for id in unnamed.into_iter().filter(|id| !keep.contains(id)) {
-            deleted = deleted.saturating_add(delete.execute([id])? as u64);
+            match change_row(&tx, &mut delete, [id])? {
+                Some(n) => deleted = deleted.saturating_add(n as u64),
+                None => left.add("proc_image", id),
+            }
         }
     }
     tx.commit()?;
@@ -258,29 +313,31 @@ pub(crate) fn retain_history(
     conn: &Connection,
     cutoffs: &Cutoffs,
     keep_images: &BTreeSet<i64>,
+    left: &mut LeftRows,
     report: &mut HistoryReport,
     deadline: &crate::jobs::Deadline,
 ) -> Result<bool, JobError> {
-    let (_, rows, done) = run_pass(conn, &LABEL_L1, cutoffs.label_l1, deadline)?;
+    let (_, rows, done) = run_pass(conn, &LABEL_L1, cutoffs.label_l1, left, deadline)?;
     report.label_l1_rows_deleted = report.label_l1_rows_deleted.saturating_add(rows);
     if !done {
         return Ok(false);
     }
-    let (days, rows, done) = run_pass(conn, &L2, cutoffs.history, deadline)?;
+    let (days, rows, done) = run_pass(conn, &L2, cutoffs.history, left, deadline)?;
     report.l2_days_deleted = report.l2_days_deleted.saturating_add(days);
     report.l2_rows_deleted = report.l2_rows_deleted.saturating_add(rows);
     if !done {
         return Ok(false);
     }
-    let (days, rows, done) = run_pass(conn, &HISTORY, cutoffs.history, deadline)?;
+    let (days, rows, done) = run_pass(conn, &HISTORY, cutoffs.history, left, deadline)?;
     report.history_days_deleted = report.history_days_deleted.saturating_add(days);
     report.history_rows_deleted = report.history_rows_deleted.saturating_add(rows);
     if !done {
         return Ok(false);
     }
-    report.images_deleted = report
-        .images_deleted
-        .saturating_add(delete_unnamed_images(conn, keep_images)?);
+    report.images_deleted =
+        report
+            .images_deleted
+            .saturating_add(delete_unnamed_images(conn, keep_images, left)?);
     Ok(true)
 }
 

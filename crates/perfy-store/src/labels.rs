@@ -136,7 +136,15 @@ pub(crate) use summary_data;
 /// ([`EpisodeRow::valid`]), so only a damaged or crafted file holds one, up to SQLite's limit of 10^9 bytes; the
 /// column is NOT NULL, so NULL stands for such a value and no stored key equals it. A read of its size only takes
 /// `octet_length(entity)`, also from the header (the history profile, `stats::history_profile_of`); never
-/// `length(CAST(entity AS BLOB))` or `length(entity)`, which read the whole value.
+/// `length(CAST(entity AS BLOB))` or `length(entity)`, which read the whole value. The rule holds for every size
+/// the store measures, of a TEXT column and of a BLOB column alike (item 634): STRICT checks a type only on write
+/// and the open runs no `quick_check`, so a crafted file holds a TEXT of up to 10^9 bytes in a BLOB column, and
+/// `length(data)` reads such a value whole where it takes a BLOB's size from the header. Every size sum of
+/// `stats::efficiency`, `stats::history_profile_of` and `format_stats`, and the block length of
+/// `proc_query::sealed_blocks`, therefore take `octet_length`; no query of the store's shipped code names `length(`
+/// of a stored column. Only test code does (test modules, `*_tests.rs` files and `testutil.rs`), on values the test
+/// wrote itself. The test `labels::tests::no_shipped_query_measures_a_stored_column_with_length` scans the crate's
+/// sources for it (review 634-tests-1).
 macro_rules! entity_data {
     () => {
         "CASE WHEN octet_length(entity) > 1024 THEN NULL ELSE entity END"

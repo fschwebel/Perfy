@@ -3327,7 +3327,9 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       gives at most 1,024 stretches (`MAX_RUNS_PER_BLOCK`) and the moved chunks of one read at most 4,096 together
       (`MAX_RUNS_PER_READ`); a chunk past either is not read over its whole block, as before item 581. A quarantine
       row's reason is read cut at 240 characters (`perfy_store::quarantine::REASON_CHARS`, the length the Inputs
-      entries keep). The read sorts its ticks once, finds each chunk's ticks by binary search, adds its spans through
+      entries keep), from at most 960 bytes decoded lossily (item 635); a reason longer than 3,840 bytes is not read
+      and reads as "reason of N bytes, not read" (item 633). The read sorts its ticks once, finds each
+      chunk's ticks by binary search, adds its spans through
       a set of those held and checks the job's interrupt at each moved block; `NotReadSeries` and the per-second
       timeline's labels (`timeline::stored_labels`, through `advice_reads::SpanUnion`) find a span in a set or by
       binary search. So a read gives at most its corrupt rows plus 5,120 spans, each cause at most about 1 KB. What

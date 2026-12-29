@@ -678,3 +678,141 @@ fn reads_over_compacted_days_equal_the_oracle() {
         Ok(())
     });
 }
+
+/// A store of `days` days of group 1 in 4 h blocks of one tick a minute (240 ticks), its series widened to `count`
+/// (one sample of value 1 per tick), closed after the entry of the series' last block is changed: bit 0 of the series
+/// `s` (even) flipped in the `sqlite_autoindex_raw_chunk_1` entry of its last block. Returns the folder and the ids of
+/// all the series.
+fn series_entry_flipped(name: &str, days: i64, count: usize) -> (TestDir, Vec<SeriesId>) {
+    let dir = TestDir::new(name);
+    let (mut w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
+    let group = GroupId(1);
+    let mut ids = series[&group].clone();
+    for i in ids.len()..count {
+        ids.push(
+            w.register_series(
+                &crate::testutil::desc(&format!("g1.s{i}"), 1.0),
+                group,
+                ts(BASE),
+            )
+            .expect("series"),
+        );
+    }
+    let sample = ChunkSample {
+        value: Some(1),
+        flags: SampleFlags::NONE,
+    };
+    for block in 0..days * 6 {
+        let start = BASE + block * 4 * HOUR;
+        let ticks: Vec<_> = (0..240).map(|i| ts(start + i * 60 * SECOND)).collect();
+        let columns: Vec<_> = ids.iter().map(|id| (*id, vec![sample; 240])).collect();
+        let block = encode_block_from(group, ts(start), &ticks, columns).expect("block");
+        insert_block(w.connection(), &block).expect("insert");
+    }
+    crate::jobs::set_mark(w.connection(), COMPACT_KEY, ts(BASE + (days - 1) * DAY)).expect("mark");
+    let s = *ids
+        .iter()
+        .find(|id| id.0 % 2 == 0 && ids.contains(&SeriesId(id.0 + 1)))
+        .expect("an even series and the next one");
+    let chunk = sum(
+        w.connection(),
+        &format!(
+            "SELECT max(id) FROM raw_chunk WHERE series = {} AND block_start = {}",
+            s.0,
+            BASE + days * DAY - 4 * HOUR
+        ),
+    );
+    drop(w);
+    let flipped = crate::testutil::flip_integer_bit(
+        &dir.join("perfy.db"),
+        "sqlite_autoindex_raw_chunk_1",
+        chunk,
+        0,
+        0,
+    );
+    assert_eq!(flipped, i64::from(s.0) + 1);
+    (dir, ids)
+}
+
+/// Item 635 (BC-3931): the series of the entry of a series' last block is its neighbour's (one
+/// flipped bit). The compaction read the chunk as the neighbour's, whose own chunk of that block replaced its
+/// samples, and encoded the day without them. In a small index the range delete met the entry and failed with
+/// SQLITE_CORRUPT_INDEX; in a larger one (20 series, 30 days) it passed over the row without an error, and 4 h of an
+/// intact series were lost without a report. The compaction now compares each row it reads with its entry and writes
+/// nothing: the day keeps every one of its blocks.
+#[test]
+fn a_day_read_through_an_entry_of_another_series_is_left_in_its_blocks() {
+    let outcomes: Vec<_> = [("small", 1, 3), ("large", 30, 20)]
+        .into_iter()
+        .map(|(name, days, count)| {
+            let (dir, ids) =
+                series_entry_flipped(&format!("compact-r2e-series-{name}"), days, count);
+            let conn =
+                crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadWrite).expect("open");
+            let today = ts(BASE + days * DAY);
+            let report = compact_days(&conn, today, ts(0))
+                .map(|r| (r.group_days, r.corrupt.len()))
+                .map_err(|e| e.to_string());
+            let blocks = sum(
+                &conn,
+                &format!(
+                    "SELECT count(*) FROM raw_chunk NOT INDEXED WHERE block_start >= {}",
+                    BASE + (days - 1) * DAY
+                ),
+            );
+            (name, report, blocks == ids.len() as i64 * 6)
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [("small", Ok((0, 0)), true), ("large", Ok((0, 0)), true)]
+    );
+}
+
+/// Item 635 (finding keys-3 of its security review): a page of the unique index of `raw_chunk` that does not read, and
+/// that holds other series than those compacted, leaves the compaction of the other groups' days going: a check of the
+/// whole index before it must not stop it.
+#[test]
+fn an_index_page_that_does_not_read_leaves_the_compaction_of_the_others_going() {
+    let dir = TestDir::new("compact-635-bad-page");
+    let path = dir.join("perfy.db");
+    let (w, series) = fixture(dir.path(), policy());
+    no_flush(&w);
+    let sample = ChunkSample {
+        value: Some(1),
+        flags: SampleFlags::NONE,
+    };
+    let group = GroupId(1);
+    for block in 0..6 {
+        let start = BASE + block * 4 * HOUR;
+        let ticks: Vec<_> = (0..240).map(|i| ts(start + i * 60 * SECOND)).collect();
+        let columns: Vec<_> = series[&group]
+            .iter()
+            .map(|id| (*id, vec![sample; 240]))
+            .collect();
+        let block = encode_block_from(group, ts(start), &ticks, columns).expect("block");
+        insert_block(w.connection(), &block).expect("insert");
+    }
+    // Old chunks of a series after those of group 1, enough to fill the last leaf pages of the index.
+    let last = series[&GroupId(2)].last().expect("series").0;
+    w.connection()
+        .execute_batch(&format!(
+            "WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 5000) \
+             INSERT INTO raw_chunk (series, block_start, valid_count, data) \
+             SELECT {last}, {BASE} - i * 14400000000, 0, x'00' FROM k"
+        ))
+        .expect("old chunks");
+    drop(w);
+    crate::testutil::break_last_leaf(&path, "sqlite_autoindex_raw_chunk_1");
+    let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("open");
+    let walk = conn
+        .query_row(
+            "SELECT count(series + block_start) FROM raw_chunk",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .is_err();
+    let report = compact_days(&conn, ts(BASE + DAY), ts(0)).map(|r| r.group_days);
+    assert_eq!((walk, report.map_err(|e| e.to_string())), (true, Ok(1)));
+}

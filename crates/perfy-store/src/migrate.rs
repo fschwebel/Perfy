@@ -446,6 +446,9 @@ pub struct Report {
     /// Rows whose blob does not decode and that have no quarantine origin (session summaries), left as they
     /// are: their ids per blob kind.
     pub skipped: BTreeMap<Blob, Vec<i64>>,
+    /// Item 635 (BC-3931): rows whose blob does not decode and that a damaged key kept in their tables, not moved to
+    /// quarantine ([`crate::damaged_key`]).
+    pub left: crate::damaged_key::LeftRows,
 }
 
 /// The `job_state` mark of the blob rewrite (R2-F02): set when a rewrite pass reached the end of every table,
@@ -565,9 +568,15 @@ const POSITION_PREFIX: &str = "migrate/rewrite_at/";
 
 /// Removes the saved position (the rewrite is done, or a position of other versions is replaced).
 fn clear_position(conn: &Connection) -> rusqlite::Result<()> {
+    // Item 633 (BC-3745): a name longer than `MAX_MARK_NAME_READ` is left unread (a CASE evaluates in order).
     conn.execute(
-        "DELETE FROM job_state WHERE name = ?1 OR substr(name, 1, length(?2)) = ?2",
-        [POSITION_TARGET_KEY, POSITION_PREFIX],
+        "DELETE FROM job_state WHERE CASE WHEN octet_length(name) > ?3 THEN 0 \
+         ELSE name = ?1 OR substr(name, 1, length(?2)) = ?2 END",
+        rusqlite::params![
+            POSITION_TARGET_KEY,
+            POSITION_PREFIX,
+            crate::jobs::MAX_MARK_NAME_READ
+        ],
     )?;
     Ok(())
 }
@@ -647,6 +656,7 @@ pub fn rewrite_pass(
     report: &mut Report,
 ) -> Result<bool, MigrateError> {
     let started = Instant::now();
+    let mut search = quarantine::RecordSearch::default();
     let mut scanned = 0usize;
     while let Some(&blob) = Blob::ALL.get(cursor.kind) {
         if scanned > 0 && (scanned >= budget.rows || started.elapsed() >= budget.time) {
@@ -752,19 +762,28 @@ pub fn rewrite_pass(
         for (id, why) in corrupt {
             match blob.origin() {
                 Some((origin, time)) => {
-                    let ts: i64 = conn.query_row(
-                        &format!("SELECT {time} FROM {table} WHERE id = ?1"),
-                        [id],
-                        |r| r.get(0),
-                    )?;
+                    // Item 635 (BC-3804): a time that is not an integer (only a damaged file holds one) is taken
+                    // as `typed::time_of` takes it, else 0; read with `get::<i64>`, it failed the pass at every
+                    // start.
+                    let ts = conn
+                        .query_row(
+                            &format!("SELECT {time} FROM {table} WHERE id = ?1"),
+                            [id],
+                            |r| crate::typed::time_at(r, 0),
+                        )?
+                        .unwrap_or(0);
                     let row = CorruptRow {
                         origin,
                         id,
                         ts: Timestamp::from_micros(ts),
                         reason: format!("migration: {why}"),
                     };
-                    if quarantine::move_row(conn, &row)?.is_some() {
-                        *report.quarantined.entry(blob).or_default() += 1;
+                    match quarantine::move_row_within(conn, &row, &mut search)? {
+                        quarantine::Moved::To(_) => {
+                            *report.quarantined.entry(blob).or_default() += 1;
+                        }
+                        quarantine::Moved::Gone => {}
+                        quarantine::Moved::Left => report.left.add(origin.table(), id),
                     }
                 }
                 None => report.skipped.entry(blob).or_default().push(id),

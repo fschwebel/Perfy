@@ -1395,6 +1395,41 @@ mod tests {
         );
     }
 
+    /// Review 632-text-1 (BC-3945): the refusal of a store whose planner statistics the service keeps (the file
+    /// damaged) reaches the window with its steps whole: the service's prefix, its redaction of the data folder and its
+    /// 256-byte cap (`Session::error`), then the client's prefix ("the service cannot answer now: ") and the window's
+    /// 256-byte cap (`SourceError::new`). The steps came after the check's message, which the window's text ended
+    /// inside, so no reader saw who acts or what to do.
+    #[test]
+    fn the_kept_statistics_refusal_reaches_the_window_with_its_steps() {
+        let data = Path::new(r"C:\ProgramData\Perfy\data");
+        let refused =
+            perfy_store::view::ViewError::Db(perfy_store::db::DbError::DamagedStatistics {
+                table: "sqlite_stat1",
+                check: "*** in database main ***\nmax rootpage (86) disagrees with header (43) "
+                    .repeat(4)
+                    .chars()
+                    .take(perfy_store::db::CHECK_MESSAGE_MAX)
+                    .collect(),
+            });
+        let (code, detail) = unavailable(&data.join("perfy.db"), refused);
+        let sent = sanitize::redacted(&detail, &Redaction::new(Some(data), &[]), MAX_DETAIL);
+        let client = perfy_ipc::client::ClientError::Server(perfy_wire::ui::ErrorReply {
+            req_id: Some(1),
+            code,
+            detail: sent,
+        });
+        let shown = sanitize::text(&client.to_string(), sanitize::MAX_DETAIL);
+        assert!(
+            shown.starts_with(
+                "the service cannot answer now: the store <data>\\perfy.db cannot be read: in a terminal opened as \
+                 administrator (not File Explorer), stop Perfy, move perfy.db, perfy.db-wal and perfy.db-shm out of its \
+                 folder, copy any backup in as perfy.db, start Perfy"
+            ),
+            "{shown}"
+        );
+    }
+
     fn row(pid: u64) -> perfy_model::process::ProcessRow {
         perfy_model::process::ProcessRow {
             pid,

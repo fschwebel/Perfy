@@ -12,9 +12,10 @@
 //! the parent PID; the link becomes NULL), except the instances the writer still holds rows of. Image names
 //! are kept (a few kilobytes; `proc_day` names them).
 
+use crate::damaged_key::{LeftRows, change_row, delete_rows};
 use crate::failpoint;
 use crate::jobs::{mark, set_mark};
-use crate::proc_query::{InstanceInfo, for_each_sealed, instances};
+use crate::proc_query::{for_each_sealed, instance_images};
 use crate::procs::{IO_LSB_B, MEMORY_LSB_B};
 use crate::quarantine::CorruptRow;
 use crate::rollup::{DAY_US, day_start};
@@ -43,25 +44,30 @@ fn next_proc_day(
     conn: &Connection,
     from: Option<Timestamp>,
 ) -> rusqlite::Result<Option<Timestamp>> {
-    let first: Option<i64> = conn.query_row(
+    let first = conn.query_row(
         "SELECT min(block_start) FROM proc_block WHERE block_start >= ?1",
         [from.map_or(i64::MIN, Timestamp::micros)],
-        |r| r.get(0),
+        |r| crate::typed::time_at(r, 0),
     )?;
     Ok(first.map(|t| day_start(Timestamp::from_micros(t))))
 }
 
-/// The aggregates of one day by image name, and the corrupt blobs met.
+/// The aggregates of one day by image id (`proc_image.id`), and the corrupt blobs met. Item 635 (BC-3747, BC-3804):
+/// keyed by the id, not by the image name, which a damaged file can hold as bytes that are not UTF-8 (decoded
+/// lossily, the name matched no stored image and the day's aggregates of the image were never written), and each
+/// instance read for its image only, so that a damaged pid, creation time or time of an instance leaves its rows in
+/// the aggregate.
 pub fn aggregate_day(
     conn: &Connection,
     day: Timestamp,
-) -> rusqlite::Result<(BTreeMap<String, DayAggregate>, Vec<CorruptRow>)> {
+) -> rusqlite::Result<(BTreeMap<i64, DayAggregate>, Vec<CorruptRow>)> {
     let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
     // V5 (docs/dev/overhead.md): one process block decoded at a time; a day of ticks unpacked at once took
     // up to about 200 MB (24 rows per second).
     let mut corrupt = Vec::new();
-    let mut known: BTreeMap<i64, InstanceInfo> = BTreeMap::new();
-    let mut out: BTreeMap<String, (BTreeSet<i64>, DayAggregate)> = BTreeMap::new();
+    // Instance id -> image id.
+    let mut known: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut out: BTreeMap<i64, (BTreeSet<i64>, DayAggregate)> = BTreeMap::new();
     let scale = |v: i64, lsb: u64| v.saturating_mul(i64::try_from(lsb).unwrap_or(i64::MAX));
     let mut failed: Option<rusqlite::Error> = None;
     for_each_sealed(conn, day, end, &mut corrupt, |_, ticks| {
@@ -73,7 +79,7 @@ pub fn aggregate_day(
             .flat_map(|t| t.rows.iter().map(|r| r.instance))
             .filter(|id| !known.contains_key(id))
             .collect();
-        match instances(conn, new) {
+        match instance_images(conn, new) {
             Ok(found) => known.extend(found),
             Err(e) => {
                 failed = Some(e);
@@ -82,10 +88,10 @@ pub fn aggregate_day(
         }
         for t in &ticks {
             for r in &t.rows {
-                let Some(i) = known.get(&r.instance) else {
+                let Some(image) = known.get(&r.instance) else {
                     continue;
                 };
-                let (seen, a) = out.entry(i.image.clone()).or_default();
+                let (seen, a) = out.entry(*image).or_default();
                 seen.insert(r.instance);
                 a.rows += 1;
                 let cpu = r.cpu_time.unwrap_or(0);
@@ -164,10 +170,12 @@ pub(crate) fn aggregate_days_within(
         corrupt.append(&mut bad);
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         {
+            // Item 635: `proc_day.image` is written from the image id, which `instance_images` took from a stored
+            // `proc_image` row, so each aggregate writes its row (the name is for display only).
             let mut upsert = tx.prepare(
                 "INSERT INTO proc_day (day, image, instances, rows, cpu_time, cpu_time_max, private_max, \
                  working_set_max, io_bytes) SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM proc_image \
-                 WHERE name = ?2 ON CONFLICT (day, image) DO UPDATE SET instances = excluded.instances, \
+                 WHERE id = ?2 ON CONFLICT (day, image) DO UPDATE SET instances = excluded.instances, \
                  rows = excluded.rows, cpu_time = excluded.cpu_time, cpu_time_max = excluded.cpu_time_max, \
                  private_max = excluded.private_max, working_set_max = excluded.working_set_max, \
                  io_bytes = excluded.io_bytes",
@@ -207,18 +215,27 @@ pub fn aggregated_until(conn: &Connection, today: Timestamp) -> rusqlite::Result
 }
 
 /// Deletes, inside the caller's retention transaction of the day `[day, end)`, the process blobs of the day
-/// and the instances whose last row is before `end`, except `keep`.
-pub fn delete_day(
+/// and the instances whose last row is before `end`, except `keep`; `by_row`: a row whose delete meets an index entry
+/// that does not match it stays and goes to `left` (item 635, BC-3931, [`crate::damaged_key`]).
+pub(crate) fn delete_day(
     conn: &Connection,
     day: i64,
     end: i64,
     keep: &BTreeSet<i64>,
+    by_row: bool,
     report: &mut ProcJobReport,
+    left: &mut LeftRows,
 ) -> rusqlite::Result<()> {
-    report.blocks_deleted += conn.execute(
+    report.blocks_deleted += delete_rows(
+        conn,
         "DELETE FROM proc_block WHERE block_start >= ?1 AND block_start < ?2",
-        (day, end),
-    )? as u64;
+        |st| {
+            st.raw_bind_parameter(1, day)?;
+            st.raw_bind_parameter(2, end)
+        },
+        by_row,
+        left,
+    )?;
     let old: Vec<i64> = {
         let mut st = conn.prepare("SELECT id FROM proc_instance WHERE last_ts < ?1")?;
         st.query_map([end], |r| r.get(0))?
@@ -226,7 +243,15 @@ pub fn delete_day(
     };
     let mut delete = conn.prepare("DELETE FROM proc_instance WHERE id = ?1")?;
     for id in old.into_iter().filter(|id| !keep.contains(id)) {
-        report.instances_deleted += delete.execute([id])? as u64;
+        let deleted = if by_row {
+            change_row(conn, &mut delete, [id])?
+        } else {
+            Some(delete.execute([id])?)
+        };
+        match deleted {
+            Some(n) => report.instances_deleted += n as u64,
+            None => left.add("proc_instance", id),
+        }
     }
     Ok(())
 }

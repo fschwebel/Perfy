@@ -176,10 +176,9 @@ pub(crate) fn decode_chunk_row(
     let blob = blob.map_err(|e| corrupt(e.to_string()))?;
     let samples = decode_chunk(blob).map_err(|e: ChunkError| corrupt(e.to_string()))?;
     if samples.len() != ticks {
-        return Err(corrupt(format!(
-            "{} samples for {} ticks",
+        return Err(corrupt(crate::quarantine::count_mismatch(
             samples.len(),
-            ticks
+            ticks,
         )));
     }
     Ok(samples)
@@ -410,7 +409,13 @@ fn read_sealed(
         from.micros(),
     ))?;
     while let Some(r) = rows.next()? {
-        let (block, _held) = block_rows(r, group, kept.as_deref(), taken)?;
+        let (block, _held) = match block_rows(r, (group, from), kept.as_deref(), taken)? {
+            Ok(rows) => rows,
+            Err(row) => {
+                read.corrupt.push(row);
+                continue;
+            }
+        };
         crate::interrupt::check()?;
         touched.push((group, block.start));
         if let Err(row) = decode_block(
@@ -427,19 +432,45 @@ fn read_sealed(
     Ok(())
 }
 
+/// A ticks row's tick count: the stored one, or the number of its ticks when the stored one is not an integer, which
+/// only a damaged file holds (item 635): the ticks are whole, and the count is only a check of them. 0 when they do
+/// not decode, which their own read reports.
+pub(crate) fn tick_count_of(stored: Option<i64>, ticks: Option<&[u8]>) -> i64 {
+    stored
+        .or_else(|| {
+            let ticks = crate::ticks::decode_ticks(ticks?).ok()?;
+            i64::try_from(ticks.len()).ok()
+        })
+        .unwrap_or(0)
+}
+
 /// The rows of one block as [`read_sealed`]'s statement returns them, copied out of the row unless they hold the
 /// bytes of a kept block (`known`; a kept column is taken out of `taken`), with the bytes copied
-/// ([`crate::capped::Held`]).
+/// ([`crate::capped::Held`]). Item 635 (BC-3804): a ticks row whose block start is not an integer is its corrupt row
+/// (`Err`), which the read leaves out and the daily job moves to quarantine; read with `get::<i64>`, it failed the
+/// whole read, the rollup of its day on every daily run, and with it the raw retention. A tick count that is not an
+/// integer is taken from the ticks ([`tick_count_of`]).
 fn block_rows(
     r: &rusqlite::Row<'_>,
-    group: GroupId,
+    (group, from): (GroupId, Timestamp),
     known: Option<&DecodedBlocks>,
     taken: &mut Vec<KeptColumn>,
-) -> rusqlite::Result<(BlockRows, crate::capped::Held)> {
+) -> rusqlite::Result<Result<(BlockRows, crate::capped::Held), CorruptRow>> {
     let mut held = crate::capped::Held::default();
-    let start: i64 = r.get(0)?;
-    let tick_count: i64 = r.get(5)?;
+    let ticks_id: i64 = r.get(1)?;
+    let Some(start) = crate::typed::integer_at(r, 0)? else {
+        return Ok(Err(crate::typed::not_integer(
+            Origin::RawTicks,
+            ticks_id,
+            crate::typed::time_at(r, 0)?,
+            from,
+        )));
+    };
     let ticks_blob = crate::ticks::stored(r.get_ref(2)?);
+    let tick_count = tick_count_of(
+        crate::typed::integer_at(r, 5)?,
+        ticks_blob.as_ref().ok().copied(),
+    );
     let same_ticks = ticks_blob
         .as_ref()
         .ok()
@@ -475,16 +506,16 @@ fn block_rows(
         }
         (None, Err(e)) => TicksRow::Refused(e),
     };
-    Ok((
+    Ok(Ok((
         BlockRows {
             start,
-            ticks_id: r.get(1)?,
+            ticks_id,
             tick_count,
             ticks,
             chunk,
         },
         held,
-    ))
+    )))
 }
 
 /// Appends the open block's samples of `series` over `[from, to)`: one per tick of its group there.
@@ -567,10 +598,15 @@ pub fn open_block_from_stage(conn: &Connection) -> Result<StageReplay, ReadError
     let mut st = conn.prepare("SELECT data FROM stage ORDER BY id")?;
     let mut rows = st.query([])?;
     while let Some(row) = rows.next()? {
-        let blob: Vec<u8> = row.get(0)?;
+        // Item 635 (BC-3426): data that is no blob is a row that does not replay (the writer moves it to quarantine
+        // at its next start), where `get::<Vec<u8>>` failed every rebuild of the open block until then.
+        let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(0)? else {
+            replay.skipped += 1;
+            continue;
+        };
         if replay
             .block
-            .replay_stage_row(&blob, |g| marks.get(&g).copied())
+            .replay_stage_row(blob, |g| marks.get(&g).copied())
             .is_err()
         {
             replay.skipped += 1;

@@ -123,6 +123,10 @@ pub fn run(data_dir: &Path, db: &Path, dry_run: bool) -> Result<String, String> 
             ids.len()
         );
     }
+    // Item 635 (BC-3931): the rows of older formats that a damaged key kept in their tables.
+    if !report.left.is_empty() {
+        let _ = writeln!(out, "{}", report.left);
+    }
     out.push_str("migrated\n");
     Ok(out)
 }

@@ -45,6 +45,7 @@
 
 use crate::catalogue::{self, CatalogueError, SeriesSpan};
 use crate::chunk::ChunkSample;
+use crate::damaged_key::LeftRows;
 use crate::db::DbError;
 use crate::event::{self, Event};
 use crate::failpoint;
@@ -53,7 +54,7 @@ use crate::labels::{self, EpisodeRow, SessionRow};
 use crate::open_block::{BlockError, OpenBlock, SeriesInfo, last_ticks};
 use crate::proc_catalogue::ProcCatalogue;
 use crate::procs::{self, ProcBlockError, ProcTick, ProcTicks};
-use crate::quarantine::{self, CorruptRow, Origin};
+use crate::quarantine::{self, CorruptRow, Moved, Origin};
 use crate::seal::{self, SealError, block_span_us, block_start, encode_block_from, insert_block};
 use crate::stage::{self, StageError, encode_stage};
 use perfy_model::frame::{GroupFrame, GroupId, SampleFlags};
@@ -61,9 +62,14 @@ use perfy_model::identity::{SeriesDesc, SeriesId};
 use perfy_model::process::ProcessSection;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+
+/// A stage row as [`Writer::replay_stage`] reads it: its start and blob, or the time and the reason of its quarantine
+/// row.
+type StageRead = Result<(i64, held::Blob), (i64, String)>;
 
 /// A stage row's blob while the writer's start replays it (item 541). Tests count the bytes of such blobs alive at
 /// once on the thread, to show that the start holds one row at a time; a build without tests keeps the bytes only.
@@ -205,6 +211,16 @@ impl fmt::Display for WriterError {
 }
 
 impl std::error::Error for WriterError {}
+
+/// What [`Writer::quarantine_rows`] did: the rows moved, the rows that could not be moved (at most one entry per row
+/// given) with the first error met, and those a damaged key keeps in place.
+#[derive(Debug, Default)]
+struct Quarantined {
+    moved: usize,
+    unmoved: Vec<(Origin, i64)>,
+    left: LeftRows,
+    error: Option<rusqlite::Error>,
+}
 
 impl From<rusqlite::Error> for WriterError {
     fn from(e: rusqlite::Error) -> Self {
@@ -383,6 +399,10 @@ pub struct Writer {
     inventory_pace: crate::inventory::Pace,
     /// Advanced by each registration that added a series or failed (item 258, [`catalogue::Revision`]).
     catalogue: catalogue::Revision,
+    /// The rows a damaged key kept in place since the last line about them (item 635, [`crate::damaged_key`]).
+    left: LeftRows,
+    /// The last such line and its UTC day ([`Writer::rows_left`]).
+    left_line: Option<(i64, String)>,
 }
 
 impl Writer {
@@ -413,6 +433,8 @@ impl Writer {
             inventory_keys: crate::inventory::KeysSeen::new(),
             inventory_pace: crate::inventory::Pace::new(),
             catalogue: catalogue::Revision::default(),
+            left: LeftRows::default(),
+            left_line: None,
         }
     }
 
@@ -863,6 +885,7 @@ impl Writer {
         failpoint::hit(failpoint::STAGE_BEFORE_COMMIT);
         tx.commit()?;
         failpoint::hit(failpoint::STAGE_AFTER_COMMIT);
+        self.left.append(&instances.left);
         self.procs.committed(instances);
         self.spans.extend(spans);
         self.pending_events.clear();
@@ -1008,6 +1031,7 @@ impl Writer {
         }
         tx.commit()?;
         failpoint::hit(failpoint::SEAL_AFTER_COMMIT);
+        self.left.append(&instances.left);
         self.procs.committed(instances);
         self.sealed += blocks.len() as u64;
         self.spans.extend(spans);
@@ -1121,12 +1145,28 @@ impl Writer {
         // The first row has its own statement: `id > i64::MIN` would leave out a row numbered `i64::MIN`.
         let mut first = self
             .conn
-            .prepare("SELECT id, t0, data FROM stage ORDER BY id LIMIT 1")?;
+            .prepare("SELECT id, t0, data, t1 FROM stage ORDER BY id LIMIT 1")?;
         let mut next = self
             .conn
-            .prepare("SELECT id, t0, data FROM stage WHERE id > ?1 ORDER BY id LIMIT 1")?;
-        let read = |r: &rusqlite::Row| -> rusqlite::Result<(i64, i64, held::Blob)> {
-            Ok((r.get(0)?, r.get(1)?, held::Blob::new(r.get(2)?)))
+            .prepare("SELECT id, t0, data, t1 FROM stage WHERE id > ?1 ORDER BY id LIMIT 1")?;
+        // Item 635 (BC-3804, BC-3426): `t0` and `data` through their types, where `get::<i64>` and `get::<Vec<u8>>`
+        // failed the start on a `t0` that is not an integer or on data that is no blob (one flipped bit of a serial
+        // type: integer to real, blob to text), so the service did not start. Such a row is moved to quarantine as a
+        // row that does not replay is. Its time is `t1` when `t0` is not an integer (a flipped `t0` reads as a real
+        // of about 1e-308), else the stored `t0` as `typed::time_of` takes it, else 0.
+        let read = |r: &rusqlite::Row| -> rusqlite::Result<(i64, StageRead)> {
+            let id: i64 = r.get(0)?;
+            let data = match (r.get_ref(1)?, r.get_ref(2)?) {
+                (ValueRef::Integer(t0), ValueRef::Blob(b)) => Ok((t0, held::Blob::new(b.to_vec()))),
+                (ValueRef::Integer(t0), _) => Err((t0, "data that is no blob".to_owned())),
+                (t0, _) => Err((
+                    crate::typed::integer_at(r, 3)?
+                        .or(crate::typed::time_of(t0))
+                        .unwrap_or(0),
+                    "a start that is not an integer".to_owned(),
+                )),
+            };
+            Ok((id, data))
         };
         let mut after: Option<i64> = None;
         loop {
@@ -1134,19 +1174,21 @@ impl Writer {
                 None => first.query_row([], read),
                 Some(after) => next.query_row([after], read),
             };
-            let Some((id, t0, blob)) = row.optional()? else {
+            let Some((id, data)) = row.optional()? else {
                 return Ok(());
             };
             after = Some(id);
             let groups = &self.groups;
-            match self
-                .block
-                .replay_stage_row(blob.bytes(), |g| groups.get(&g).map(|m| m.sealed_until))
-            {
+            let replayed = data.and_then(|(t0, blob)| {
+                self.block
+                    .replay_stage_row(blob.bytes(), |g| groups.get(&g).map(|m| m.sealed_until))
+                    .map_err(|reason| (t0, reason))
+            });
+            match replayed {
                 Ok(last) => {
                     self.stage_rows.insert(id, last);
                 }
-                Err(reason) => {
+                Err((t0, reason)) => {
                     let row = CorruptRow {
                         origin: Origin::Stage,
                         id,
@@ -1160,15 +1202,53 @@ impl Writer {
     }
 
     /// Moves rows that a reader found corrupt (sealed ticks or chunks) to the quarantine table; returns
-    /// how many were moved (rows already moved are skipped).
+    /// how many were moved (rows already moved are skipped). A row that cannot be moved does not stop the others
+    /// ([`Writer::quarantine_rows`]); the first error is returned once every row was tried.
     pub fn quarantine(&mut self, rows: &[CorruptRow]) -> Result<usize, WriterError> {
-        let mut moved = 0;
+        let outcome = self.quarantine_rows(rows);
+        self.left.append(&outcome.left);
+        match outcome.error {
+            Some(e) => Err(e.into()),
+            None => Ok(outcome.moved),
+        }
+    }
+
+    /// Moves each of `rows` to the quarantine table. Item 635 (review stray-1, BC-3930): a move that fails is
+    /// recorded and the next row is moved. The first failure used to end the call, so one row whose move always
+    /// failed kept every corrupt row after it in place at every daily pass. A row that a damaged key keeps in place
+    /// (its own, or that of its block's ticks row, BC-3931) goes to `left`, which is no error.
+    /// The searches of the moves in the ticks records share one bound ([`quarantine::RecordSearch`]).
+    fn quarantine_rows(&mut self, rows: &[CorruptRow]) -> Quarantined {
+        let mut outcome = Quarantined::default();
+        let mut search = quarantine::RecordSearch::default();
         for row in rows {
-            if quarantine::move_row(&self.conn, row)?.is_some() {
-                moved += 1;
+            match quarantine::move_row_within(&self.conn, row, &mut search) {
+                Ok(Moved::To(_)) => outcome.moved += 1,
+                Ok(Moved::Gone) => {}
+                Ok(Moved::Left) => outcome.left.add(row.origin.table(), row.id),
+                Err(e) => {
+                    outcome.unmoved.push((row.origin, row.id));
+                    outcome.error.get_or_insert(e);
+                }
             }
         }
-        Ok(moved)
+        outcome
+    }
+
+    /// The rows a damaged key keeps in place, as the log line of the last daily job that met some and the start (µs) of
+    /// its UTC day (item 635, [`crate::damaged_key`]): one line per UTC day, whatever the number of jobs that day.
+    pub fn rows_left(&self) -> Option<&(i64, String)> {
+        self.left_line.as_ref()
+    }
+
+    /// Makes the line of the rows left since the last one, once the UTC day of `now` has none yet.
+    fn report_left(&mut self, now: Timestamp) {
+        let day = crate::rollup::day_start(now).micros();
+        let reported = self.left_line.as_ref().is_some_and(|(d, _)| *d == day);
+        let left = std::mem::take(&mut self.left);
+        if !reported && !left.is_empty() {
+            self.left_line = Some((day, left.to_string()));
+        }
     }
 
     /// The daily job (storage.md §10): seals every block that ended before the block of `now`, so the
@@ -1202,10 +1282,18 @@ impl Writer {
         // after a failed step, S-F06): look the committed ones up again from now on.
         self.procs.forget_committed();
         // The corrupt rows the steps found go to quarantine also when a step failed: the steps after it moved
-        // their marks past them (BC-2509). The job's error comes first.
-        let quarantined = self.quarantine(&report.corrupt);
+        // their marks past them (BC-2509). Rows that cannot be moved are reported in the job's report, not as a
+        // failed job (item 635, BC-3930): the job did its work, and the next daily pass tries them again.
+        let outcome = self.quarantine_rows(&report.corrupt);
+        report.unmoved = outcome.unmoved;
+        report.quarantine_error = outcome.error.map(|e| e.to_string());
+        report.left.append(&outcome.left);
+        self.left.append(&report.left);
+        // A job stopped at its budget goes on at once: its rows are reported with the last call's.
+        if !report.pending {
+            self.report_left(now);
+        }
         result.map_err(WriterError::Job)?;
-        quarantined?;
         self.vacuum_pending = report.vacuum_pending;
         Ok(report)
     }
@@ -1244,7 +1332,9 @@ impl Writer {
         if self.disk_full().is_some() {
             return Ok(report);
         }
-        match crate::migrate::rewrite_pass(&self.conn, &mut cursor, budget, &mut report) {
+        let pass = crate::migrate::rewrite_pass(&self.conn, &mut cursor, budget, &mut report);
+        self.left.append(&report.left);
+        match pass {
             Ok(done) => {
                 self.rewrite = (!done).then_some(cursor);
                 Ok(report)
@@ -1416,25 +1506,33 @@ impl Writer {
 /// epoch: stage rows keep their identity only while one writer deletes them, and only through the seal.
 pub const EPOCH_KEY: &str = "writer/epoch";
 
-/// Increments the writer epoch ([`EPOCH_KEY`]); call it inside the transaction that changes the stage rows.
+/// Increments the writer epoch ([`EPOCH_KEY`]); call it inside the transaction that changes the stage rows. Item 635
+/// (BC-3804): a stored epoch that is not an integer is replaced by 1, where `done_until + 1` on a real that is not a
+/// whole number gave a real that the STRICT column refused, and `Writer::resume`, which bumps the epoch first, failed
+/// at every start. A reader reads such an epoch as none ([`epoch`]), which differs from the epoch of every shared
+/// open block it kept, so it rebuilds the block.
 pub(crate) fn bump_epoch(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO job_state (name, done_until) VALUES (?1, 1) \
-         ON CONFLICT (name) DO UPDATE SET done_until = done_until + 1",
+         ON CONFLICT (name) DO UPDATE SET done_until = CASE WHEN typeof(done_until) = 'integer' \
+         THEN done_until + 1 ELSE 1 END",
         [EPOCH_KEY],
     )?;
     Ok(())
 }
 
-/// The writer epoch ([`EPOCH_KEY`]; `None`: no writer of this build has started on the database).
+/// The writer epoch ([`EPOCH_KEY`]; `None`: no writer of this build has started on the database, or the stored epoch
+/// is not an integer, item 635: a reader's shared open block is then rebuilt, and the writer's next bump replaces it).
 pub fn epoch(conn: &Connection) -> rusqlite::Result<Option<i64>> {
     use rusqlite::OptionalExtension;
-    conn.query_row(
-        "SELECT done_until FROM job_state WHERE name = ?1",
-        [EPOCH_KEY],
-        |r| r.get(0),
-    )
-    .optional()
+    Ok(conn
+        .query_row(
+            "SELECT done_until FROM job_state WHERE name = ?1",
+            [EPOCH_KEY],
+            |r| crate::typed::integer_at(r, 0),
+        )
+        .optional()?
+        .flatten())
 }
 
 const UNSET: ChunkSample = ChunkSample {

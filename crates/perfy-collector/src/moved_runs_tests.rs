@@ -5,6 +5,8 @@
 //! Reviews 609-robustness-1 and 609-tests-2: the label readers do not read a series over the span past the bound of
 //! moved blocks (a store of the label group), and the cut listings of `quarantined_at` and `timeline::ticks_row_moved`
 //! keep a moved block unknown. The bounds are checked by counts (spans, cause bytes, moved blocks computed), never by timings.
+//! Item 633 (BC-3745): the cut reads of every group's moved ticks rows (`timeline::ticks_row_moved`) and of the moved
+//! process blocks (`recompute::undecodable_blocks`) keep what they leave out unknown.
 
 use crate::advice_reads::{
     self, MAX_MOVED_BLOCKS, MAX_RUNS_PER_BLOCK, MAX_RUNS_PER_READ, SeriesReads, UnreadSpan,
@@ -858,5 +860,74 @@ fn rollup_rows_off_the_midnight_of_a_label_day_are_not_read() {
             )]),
             1
         )
+    );
+}
+
+/// Item 633 (BC-3745): a label block whose ticks row was moved reads its ticks as unknown when `MAX_MOVED_BLOCKS + 1`
+/// ticks rows of another group start with the block and the label group's a minute later, past the first
+/// `MAX_MOVED_BLOCKS` rows of a listing of every group's ticks rows: `timeline::ticks_row_moved` asks only whether a
+/// ticks row starts in the block (item 646), and the label series' listings, each read whole, find the label group's
+/// row. A listing of every group's moved ticks rows cut at its bound and read as one in which no ticks row moved
+/// would make the block read as holding no tick; item 646's existence test replaced that listing.
+#[test]
+fn a_label_block_whose_ticks_row_lies_past_the_cut_of_the_moved_ticks_rows_reads_its_ticks_as_unknown()
+ {
+    let store = LabelStore::build("moved-runs-633-ticks-rows");
+    let (from, to) = (T0 + DAY + 12 * H, T0 + DAY + 16 * H);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    for _ in 0..=MAX_MOVED_BLOCKS {
+        conn.execute(
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+             VALUES (?1, 'raw_ticks', 0, 'spoiled', x'', 7, NULL, ?2)",
+            (from * US, to * US),
+        )
+        .expect("insert");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    store.ticks_moved(&[(from + 60, to)]);
+    let ticks = crate::timeline::block_ticks(&store.view(), &store.series(), (from * US, to * US))
+        .expect("ticks");
+    assert_eq!(ticks, crate::timeline::BlockTicks::Unreadable);
+}
+
+/// Item 633 (BC-3745): when more process blocks moved to quarantine meet a read than
+/// `recompute::MAX_QUARANTINED_PROCESS_BLOCKS`, the seconds from the last block read to the end of the range are one
+/// unknown block, which names the bound: the rows not read start there or later, and one of them may hold the range's
+/// seconds. `MAX_QUARANTINED_PROCESS_BLOCKS + 1` moved blocks of the day before the range (none reaches it), then one
+/// within it. Without the bound every row was held; with a bound and no such block, the block within the range was
+/// left out and its seconds read as seconds without process rows.
+#[test]
+fn process_blocks_moved_past_the_bound_leave_the_rest_of_the_range_unknown() {
+    use crate::recompute::{MAX_QUARANTINED_PROCESS_BLOCKS, Unread, UnreadBlock};
+    let store = Store::build("moved-runs-633-process-blocks", &[4]);
+    let (from, to) = (T0 + DAY, T0 + DAY + H);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    let earlier = i64::try_from(MAX_QUARANTINED_PROCESS_BLOCKS).expect("bound") + 1;
+    for start in (0..earlier).map(|k| T0 + k).chain([from + 60]) {
+        conn.execute(
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data) \
+             VALUES (?1, 'proc_block', 0, 'spoiled', x'')",
+            [start * US],
+        )
+        .expect("insert");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    let blocks =
+        crate::recompute::undecodable_blocks(&store.view(), &[], ts(from), ts(to)).expect("blocks");
+    let last_read = ts(T0 + earlier - 2);
+    assert_eq!(
+        blocks,
+        [UnreadBlock {
+            start: last_read,
+            end: ts(to),
+            cause: Unread::Quarantined(format!(
+                "more than {MAX_QUARANTINED_PROCESS_BLOCKS} process blocks of {} to {} were moved to quarantine; \
+                 those from this one on were not read",
+                crate::format::utc(ts(T0)),
+                crate::format::utc(ts(to))
+            )),
+        }]
     );
 }

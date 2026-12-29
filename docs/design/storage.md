@@ -46,6 +46,153 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 - Settings on every connection: `journal_mode=WAL`, `synchronous=FULL`, `trusted_schema=OFF`, `cell_size_check=ON`,
   `SQLITE_DBCONFIG_DEFENSIVE`. The writer asserts `journal_mode=wal` and `synchronous=2` when it opens the database
   (tested).
+- No planner statistics (item 632, BC-3800). The store never runs `ANALYZE` or `PRAGMA optimize`, and the costs stated
+  for its statements (analytics.md §11.3, §11 here, the threat model) assume the plans SQLite makes without
+  statistics: each statement on its index, in its order. The bundled build (STAT4) loads `sqlite_stat1` and
+  `sqlite_stat4` with the schema on every connection, read-only ones included, so a statistic planted in the file
+  could move any statement to another index, a scan or a sort: a `sqlite_stat1` row that marked `episode_end`
+  unordered turned each batch of the relabel's delete into a scan and a sort of the table (16,608 full-scan steps and
+  64 sorts for 2,000 rows in batches of 64, none without it). A writing open (`db::open`, and `db::open_older` for the
+  migration) of a Perfy file whose schema is otherwise exact therefore drops `sqlite_stat1` and `sqlite_stat4`
+  (`db::PLANNER_STATISTICS`) and goes on with a new connection (the connection that drops them keeps what it loaded);
+  a read-only open refuses a file that holds them (`DbError::PlannerStatistics`, which says that the running Perfy
+  service will try to remove them from its store within about a minute, or an hour after a failed try, that its log
+  says why a try failed, and what to do when `PRAGMA quick_check` finds the file damaged;
+  `DbError::DamagedStatistics` below). A table under one of
+  those names counts as planner statistics only when its drop removes its row and frees its own pages alone (BC-3808,
+  `db::planner_statistics`): its row's type is `table`, its name and table name equal the lowercase name exactly, its
+  SQL text equals byte for byte the text this build's `ANALYZE` stores (`CREATE TABLE sqlite_stat1(tbl,idx,stat)`,
+  `CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)`; `openStatTable` in the bundled `sqlite3.c`, pinned by
+  `db::tests::the_accepted_statistics_texts_are_those_analyze_stores`), it is the only row of `sqlite_schema` that
+  names it (no index, trigger or automatic index of its own), and its root page is above 1 and no other row's. Since
+  review plannerstats-1 and plannerstats-2 (2026-12-29) the text must be exact: a table name or a name in the text in
+  capitals loaded (SQLite compares them without case), but the drop deletes the rows of the name in the text with
+  exact case, so the row stayed while the page was freed and the writer then reused that page; a foreign-key clause,
+  or a table without a `tbl` column, made the drop fail while the read-only opens promised the removal.
+  `sqlite_stat2` and `sqlite_stat3`, which this SQLite neither writes nor reads, are foreign objects like any other.
+  Inside its transaction the drop checks the rows again and, after the `DROP TABLE` statements, that no row of
+  `sqlite_schema` is left under a name that starts with `sqlite_stat`, or it rolls back with a schema mismatch.
+  Anything else under those names is a foreign object: every open refuses the file as a
+  schema mismatch and leaves it unchanged, so the service stops at start with its log line ("cannot open the
+  database: schema differs from this build at sqlite_stat1") and service-specific exit code 1, the failure actions
+  start it again after 5 s, 30 s and 60 s (architecture.md) with the same outcome, and the window shows no
+  connection, as for any other foreign object (TM-91). Before, the drop of a planted virtual table failed (no such
+  module) at every start while the read-only opens promised its removal, and the drop of a table planted on another
+  table's root page freed that table's pages. The rows of `sqlite_schema` do not show what the root page is, so the
+  drop runs in one transaction after a `PRAGMA quick_check` of the file (`db::drop_statistics`, BC-3808): an answer
+  other than `ok` rolls back and keeps the statistics, the file unchanged. That covers a table planted on a free page
+  (the drop freed it a second time, and `integrity_check` failed), on a pointer-map page of the incremental
+  auto-vacuum (page 2: the drop failed with "database disk image is malformed") or on a page inside another B-tree
+  (the drop freed a page that tree still uses), and any other damage in a file that holds statistics: no page is
+  freed in a file whose page accounting may already be wrong. Since review plannerstats-4 (2026-12-29, BC-3934,
+  DEC-261) the writing open then goes on with the statistics: the writer records into the file and plans with them
+  until the service stops, the host logs at Warn, once, that the store keeps them with the check's first message (cut
+  at 240 bytes, `db::CHECK_MESSAGE_MAX`), and every read-only open of the service refuses the store with
+  `DbError::DamagedStatistics`, which says what to do, then names the damage and gives the check's message: in a
+  terminal opened as administrator, stop Perfy, move `perfy.db`, `perfy.db-wal` and `perfy.db-shm` out of their folder,
+  copy any backup in as `perfy.db`, and start Perfy, which will create a new, empty store when there is no backup
+  (`db::STORE_STEPS`). The log line gives the commands (`db::store_commands`), for PowerShell opened as administrator:
+
+  ```powershell
+  & {
+      $ErrorActionPreference = 'Stop'
+      Stop-Service Perfy
+      $d = "$env:ProgramData\Perfy\data"
+      $to = "$env:ProgramData\Perfy\damaged-$(Get-Date -Format yyyyMMdd-HHmmss)"
+      $null = New-Item -ItemType Directory $to
+      $null = icacls $to /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+      if ($LASTEXITCODE) { throw 'icacls failed' }
+      $f = 'perfy.db', 'perfy.db-wal', 'perfy.db-shm' | where { Test-Path "$d\$_" }
+      try { $f | foreach { Move-Item "$d\$_" $to } }
+      catch { $f | where { Test-Path "$to\$_" } | foreach { Move-Item "$to\$_" $d }; throw }
+      Copy-Item '<backup file>' "$d\perfy.db"   # only with a backup
+      Start-Service Perfy
+  }
+  ```
+
+  The block stops at the first step that fails (security review 632f-steps-1): when one of the three files does not move,
+  those already moved go back and Perfy is not started, since a `perfy.db` without its log lacks the commits that only
+  the log holds. The files go to a new folder in `C:\ProgramData\Perfy`, which administrators and the system alone can open
+  (632f-steps-2; in a folder under `C:\` every signed-in user could replace them); the service and the setup check that
+  folder itself, `data`, `logs` and `config.toml` only, so another folder beside them does not stop the start
+  (`programdata::verify`, the setup's `tree::classify`), and the removal of the recorded data at an uninstall takes it
+  too. Run on a scratch folder in Windows PowerShell 5.1 and PowerShell 7, one of the files held open included
+  (`writer_thread::tests::the_commands_for_a_damaged_store_stop_at_the_first_step_that_fails`).
+
+  Not in File Explorer (security review 632e-steps-1): the folder is open to administrators only, and "Continue" at
+  Explorer's access prompt adds an entry for the account to the permissions of `%ProgramData%\Perfy` and `data`; the
+  service compares them exactly at start (`programdata::verify`) and then refuses to start. The backup must be named
+  `perfy.db`: Perfy ignores one of another name and creates an empty store. The refusals name no folder, since an
+  administrator command prints them for any `--data-dir`, and the log line names the service's folder and service only
+  for the service's store (632e-steps-2). The log and the shared-memory file go out with the damaged file (review
+  632-text-2, BC-3944): SQLite pairs a `perfy.db-wal` with whatever file is named `perfy.db`, so a backup put next to
+  a log the stopped service left got that log's frames at the next open, and a new store made SQLite delete the log
+  of the file moved out; a backup is copied in, not moved, so that it takes the folder's permissions. The window shows
+  that refusal on each page that reads the store, after "the service cannot answer now: the store <data>\perfy.db
+  cannot be read: ", within 256 bytes (the wire's cap, then the window's); the steps therefore come first and reach the
+  window whole up to "start Perfy", the check's message last and cut (review 632-text-1, BC-3945,
+  perfy-collector `ipc::handlers::tests::the_kept_statistics_refusal_reaches_the_window_with_its_steps`; the steps
+  came after the message, which the window's text ended inside). A replay host stops at its check of such a store with
+  the same reason. The administrator commands run in their own process, which does not know the service's
+  verdict (`db::kept_statistics` remembers it per process, at most 8 store files): `doctor`, `query`, `diagnostics` and
+  `migrate` give `DbError::PlannerStatistics`, whose text states the damaged case and the same steps. A writing open that refused
+  such a file would stop the service at every start on a store with damage that its statements never reach, once it also
+  holds statistics, while the same store without statistics starts and records. The check
+  reads the whole file, about 2 ms per MiB with the file in the OS cache (204 to 212 ms for 107 MiB, SQLite 3.50.4,
+  2026-12-29; estimated from it, about 10 s for 5 GB, more when the file is not cached), and runs only when the
+  file holds statistics: at each writing open, and in the writer thread's maintenance passes until a refusal, during
+  which the writer thread handles no frame. A refused removal (the check's damage, or the check of the schema) is
+  remembered with `PRAGMA data_version` of the writer's connection, which changes only when another connection
+  commits to the file, and no pass checks again until it changes (review plannerstats-3, BC-3933,
+  `writer_thread_tests::a_refused_removal_is_not_checked_again_until_the_file_changes`): before, every pass repeated
+  the whole check, a minute apart, and reported nothing. Only a check that completed is remembered (review
+  632-memory-1, BC-3933): a SQLite error (a lock, a full disk, an I/O error, a `PRAGMA quick_check` that could not
+  read a page, a `DROP` or a `COMMIT` that failed after a sound check) is tried again, and at a writing open it keeps
+  the statistics, so that the read-only opens say the service will try to remove them and its first pass does
+  (`db::tests::a_check_that_could_not_read_a_page_is_tried_again_and_not_damage`); such an error was
+  remembered as damage until another program committed, for the whole run at a writing open. An error that lasts is
+  reported and backed off (security review 632e-lasting-1, 2026-12-29,
+  `writer_thread_tests::a_removal_that_keeps_failing_is_reported_and_tried_again_with_a_back_off`): the status carries
+  "the removal of the SQLite planner statistics in the store failed (<error>); it will be tried again within about an
+  hour ...", from the writer thread's start for an error of the writing open, and the host logs each distinct line once
+  at Warn until the statistics are gone; the next try waits 1, 2, 4 ... minutes, at most an hour
+  (`writer_thread::REMOVAL_DELAY_MAX`), or for a commit of another program. A lock or a full disk is tried again at each
+  pass and reported from its second pass in a row on. Before, the error was dropped, so an unreadable page repeated the
+  whole check at each pass, and neither the log nor the window gave the cause while the readers were promised the
+  removal. A pointer-map entry that `quick_check` could not read ("Failed to read ptrmap key=N", without a code) is
+  damage when N is itself a pointer-map page, and is tried again otherwise (632e-ptrmap-1): SQLite gives the same text
+  for a page that did not read and for an entry of an unknown type, so such damage is reported and checked again at
+  most hourly instead of being remembered. The damage a writing open keeps is remembered with the `data_version` read
+  inside the transaction of its check (review 632-memory-2, BC-3946,
+  `writer_thread_tests::a_change_between_the_writing_open_and_the_thread_start_is_checked`): it was read when the
+  writer thread started, after the rest of the host's start, so a commit by another program in between was taken as
+  checked. The refusal reaches the host through `WriterStatus::statistics_kept` and stays out of `last_error`,
+  which the Health page reads as "Writes failed". The service's writer opens the store before its readers, the replay
+  host's check of the store included, so they meet only statistics written while the service runs: an
+  administrator's `ANALYZE`, or a SQLite tool that runs `PRAGMA optimize` when it closes (as SQLite advises
+  applications to do). SQLite then gives them to every connection that loads the schema: each read-only open refuses
+  the store, and the writer's connection, which loads its schema again after another connection changed it, plans
+  with them. Each maintenance pass of the writer thread (`store_thread::MAINTENANCE_EVERY`, a minute after the
+  previous pass started, once the writer has handled the commands queued meanwhile) therefore
+  first looks for a table under those names on the writer's connection; when it finds one, a second connection
+  checks the store as a writing open does and drops the statistics (`db::remove_new_statistics`), which makes the
+  writer's connection load its schema again, without them, at its next statement. Until that pass (about a minute:
+  longer while the writer handles a long command, such as a relabel's rewrite or an export, queued before it; until
+  the next start for a replay at maximum speed, whose writer runs its maintenance at start only), the
+  readers refuse the store and the writer plans with the statistics. When the removal is refused (the file damaged,
+  or a foreign object beside the statistics), the writer plans with them until the service stops, and the readers
+  refuse the store until then (review plannerstats-5); the next start keeps them in a damaged file as above, or
+  refuses a file with a foreign object. The administrator commands that open the store
+  read-only refuse such a file until the service has removed them: `doctor`, `query`, `diagnostics` and `migrate`
+  (its plan opens read-only first, with or without `--dry-run`). A file refused for another reason keeps them.
+  Residual: SQLite reads all of `sqlite_stat4` into memory when it loads the schema, the first statement of every
+  connection and before the schema check can see the table, and does not cap its samples per index; memory at the
+  open that drops (or refuses) a planted table grows with its size (`loadStatTbl` in the bundled `sqlite3.c` sizes
+  its allocation from the table's row count), and a table of several GB makes that open fail out of memory.
+  Only a writer of the protected data folder can plant one (damage cannot build a valid statistics table), each such
+  open loaded it before item 632 as well, and once the writer has dropped it no later open pays it. The schema check
+  compares every object whose name starts with `sqlite_` except the automatic indexes without SQL text (BC-3801): an
+  index planted under such a name with `writable_schema` was left out of the check and planned with.
 - Settings proposed by the storage research, adopted at M1a unless the benchmarks object: `page_size=4096`,
   `wal_autocheckpoint=1000` (pages), `journal_size_limit` 64 MiB (the soak test requires a WAL ≤ 64 MB),
   `temp_store=MEMORY`, `cache_size=-8192` (8 MiB). As built: `page_size` 4096 and `wal_autocheckpoint` 1000 are the
@@ -140,18 +287,36 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   compaction merges the blocks around it into one day block. `quarantine::raw_blocks_of` lists the quarantined raw
   rows of a series (its chunks and its group's ticks rows, told apart by `QuarantinedBlock::chunk`, item 581) whose
   block meets a range, for the readers that take them as blocks that do not decode ([advisor.md](advisor.md) §12.5a),
-  `quarantine::raw_rows_in` those of every
-  series in one query (the label rollups), and `quarantine::raw_rows_of_groups` those of some groups, at most a
+  and `quarantine::raw_rows_of_groups` those of some groups, at most a
   given number, every row met counted against it (the recompute, item 528: the relabel's replay reads the analysed
   and label groups' rows twice per slice and Explain twice per second explained, and the slower groups' rows in a
-  third read, [analytics.md](analytics.md) §11.3). The three cut a stored block end past the end of the block's UTC
+  third read, [analytics.md](analytics.md) §11.3; the label rollups, at most 4,096 rows of the label groups a day,
+  the seconds past the last row read then left out, item 633). The two cut a stored block end past the end of the block's UTC
   day there and skip a row whose end is not after its start, which only a damaged file holds. A raw row moved before
   v3 keeps no series and is not among them: the
   readers of a raw series read its block as samples without a value, and no reader names it
-  (`quarantine::rows_in` lists every row by its start, and only the readers of process blocks use it;
-  `quarantine::starts_in` tells only whether a row of an origin starts in a range, an `EXISTS` that holds no row and
-  reads the start and the origin through a type and length test from the row's header, for the timeline's test of a
-  moved label ticks row, item 646). Tests:
+  (`quarantine::rows_in` lists every row by its start, at most a given number, item 633, and only the readers of
+  process blocks use it; `quarantine::starts_in` tells only whether a row of an origin starts in a range, an `EXISTS`
+  that holds no row and reads the start and the origin through a type and length test from the row's header, for the
+  timeline's test of a moved label ticks row, item 646). Each reader reads a row's reason through a length test
+  (`quarantine::reason_data!`): a reason longer than 3,840 bytes is not read and reads as "reason of N bytes, not
+  read" (item 633), and every other column through a type and length test (`quarantine::column_data!`): a text or
+  blob longer than 16 bytes, which only a damaged or tampered file holds in these columns, reads as an empty one
+  (review 633-robustness-1); the sealed-rows test and the history retention pass read the quarantine's origin and
+  time the same way, and the totals' sums and day counts read an INTEGER column only where `typeof` says integer,
+  summed with `total()` and capped, as `sum()` failed past `i64` (item 633). The history span (`stats::tier_span`)
+  reads every time as the retention compares it (`typed::time_data!`, review 633-correctness-1): an integer as it
+  is, a finite real at its floor (the day the retention deletes it with), and an infinite real, a text or a blob,
+  which no retention pass lists, not at all; a column no index orders (the session end, the quarantine time, the
+  raw block starts, the rollup days of a level) is read through that expression, unread when it holds a text, and a
+  column an index orders keeps the index walk with the same test as its condition. The history pass reads the
+  session end the same way. The span's history tier takes every table the history pass deletes by time, the
+  System-log events among them (review span-1). The statements over `job_state` that test a name by its
+  prefix (`migrate::clear_position`, the relabel's delete of the kept marks) leave a name longer than 128 bytes
+  unread, and the kept-mark key of a ticks row is built only from an integer start and tick count (the pending blocks
+  leave such a row out). Not covered: a key column that an index search, an index walk or a delete compares
+  (`rollup.day`, `event.ts`, a `job_state.name` next to the row a delete removes) is loaded whole by SQLite's b-tree,
+  and the event readers read `event.kind` as stored. Tests:
   `migrate_tests.rs` `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
   `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`,
   `quarantine::tests::a_damaged_block_end_is_cut_at_the_end_of_its_day`.
@@ -384,7 +549,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
    is written only if it costs fewer bytes, counting its blobs plus 48 B of SQLite overhead per row (measured with the
    bundled SQLite: 53 B per `raw_chunk` row with its index) against the same for the 4 h rows: FOR64 frames make a day's blobs
    about as large as its blocks', so the saved rows decide, and long gaps inside a day can make the day's ticks
-   larger. Never above 2^20 ticks; a group-day with a row that fails to decode is left as it is and reported.
+   larger. Never above 2^20 ticks; a group-day with a row that fails to decode, or whose stored key differs from its
+   index entry's (item 635, §10), is left as it is and reported.
    A group-day already held in one midnight block is recognised, so compaction is idempotent even without its
    mark (`compact`). Failpoint `compact.before_commit`. The raw reader looks up blocks from the UTC day of the
    range start, so day blocks and 4 h blocks read alike.
@@ -581,7 +747,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   entity, a text, is read the same way (`labels::entity_data!`, item 628, BC-3745): NULL past `labels::MAX_TEXT`
   (1 024 bytes), the most the writer writes; the episodes read leaves such a row out, as one whose entity is not
   UTF-8, and the relabel's delete and its restart rule's row read take it as a key that no replayed row holds; the
-  history profile sums its byte length with `octet_length`, also from the record header. A
+  history profile sums its byte length with `octet_length`, also from the record header, as does every other size
+  sum of the store (the efficiency, the history profile, the format statistics and the process blocks' lengths:
+  item 634; `length()` reads a TEXT stored in a blob column of a crafted file whole). A
   refused row goes
   the read's way for a row that does not decode: the raw reader, the compaction, the label rollups and the daily job
   report it and the writer moves it to quarantine; the format statistics count it as undecodable; the Ryzen Master
@@ -950,11 +1118,11 @@ Resolution = max(sensor LSB, analysis step):
     SQLITE_FULL (`PRAGMA max_page_count`) during a day's apply, the day rolled back and the same day applied once the
     limit is raised.
 - Daily process aggregates (`proc_day`). Implementation (M1b.21, `proc_jobs.rs`, part of the daily job after day
-  compaction): per completed UTC day and image name, the instances seen, the stored rows, the CPU time (sum and
-  largest row, 100 ns), the largest private bytes and working set and the I/O bytes read and written (bytes), from
-  the sealed process blobs; one transaction per day with the mark `proc_day` (failpoint `proc_day.before_commit`);
-  a re-run replaces a day's rows with the same values. They sum stored rows: while IDLE thinning keeps one tick in
-  ten, a row stands for one second (the rows are not weighted).
+  compaction): per completed UTC day and image (keyed by `proc_image.id`, item 635), the instances seen, the
+  stored rows, the CPU time (sum and largest row, 100 ns), the largest private bytes and working set and the I/O
+  bytes read and written (bytes), from the sealed process blobs; one transaction per day with the mark `proc_day`
+  (failpoint `proc_day.before_commit`); a re-run replaces a day's rows with the same values. They sum stored rows:
+  while IDLE thinning keeps one tick in ten, a row stands for one second (the rows are not weighted).
 - "Today" is computed on the fly from raw data.
 - Retention:
 
@@ -1064,48 +1232,186 @@ Resolution = max(sensor LSB, analysis step):
   writer then forgets its committed instances and looks them up again. Image names stay while `proc_day` names
   them (a few kilobytes); only a bounded history tier deletes them, once nothing names them.
 
-- Implementation of the daily job (M1b.3, `jobs.rs`, `Writer::run_daily`): `jobs::is_due` is true from 00:05 UTC
-  once per UTC day (mark `daily`). The writer first seals every block that ended before the current one, so the
-  completed days are final; the job then rolls up each UTC day before the current one that has raw data and is not
-  yet rolled up, in transactions of 32 series (`JobPolicy::rollup_batch`), each committed with the cursor
-  `rollup/next_series`; a finished day moves the mark `rollup` to the next day with raw data. Day compaction
-  follows (§6 step 4). Retention then deletes
-  raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction (mark
-  `retention/raw`), and L1 rollups older than 365 days and before the day the rollup works on, one day per
-  transaction (mark `retention/l1`), then, with a bounded history tier, the history passes above. A step that fails
-  does not hold the steps after it (S-F06 of the 0.2.4 audit, 2026-11-15): the job goes on with the next step and
-  returns the first error once every step ran, without setting the `daily` mark, so the next pass retries the
-  failed step. This is safe because every step reads only committed rows and retention deletes only what the
-  steps are done with: raw days before the `rollup`, `proc_day` and `label_rollup` marks, L1 rows before the
-  rollup's day (that day may be half rolled up; its later series would write L1 rows behind `retention/l1`), and
-  the history tier before all three marks. Corrupt
-  sealed rows met by the rollups, compaction and the process and label steps are reported and moved to quarantine,
-  also when a step failed (BC-2509, 2026-11-17: the job's error was returned before the quarantine, and a failed
-  compaction dropped its own report, so the rows that the steps had moved their marks past stayed in place and
-  every read reported them until retention deleted their day). The incremental vacuum runs
-  last. Failpoints: `rollup.after_batch`,
-  `retention.before_commit`. Tested: rollups equal the rollups of an oracle of accepted frames; a second run changes
-  nothing; retention over 400 simulated days; a crash at each failpoint resumes without rolling up a series-day
-  twice and ends in the same database state as an uninterrupted run; 40 simulated days under a manual clock from
-  2026-10-01 (DST change on 2026-10-25) give the same runs, rollups and retention as 40 days from 2026-08-06 (no
-  change), the job runs once per UTC day at 00:05 UTC, and the rollup of 2026-10-25 keeps the two local 02:00-03:00
-  hours of Berlin apart (UTC hours 0 and 1).
+- Implementation of the daily job (M1b.3, `jobs.rs`, `Writer::run_daily`): `jobs::is_due` is true from 00:05 UTC once
+  per UTC day (mark `daily`). The writer first seals every block that ended before the current one, so the completed
+  days are final; the job then rolls up each UTC day before the current one that has raw data and is not yet rolled up,
+  in transactions of 32 series (`JobPolicy::rollup_batch`), each committed with the cursor `rollup/next_series`; a
+  finished day moves the mark `rollup` to the next day with raw data. Day compaction follows (§6 step 4). Retention then
+  deletes raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction
+  (mark `retention/raw`), and L1 rollups older than 365 days and before the day the rollup works on, one day per
+  transaction (mark `retention/l1`), then, with a bounded history tier, the history passes above. A step that fails does
+  not hold the steps after it (S-F06 of the 0.2.4 audit, 2026-11-15): the job goes on with the next step and returns the
+  first error once every step ran, without setting the `daily` mark, so the next pass retries the failed step. This is
+  safe because every step reads only committed rows and retention deletes only what the steps are done with: raw days
+  before the `rollup`, `proc_day` and `label_rollup` marks, L1 rows before the rollup's day (that day may be half rolled
+  up; its later series would write L1 rows behind `retention/l1`), and the history tier before all three marks. Corrupt
+  sealed rows met by the rollups, compaction and the process and label steps are reported and moved to quarantine, also
+  when a step failed (BC-2509, 2026-11-17: the job's error was returned before the quarantine, and a failed compaction
+  dropped its own report, so the rows that the steps had moved their marks past stayed in place and every read reported
+  them until retention deleted their day). Damaged rows (item 635, BC-3804, BC-3747): SQLite checks the types of a
+  STRICT table on write only and never checks UTF-8, so a damaged file can hold a real or a text in an INTEGER column
+  and bytes that are not UTF-8 in a TEXT column. A raw or process row whose group or block start is not an
+  integer is a corrupt row of the step that reads it (left out, then moved to quarantine; a raw row moved with a start
+  that is not an integer keeps the end of its start's UTC day as its block end, the day of its first tick for a ticks
+  row whose blob decodes, where the search of the next block found the row itself and stored its start plus 1 µs); a tick or
+  row count that is not an integer checks nothing, and the row is read (its blob holds the ticks). The
+  steps select by range, and one flipped serial-type bit (6 to 7) turns a block start into a real of about 8.8e-309,
+  below every range and the retention's mark: each daily pass therefore first searches `raw_ticks`, `raw_chunk` and
+  `proc_block` by type for rows whose block start or group (a chunk's series) is not an integer
+  (`quarantine::stray_rows`, at most 256 per table and pass, through each table's unique index: 5.6 ms for 54 000 chunk
+  rows of a 107 MiB table, SQLite 3.50.4, file in the OS cache, 2026-12-29) and reports them corrupt, a ticks row at its
+  first tick, another at 0 when its start gives no time (no read range meets it); before, nothing reported such a row,
+  its samples were missing from every read without a report and it stayed for good (review 635-robustness-1, BC-3807). A
+  stored time or mark that is a real is taken at its floor and a mark of another type as no mark (its step starts again
+  from the data), and the names the steps read (label metric names and entity keys, the image names of
+  `proc_query::instances`) are decoded lossily, each up to three times its stored bytes (U+FFFD takes 3 bytes for each
+  invalid byte) besides SQLite's copy, with no length cap yet (item 630); read with `get::<i64>` or as a Rust `String`,
+  each failed its step on every run. The process aggregates key an image by its id (`proc_image.id`) and read an
+  instance for its image only, so an image name that is not UTF-8, or a damaged pid, creation time or time of an
+  instance, leaves the day's `proc_day` rows whole (keyed by the lossy name, or without the instance, they were not
+  written while the mark moved past the day and the raw retention then deleted the process blocks). The writer's start
+  reads the same way: a `seal/<group>` mark that is not an integer is derived from the group's stored blocks, the end of
+  the block that holds the last tick of its latest raw ticks row (a compacted day included; the end of the block of that
+  row's start when its ticks do not decode; a mark of 0 would make the start and the readers replay the sealed ticks
+  that the stage rows still hold), a `series.first_ts` or `last_ts` that is not an integer is derived from the series'
+  stored rows, the start of its earliest or latest raw chunk or rollup day, at or before the true time (the floor of
+  such a real is 0, which `min` then kept for good as the series' first time, review 635-correctness-1), and the next
+  commit writes them back as integers. A derived `last_ts` is earlier than the last committed tick by less than one
+  block span, or, when the series' latest ticks are only in stage rows, by up to the span plus the stage rows' time:
+  for a group sealed once a day (a period above 1.4 s) the start of the previous day, up to about two days early, until
+  the series' next commit raises it (review doc-1 of item 635); a writer epoch or an entity's `last_seen` that
+  is not an integer is replaced, and a stage row whose `t0` is not an integer or whose data is no blob is moved to
+  quarantine as a row that does not replay is (the readers' rebuild of the open block counts it as skipped); each kept
+  the service from starting. The writer's lookup of a process instance (`ProcCatalogue::intern`, after each start and
+  each daily run) takes a `last_ts` that is a real at its floor and one of another type as no committed time; read with
+  `get::<i64>`, it failed every group-1 frame, samples included, whose process section listed the instance, until the
+  raw retention deleted the instance (about a day; with no raw retention, as long as the process ran; review intern-1
+  of item 635); that path now reads only row ids with a typed read (`proc_instance.id`, `proc_image.id`, always
+  integers; a crafted `id` of 2^63 - 1 makes the next id a real and fails the insert of a new instance). Columns still
+  read with a typed read, where a value of another type fails the read (open): on the daily job's path `series.scale`,
+  `series.sample_group`, `sample_group.period_us` and `metric.hot_threshold` (`rollup::series_params`, as a number or
+  NULL: a text or a blob there, which only a crafted store holds since one flipped bit of a real gives an integer,
+  fails the rollup batch at every run); at the writer's start
+  `series.scale`, `series.counter_bits`, `series.sample_group`, `metric.unit`, `metric.kind` and
+  `sample_group.period_us` (`catalogue::load`, `load_groups`, `register_series`), and the metric names, entity keys,
+  series sources and group names, read as UTF-8 (item 630); in the readers' rebuild of the open block
+  `series.sample_group` and `series.scale`; every column of `proc_query::instances_at` (the workload reads). A
+  `series.scale` that is a number but not positive or not finite (one flipped sign bit of the real) fails the same way:
+  the writer's start refuses it ("series scale must be positive", `Writer::resume`), and every readers' rebuild of the
+  open block and every `series_meta` read of that series fail (`ReadError::BadScale`). Also open:
+  an update of a row that holds such a value fails, since SQLite checks every column of a STRICT row it rewrites (the
+  seal's update of a running instance's `last_ts`, the retention's `ON DELETE SET NULL` of a child instance's parent,
+  the times of a series whose `scale` is damaged), so that step or commit fails at every run; an instance whose stored
+  image names no image leaves its rows out of the aggregates; a damaged column that only the table holds while the
+  unique index keeps the integer is not found by the search by type, which reads the index (the range reads search the
+  same index, and find the row whole); and a corrupt row that
+  a daily run finds in a day its own raw retention deletes is not moved (the job moves its corrupt rows after its
+  steps).
+
+  One damaged copy of an indexed key (item 635, BC-3930, BC-3931). SQLite keeps an indexed key in the table's record and
+  in each index entry; one flipped bit in either copy (a serial type 6 to 7 makes an integer a real, 9 to 8 makes 1 a 0)
+  leaves them different, and `PRAGMA quick_check` sees it only for a type change in the record of a STRICT table. A read by
+  key takes the key from the entry, so a row whose record is the damaged copy still reads whole. A delete of the row, or
+  an update of an indexed column, builds the index key from the record, does not find it in the index and fails with
+  SQLITE_CORRUPT_INDEX (extended code 779), and with it its whole transaction. Each of these then failed at that row at
+  every pass: the raw retention stopped at its day for good, the L1 and history retention and the compaction too, every
+  stage commit and seal that adopted the damaged process instance failed (samples kept in memory), and the moves to
+  quarantine stopped at the first failed one. Now the row stays in place and everything else goes on
+  (`damaged_key.rs`): a retention transaction that fails with this code runs again row by row, each row in a savepoint,
+  and passes the day (`damaged_key::whole_or_by_row`; a store without damage runs the same statements as before); the
+  adoption changes the other children; the moves and the blob rewrite go on with the next row. A raw row that the
+  retention leaves is older than the raw tier's mark, which the queries respect, so nothing reads it.
+
+  The rows left are in the daily job's report (`JobReport::left`) and in the writer's status, at most 32 by table and
+  row id (`damaged_key::LEFT_ROWS_MAX`) and the number of the others. The service logs them at Warn at most once per UTC
+  day (`<n> stored row(s) stay in place, not moved, compacted or deleted, because the store file is damaged: ...`) and
+  the Health page shows "Writes failed" until the service restarts, as for a failed step of the daily job. A
+  move that fails for another reason leaves its row too, without stopping the others: the job is done for the day, its
+  report lists the rows not moved, the service logs `maintenance: quarantine: <n> corrupt row(s) could not be moved`, and
+  the next daily pass that reports the row tries again.
+
+  `REINDEX` is not used as an answer to the failure: it copies the record's key to the index, and when the record is the
+  damaged copy, a row that every read found is found by none.
+
+  The day compaction takes each row's group or series and start from the index, so a damaged entry could put a chunk's
+  samples in its neighbour series' column, or make a search pass over intact chunks, whose samples the day block then
+  lacked. It now reads each row by its id and compares its record with its entry; when they differ, or a row of the day
+  block is not stored, it writes nothing, the group-day stays in its blocks and the other groups and days are compacted.
+  An entry out of order misleads the searches near it, and which rows they pass over depends on where the index pages
+  stand, so every delete and insert can change it. The compaction therefore first walks the unique indexes of `raw_ticks`
+  and `raw_chunk` in their order (57 ms for 1,000,000 entries, test build, in memory; once in each call that has a day to
+  compact). When one is out of order, it finds the day's rows by a walk of the whole index instead of a search, and
+  commits a group-day only when the day block is found by its key and the search by key finds no fewer of the stored rows
+  than before. When an entry or a page of the index does not read, the compaction goes on as long as every row that reads
+  is found by its key (the damaged page holds other days or series, and no search needs it); otherwise it waits for the
+  next UTC day's job, since its effect on the other rows cannot be checked before the commit (SQLite refuses every write
+  of a transaction in which a read met such an entry).
+
+  A move to quarantine asks the records first, read without the indexes (`quarantine::still_corrupt`). A row reported not
+  an integer is moved when its record holds such a value. A chunk reported without ticks, or with a sample count that
+  does not match them, is moved unless its record decodes to as many samples as the ticks record of its group and block
+  start holds ticks; an intact chunk stays, also when the damaged entry is the ticks row's. A row reported for its blob
+  is moved. The quarantine row takes its time from the record when that holds an integer. The search of a chunk's ticks
+  among the records reads at most 524,288 of them for all the moves of one job; past that bound, which only a damaged or
+  crafted file reaches, the chunk stays.
+
+  The history passes take no day from a time that is a real: it may stand in the index entry of an intact row of any
+  day, and a delete of 1970-01-01 would remove that row, since SQLite does not compare the entry with the record when a
+  table has no foreign key (episodes, sessions, label rollups, System-log events).
+
+  Measured (`key_damage_tests`): every single bit of both copies of the keys of one ticks row, one chunk and one process
+  block (serial type and value of the group or series and of the start, and the low byte of the row id in the entry;
+  1,104 damages, on a day not compacted and on a compacted one), each run through the daily jobs of the next two days,
+  against commit cf1b17cc6.
+  Before, 547 of the damages cost a read, a rollup count or a process row; now 546, and 78 of them cost less. In 9
+  cases, all with the series of a chunk's entry or its start out of order, up to 540 of 2,520 raw samples more are not
+  found than before (none is deleted or moved): the deletes and inserts of the compactions leave the misleading entry
+  in another place among the index pages, which happened to hide fewer rows before. The same comparison for every bit of
+  the type and of the last 8 bytes of each other column of those rows, and of one row each of `series`, `sample_group`,
+  `metric`, `entity`, `proc_instance`, `proc_image` and `rollup` with their indexes (7,200 damages): none costs more than
+  before.
+
+  Residual: a damaged entry still misleads the reads and the rollups of its day. With one of `raw_chunk` out of order, the
+  retention's delete through that index can pass over intact rows of the day without an error (measured on SQLite
+  3.50.4), which then stay on disk past the retention policy; no check finds them. An `episode_end` or
+  `workload_session_end` entry whose end is a real or a lower integer than its record's can make the relabel's search of
+  the end index seek past it and its neighbours without an error: rows that the rewrite replaces then stay beside the
+  new ones. Not covered, each failing at that row at every attempt as before: the relabel's deletes (label chunks,
+  episodes, sessions, rollups written again), whose block is then kept with its old labels, and the one-time repair of
+  the stored Ryzen Master records, whose update changes a chunk's row id; the repair then stops until the next start.
+
+  Residual: a step that still fails on one day at every run (an I/O error, or a
+  value of another type in a column the steps read with a typed read, such as `series.scale`, `series.sample_group`,
+  `sample_group.period_us` or `metric.hot_threshold`) holds the raw
+  cutoff at its mark for as long as it fails, since retention deletes only raw
+  days before the `rollup`, `proc_day` and `label_rollup` marks. The raw tier then grows by its daily size, 65-150 MB
+  per day at the §9 estimate (about 24 to 55 GB a year above the 30-day policy), until the step succeeds. A step is not
+  skipped after repeated failures: that would delete raw days whose rollups were never written. The service logs the
+  failure at each maintenance pass (`maintenance: ...`, in `C:\ProgramData\Perfy\logs`), and the Health page shows
+  "Writes failed: Perfy's service could not save readings" until the service restarts (the writer thread never clears
+  its last error); that text names the saving of readings, which goes on, and does not say that older raw data stays
+  (the Health reply has one flag for store errors, `store_error`; a line of its own for the maintenance needs a wire
+  field). The incremental vacuum runs last. Failpoints: `rollup.after_batch`, `retention.before_commit`. Tested: rollups
+  equal the rollups of an oracle of accepted frames; a second run changes nothing; retention over 400 simulated days; a
+  crash at each failpoint resumes without rolling up a series-day twice and ends in the same database state as an
+  uninterrupted run; 40 simulated days under a manual clock from 2026-10-01 (DST change on 2026-10-25) give the same
+  runs, rollups and retention as 40 days from 2026-08-06 (no change), the job runs once per UTC day at 00:05 UTC, and
+  the rollup of 2026-10-25 keeps the two local 02:00-03:00 hours of Berlin apart (UTC hours 0 and 1).
 - Explain needs raw data, so it covers the last 30 days.
-- A nightly `PRAGMA incremental_vacuum` returns freed pages. Implementation (M1b.4, `compact::vacuum_if_due`, last
-  step of the daily job): when the last vacuum (mark `vacuum`) is at least `JobPolicy::vacuum_every_days` old (1 day
-  since DB-FREE, 2026-10-12; 7 days before), free pages are released in steps of 256 pages, each its own transaction,
-  at most `vacuum_budget_pages` (16 384 pages, 64 MiB) per pass (T4-F05); the writer's next maintenance passes (every
-  60 s) continue a vacuum that stopped at its budget, and the mark is set only when the free list is empty; a writer
-  start reads the marks (a `vacuum` mark older than the `daily` mark), so a restart continues it too (track S
-  follow-up 6) instead of waiting for the next night. The vacuum
-  is best effort (T4-F04): an error is reported in `JobReport::vacuum_error` and the writer's `last_error`, the daily
-  job is still marked done for the day, and the unchanged mark makes the next night retry. While the writer is in
-  disk-full mode the vacuum is not attempted (it writes the relocated pages to the WAL first, so it would fail too);
-  it stays pending and runs at the first maintenance pass after commits succeed again. Failpoint `vacuum.after_step`.
-  On the M2c capture's store (125.1 MB at the end, one
-  day after the last weekly vacuum) the free list held 2 396 pages: an incremental vacuum brought the file to
-  115.3 MB (-7.8 %); a full `VACUUM` would reach 113.3 MB. The rest of the gap between file and blob bytes is not free
-  pages: `proc_instance` with its four indexes (17.9 MB) and the B-tree and overflow-page slack.
+- A nightly `PRAGMA incremental_vacuum` returns freed pages. Implementation (M1b.4, `compact::vacuum_if_due`, last step
+  of the daily job): when the last vacuum (mark `vacuum`) is at least `JobPolicy::vacuum_every_days` old (1 day since
+  DB-FREE, 2026-10-12; 7 days before), free pages are released in steps of 256 pages, each its own transaction, at most
+  `vacuum_budget_pages` (16 384 pages, 64 MiB) per pass (T4-F05); the writer's next maintenance passes (every 60 s)
+  continue a vacuum that stopped at its budget, and the mark is set only when the free list is empty; a writer start
+  reads the marks (a `vacuum` mark older than the `daily` mark), so a restart continues it too (track S follow-up 6)
+  instead of waiting for the next night. The vacuum is best effort (T4-F04): an error is reported in
+  `JobReport::vacuum_error` and the writer's `last_error`, the daily job is still marked done for the day, and the
+  unchanged mark makes the next night retry. While the writer is in disk-full mode the vacuum is not attempted (it
+  writes the relocated pages to the WAL first, so it would fail too); it stays pending and runs at the first maintenance
+  pass after commits succeed again. Failpoint `vacuum.after_step`. On the M2c capture's store (125.1 MB at the end, one
+  day after the last weekly vacuum) the free list held 2 396 pages: an incremental vacuum brought the file to 115.3 MB
+  (-7.8 %); a full `VACUUM` would reach 113.3 MB. The rest of the gap between file and blob bytes is not free pages:
+  `proc_instance` with its four indexes (17.9 MB) and the B-tree and overflow-page slack.
 - Time zone: storage is UTC. A DST test covers 2026-10-25 00:00-04:00 Europe/Berlin (UTC storage unchanged, daily jobs
   run exactly once); the retention test runs 40 simulated days under a manual clock.
 

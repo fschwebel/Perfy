@@ -258,21 +258,21 @@ pub fn format_stats(conn: &Connection) -> Result<FormatStats, StatsError> {
             })
         })?)
     };
-    out.stage = sum("SELECT count(*), 0, coalesce(sum(length(data)), 0) FROM stage")?;
+    out.stage = sum("SELECT count(*), 0, coalesce(sum(octet_length(data)), 0) FROM stage")?;
     out.l1 = sum(
-        "SELECT count(*), count(*) * 1440, coalesce(sum(length(data)), 0) FROM rollup WHERE level = 60",
+        "SELECT count(*), count(*) * 1440, coalesce(sum(octet_length(data)), 0) FROM rollup WHERE level = 60",
     )?;
     out.l2 = sum(
-        "SELECT count(*), count(*) * 24, coalesce(sum(length(data)), 0) FROM rollup WHERE level = 3600",
+        "SELECT count(*), count(*) * 24, coalesce(sum(octet_length(data)), 0) FROM rollup WHERE level = 3600",
     )?;
     out.label_rollups =
-        sum("SELECT count(*), 0, coalesce(sum(length(data)), 0) FROM label_rollup")?;
+        sum("SELECT count(*), 0, coalesce(sum(octet_length(data)), 0) FROM label_rollup")?;
     out.events = sum(
         "SELECT (SELECT count(*) FROM event) + (SELECT count(*) FROM episode) \
          + (SELECT count(*) FROM workload_session) + (SELECT count(*) FROM inventory_snapshot), 0, \
-         (SELECT coalesce(sum(length(data)), 0) FROM event) + (SELECT coalesce(sum(length(top)), 0) FROM episode) \
-         + (SELECT coalesce(sum(length(summary)), 0) FROM workload_session) \
-         + (SELECT coalesce(sum(length(data)), 0) FROM inventory_snapshot)",
+         (SELECT coalesce(sum(octet_length(data)), 0) FROM event) + (SELECT coalesce(sum(octet_length(top)), 0) FROM episode) \
+         + (SELECT coalesce(sum(octet_length(summary)), 0) FROM workload_session) \
+         + (SELECT coalesce(sum(octet_length(data)), 0) FROM inventory_snapshot)",
     )?;
     let pragma = |name: &str| -> Result<u64, StatsError> {
         Ok(u(conn.pragma_query_value(None, name, |r| r.get(0))?))

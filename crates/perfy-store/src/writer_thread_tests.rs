@@ -148,6 +148,8 @@ fn the_status_counts_frames_pending_samples_and_every_seal() {
             last_stage_commit: Some(ts(BASE)),
             processes: Default::default(),
             repair: None,
+            rows_left: None,
+            statistics_kept: None,
         }
     );
     handle.shutdown().expect("shutdown");
@@ -360,6 +362,377 @@ fn maintenance_on_request_reports_what_it_did() {
         "once a day"
     );
     handle.shutdown().expect("shutdown");
+}
+
+/// Item 632 (BC-3809): planner statistics written into the store while the writer thread runs (an administrator's
+/// `ANALYZE`) made every read-only open refuse the store until the next start; the next maintenance pass drops them,
+/// and the store opens read-only again.
+#[test]
+fn a_maintenance_pass_removes_statistics_written_while_the_service_runs() {
+    let dir = TestDir::new("thread-statistics");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let path = dir.join("perfy.db");
+    crate::db::plant_unordered_end_statistics(&path);
+    handle.maintain().expect("maintain");
+    let reading = crate::db::open(&path, crate::db::Access::ReadOnly).map(|_| ());
+    handle.shutdown().expect("shutdown");
+    assert_eq!(reading.map_err(|e| e.to_string()), Ok(()));
+}
+
+/// Writes into the store at `path`, through a connection without the lockdown, `change`: one of the plants of
+/// statistics tables on a page they do not own ([`crate::db::STATISTICS_ON_PAGES_NOT_THEIR_OWN`]).
+fn plant(path: &std::path::Path, change: &str) {
+    rusqlite::Connection::open(path)
+        .expect("raw")
+        .execute_batch(change)
+        .expect("plant");
+}
+
+/// Review plannerstats-4 (BC-3934): a store with damage that `PRAGMA quick_check` finds and planner statistics starts
+/// and records: the writing open keeps the statistics (it refused the file, so the service stopped at every start
+/// and recorded nothing), the writer thread accepts and stages frames, and its status gives the reason, which the host
+/// logs at Warn, without a failed write in `last_error`.
+#[test]
+fn a_damaged_store_with_planner_statistics_starts_and_records() {
+    let dir = TestDir::new("thread-statistics-damaged-start");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    drop(w);
+    let path = dir.join("perfy.db");
+    plant(&path, crate::db::STATISTICS_ON_PAGES_NOT_THEIR_OWN[1]);
+    let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("writing open");
+    let w = crate::writer::Writer::resume(conn, StagePolicy::default()).expect("resume");
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    handle.send(one(series[&G1][0], BASE)).expect("send");
+    let written = handle.flush().expect("flush").written;
+    let status = handle.status(STATUS_WAIT).expect("status");
+    handle.shutdown().expect("shutdown");
+    assert_eq!(
+        (
+            written,
+            status.frames_accepted,
+            status
+                .statistics_kept
+                .is_some_and(|line| line
+                    .contains("the store is damaged and holds SQLite planner statistics")),
+            status.last_error
+        ),
+        (1, 1, true, None)
+    );
+}
+
+/// Review plannerstats-3 (BC-3933): a refused removal of planner statistics written while the writer runs (here on
+/// a free page, which `PRAGMA quick_check` finds) is remembered: the passes after it run no check until another
+/// connection changes the file, and then one. Each pass repeated the whole check before (about 10 s for a 5
+/// GB store, estimated from 2 ms per MiB measured with a 107 MiB file in the OS cache; more when it is not cached).
+#[test]
+fn a_refused_removal_is_not_checked_again_until_the_file_changes() {
+    let dir = TestDir::new("thread-statistics-refused-once");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let path = dir.join("perfy.db");
+    plant(&path, crate::db::STATISTICS_ON_PAGES_NOT_THEIR_OWN[1]);
+    let checks = || crate::db::QUICK_CHECKS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = checks();
+    for _ in 0..3 {
+        handle.maintain().expect("maintain");
+    }
+    let unchanged = checks() - before;
+    plant(
+        &path,
+        "INSERT INTO job_state (name, done_until) VALUES ('test/change', 1);",
+    );
+    handle.maintain().expect("maintain");
+    let changed = checks() - before;
+    let status = handle.status(STATUS_WAIT).expect("status");
+    handle.shutdown().expect("shutdown");
+    assert_eq!(
+        (unchanged, changed, status.statistics_kept.is_some()),
+        (1, 2, true)
+    );
+}
+
+/// Reviews 632-memory-1, 632-correctness-1, 632-robustness-1, 632-tests-1 and 632e-lasting-1 (BC-3933): a removal that
+/// fails with a SQLite error (here the file is read-only, so the second connection's `DROP` after a sound check fails
+/// with SQLITE_READONLY) is reported with its error and tried again after 1, 2, 4 ... minutes: over 8 passes a minute
+/// apart, at minutes 0, 1, 3 and 7. Once the file can be written, the next try drops the statistics, the status is
+/// clear and the store opens read-only again. The error was first remembered as a refusal, then dropped without a
+/// report, with a whole check at every pass.
+#[test]
+fn a_removal_that_keeps_failing_is_reported_and_tried_again_with_a_back_off() {
+    let dir = TestDir::new("thread-statistics-removal-fails");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let clock = clock_at(BASE);
+    let handle = spawn(w, config(&clock, None)).expect("spawn");
+    let path = dir.join("perfy.db");
+    crate::db::plant_unordered_end_statistics(&path);
+    let checks = || crate::db::QUICK_CHECKS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = checks();
+    crate::db::set_read_only(&path, true);
+    let mut tried = Vec::new();
+    for minute in 0..8 {
+        let checked = checks();
+        handle.maintain().expect("maintain");
+        if checks() > checked {
+            tried.push(minute);
+        }
+        clock.advance_micros(60 * SECOND);
+    }
+    let failing = handle.status(STATUS_WAIT).expect("status").statistics_kept;
+    crate::db::set_read_only(&path, false);
+    clock.advance_micros(7 * 60 * SECOND);
+    handle.maintain().expect("maintain");
+    let cleared = handle.status(STATUS_WAIT).expect("status").statistics_kept;
+    let reading = crate::db::open(&path, crate::db::Access::ReadOnly).map(drop);
+    handle.shutdown().expect("shutdown");
+    assert_eq!(
+        (
+            tried,
+            checks() - before,
+            failing.is_some_and(|line| line.contains("attempt to write a readonly database")
+                && line.contains("will be tried again within about an hour")),
+            cleared,
+            reading.map_err(|e| e.to_string())
+        ),
+        (vec![0, 1, 3, 7], 5, true, None, Ok(()))
+    );
+}
+
+/// Security review 632e-lasting-1 (BC-3933): the time between two tries of a failing removal doubles from a minute and
+/// stops at the hour that the read-only refusal states, whatever the number of failures.
+#[test]
+fn the_removals_back_off_stops_at_an_hour() {
+    let minutes = [1, 2, 6, 7, 8, u32::MAX].map(|n| removal_delay(n).as_secs() / 60);
+    assert_eq!(minutes, [1, 2, 32, 60, 60, 60]);
+}
+
+/// Security review 632e-lasting-1 (BC-3933): a removal that fails at the writing open is reported from the writer
+/// thread's start, before any pass, with its error; nothing logged it.
+#[test]
+fn a_removal_that_failed_at_the_writing_open_is_reported_from_the_start() {
+    let dir = TestDir::new("thread-statistics-open-fails");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::db::plant_unordered_end_statistics(&path);
+    crate::db::set_read_only(&path, true);
+    let opened = crate::db::open(&path, crate::db::Access::ReadWrite).map(drop);
+    crate::db::set_read_only(&path, false);
+    assert_eq!(opened.map_err(|e| e.to_string()), Ok(()));
+    // The thread's writer is another connection to the same file, whose open the record is keyed by.
+    let conn = rusqlite::Connection::open(&path).expect("raw");
+    let w = crate::writer::Writer::resume(conn, StagePolicy::default()).expect("resume");
+    no_flush(&w);
+    let state = State::new(w, config(&clock_at(BASE), None));
+    let line = state.statistics_kept.unwrap_or_default();
+    assert!(
+        line.contains("attempt to write a readonly database"),
+        "{line}"
+    );
+}
+
+/// Security review 632e-lasting-1 (BC-3933): a lock held by another connection is tried again at each pass, without a
+/// back-off, and reported from its second pass in a row on.
+#[test]
+fn a_lock_on_the_store_is_reported_from_its_second_pass_on() {
+    let dir = TestDir::new("thread-statistics-locked");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let path = dir.join("perfy.db");
+    crate::db::plant_unordered_end_statistics(&path);
+    let mut state = State::new(w, config(&clock_at(BASE), None));
+    let other = rusqlite::Connection::open(&path).expect("raw");
+    other.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    let reported = [(); 2].map(|()| {
+        state.remove_statistics();
+        state.statistics_kept.is_some()
+    });
+    other.execute_batch("ROLLBACK").expect("unlock");
+    state.remove_statistics();
+    assert_eq!((reported, state.statistics_kept), ([false, true], None));
+}
+
+/// Security reviews 632e-steps-1 and 632e-steps-2 (BC-3944): the log line of a damaged store gives the commands whole
+/// within a log field, whatever the length of the check's message: for the service's store they stop the service, name
+/// its folder and start it; for another store they name neither.
+#[test]
+fn the_line_of_a_damaged_store_gives_the_commands() {
+    let damaged = crate::db::DbError::DamagedStatistics {
+        table: "sqlite_stat1",
+        check: "x".repeat(crate::db::CHECK_MESSAGE_MAX),
+    };
+    let shown = |path: &str| {
+        let line = kept_line(&damaged, path);
+        line.get(..perfy_model::sanitize::MAX_LOG_FIELD - 3)
+            .unwrap_or(&line)
+            .to_owned()
+    };
+    let block = |path: &str| crate::db::store_commands(path);
+    let (service, copy) = (r"C:\ProgramData\Perfy\data\perfy.db", r"D:\copies\perfy.db");
+    let after = "; without a backup, leave out Copy-Item: Perfy will create a new, empty store";
+    assert_eq!(
+        (
+            shown(service).contains(&format!("{}{after}", block(service))),
+            block(service).starts_with("& { $ErrorActionPreference = 'Stop'; Stop-Service Perfy; "),
+            shown(copy).contains(&format!("{}{after}", block(copy))),
+            block(copy).contains("Perfy;"),
+        ),
+        (true, true, true, false)
+    );
+}
+
+/// What the commands of [`crate::db::store_commands`] for the service's store do in `shell` on a scratch
+/// `%ProgramData%`, with the service's two commands replaced by functions that print their name and the administrators'
+/// SID by the test user's (a process that is not elevated could not write to the folder): the output's service
+/// commands, the files left in `data` with their contents, and those in the `damaged-` folder. `hold`: a file that
+/// another program holds open without sharing its deletion.
+type StepsRun = (Vec<String>, Vec<String>, Vec<String>);
+
+fn run_steps(shell: &str, hold: Option<&str>) -> Option<StepsRun> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = TestDir::new("store-steps");
+    let data = dir.join("Perfy").join("data");
+    std::fs::create_dir_all(&data).expect("data");
+    for name in ["perfy.db", "perfy.db-wal", "perfy.db-shm"] {
+        std::fs::write(data.join(name), format!("old {name}")).expect("file");
+    }
+    std::fs::write(dir.join("backup"), "backup").expect("backup");
+    let held = hold.map(|name| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .share_mode(3)
+            .open(data.join(name))
+            .expect("hold")
+    });
+    let commands = crate::db::store_commands(r"C:\ProgramData\Perfy\data\perfy.db")
+        .replace("'<backup file>'", r#""$env:ProgramData\backup""#)
+        .replace("'*S-1-5-32-544:(OI)(CI)F'", r#""*$($me):(OI)(CI)F""#);
+    let script = format!(
+        "function Stop-Service {{ 'stopped' }}; function Start-Service {{ 'started' }}; \
+         $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; {commands}"
+    );
+    let out = std::process::Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("ProgramData", dir.path())
+        .output()
+        .ok()?;
+    drop(held);
+    let said = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| ["stopped", "started"].contains(l))
+        .map(str::to_owned)
+        .collect();
+    let files = |folder: &std::path::Path| {
+        let mut files: Vec<String> = std::fs::read_dir(folder)
+            .expect("folder")
+            .flatten()
+            .map(|e| {
+                let text = std::fs::read_to_string(e.path()).expect("text");
+                format!("{}: {text}", e.file_name().to_string_lossy())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let moved = std::fs::read_dir(dir.join("Perfy"))
+        .expect("root")
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("damaged-"))
+        .map(|e| files(&e.path()));
+    Some((said, files(&data), moved.unwrap_or_default()))
+}
+
+/// Security reviews 632f-steps-1 and 632f-steps-2 (BC-3944), in Windows PowerShell 5.1 and, where it is installed,
+/// PowerShell 7: the commands move the three files, copy the backup in and start the service. When another program
+/// holds one file, nothing has moved in the end and the service is not started: the commands went on after the failed
+/// move, so the service started on a store without its log.
+#[test]
+fn the_commands_for_a_damaged_store_stop_at_the_first_step_that_fails() {
+    let old = ["perfy.db-shm", "perfy.db-wal", "perfy.db"].map(|n| format!("{n}: old {n}"));
+    let runs: Vec<_> = std::thread::scope(|s| {
+        ["powershell.exe", "pwsh.exe"]
+            .map(|shell| {
+                [None, Some("perfy.db-shm")].map(|hold| s.spawn(move || run_steps(shell, hold)))
+            })
+            .into_iter()
+            .filter_map(|[whole, held]| {
+                Some((whole.join().expect("whole")?, held.join().expect("held")?))
+            })
+            .collect()
+    });
+    let expected = (
+        (
+            vec!["stopped".to_owned(), "started".to_owned()],
+            vec!["perfy.db: backup".to_owned()],
+            old.to_vec(),
+        ),
+        (vec!["stopped".to_owned()], old.to_vec(), Vec::new()),
+    );
+    assert!(!runs.is_empty(), "Windows PowerShell is part of Windows");
+    assert_eq!(runs, vec![expected; runs.len()]);
+}
+
+/// Review 632-memory-2 (BC-3946): the damage a writing open keeps is remembered with `PRAGMA data_version` read at
+/// its check, so that a commit by another program between the open and the writer thread's start (the host's resume,
+/// pipe and providers come between them) makes the first pass check again. The version was read when the thread
+/// started, so that commit was taken as checked already.
+#[test]
+fn a_change_between_the_writing_open_and_the_thread_start_is_checked() {
+    let dir = TestDir::new("thread-statistics-open-then-change");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    drop(w);
+    let path = dir.join("perfy.db");
+    plant(&path, crate::db::STATISTICS_ON_PAGES_NOT_THEIR_OWN[1]);
+    let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("writing open");
+    plant(
+        &path,
+        "INSERT INTO job_state (name, done_until) VALUES ('test/change', 1);",
+    );
+    let w = crate::writer::Writer::resume(conn, StagePolicy::default()).expect("resume");
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let checks = || crate::db::QUICK_CHECKS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = checks();
+    handle.maintain().expect("maintain");
+    let checked = checks() - before;
+    handle.shutdown().expect("shutdown");
+    assert_eq!(checked, 1);
+}
+
+/// Item 632, review 632-tests-1: the next timed pass is due `every` after the start of the previous one, so that the
+/// removal of planner statistics at the start of each pass follows the previous one by `every` (a minute in the
+/// service) once the commands queued meanwhile are handled, as the read-only refusal states. The pass here runs the
+/// seals, the daily job and the vacuum of a store with a day of samples; counted from its end, the next pass came
+/// that much later.
+#[test]
+fn the_next_timed_pass_is_due_every_after_the_start_of_the_previous_one() {
+    let dir = TestDir::new("thread-pass-from-start");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    for hour in 0..24 {
+        assert!(w.accept(&one(s, BASE + hour * HOUR)).expect("accept"));
+    }
+    let clock = clock_at(BASE + DAY + HOUR);
+    let mut state = State::new(w, config(&clock, None));
+    let every = Duration::from_secs(60);
+    let before = Instant::now();
+    let due = state.timed_pass(every);
+    let after = Instant::now();
+    // Counted from the start, the next pass is due nearly the whole pass earlier than `every` after its end (the few
+    // microseconds between `before` and the pass's own start aside); counted from the end, a few microseconds.
+    let pass = after - before;
+    let earlier = (after + every).saturating_duration_since(due);
+    assert!(
+        earlier * 10 >= pass * 9,
+        "pass {pass:?}, due {earlier:?} earlier"
+    );
 }
 
 /// Item 301 review F5: a failed pass of the Ryzen Master records' repair stops the repair until the next start and
@@ -720,4 +1093,70 @@ fn the_drain_before_a_timed_pass_is_bounded_by_the_queue_capacity() {
         (taken <= 1000).then(|| Command::Status(mpsc::channel().0))
     });
     assert_eq!((stopped, taken), (false, 8));
+}
+
+/// Item 635 (review 635-tests-2, BC-3930): a corrupt row that cannot be moved (a chunk row whose block start is a real,
+/// found by the search by type, with its record made unreadable) shows in the status's last error, which the Health
+/// page reads as "Writes failed", while the daily job itself is done.
+#[test]
+fn a_corrupt_row_that_cannot_be_moved_shows_in_the_last_error() {
+    let dir = TestDir::new("thread-quarantine-unmoved");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    for i in 0..10 {
+        assert!(w.accept(&one(s, BASE + i * HOUR)).expect("accept"));
+    }
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    let chunk: i64 = w
+        .connection()
+        .query_row("SELECT min(id) FROM raw_chunk", [], |r| r.get(0))
+        .expect("chunk");
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::loosened(
+        &path,
+        "raw_chunk",
+        ("data BLOB NOT NULL", "data BLOB NOT NULL"),
+        &format!("UPDATE raw_chunk SET block_start = 8.84e-309 WHERE id = {chunk}"),
+    );
+    // The raw retention's mark keeps it from 1970, where the row's start lies; the blob rewrite's mark keeps the
+    // rewrite, which would read the unreadable record too, out of the pass.
+    let raw = rusqlite::Connection::open(&path).expect("raw");
+    for (name, value) in [
+        (crate::jobs::RETENTION_RAW_KEY, BASE),
+        (crate::migrate::REWRITE_KEY, crate::migrate::versions_mark()),
+    ] {
+        raw.execute(
+            "INSERT OR REPLACE INTO job_state (name, done_until) VALUES (?1, ?2)",
+            (name, value),
+        )
+        .expect("mark");
+    }
+    drop(raw);
+    crate::testutil::break_record_header(&path, "raw_chunk", chunk);
+    let w = crate::writer::Writer::resume(
+        crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    no_flush(&w);
+    let clock = clock_at(BASE + 2 * DAY + 10 * 60 * SECOND);
+    let config = ThreadConfig {
+        daily_pass_budget: None,
+        ..config(&clock, None)
+    };
+    let handle = spawn(w, config).expect("spawn");
+    let daily = handle.maintain().map(|m| m.daily.is_some());
+    let status = handle.status(STATUS_WAIT).expect("status");
+    handle.shutdown().expect("shutdown");
+    let reported = status.last_error.as_deref().is_some_and(|e| {
+        e.starts_with("maintenance: quarantine: 1 corrupt row(s) could not be moved")
+    });
+    assert_eq!(
+        (daily, status.daily_done, reported),
+        (Ok(true), Some(ts(BASE + 2 * DAY)), true),
+        "{:?}",
+        status.last_error
+    );
 }

@@ -252,3 +252,119 @@ fn a_packed_segment_that_does_not_decode_fails_the_seal_and_keeps_the_stage_rows
         "nothing is sealed"
     );
 }
+
+/// Item 635 (review intern-1, BC-3804): the stored `last_ts` of an instance is a real (one flipped bit of its serial
+/// type). A writer started on the store looks the instance up when a section lists it again: read with `get::<i64>`,
+/// the real failed the lookup, and the whole frame (its samples too) was refused at every tick that listed the
+/// process. The frame is now kept, and its commit writes `last_ts` as an integer again.
+#[test]
+fn an_instance_whose_stored_last_time_is_a_real_keeps_the_frames_that_list_it() {
+    let dir = TestDir::new("writer-procs-real-last");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    let row = (7, 1, 4, "svchost.exe", 0, 1 << 20, 0);
+    let at = |tick: i64| {
+        (
+            frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]),
+            proc_section(G1, tick, &[row]),
+        )
+    };
+    let (f, section) = at(BASE);
+    assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+    w.stage().expect("stage");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let changed = crate::testutil::loosened(
+        &path,
+        "proc_instance",
+        ("last_ts INTEGER NOT NULL", "last_ts INTEGER NOT NULL"),
+        "UPDATE proc_instance SET last_ts = last_ts + 0.5",
+    );
+    assert_eq!(changed, 1);
+    let mut w = Writer::resume(
+        crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    no_flush(&w);
+    let (f, section) = at(BASE + SECOND);
+    let kept = w
+        .accept_with_processes(&f, Some(&section))
+        .map_err(|e| e.to_string());
+    w.stage().expect("stage");
+    let last: (String, i64) = w
+        .connection()
+        .query_row(
+            "SELECT typeof(last_ts), last_ts FROM proc_instance",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("last_ts");
+    assert_eq!(
+        (kept, last),
+        (Ok(true), ("integer".to_owned(), BASE + SECOND))
+    );
+}
+
+/// Item 635 (review 635-robustness-1, BC-3931): the `proc_instance_parent` entry of a committed instance holds 0
+/// where its record holds its parent's id 1 (one flipped bit of the entry's serial type). A new instance of the
+/// parent's pid, created between the parent and the child, adopts the child: the update of the indexed `parent`
+/// failed with SQLITE_CORRUPT_INDEX, and with it every stage commit (the samples stayed in memory). The commit now goes
+/// on: the damaged child keeps its parent, another child of the same parent is adopted.
+#[test]
+fn an_adoption_that_meets_a_damaged_parent_entry_leaves_the_commit_going() {
+    let dir = TestDir::new("writer-procs-adopt-index");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    let at = |tick: i64, rows: &[crate::testutil::TestRow]| {
+        (
+            frame(G1, tick, &[(s, Some(1.0), SampleFlags::NONE)]),
+            proc_section(G1, tick, rows),
+        )
+    };
+    let (f, section) = at(
+        BASE,
+        &[
+            (10, 20, 4, "cmd.exe", 0, 1 << 20, 0),
+            (30, 50, 10, "rustc.exe", 0, 1 << 20, 0),
+            (31, 51, 10, "rustc.exe", 0, 1 << 20, 0),
+        ],
+    );
+    assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+    w.stage().expect("stage");
+    let child: i64 = w
+        .connection()
+        .query_row("SELECT id FROM proc_instance WHERE pid = 30", [], |r| {
+            r.get(0)
+        })
+        .expect("child");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let flipped = crate::testutil::flip_serial_type(&path, "proc_instance_parent", child, 0);
+    let mut w = Writer::resume(
+        crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("resume");
+    no_flush(&w);
+    let (f, section) = at(BASE + SECOND, &[(10, 40, 4, "svchost.exe", 0, 1 << 20, 0)]);
+    assert!(w.accept_with_processes(&f, Some(&section)).expect("accept"));
+    let staged = w.stage().map(|_| ()).map_err(|e| e.to_string());
+    let parents: Vec<(i64, i64)> = w
+        .connection()
+        .prepare(
+            "SELECT c.pid, p.create_time FROM proc_instance c NOT INDEXED JOIN proc_instance p ON p.id = c.parent \
+             ORDER BY c.pid",
+        )
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("parents");
+    assert_eq!(
+        (flipped, staged, parents),
+        (9, Ok(()), vec![(30, 20), (31, 40)])
+    );
+}

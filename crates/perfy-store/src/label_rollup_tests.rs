@@ -577,6 +577,154 @@ fn raw_retention_waits_for_the_label_rollups() {
     );
 }
 
+/// Two hours of label records on `BASE`'s day, sealed, with a quarantine row of the label group's ticks inserted by
+/// `values` (the row's `ts, reason, block_end` as SQL) while the table is not STRICT, as a damaged file holds it; then
+/// the daily job 40 days later under the default policy (raw data kept 30 days). Returns the days whose label rollups
+/// the job wrote and the raw days it deleted.
+fn daily_job_after_a_damaged_quarantine_row(
+    name: &str,
+    values: &str,
+) -> Result<(Vec<Timestamp>, u64), String> {
+    let dir = TestDir::new(name);
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let series = label_series(&mut w);
+    let mut t = BASE;
+    while t < BASE + 2 * HOUR {
+        w.accept(&label_frame(&series, t)).expect("frame");
+        t += 10 * SECOND;
+    }
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let inserted = crate::testutil::loosened(
+        &path,
+        "quarantine",
+        // Only STRICT goes: the INTEGER and TEXT columns keep a value of another type as it is.
+        ("reason TEXT NOT NULL", "reason TEXT NOT NULL"),
+        &format!(
+            "INSERT INTO quarantine (ts, reason, block_end, origin, origin_id, data, sample_group) \
+             VALUES ({values}, 'raw_ticks', 1, x'', {})",
+            LABELS.0
+        ),
+    );
+    assert_eq!(inserted, 1, "{values}");
+    let mut w = Writer::resume(
+        crate::db::open(&path, crate::db::Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    w.run_daily(
+        ts(BASE + 40 * DAY + 600 * SECOND),
+        &crate::jobs::JobPolicy::default(),
+    )
+    .map(|r| (r.labels.days, r.raw_days_deleted))
+    .map_err(|e| e.to_string())
+}
+
+/// Item 635 (BC-3747): a quarantine row of the day whose reason is not UTF-8 (SQLite does not check TEXT, and one
+/// flipped bit of a damaged file makes such a reason) leaves the daily job going: it writes the day's label rollups,
+/// and the raw retention then deletes the day. The reason read as a Rust `String` failed the day's label rollups on
+/// every daily run (`quarantine::raw_rows_in`, replaced by `raw_rows_of_groups` in item 633), their mark stayed, and
+/// the raw retention, which waits for it, kept every raw day from then on.
+#[test]
+fn a_quarantine_reason_that_is_not_utf8_leaves_the_label_rollup_and_the_raw_retention_going() {
+    let values = format!("{}, CAST(x'ff' AS TEXT), {}", BASE + HOUR, BASE + 2 * HOUR);
+    assert_eq!(
+        daily_job_after_a_damaged_quarantine_row("label-rollup-635-reason", &values),
+        Ok((vec![ts(BASE)], 1))
+    );
+}
+
+/// Item 635 (BC-3804): a quarantine row of the day whose start is a real (one flipped bit of the serial type of an
+/// integer, which SQLite does not check on read) leaves the daily job going, as
+/// [`a_quarantine_reason_that_is_not_utf8_leaves_the_label_rollup_and_the_raw_retention_going`]: the row has no
+/// place on the timeline and is left out.
+#[test]
+fn a_quarantine_start_that_is_no_integer_leaves_the_label_rollup_and_the_raw_retention_going() {
+    let values = format!("{}.5, 'real start', {}", BASE + HOUR, BASE + 2 * HOUR);
+    assert_eq!(
+        daily_job_after_a_damaged_quarantine_row("label-rollup-635-start", &values),
+        Ok((vec![ts(BASE)], 1))
+    );
+}
+
+/// Item 633 (BC-3745): the label rollups read at most `MAX_QUARANTINED_ROWS` raw rows moved to quarantine for a day;
+/// past them, the seconds from the start of the last row read to the end of the day are one unknown span, which the
+/// rollups leave out (the rows not read start there or later). `MAX_QUARANTINED_ROWS + 1` ticks rows of the label
+/// group, one a second, each a block of 30 s. The read of every group's rows (`raw_rows_in`) had no bound.
+#[test]
+fn moved_rows_past_the_bound_leave_the_rest_of_the_day_unknown() {
+    let dir = TestDir::new("label-rollup-633-bound");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    label_series(&mut w);
+    let conn = w.connection();
+    let rows = i64::try_from(MAX_QUARANTINED_ROWS).expect("bound") + 1;
+    conn.execute_batch("BEGIN").expect("begin");
+    for k in 0..rows {
+        conn.execute(
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+             VALUES (?1, 'raw_ticks', ?2, 'moved', x'', ?3, NULL, ?4)",
+            (
+                BASE + k * SECOND,
+                k,
+                i64::from(LABELS.0),
+                BASE + k * SECOND + 30 * SECOND,
+            ),
+        )
+        .expect("insert");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    let inputs = read_inputs(conn).expect("inputs");
+    let spans = quarantined_spans(conn, &inputs, (ts(BASE), ts(BASE + DAY))).expect("spans");
+    let last_read = BASE + (rows - 2) * SECOND;
+    assert_eq!(
+        (spans.len(), spans.last().copied()),
+        (MAX_QUARANTINED_ROWS + 1, Some((last_read, BASE + DAY))),
+        "every row read gives its span, then one span to the end of the day"
+    );
+}
+
+/// Item 635 (BC-3747): a role series whose metric name and entity key hold bytes that are not UTF-8 (one flipped bit
+/// of a damaged file; SQLite does not check TEXT) is read with both decoded lossily. Read as Rust `String`s,
+/// `read_inputs`, the first read of every label rollup day, failed on every daily run, and the raw retention, which
+/// waits for the label rollup mark, kept every raw day from then on.
+#[test]
+fn label_names_that_are_not_utf8_are_read_lossily() {
+    let dir = TestDir::new("label-rollup-635-names");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    label_series(&mut w);
+    drop(w);
+    let path = dir.join("perfy.db");
+    let resources = |path: &std::path::Path| {
+        let conn = crate::db::open(path, crate::db::Access::ReadWrite).expect("open");
+        read_inputs(&conn)
+            .map(|i| i.resources)
+            .map_err(|e| e.to_string())
+    };
+    let before = resources(&path).expect("resources");
+    rusqlite::Connection::open(&path)
+        .expect("raw")
+        .execute_batch(
+            "UPDATE entity SET stable_key = CAST(x'ff' AS TEXT) || stable_key WHERE id = (SELECT s.entity \
+             FROM series s JOIN metric m ON m.id = s.metric WHERE m.name = 'label.role.mem');
+             UPDATE metric SET name = 'label.role.m' || CAST(x'ff' AS TEXT) WHERE name = 'label.role.mem';",
+        )
+        .expect("damage");
+    let expected: Vec<(String, String)> = before
+        .into_iter()
+        // The fixture's series share one entity, so every role reads the damaged key.
+        .map(|(resource, entity)| match resource.as_str() {
+            "mem" => ("m\u{FFFD}".to_owned(), format!("\u{FFFD}{entity}")),
+            _ => (resource, format!("\u{FFFD}{entity}")),
+        })
+        .collect();
+    assert_eq!(resources(&path), Ok(expected));
+}
+
 /// The corrupt rows of a read as a set: the earlier implementation reported a ticks row once per series that read
 /// it, and the rows of the label series a rollup does not read.
 fn row_set(rows: &[CorruptRow]) -> BTreeSet<(&'static str, i64)> {

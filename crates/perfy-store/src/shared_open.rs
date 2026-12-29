@@ -322,8 +322,13 @@ fn extend(
             skipped += 1;
             continue;
         }
-        let blob: Vec<u8> = r.get(1)?;
-        match block.replay_stage_row(&blob, |g| snap.marks.get(&g).copied()) {
+        // Item 635 (BC-3426): data that is no blob is a row that does not replay, as `reader::open_block_from_stage`
+        // takes it.
+        let rusqlite::types::ValueRef::Blob(blob) = r.get_ref(1)? else {
+            skipped += 1;
+            continue;
+        };
+        match block.replay_stage_row(blob, |g| snap.marks.get(&g).copied()) {
             Ok(last) => {
                 for (group, tick) in last {
                     // The row restored ticks of the group exactly when its last one is at or after the mark.

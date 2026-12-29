@@ -206,9 +206,13 @@ pub(crate) fn register(
     };
 
     let entity_key = desc.key.entity.as_str();
+    // Item 635 (BC-3804): a stored `last_seen` that is not an integer is replaced, where `max` kept a text (SQLite
+    // orders it after every number) or a larger real, which the STRICT column refused, so the registration of the
+    // series failed at every start.
     tx.execute(
         "INSERT INTO entity (stable_key, first_seen, last_seen) VALUES (?1, ?2, ?2) \
-         ON CONFLICT (stable_key) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen)",
+         ON CONFLICT (stable_key) DO UPDATE SET last_seen = CASE WHEN typeof(last_seen) = 'integer' \
+         THEN max(last_seen, excluded.last_seen) ELSE excluded.last_seen END",
         (entity_key, now.micros()),
     )?;
     let entity_id: i64 = tx.query_row(
@@ -263,40 +267,118 @@ pub fn load(conn: &Connection) -> Result<Vec<SeriesEntry>, CatalogueError> {
          s.sample_group, s.first_ts, s.last_ts FROM series s JOIN metric m ON m.id = s.metric \
          JOIN entity e ON e.id = s.entity ORDER BY s.id",
     )?;
-    let entries = statement
+    let rows = statement
         .query_map([], |r| {
-            Ok(SeriesEntry {
-                id: SeriesId(r.get(0)?),
-                metric: r.get(1)?,
-                entity: r.get(2)?,
-                source: r.get(3)?,
-                unit: r.get(4)?,
-                kind: r.get(5)?,
-                scale: r.get(6)?,
-                counter_bits: r.get(7)?,
-                group: GroupId(r.get(8)?),
-                first_ts: r.get::<_, Option<i64>>(9)?.map(Timestamp::from_micros),
-                last_ts: r.get::<_, Option<i64>>(10)?.map(Timestamp::from_micros),
-            })
+            Ok((
+                SeriesEntry {
+                    id: SeriesId(r.get(0)?),
+                    metric: r.get(1)?,
+                    entity: r.get(2)?,
+                    source: r.get(3)?,
+                    unit: r.get(4)?,
+                    kind: r.get(5)?,
+                    scale: r.get(6)?,
+                    counter_bits: r.get(7)?,
+                    group: GroupId(r.get(8)?),
+                    first_ts: None,
+                    last_ts: None,
+                },
+                StoredTime::of(r.get_ref(9)?),
+                StoredTime::of(r.get_ref(10)?),
+            ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(entries)
+    rows.into_iter()
+        .map(|(mut entry, first, last)| {
+            let span = resolved_span(conn, entry.id, first, last)?;
+            entry.first_ts = span.first;
+            entry.last_ts = span.last;
+            Ok(entry)
+        })
+        .collect()
 }
 
-/// The stored span of a series (both `None` for an unknown series).
+/// The stored span of a series (both `None` for an unknown series; each time read as `catalogue::load` reads it).
 pub fn series_span(conn: &Connection, id: SeriesId) -> Result<SeriesSpan, CatalogueError> {
-    let span: Option<(Option<i64>, Option<i64>)> = conn
+    let span = conn
         .query_row(
             "SELECT first_ts, last_ts FROM series WHERE id = ?1",
             [i64::from(id.0)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((StoredTime::of(r.get_ref(0)?), StoredTime::of(r.get_ref(1)?))),
         )
         .optional()?;
-    let (first, last) = span.unwrap_or_default();
+    let Some((first, last)) = span else {
+        return Ok(SeriesSpan::default());
+    };
+    Ok(resolved_span(conn, id, first, last)?)
+}
+
+/// A stored `series.first_ts` or `last_ts`: an integer, NULL (no sample committed yet), or a value of another type,
+/// which only a damaged file holds (a real after one flipped bit of the serial type, a text, a blob).
+#[derive(Debug, Clone, Copy)]
+enum StoredTime {
+    Known(Option<i64>),
+    Damaged,
+}
+
+impl StoredTime {
+    fn of(v: rusqlite::types::ValueRef<'_>) -> StoredTime {
+        use rusqlite::types::ValueRef;
+        match v {
+            ValueRef::Integer(t) => StoredTime::Known(Some(t)),
+            ValueRef::Null => StoredTime::Known(None),
+            ValueRef::Real(_) | ValueRef::Text(_) | ValueRef::Blob(_) => StoredTime::Damaged,
+        }
+    }
+}
+
+/// The span of series `id` from its stored times, a time that is not an integer derived from the series' stored rows
+/// ([`derived_span`]).
+///
+/// Item 635 (BC-3804, review 635-correctness-1): such a time is not taken at the floor of a real. One flipped
+/// serial-type bit (6 to 7) turns a time of about 1.79e15 µs into a real of about 8.8e-309, whose floor is 0: the
+/// writer's spans then held 1970-01-01 as the series' first time, `extend_spans` wrote it back as an integer, and
+/// `min` kept it for good (the label rebuilds and the advice then read the series from 1970).
+fn resolved_span(
+    conn: &Connection,
+    id: SeriesId,
+    first: StoredTime,
+    last: StoredTime,
+) -> rusqlite::Result<SeriesSpan> {
+    let derived = match (first, last) {
+        (StoredTime::Known(_), StoredTime::Known(_)) => (None, None),
+        _ => derived_span(conn, id)?,
+    };
+    let pick = |stored: StoredTime, derived: Option<i64>| match stored {
+        StoredTime::Known(t) => t,
+        StoredTime::Damaged => derived,
+    };
     Ok(SeriesSpan {
-        first: first.map(Timestamp::from_micros),
-        last: last.map(Timestamp::from_micros),
+        first: pick(first, derived.0).map(Timestamp::from_micros),
+        last: pick(last, derived.1).map(Timestamp::from_micros),
     })
+}
+
+/// The first and last times of series `id` as its stored rows give them, in place of stored times that are not
+/// integers: the starts of its earliest and of its latest raw chunk or rollup day (starts that are integers; `None`
+/// when it has none). Each is at or before the true time by less than a day (the first while the series' first stored
+/// data is still kept), and the writer's next commit of the series raises the last to its tick (`extend_spans`
+/// replaces a stored time that is not an integer with the writer's span, which starts from these). Read only for a
+/// damaged row; `level IN (60, 3600)` lets the rollup search use its index.
+fn derived_span(conn: &Connection, id: SeriesId) -> rusqlite::Result<(Option<i64>, Option<i64>)> {
+    conn.query_row(
+        "SELECT min(t), max(t) FROM (\
+         SELECT block_start AS t FROM raw_chunk WHERE series = ?1 AND typeof(block_start) = 'integer' \
+         UNION ALL SELECT day FROM rollup WHERE level IN (60, 3600) AND series = ?1 \
+         AND typeof(day) = 'integer')",
+        [i64::from(id.0)],
+        |r| {
+            Ok((
+                crate::typed::integer_at(r, 0)?,
+                crate::typed::integer_at(r, 1)?,
+            ))
+        },
+    )
 }
 
 /// Grows the stored spans of series to cover the given spans (the earlier first and the later last win),
@@ -308,9 +390,13 @@ pub(crate) fn extend_spans(
     if spans.is_empty() {
         return Ok(());
     }
+    // Item 635 (BC-3804): a stored time that is not an integer (NULL included) is replaced, where `min` and `max`
+    // could keep a real or a text, which the STRICT column refused, so every later stage commit and seal failed. The
+    // spans given grow the writer's spans, which hold such a time as `catalogue::load` derived it (`derived_span`).
     let mut update = conn.prepare(
-        "UPDATE series SET first_ts = min(coalesce(first_ts, ?2), ?2), \
-         last_ts = max(coalesce(last_ts, ?3), ?3) WHERE id = ?1",
+        "UPDATE series SET \
+         first_ts = CASE WHEN typeof(first_ts) = 'integer' THEN min(first_ts, ?2) ELSE ?2 END, \
+         last_ts = CASE WHEN typeof(last_ts) = 'integer' THEN max(last_ts, ?3) ELSE ?3 END WHERE id = ?1",
     )?;
     for (id, span) in spans {
         if let (Some(first), Some(last)) = (span.first, span.last) {

@@ -1121,3 +1121,905 @@ fn the_minute_retention_deletes_whole_days_from_rows_off_midnight() {
         (0, Some(ts(cutoff)))
     );
 }
+
+/// Item 635: the label group of [`damaged_daily_job`].
+const DAMAGE_LABELS: GroupId = GroupId(10);
+
+/// What the daily job of [`damaged_daily_job`] did: whether it rolled up `BASE`'s day, the days of its label
+/// rollups and of its process aggregates, and the raw days it deleted.
+type DamagedRun = (bool, Vec<Timestamp>, Vec<Timestamp>, u64);
+
+/// A damage of [`damaged_daily_job`]: the table, the definition pair of `testutil::loosened` (none: the statement runs
+/// as it is) and the statement.
+type Damage<'a> = (&'a str, Option<(&'a str, &'a str)>, String);
+
+/// Item 635 (BC-3804, BC-3747): nine hours of samples on `BASE`'s day (three 4 h blocks) of group 1, with process rows,
+/// and of two label series, sealed; then, on the closed store, `damage` (each statement through
+/// `testutil::loosened` on its table when a definition pair is given, else run as it is: SQLite checks neither the
+/// types of a STRICT table nor UTF-8 on read); then, when `marked`, a first daily job the next day, so that the marks
+/// exist; then the daily job 40 days later under the default policy (raw data kept 30 days).
+fn damaged_daily_job(
+    name: &str,
+    marked: bool,
+    damage: &[Damage<'_>],
+) -> Result<DamagedRun, String> {
+    damaged_daily_run(name, marked, damage).map(|(run, _)| run)
+}
+
+/// The stored `proc_day` rows (day, image id, instances, rows, CPU time and its largest row, largest private bytes
+/// and working set, I/O bytes) in day and image order, and the process blocks the daily job reported corrupt (it
+/// moves them to quarantine after its steps, so 40 days later the raw retention has already deleted them).
+type ProcDays = (Vec<[i64; 9]>, usize);
+
+/// [`damaged_daily_job`], with the process aggregates the daily job 40 days later left and the corrupt process
+/// blocks it reported.
+fn damaged_daily_run(
+    name: &str,
+    marked: bool,
+    damage: &[Damage<'_>],
+) -> Result<(DamagedRun, ProcDays), String> {
+    let (_dir, mut w) = damaged_writer(name, marked, damage);
+    let report = w
+        .run_daily(ts(BASE + 40 * DAY + 10 * MINUTE), &JobPolicy::default())
+        .map_err(|e| e.to_string())?;
+    let run = (
+        report.days_rolled_up.contains(&ts(BASE)),
+        report.labels.days,
+        report.procs.days_aggregated,
+        report.raw_days_deleted,
+    );
+    let corrupt = report
+        .corrupt
+        .iter()
+        .filter(|row| row.origin == crate::quarantine::Origin::ProcBlock)
+        .count();
+    let conn = w.connection();
+    let days = conn
+        .prepare(
+            "SELECT day, image, instances, rows, cpu_time, cpu_time_max, private_max, working_set_max, \
+             io_bytes FROM proc_day ORDER BY day, image",
+        )
+        .expect("prepare")
+        .query_map([], |r| {
+            let mut row = [0; 9];
+            for (i, v) in row.iter_mut().enumerate() {
+                *v = r.get(i)?;
+            }
+            Ok(row)
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("proc_day rows");
+    Ok((run, (days, corrupt)))
+}
+
+/// The store of [`damaged_daily_job`] after its damage, and the writer started on it before the daily job 40 days
+/// later.
+fn damaged_writer(name: &str, marked: bool, damage: &[Damage<'_>]) -> (TestDir, Writer) {
+    let dir = TestDir::new(name);
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    w.register_group(DAMAGE_LABELS, "labels", SECOND)
+        .expect("group");
+    let labels: Vec<SeriesId> = ["label.state", "label.role.cpu_all"]
+        .into_iter()
+        .map(|m| {
+            w.register_series(&desc(m, 1.0), DAMAGE_LABELS, ts(BASE))
+                .expect("series")
+        })
+        .collect();
+    let g1 = GroupId(1);
+    let mut t = BASE;
+    while t < BASE + 9 * HOUR {
+        let samples: Vec<_> = series[&g1]
+            .iter()
+            .map(|s| (*s, Some(1.0), SampleFlags::NONE))
+            .collect();
+        let section = crate::testutil::proc_section(g1, t, &crate::testutil::daily_rows(t));
+        assert!(
+            w.accept_with_processes(&crate::testutil::frame(g1, t, &samples), Some(&section))
+                .expect("accept")
+        );
+        let labelled: Vec<_> = labels
+            .iter()
+            .map(|s| (*s, Some(2.0), SampleFlags::NONE))
+            .collect();
+        w.accept(&crate::testutil::frame(DAMAGE_LABELS, t, &labelled))
+            .expect("labels");
+        t += MINUTE;
+    }
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    let path = dir.join("perfy.db");
+    if marked {
+        w.run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+            .expect("first daily job");
+    }
+    drop(w);
+    for (table, definition, sql) in damage {
+        let changed = match definition {
+            Some(pair) => crate::testutil::loosened(&path, table, *pair, sql),
+            None => rusqlite::Connection::open(&path)
+                .expect("raw")
+                .execute(sql, [])
+                .expect("damage"),
+        };
+        assert!(changed > 0, "{sql}");
+    }
+    let w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    (dir, w)
+}
+
+/// Item 635 (BC-3807, review 635-robustness-1): group 1's ticks row (the first daily job compacted its day into one row
+/// at `BASE`), a chunk row and a process block, each with its block start as one flipped serial-type bit leaves it (a
+/// real of about 8.8e-309, below every day's range), on a store whose raw retention has a mark. Every step selects
+/// these rows by range and the retention starts from its mark, so no step met them: they were never reported corrupt
+/// nor moved, their samples were missing from every read, and they stayed for good. The daily job now finds them by
+/// type and moves them to quarantine: the ticks row at its first tick with the end of that tick's day, the others at 0
+/// (no read range meets that time).
+#[test]
+fn rows_whose_start_no_range_meets_are_found_and_quarantined_by_the_daily_job() {
+    let flipped = "8.84e-309";
+    let start = BASE;
+    let loose = ("data BLOB NOT NULL", "data BLOB NOT NULL");
+    let ticks = format!(
+        "UPDATE raw_ticks SET block_start = {flipped} WHERE sample_group = 1 AND block_start = {start}"
+    );
+    let chunk = format!(
+        "UPDATE raw_chunk SET block_start = {flipped} WHERE id = (SELECT min(id) FROM raw_chunk)"
+    );
+    let procs = format!(
+        "UPDATE proc_block SET block_start = {flipped} WHERE id = (SELECT min(id) FROM proc_block)"
+    );
+    // A store older than its raw retention has the retention's mark: the retention then never reaches 1970.
+    let mark = format!(
+        "INSERT OR REPLACE INTO job_state (name, done_until) VALUES ('{RETENTION_RAW_KEY}', {BASE})"
+    );
+    let (_dir, mut w) = damaged_writer(
+        "jobs-635-stray",
+        true,
+        &[
+            ("raw_ticks", Some(loose), ticks),
+            ("raw_chunk", Some(loose), chunk),
+            ("proc_block", Some(loose), procs),
+            ("job_state", None, mark),
+        ],
+    );
+    w.run_daily(ts(BASE + 40 * DAY + 10 * MINUTE), &JobPolicy::default())
+        .expect("daily job");
+    let conn = w.connection();
+    let moved: Vec<(String, i64, Option<i64>)> = conn
+        .prepare("SELECT origin, ts, block_end FROM quarantine ORDER BY origin")
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let left = count(
+        conn,
+        "SELECT (SELECT count(*) FROM raw_ticks WHERE typeof(block_start) <> 'integer') \
+         + (SELECT count(*) FROM raw_chunk WHERE typeof(block_start) <> 'integer') \
+         + (SELECT count(*) FROM proc_block WHERE typeof(block_start) <> 'integer')",
+    );
+    assert_eq!(
+        (moved, left),
+        (
+            vec![
+                ("proc_block".to_owned(), 0, None),
+                ("raw_chunk".to_owned(), 0, Some(DAY)),
+                ("raw_ticks".to_owned(), start, Some(BASE + DAY)),
+            ],
+            0
+        )
+    );
+}
+
+/// What [`damaged_daily_job`] gives when the damage leaves every daily step going.
+fn going() -> Result<DamagedRun, String> {
+    Ok((true, vec![ts(BASE)], vec![ts(BASE)], 1))
+}
+
+/// Item 635 (BC-3804): the first ticks row of group 1 and of the label group stored with a real block start (one
+/// flipped bit of its serial type). Read with `get::<i64>`, it failed the rollup (`reader::block_rows`), the
+/// compaction and the label rollups of its day on every daily run, and the raw retention, which waits for their
+/// marks, kept every raw day from then on; the row is now corrupt, left out and quarantined.
+#[test]
+fn a_ticks_row_start_stored_as_a_real_leaves_the_daily_job_and_the_raw_retention_going() {
+    let sql = format!(
+        "UPDATE raw_ticks SET block_start = block_start + 0.5 WHERE block_start = {BASE} \
+         AND sample_group IN (1, {})",
+        DAMAGE_LABELS.0
+    );
+    let strict = ("data BLOB NOT NULL", "data BLOB NOT NULL");
+    assert_eq!(
+        damaged_daily_job(
+            "jobs-635-ticks-real",
+            false,
+            &[("raw_ticks", Some(strict), sql)]
+        ),
+        going()
+    );
+}
+
+/// Item 635 (BC-3804): the chunk rows of the first block stored with a real block start. Read with `get::<i64>`,
+/// they failed the compaction and the label rollups of their day on every daily run, and with them the raw
+/// retention.
+#[test]
+fn chunk_row_starts_stored_as_reals_leave_the_daily_job_and_the_raw_retention_going() {
+    let sql =
+        format!("UPDATE raw_chunk SET block_start = block_start + 0.5 WHERE block_start = {BASE}");
+    let strict = ("data BLOB NOT NULL", "data BLOB NOT NULL");
+    assert_eq!(
+        damaged_daily_job(
+            "jobs-635-chunk-real",
+            false,
+            &[("raw_chunk", Some(strict), sql)]
+        ),
+        going()
+    );
+}
+
+/// Item 635 (BC-3804, BC-3426): the first process block stored with a real block start, and the second with data
+/// that is no blob. Read with `get`, either failed the day's process aggregates (`proc_query::for_each_sealed`) on
+/// every daily run, and the raw retention with them; both are now corrupt, left out and quarantined.
+#[test]
+fn damaged_process_blocks_leave_the_daily_job_and_the_raw_retention_going() {
+    let strict = ("data BLOB NOT NULL", "data BLOB NOT NULL");
+    let real =
+        format!("UPDATE proc_block SET block_start = block_start + 0.5 WHERE block_start = {BASE}");
+    let text = format!(
+        "UPDATE proc_block SET data = 'no blob' WHERE block_start = {}",
+        BASE + 4 * HOUR
+    );
+    assert_eq!(
+        damaged_daily_job(
+            "jobs-635-proc",
+            false,
+            &[
+                ("proc_block", Some(strict), real),
+                ("proc_block", Some(strict), text)
+            ],
+        ),
+        going()
+    );
+}
+
+/// The daily run of [`damaged_daily_run`] on an undamaged store, with the process aggregates and quarantine it left.
+fn undamaged(name: &str) -> Result<(DamagedRun, ProcDays), String> {
+    let reference = damaged_daily_run(name, false, &[]);
+    assert!(
+        reference
+            .as_ref()
+            .is_ok_and(|(_, (days, _))| !days.is_empty()),
+        "{reference:?}"
+    );
+    reference
+}
+
+/// Item 635 (BC-3747): every process image name not UTF-8 ('e' turned into 0xE5). Read as a Rust `String` by
+/// `proc_query::instances`, it failed the day's process aggregates on every daily run, and the raw retention with
+/// them; decoded lossily (review proc-1 of item 635), it matched no stored name, so the day's `proc_day` rows were
+/// never written while the mark moved past the day and the raw retention deleted the process blocks. The aggregates
+/// are now keyed by the image id: the stored rows are those of the undamaged store.
+#[test]
+fn an_image_name_that_is_not_utf8_leaves_the_daily_job_and_the_raw_retention_going() {
+    let sql = "UPDATE proc_image SET name = CAST(x'e5' AS TEXT) || name".to_owned();
+    let damaged = damaged_daily_run("jobs-635-image", false, &[("proc_image", None, sql)]);
+    assert_eq!(damaged, undamaged("jobs-635-image-reference"));
+}
+
+/// Item 635 (BC-3804), review proc-1: the creation time of `cargo.exe`'s instance stored as a real and its parent pid
+/// as a text. `proc_query::instances` left such an instance out, and the daily job its rows with it: the day's
+/// `proc_day` row of the image was never written, the mark moved past the day and the raw retention deleted the
+/// process blocks. The aggregate reads only an instance's image: the stored rows are those of the undamaged store.
+/// (The damaged instance is one the run deletes, never updates: SQLite checks every column of a STRICT row it
+/// rewrites, so an update of a damaged instance fails, an open residual of storage.md section 10.)
+#[test]
+fn damaged_instance_columns_leave_the_process_aggregates_whole() {
+    let loose = ("first_ts INTEGER NOT NULL", "first_ts INTEGER NOT NULL");
+    let real =
+        "UPDATE proc_instance SET create_time = create_time + 0.5 WHERE pid = 500".to_owned();
+    let text = "UPDATE proc_instance SET parent_pid = 'damaged' WHERE pid = 500".to_owned();
+    let damaged = damaged_daily_run(
+        "jobs-635-instance",
+        false,
+        &[
+            ("proc_instance", Some(loose), real),
+            ("proc_instance", Some(loose), text),
+        ],
+    );
+    assert_eq!(damaged, undamaged("jobs-635-instance-reference"));
+}
+
+/// Item 635 (BC-3804, BC-3426), review proc-1: the second process block's group stored as a real. Skipped
+/// unreported by `proc_query::for_each_sealed`, the block was neither aggregated nor moved to quarantine, and the
+/// raw retention deleted it with its day; it is now a corrupt row the daily job reports (and moves to quarantine
+/// while its day is kept: here the same run's raw retention deletes the day first), and the day's `proc_day` rows are
+/// those of the store without the block.
+#[test]
+fn a_process_block_whose_group_is_not_an_integer_is_reported_corrupt() {
+    // Without its foreign key while the group is written: SQLite would refuse a group that names no sample group.
+    let strict = (
+        "sample_group INTEGER NOT NULL REFERENCES sample_group (id)",
+        "sample_group INTEGER NOT NULL",
+    );
+    let second = BASE + 4 * HOUR;
+    let real = format!("UPDATE proc_block SET sample_group = 1.5 WHERE block_start = {second}");
+    let damaged = damaged_daily_run(
+        "jobs-635-proc-group",
+        false,
+        &[("proc_block", Some(strict), real)],
+    );
+    let deleted = format!("DELETE FROM proc_block WHERE block_start = {second}");
+    let without = damaged_daily_run(
+        "jobs-635-proc-group-reference",
+        false,
+        &[("proc_block", None, deleted)],
+    )
+    .map(|(run, (days, _))| (run, (days, 1)));
+    assert_eq!(damaged, without);
+}
+
+/// Item 635 (BC-3804): the `rollup` mark stored as a real and the `daily` mark as a text. Read with `get::<i64>` by
+/// `jobs::mark`, either failed every daily run before any step (`is_due`, `retain`), and the raw retention stopped
+/// for good; a real is now taken at its floor and a text as no mark.
+#[test]
+fn damaged_marks_leave_the_daily_job_and_the_raw_retention_going() {
+    let strict = ("name TEXT PRIMARY KEY", "name TEXT PRIMARY KEY");
+    let real =
+        format!("UPDATE job_state SET done_until = done_until + 0.5 WHERE name = '{ROLLUP_KEY}'");
+    let text = format!("UPDATE job_state SET done_until = 'damaged' WHERE name = '{DAILY_KEY}'");
+    let raw = damaged_daily_job(
+        "jobs-635-marks",
+        true,
+        &[
+            ("job_state", Some(strict), real),
+            ("job_state", Some(strict), text),
+        ],
+    )
+    .map(|(_, _, _, raw)| raw);
+    assert_eq!(raw, Ok(1));
+}
+
+/// One integer of a test query.
+fn one_id(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).expect(sql)
+}
+
+/// Item 635 (reviews stray-1 and delete-1, BC-3931): the store of [`damaged_writer`] after its first daily job, with
+/// one copy of one key damaged on the closed store (`testutil::flip_serial_type` on the b-tree, row and column that
+/// `pick` gives), as one flipped bit on disk leaves it; then the writer started on it.
+fn one_copy_writer(
+    name: &str,
+    pick: impl FnOnce(&Connection) -> (&'static str, i64, usize),
+) -> (TestDir, Writer) {
+    let (dir, w) = damaged_writer(name, true, &[]);
+    let (btree, rowid, column) = pick(w.connection());
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::flip_serial_type(&path, btree, rowid, column);
+    let w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    (dir, w)
+}
+
+/// Whether the raw retention of the daily job of [`one_copy_writer`] 40 days later passed `BASE`'s day (its mark), and
+/// the rows a damaged key kept in place, by table and id.
+type OneCopyRun = (bool, Vec<(&'static str, i64)>);
+
+/// [`OneCopyRun`] of the store of [`one_copy_writer`].
+fn retention_of_one_copy(
+    name: &str,
+    pick: impl FnOnce(&Connection) -> (&'static str, i64, usize),
+) -> Result<OneCopyRun, String> {
+    let (_dir, mut w) = one_copy_writer(name, pick);
+    let report = w
+        .run_daily(ts(BASE + 40 * DAY + 10 * MINUTE), &JobPolicy::default())
+        .map_err(|e| e.to_string())?;
+    let left = report.left.rows().collect();
+    let passed = mark(w.connection(), RETENTION_RAW_KEY)
+        .expect("mark")
+        .is_some_and(|m| m >= ts(BASE + DAY));
+    Ok((passed, left))
+}
+
+/// Item 635 (BC-3931): the block start of group 1's ticks row is a real in its index entry only (the table's record holds
+/// the integer; `PRAGMA quick_check` does not see it). The raw retention's delete of the day built the index key from
+/// the record, did not find it, and failed with SQLITE_CORRUPT_INDEX: the retention stopped at that day at every daily
+/// pass. The day's other rows are now deleted, and the row stays and is reported.
+#[test]
+fn a_ticks_row_whose_index_entry_alone_is_damaged_leaves_the_raw_retention_going() {
+    let ticks = std::cell::Cell::new(0);
+    let pick = |c: &Connection| {
+        ticks.set(one_id(
+            c,
+            &format!("SELECT id FROM raw_ticks WHERE sample_group = 1 AND block_start = {BASE}"),
+        ));
+        ("sqlite_autoindex_raw_ticks_1", ticks.get(), 1)
+    };
+    assert_eq!(
+        retention_of_one_copy("jobs-635-ticks-index", pick),
+        Ok((true, vec![("raw_ticks", ticks.get())]))
+    );
+}
+
+/// Item 635 (BC-3931): the block start of a chunk row is a real in the table's record only. The raw retention's delete
+/// found the row through the index and failed with SQLITE_CORRUPT_INDEX when it removed the index entry built from the
+/// record. The day's other rows are now deleted, and the row stays and is reported.
+#[test]
+fn a_chunk_row_whose_record_alone_is_damaged_leaves_the_raw_retention_going() {
+    let chunk = std::cell::Cell::new(0);
+    let pick = |c: &Connection| {
+        chunk.set(one_id(c, "SELECT min(id) FROM raw_chunk"));
+        ("raw_chunk", chunk.get(), 2)
+    };
+    assert_eq!(
+        retention_of_one_copy("jobs-635-chunk-record", pick),
+        Ok((true, vec![("raw_chunk", chunk.get())]))
+    );
+}
+
+/// Item 635 (BC-3931): the group of a process block is 0 in the table's record (serial type 9 to 8: still an integer).
+/// The delete of the day's process blocks failed with SQLITE_CORRUPT_INDEX at every daily pass; the others are now
+/// deleted, and the block stays and is reported.
+#[test]
+fn a_process_block_whose_record_alone_is_damaged_leaves_the_raw_retention_going() {
+    let block = std::cell::Cell::new(0);
+    let pick = |c: &Connection| {
+        block.set(one_id(
+            c,
+            "SELECT min(id) FROM proc_block WHERE sample_group = 1",
+        ));
+        ("proc_block", block.get(), 1)
+    };
+    assert_eq!(
+        retention_of_one_copy("jobs-635-proc-record", pick),
+        Ok((true, vec![("proc_block", block.get())]))
+    );
+}
+
+/// Item 635 (BC-3931): the image of a process instance is 0 in its `proc_instance_image` entry only. `DELETE FROM
+/// proc_instance WHERE id = ?1` failed with SQLITE_CORRUPT_INDEX, and with it the raw retention's day at every daily
+/// pass; the instance now stays, whole (its entries in the other indexes too), and the day goes.
+#[test]
+fn an_instance_whose_image_index_entry_alone_is_damaged_leaves_the_raw_retention_going() {
+    let instance = std::cell::Cell::new(0);
+    let pick = |c: &Connection| {
+        instance.set(one_id(
+            c,
+            "SELECT min(id) FROM proc_instance WHERE image = 1",
+        ));
+        ("proc_instance_image", instance.get(), 0)
+    };
+    assert_eq!(
+        retention_of_one_copy("jobs-635-instance-index", pick),
+        Ok((true, vec![("proc_instance", instance.get())]))
+    );
+}
+
+/// Item 635 (reviews stray-1 and 635-correctness-1, BC-3931): group 1's ticks row has a real block start in its index entry
+/// only, so the search by type (which reads the index) reports it, and a chunk row has a real start in both copies. The
+/// move of the ticks row failed with SQLITE_CORRUPT_INDEX, and the moves stopped at it: no corrupt row of the daily job
+/// was moved, at every daily pass. The chunk row is now moved, and the ticks row, whose record is intact, stays.
+#[test]
+fn a_row_whose_index_entry_alone_is_damaged_stays_and_the_other_corrupt_rows_are_moved() {
+    let loose = ("data BLOB NOT NULL", "data BLOB NOT NULL");
+    let chunk =
+        "UPDATE raw_chunk SET block_start = 8.84e-309 WHERE id = (SELECT min(id) FROM raw_chunk)"
+            .to_owned();
+    // A store older than its raw retention has the retention's mark: the retention then never reaches 1970, where
+    // the chunk row's start lies.
+    let mark = format!(
+        "INSERT OR REPLACE INTO job_state (name, done_until) VALUES ('{RETENTION_RAW_KEY}', {BASE})"
+    );
+    let (dir, w) = damaged_writer(
+        "jobs-635-move-index",
+        true,
+        &[("raw_chunk", Some(loose), chunk), ("job_state", None, mark)],
+    );
+    let conn = w.connection();
+    let ticks = one_id(
+        conn,
+        &format!("SELECT id FROM raw_ticks WHERE sample_group = 1 AND block_start = {BASE}"),
+    );
+    let chunk = one_id(
+        conn,
+        "SELECT id FROM raw_chunk WHERE typeof(block_start) <> 'integer'",
+    );
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::flip_serial_type(&path, "sqlite_autoindex_raw_ticks_1", ticks, 1);
+    let mut w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    let left = w
+        .run_daily(ts(BASE + 2 * DAY + 10 * MINUTE), &JobPolicy::default())
+        .map(|report| report.left.rows().collect::<Vec<_>>())
+        .map_err(|e| e.to_string());
+    let moved: Vec<(String, i64)> = w
+        .connection()
+        .prepare("SELECT origin, origin_id FROM quarantine ORDER BY origin")
+        .expect("prepare")
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let stored = one_id(
+        w.connection(),
+        &format!("SELECT count(*) FROM raw_ticks NOT INDEXED WHERE id = {ticks}"),
+    );
+    assert_eq!(
+        (left, moved, stored),
+        (
+            Ok(vec![("raw_ticks", ticks)]),
+            vec![("raw_chunk".to_owned(), chunk)],
+            1
+        )
+    );
+}
+
+/// Item 635 (BC-3931): the record copy of a ticks row's block start is the damaged one (a real; the index holds the
+/// integer). The move of the row, reported not an integer, fails with SQLITE_CORRUPT_INDEX: the row stays, found by its
+/// key as before (a rebuild of the index lost it to every read).
+#[test]
+fn a_row_whose_record_alone_is_damaged_stays_and_reads() {
+    let (dir, w) = damaged_writer("jobs-635-move-record", true, &[]);
+    let ticks = one_id(
+        w.connection(),
+        &format!("SELECT id FROM raw_ticks WHERE sample_group = 1 AND block_start = {BASE}"),
+    );
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::flip_serial_type(&path, "raw_ticks", ticks, 2);
+    let mut w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    let row = crate::typed::not_integer(crate::quarantine::Origin::RawTicks, ticks, None, ts(BASE));
+    let moved = w.quarantine(&[row]).map_err(|e| e.to_string());
+    let found = one_id(
+        w.connection(),
+        &format!("SELECT id FROM raw_ticks WHERE sample_group = 1 AND block_start = {BASE}"),
+    );
+    assert_eq!((moved, found), (Ok(0), ticks));
+}
+
+/// Item 635 (BC-3931): the rows that a damaged key keeps in place give one line per UTC day, also when a second daily job
+/// of the day meets them again; the next day's job gives the line again (the search by type reports the row each day).
+#[test]
+fn the_rows_left_are_reported_once_per_utc_day() {
+    let pick = |c: &Connection| {
+        let id = one_id(
+            c,
+            &format!("SELECT id FROM raw_ticks WHERE sample_group = 1 AND block_start = {BASE}"),
+        );
+        ("sqlite_autoindex_raw_ticks_1", id, 1)
+    };
+    let (_dir, mut w) = one_copy_writer("jobs-635-left-daily", pick);
+    let mut lines = Vec::new();
+    for at in [2 * DAY, 2 * DAY + HOUR, 3 * DAY] {
+        w.run_daily(ts(BASE + at + 10 * MINUTE), &JobPolicy::default())
+            .expect("job");
+        lines.push(w.rows_left().map(|(day, line)| {
+            let named = line.contains("1 stored row(s)") && line.contains("raw_ticks ");
+            ((day - BASE) / DAY, named)
+        }));
+    }
+    assert_eq!(lines, [Some((2, true)), Some((2, true)), Some((3, true))]);
+}
+
+/// The writer started on the store at `path` (closed after its damage).
+fn resumed_writer(path: &Path) -> Writer {
+    let w = Writer::resume(
+        open(path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    w
+}
+
+/// The store of [`damaged_writer`] after its first daily job, with two chunk rows whose block start is a real in both
+/// copies (found by the search by type; the raw retention's mark keeps it from 1970, where their starts lie), the
+/// second one's record made unreadable (its move fails with SQLITE_CORRUPT); then a writer started on it. Returns the
+/// ids of the movable and of the unmovable row.
+fn unmovable_writer(name: &str) -> (TestDir, Writer, i64, i64) {
+    let loose = ("data BLOB NOT NULL", "data BLOB NOT NULL");
+    let reals = "UPDATE raw_chunk SET block_start = CASE id WHEN (SELECT min(id) FROM raw_chunk) THEN 8.84e-309 \
+                 ELSE 8.85e-309 END WHERE id IN ((SELECT min(id) FROM raw_chunk), (SELECT max(id) FROM raw_chunk))"
+        .to_owned();
+    let mark = format!(
+        "INSERT OR REPLACE INTO job_state (name, done_until) VALUES ('{RETENTION_RAW_KEY}', {BASE})"
+    );
+    let (dir, w) = damaged_writer(
+        name,
+        true,
+        &[("raw_chunk", Some(loose), reals), ("job_state", None, mark)],
+    );
+    let movable = one_id(w.connection(), "SELECT min(id) FROM raw_chunk");
+    let unmovable = one_id(w.connection(), "SELECT max(id) FROM raw_chunk");
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::break_record_header(&path, "raw_chunk", unmovable);
+    let w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    (dir, w, movable, unmovable)
+}
+
+/// Review 635-tests-2 (BC-3930): a daily job whose corrupt rows include one that cannot be moved moves the others,
+/// reports the unmoved row and its error, and still succeeds (its vacuum and grace updates run); a failed move failed
+/// the job.
+#[test]
+fn a_daily_job_with_a_row_that_cannot_be_moved_reports_it_and_succeeds() {
+    let (_dir, mut w, movable, unmovable) = unmovable_writer("jobs-635-daily-unmoved");
+    let report = w.run_daily(ts(BASE + 2 * DAY + 10 * MINUTE), &JobPolicy::default());
+    let reported = report.map(|r| {
+        (
+            r.unmoved,
+            r.quarantine_error.is_some(),
+            r.corrupt.iter().any(|c| c.id == movable),
+        )
+    });
+    let moved = one_id(
+        w.connection(),
+        "SELECT CASE count(*) WHEN 1 THEN max(origin_id) ELSE -count(*) END FROM quarantine",
+    );
+    assert_eq!(
+        (reported.map_err(|e| e.to_string()), moved),
+        (
+            Ok((
+                vec![(crate::quarantine::Origin::RawChunk, unmovable)],
+                true,
+                true
+            )),
+            movable
+        )
+    );
+}
+
+/// The chunk rows of group 1's series.
+const GROUP_1_CHUNKS: &str =
+    "SELECT count(*) FROM raw_chunk c JOIN series s ON s.id = c.series WHERE s.sample_group = 1";
+
+/// Review 635-correctness-2 (BC-3931): the block start of a chunk row of an uncompacted day is a real in the table's
+/// record only. The compaction read it through the index as whole, and its delete of the group-day failed with
+/// SQLITE_CORRUPT_INDEX: the daily job failed at that day on every run, and the days after it stayed uncompacted. Group
+/// 1's day now stays in its blocks and the job goes on past it.
+#[test]
+fn a_chunk_row_whose_record_alone_is_damaged_leaves_the_compaction_going() {
+    let (dir, w) = damaged_writer("jobs-635-compact-record", false, &[]);
+    let chunk = one_id(
+        w.connection(),
+        "SELECT min(c.id) FROM raw_chunk c JOIN series s ON s.id = c.series WHERE s.sample_group = 1",
+    );
+    let chunks = one_id(w.connection(), GROUP_1_CHUNKS);
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::flip_serial_type(&path, "raw_chunk", chunk, 2);
+    let mut w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    let left = w
+        .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+        .map(|r| r.left.rows().collect::<Vec<_>>())
+        .map_err(|e| e.to_string());
+    let conn = w.connection();
+    let passed = mark(conn, crate::compact::COMPACT_KEY)
+        .expect("mark")
+        .is_some_and(|m| m >= ts(BASE + DAY));
+    let kept = one_id(conn, GROUP_1_CHUNKS);
+    assert_eq!(
+        (left, passed, kept),
+        (Ok(vec![("raw_chunk", chunk)]), true, chunks)
+    );
+}
+
+/// Item 635 (BC-3931): the blob rewrite of older formats goes past an undecodable chunk whose block start is a real in
+/// its record only: the move failed with SQLITE_CORRUPT_INDEX and ended the rewrite at every start of the service. The
+/// chunk stays and is reported.
+#[test]
+fn the_blob_rewrite_goes_past_a_row_whose_record_alone_is_damaged() {
+    let (dir, w) = damaged_writer("jobs-635-rewrite-left", true, &[]);
+    let chunk = one_id(w.connection(), "SELECT min(id) FROM raw_chunk");
+    drop(w);
+    let path = dir.join("perfy.db");
+    let raw = rusqlite::Connection::open(&path).expect("raw");
+    raw.execute(
+        "UPDATE raw_chunk SET data = x'ff00ff00' WHERE id = ?1",
+        [chunk],
+    )
+    .expect("damage the blob");
+    raw.execute(
+        "DELETE FROM job_state WHERE name = ?1",
+        [crate::migrate::REWRITE_KEY],
+    )
+    .expect("rewrite due");
+    drop(raw);
+    crate::testutil::flip_serial_type(&path, "raw_chunk", chunk, 2);
+    let mut w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    let report = w
+        .continue_rewrite(crate::migrate::Budget::UNLIMITED)
+        .map(|r| r.left.rows().collect::<Vec<_>>())
+        .map_err(|e| e.to_string());
+    assert_eq!(
+        (report, w.rewrite_pending()),
+        (Ok(vec![("raw_chunk", chunk)]), false)
+    );
+}
+
+/// Item 635 (review stray-1, BC-3930): the first of two corrupt rows cannot be moved (its record does not read, so
+/// the move fails with SQLITE_CORRUPT, which no rebuild repairs). The moves stopped at the first failure, so the
+/// second row stayed in place too; it is now moved, and the first failure is returned once every row was tried.
+#[test]
+fn a_row_that_cannot_be_moved_leaves_the_other_corrupt_rows_moved() {
+    let (dir, w) = damaged_writer("jobs-635-move-continue", true, &[]);
+    let first = one_id(w.connection(), "SELECT min(id) FROM raw_chunk");
+    let second = one_id(w.connection(), "SELECT max(id) FROM raw_chunk");
+    drop(w);
+    let path = dir.join("perfy.db");
+    crate::testutil::break_record_header(&path, "raw_chunk", first);
+    let mut w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    )
+    .expect("writer");
+    no_flush(&w);
+    let row = |id| CorruptRow {
+        origin: crate::quarantine::Origin::RawChunk,
+        id,
+        ts: ts(BASE),
+        reason: "test".to_owned(),
+    };
+    let result = w.quarantine(&[row(first), row(second)]);
+    let moved: Vec<i64> = w
+        .connection()
+        .prepare("SELECT origin_id FROM quarantine ORDER BY id")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!((result.is_err(), moved), (true, vec![second]));
+}
+
+/// The store of [`damaged_writer`] with its day sealed and not compacted yet, closed: its folder and the ids of group 1's
+/// series, each with 540 samples (240 in each of the blocks at 0 h and 4 h, 60 in the one at 8 h).
+fn sealed_day(name: &str) -> (TestDir, Vec<u32>) {
+    let (dir, w) = damaged_writer(name, false, &[]);
+    let series = w
+        .connection()
+        .prepare("SELECT id FROM series WHERE sample_group = 1 ORDER BY id")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("series");
+    (dir, series)
+}
+
+/// The id of the chunk of `series` (or of group 1's ticks row, for `None`) of the block at `start`.
+fn block_row(path: &Path, series: Option<u32>, start: i64) -> i64 {
+    let conn = rusqlite::Connection::open(path).expect("open");
+    match series {
+        Some(s) => one_id(
+            &conn,
+            &format!("SELECT id FROM raw_chunk WHERE series = {s} AND block_start = {start}"),
+        ),
+        None => one_id(
+            &conn,
+            &format!("SELECT id FROM raw_ticks WHERE sample_group = 1 AND block_start = {start}"),
+        ),
+    }
+}
+
+/// Item 635 (BC-3931): a chunk whose own record is wrong (its blob holds 60 samples for a block of 240 ticks, its start is
+/// no block's in both copies, or its blob does not decode) is moved to quarantine: the records, which decide the move,
+/// say so too.
+#[test]
+fn a_chunk_whose_record_is_wrong_is_moved() {
+    let (dir, series) = sealed_day("jobs-r2e-wrong-record");
+    let source = dir.join("perfy.db");
+    let wrong = block_row(&source, Some(series[0]), BASE + 4 * HOUR);
+    let short = format!(
+        "UPDATE raw_chunk SET data = (SELECT data FROM raw_chunk WHERE id = {}) WHERE id = {wrong}",
+        block_row(&source, Some(series[0]), BASE + 8 * HOUR)
+    );
+    let start =
+        format!("UPDATE raw_chunk SET block_start = block_start + 1048576 WHERE id = {wrong}");
+    let blob = format!("UPDATE raw_chunk SET data = x'ff00ff00' WHERE id = {wrong}");
+    let moved: Vec<_> = [&short, &start, &blob]
+        .map(|damage| {
+            let copy = TestDir::new("jobs-r2e-wrong-record-case");
+            let path = copy.join("perfy.db");
+            std::fs::copy(&source, &path).expect("copy");
+            rusqlite::Connection::open(&path)
+                .expect("raw")
+                .execute(damage, [])
+                .expect("damage");
+            let mut w = resumed_writer(&path);
+            let left = w
+                .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
+                .map(|r| r.left.rows().count())
+                .map_err(|e| e.to_string());
+            let (ids, reason): (String, String) = w
+                .connection()
+                .query_row(
+                    "SELECT coalesce(group_concat(origin_id), ''), coalesce(max(reason), '') FROM quarantine",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .expect("quarantine");
+            (left, ids, reason)
+        })
+        .into_iter()
+        .collect();
+    let undecodable = crate::chunk::decode_chunk(&[0xff, 0x00, 0xff, 0x00])
+        .err()
+        .map(|e| e.to_string())
+        .expect("an undecodable chunk");
+    let expected = |reason: &str| (Ok(0), wrong.to_string(), reason.to_owned());
+    assert_eq!(
+        moved,
+        [
+            expected("60 samples for 240 ticks"),
+            expected(crate::quarantine::CHUNK_WITHOUT_TICKS),
+            expected(&undecodable)
+        ]
+    );
+}
+
+/// Reviews 635-correctness-1, 635-robustness-1 and rebuild-2 (BC-3931): an intact chunk reported without ticks, or with a
+/// sample count that does not match them, because the entry of its block's ticks row holds another start. The move
+/// decides from the records of both rows: the chunk stays (it was moved, its samples lost to every read).
+#[test]
+fn an_intact_chunk_whose_ticks_entry_is_damaged_is_not_moved() {
+    let (dir, series) = sealed_day("jobs-r2e-ticks-entry");
+    let path = dir.join("perfy.db");
+    let start = BASE + 4 * HOUR;
+    let chunk = block_row(&path, Some(series[0]), start);
+    let ticks = block_row(&path, None, start);
+    crate::testutil::flip_integer_bit(&path, "sqlite_autoindex_raw_ticks_1", ticks, 1, 20);
+    let mut w = resumed_writer(&path);
+    let row = |reason: String| CorruptRow {
+        origin: crate::quarantine::Origin::RawChunk,
+        id: chunk,
+        ts: ts(start),
+        reason,
+    };
+    let moved = w
+        .quarantine(&[
+            row(crate::quarantine::CHUNK_WITHOUT_TICKS.to_owned()),
+            row(crate::quarantine::count_mismatch(240, 60)),
+        ])
+        .map_err(|e| e.to_string());
+    let stored = one_id(
+        w.connection(),
+        &format!("SELECT count(*) FROM raw_chunk WHERE id = {chunk}"),
+    );
+    assert_eq!((moved, stored), (Ok(0), 1));
+}

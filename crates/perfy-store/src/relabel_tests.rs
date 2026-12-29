@@ -1145,33 +1145,108 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
 fn the_row_delete_searches_the_end_index() {
     let dir = TestDir::new("relabel-delete-plan");
     let conn = row_store(&dir);
-    for ((table, key), index) in ROW_TABLES
+    assert_eq!(
+        row_search_plans(&conn),
+        end_index_plans(),
+        "one index search each, in the index's order (no sort)"
+    );
+}
+
+/// The plans (EXPLAIN QUERY PLAN details) of the two searches of [`delete_replaced_rows`], per table.
+fn row_search_plans(conn: &Connection) -> Vec<Vec<Vec<String>>> {
+    ROW_TABLES
+        .into_iter()
+        .map(|(table, key)| {
+            row_search_sql(table, key)
+                .iter()
+                .map(|search| {
+                    let mut stmt = conn
+                        .prepare(&format!("EXPLAIN QUERY PLAN {search}"))
+                        .expect("plan");
+                    stmt.query_map((ts(BASE).micros(), 7, 4_096), |r| r.get::<_, String>(3))
+                        .expect("rows")
+                        .collect::<Result<_, _>>()
+                        .expect("detail")
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The plans of [`row_search_plans`] on the end indexes: a search of the index in its order, without a sort.
+fn end_index_plans() -> Vec<Vec<Vec<String>>> {
+    ROW_TABLES
         .into_iter()
         .zip(["episode_end", "workload_session_end"])
-    {
-        let plans: Vec<Vec<String>> = row_search_sql(table, key)
-            .iter()
-            .map(|search| {
-                let mut stmt = conn
-                    .prepare(&format!("EXPLAIN QUERY PLAN {search}"))
-                    .expect("plan");
-                stmt.query_map((ts(BASE).micros(), 7, 4_096), |r| r.get::<_, String>(3))
-                    .expect("rows")
-                    .collect::<Result<_, _>>()
-                    .expect("detail")
-            })
-            .collect();
-        assert_eq!(
-            plans,
-            [
-                [format!(
+        .map(|((table, _), index)| {
+            vec![
+                vec![format!(
                     "SEARCH {table} USING INDEX {index} (end_ts=? AND rowid>?)"
                 )],
-                [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
-            ],
-            "{table}: one index search each, in the index's order (no sort)"
-        );
+                vec![format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+            ]
+        })
+        .collect()
+}
+
+/// A store at `path` with 1,000 older episodes and 1,000 older sessions that start in the block's first run and end
+/// one second apart, then the planner statistics of [`db::plant_unordered_end_statistics`] (both end indexes marked
+/// unordered).
+fn row_store_with_unordered_statistics(dir: &TestDir) -> std::path::PathBuf {
+    let block = BASE + DAY + 4 * HOUR;
+    {
+        let mut conn = row_store(dir);
+        let tx = conn.transaction().expect("tx");
+        for i in 0..1_000 {
+            let mut e = episode(block, OLD);
+            e.end = ts(block + HOUR + i * SECOND);
+            labels::insert_episode(&tx, &e).expect("episode");
+            let mut s = session(block, OLD);
+            s.end = ts(block + HOUR + i * SECOND);
+            labels::insert_session(&tx, &s).expect("session");
+        }
+        tx.commit().expect("commit");
     }
+    let path = dir.join("perfy.db");
+    db::plant_unordered_end_statistics(&path);
+    path
+}
+
+/// Item 632 (BC-3800): a store file whose `sqlite_stat1` marks both end indexes as unordered. Opened as it was, SQLite
+/// applied the statistic and each search of [`delete_replaced_rows`] scanned its table and sorted it. The writer's open
+/// removes the statistics, and a reader opened after it (as the service's readers are) plans both searches on the end
+/// index in its order, as the writer does.
+#[test]
+fn planner_statistics_in_the_file_leave_the_row_searches_on_the_end_index() {
+    let dir = TestDir::new("relabel-delete-statistics-plan");
+    let path = row_store_with_unordered_statistics(&dir);
+    let writer = db::open(&path, Access::ReadWrite).expect("writer");
+    let reader = db::open(&path, Access::ReadOnly).expect("reader");
+    assert_eq!(
+        [row_search_plans(&writer), row_search_plans(&reader)],
+        [end_index_plans(), end_index_plans()],
+        "writer, then reader: the end index in its order"
+    );
+}
+
+/// Item 632 (BC-3800): on the store of [`row_store_with_unordered_statistics`] opened by the writer, the batched delete
+/// in batches of 64 rows reads each of the 2,000 rows once and runs no step of a full table scan and no sort (SQLite's
+/// statement counters). With the statistic applied, each of its 64 searches (16 batches of two searches per table)
+/// sorted its rows and each search of the later ends scanned its table: 16,608 scan steps and 64 sorts, (rows / batch)
+/// scans per table, so the cost grew with the square of the rows.
+#[test]
+fn planner_statistics_in_the_file_keep_the_batched_delete_linear() {
+    let dir = TestDir::new("relabel-delete-statistics-work");
+    let path = row_store_with_unordered_statistics(&dir);
+    let writer = db::open(&path, Access::ReadWrite).expect("writer");
+    let block = BASE + DAY + 4 * HOUR;
+    let r = row_rewrite(vec![(ts(block), ts(block + STEP))], Vec::new(), Vec::new());
+    let done = delete_replaced_rows_in_batches(&writer, &r, block + 4 * HOUR, 64).expect("delete");
+    assert_eq!(
+        (done.deleted, done.read, done.scan_steps, done.sorts),
+        (2_000, 2_000, 0, 0),
+        "each row read once, by index searches only"
+    );
 }
 
 /// A new store holding only what [`delete_replaced_rows`] reads: the episodes and sessions (committed without a
@@ -1609,6 +1684,156 @@ fn a_damaged_end_index_ends_the_delete() {
         ("ok", Err(Some(rusqlite::ErrorCode::DatabaseCorrupt))),
         "a damage quick_check accepts; the delete ends with a corruption error"
     );
+}
+
+/// Item 633 (BC-3745): the relabel's delete of the kept marks of blocks that are gone (`delete_stale_kept_marks`)
+/// tests each `job_state` name by its prefix after its length, which the record header gives: a name of 9 MiB (only a
+/// damaged or crafted file holds one; nothing limits the length of a TEXT) is left unread under a SQLite heap limit
+/// of 8 MiB, where `substr` loaded it whole. The mark of a block that is gone is deleted, the mark of a block that
+/// is there stays, and so does the long name. In a process of its own, as the heap limit is the process's.
+#[test]
+fn a_long_job_state_name_is_not_read_by_the_delete_of_the_kept_marks() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str =
+        "relabel::tests::a_long_job_state_name_is_not_read_by_the_delete_of_the_kept_marks";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    let dir = TestDir::new("relabel-long-mark-name");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    drop(w);
+    let (kept, gone, long) = (
+        kept_key(ts(BASE), 5),
+        kept_key(ts(BASE + HOUR), 7),
+        format!("{KEPT_PREFIX}long"),
+    );
+    {
+        let conn = row_store(&dir);
+        conn.execute(
+            "INSERT INTO raw_ticks (sample_group, block_start, tick_count, data) VALUES (1, ?1, 5, zeroblob(5))",
+            [BASE],
+        )
+        .expect("block");
+        for (name, until) in [(&kept, 1), (&gone, 2), (&long, 3)] {
+            conn.execute(
+                "INSERT INTO job_state (name, done_until) VALUES (?1, ?2)",
+                (name, until),
+            )
+            .expect("mark");
+        }
+    }
+    crate::testutil::oversize(
+        &dir.join("perfy.db"),
+        &format!(
+            "UPDATE job_state SET name = '{long}' || printf('%.*c', ?1, 'x') WHERE name = '{long}'"
+        ),
+        9 * 1024 * 1024,
+    );
+    let conn = row_store(&dir);
+    let limit = crate::testutil::heap_limit(&conn, 8 * 1024 * 1024);
+    let deleted = delete_stale_kept_marks(&conn, GroupId(1)).map_err(|e| e.to_string());
+    let left: Vec<i64> = conn
+        .prepare(
+            "SELECT done_until FROM job_state WHERE done_until IN (1, 2, 3) AND CASE WHEN octet_length(name) > 100 \
+             THEN 1 ELSE name LIKE 'relabel/kept/%' END ORDER BY done_until",
+        )
+        .expect("marks")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!((limit, deleted, left), (8 * 1024 * 1024, Ok(1), vec![1, 3]));
+}
+
+/// Review 633-correctness-2 (BC-3745): the delete of the stale kept marks builds each block's mark only from an
+/// integer start and tick count: a ticks row of the group with a TEXT of 9 MiB in its tick count (only a damaged or
+/// crafted file holds one; STRICT checks the types on write only) is not read under a SQLite heap limit of 8 MiB,
+/// where the concatenation loaded it whole, once per mark compared, and failed every relabel of the group. The mark of
+/// a block that is gone is deleted, the mark of a block that is there stays. In a process of its own, as the heap
+/// limit is the process's.
+#[test]
+fn a_text_tick_count_is_not_read_by_the_delete_of_the_kept_marks() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str =
+        "relabel::tests::a_text_tick_count_is_not_read_by_the_delete_of_the_kept_marks";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    let dir = TestDir::new("relabel-text-tick-count");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    drop(w);
+    let (kept, gone) = (kept_key(ts(BASE), 5), kept_key(ts(BASE + 2 * HOUR), 7));
+    {
+        let conn = row_store(&dir);
+        for start in [BASE, BASE + HOUR] {
+            conn.execute(
+                "INSERT INTO raw_ticks (sample_group, block_start, tick_count, data) VALUES (1, ?1, 5, zeroblob(5))",
+                [start],
+            )
+            .expect("block");
+        }
+        for (name, until) in [(&kept, 101), (&gone, 102)] {
+            conn.execute(
+                "INSERT INTO job_state (name, done_until) VALUES (?1, ?2)",
+                (name, until),
+            )
+            .expect("mark");
+        }
+    }
+    let changed = crate::testutil::loosened(
+        &dir.join("perfy.db"),
+        "raw_ticks",
+        ("tick_count INTEGER", "tick_count INTEGER"),
+        &format!(
+            "UPDATE raw_ticks SET tick_count = printf('%.*c', 9437184, 'x') WHERE block_start = {}",
+            BASE + HOUR
+        ),
+    );
+    let conn = row_store(&dir);
+    let limit = crate::testutil::heap_limit(&conn, 8 * 1024 * 1024);
+    let deleted = delete_stale_kept_marks(&conn, GroupId(1)).map_err(|e| e.to_string());
+    let left: Vec<i64> = conn
+        .prepare(
+            "SELECT done_until FROM job_state WHERE done_until IN (101, 102) ORDER BY done_until",
+        )
+        .expect("marks")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(
+        (limit, changed, deleted, left),
+        (8 * 1024 * 1024, 1, Ok(1), vec![101])
+    );
+}
+
+/// Review 633-correctness-2 (BC-3745): the pending blocks leave out a ticks row of the label group whose tick count
+/// is not an integer (a REAL, from a flipped serial type; STRICT checks the types on write only), where
+/// `get::<i64>` refused it and failed the whole read, and with it the relabel worker's pass. The other blocks stay.
+#[test]
+fn the_pending_blocks_leave_out_a_block_whose_tick_count_is_not_an_integer() {
+    let dir = TestDir::new("relabel-pending-real-count");
+    drop(store(&dir));
+    let changed = crate::testutil::loosened(
+        &dir.join("perfy.db"),
+        "raw_ticks",
+        ("tick_count INTEGER", "tick_count INTEGER"),
+        &format!(
+            "UPDATE raw_ticks SET tick_count = tick_count + 0.5 WHERE sample_group = {} AND block_start = {BASE}",
+            LABEL_GROUP_ID.0
+        ),
+    );
+    let (w, _, labels) = resumed(&dir);
+    let read = pending_blocks(w.connection(), &labels, NEW)
+        .map(|b| {
+            b.iter()
+                .map(|b| (b.start.micros() - BASE) / HOUR)
+                .collect::<Vec<_>>()
+        })
+        .map_err(|e| e.to_string());
+    assert_eq!((changed, read), (1, Ok(vec![32, 28, 24])));
 }
 
 /// Item 628 (BC-3745): an episode whose entity is longer than `MAX_TEXT` (here 9 MiB, which only a damaged or crafted

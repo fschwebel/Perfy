@@ -10,6 +10,7 @@
 //! children it fits better, so the link follows the rule whatever order the instances arrive in. Instances that
 //! never reached the top-N rows are not known, and their children keep only the parent PID.
 
+use crate::damaged_key::{LeftRows, change_row};
 use crate::procs::{ProcTick, bounded_image};
 use perfy_model::process::ProcessRow;
 use perfy_model::time::Timestamp;
@@ -35,11 +36,39 @@ struct NewInstance {
     image: i64,
 }
 
+/// The committed instances (`?2` their parent pid) that a new instance `?1` of that pid, created at `?3`, is the parent
+/// of: created after it, and without a parent created after it.
+const ADOPTED: &str = "parent_pid = ?2 AND create_time >= ?3 AND id <> ?1 \
+     AND (parent IS NULL OR (SELECT p.create_time FROM proc_instance p \
+     WHERE p.id = proc_instance.parent) < ?3)";
+
+/// The adoption of one new instance (its id, pid and creation time) child by child: a child whose `parent` key differs
+/// between its record and its index entry stays as it is and goes to `left` ([`crate::damaged_key`]).
+fn adopt_by_row(
+    conn: &Connection,
+    new: (i64, i64, i64),
+    left: &mut LeftRows,
+) -> rusqlite::Result<()> {
+    let children: Vec<i64> = conn
+        .prepare(&format!("SELECT id FROM proc_instance WHERE {ADOPTED}"))?
+        .query_map(new, |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut adopt = conn.prepare("UPDATE proc_instance SET parent = ?1 WHERE id = ?2")?;
+    for child in children {
+        if change_row(conn, &mut adopt, (new.0, child))?.is_none() {
+            left.add("proc_instance", child);
+        }
+    }
+    Ok(())
+}
+
 /// What a commit wrote, applied to the cache once the transaction committed.
 #[derive(Debug, Default)]
 pub struct CatalogueCommit {
     last: Vec<(i64, Timestamp)>,
     images: Vec<i64>,
+    /// The instances whose damaged `parent` key kept them without their new parent (item 635).
+    pub(crate) left: LeftRows,
 }
 
 /// The writer's cache of instances and images, and the inserts not yet committed.
@@ -110,11 +139,16 @@ impl ProcCatalogue {
             }
             return Ok(Some(id));
         }
-        let stored: Option<(i64, i64)> = conn
+        // Item 635 (review intern-1, BC-3804): `last_ts` as `typed::time_of` takes it (a real at its floor; a value of
+        // another type, which only a damaged file holds, as no committed time). Read with `get::<i64>`, a real there
+        // failed this lookup, and with it every group-1 frame whose process section listed the instance, at every
+        // tick until the raw retention deleted the instance (about a day; with no raw retention, for as long as the
+        // process ran). The next commit's `UPDATE ... WHERE last_ts < ?2` writes the column as an integer again.
+        let stored: Option<(i64, Option<i64>)> = conn
             .query_row(
                 "SELECT id, last_ts FROM proc_instance WHERE pid = ?1 AND create_time = ?2",
                 key,
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, crate::typed::time_at(r, 1)?)),
             )
             .optional()?;
         let (id, entry) = match stored {
@@ -122,7 +156,7 @@ impl ProcCatalogue {
                 id,
                 Entry {
                     new: None,
-                    committed_last: Some(Timestamp::from_micros(last)),
+                    committed_last: last.map(Timestamp::from_micros),
                     last_seen: tick,
                 },
             ),
@@ -200,11 +234,9 @@ impl ProcCatalogue {
              VALUES (?1, ?2, ?3, ?4, ?5, (SELECT p.id FROM proc_instance p WHERE p.pid = ?5 \
              AND p.create_time <= ?3 ORDER BY p.create_time DESC LIMIT 1), ?6, ?7)",
         )?;
-        let mut adopt = conn.prepare(
-            "UPDATE proc_instance SET parent = ?1 WHERE parent_pid = ?2 AND create_time >= ?3 AND id <> ?1 \
-             AND (parent IS NULL OR (SELECT p.create_time FROM proc_instance p \
-             WHERE p.id = proc_instance.parent) < ?3)",
-        )?;
+        let mut adopt = conn.prepare(&format!(
+            "UPDATE proc_instance SET parent = ?1 WHERE {ADOPTED}"
+        ))?;
         for (id, n, first, last) in inserts {
             if !commit.images.contains(&n.image)
                 && let Some((name, _)) = self
@@ -224,7 +256,12 @@ impl ProcCatalogue {
                 first.micros(),
                 last.micros(),
             ))?;
-            adopt.execute((id, n.pid, n.create_time))?;
+            // Item 635 (review 635-robustness-1, BC-3931): the adoption updates `parent`, an indexed column, so a
+            // damaged copy of that key in one child failed every stage commit and every seal that held the parent.
+            // The child stays without its new parent (a link shown beside a process), the others are adopted.
+            if change_row(conn, &mut adopt, (id, n.pid, n.create_time))?.is_none() {
+                adopt_by_row(conn, (id, n.pid, n.create_time), &mut commit.left)?;
+            }
             commit.last.push((id, last));
         }
         Ok(commit)

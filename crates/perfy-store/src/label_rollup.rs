@@ -337,10 +337,24 @@ pub(crate) fn read_inputs(conn: &Connection) -> Result<Inputs, JobError> {
              JOIN metric m ON m.id = s.metric JOIN entity e ON e.id = s.entity \
              WHERE m.name >= 'label.' AND m.name < 'label/' ORDER BY s.id",
         )?;
-        st.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
-        .collect::<Result<_, _>>()?
+        // Item 635 (BC-3747, BC-3804): the names decoded lossily, and a series whose group is not an integer left
+        // out, where a name that is not UTF-8 or such a group failed every label rollup, and with them the raw
+        // retention, which waits for their mark. `s.id` is a row id, always an integer.
+        let mut rows = st.query([])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let Some(group) = crate::typed::integer_at(r, 3)? else {
+                continue;
+            };
+            out.push((
+                r.get(0)?,
+                crate::typed::text_at(r, 1)?,
+                crate::typed::text_at(r, 2)?,
+                group,
+                r.get(4)?,
+            ));
+        }
+        out
     };
     let resources: Vec<(String, String)> = rows
         .iter()
@@ -610,7 +624,14 @@ fn rows_unchanged(
     while let Some(r) = read.next()? {
         let blob = crate::ticks::stored(r.get_ref(3)?);
         let _held = Held::new(blob_len(&blob));
-        let (start, tick_count): (i64, i64) = (r.get(0)?, r.get(2)?);
+        // Item 635 (BC-3804): a start or a tick count that is not an integer differs from the copy, so the rollup is
+        // computed again.
+        let (Some(start), Some(tick_count)) = (
+            crate::typed::integer_at(r, 0)?,
+            crate::typed::integer_at(r, 2)?,
+        ) else {
+            return Ok(false);
+        };
         if !rows.get(n).is_some_and(|b| {
             b.start == start && b.tick_count == tick_count && same_blob(&b.ticks, &blob)
         }) {
@@ -633,7 +654,9 @@ fn rows_unchanged(
         // The next block whose chunk of the series is not compared yet.
         let mut b = 0;
         while let Some(r) = read.next()? {
-            let start: i64 = r.get(0)?;
+            let Some(start) = crate::typed::integer_at(r, 0)? else {
+                return Ok(false);
+            };
             while let Some(x) = rows.get(b).filter(|x| x.start < start) {
                 if has_chunk(x) {
                     return Ok(false);
@@ -881,9 +904,26 @@ fn records(
             let mut rows = st.query((i64::from(part.group.0), from.micros(), to.micros()))?;
             while let Some(r) = rows.next()? {
                 crate::interrupt::check()?;
-                let (start, id, tick_count): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
+                let id: i64 = r.get(1)?;
+                // Item 635 (BC-3804): a row whose start is not an integer is corrupt and left out (no run: the
+                // chunks of its block are not read), where `get::<i64>` failed the day's label rollups on every daily
+                // run.
+                let Some(start) = crate::typed::integer_at(r, 0)? else {
+                    corrupt.push(crate::typed::not_integer(
+                        crate::quarantine::Origin::RawTicks,
+                        id,
+                        crate::typed::time_at(r, 0)?,
+                        from,
+                    ));
+                    drop_copy(copy.as_deref_mut());
+                    continue;
+                };
                 let blob = crate::ticks::stored(r.get_ref(3)?);
                 let _held = Held::new(blob_len(&blob));
+                let tick_count = crate::reader::tick_count_of(
+                    crate::typed::integer_at(r, 2)?,
+                    blob.as_ref().ok().copied(),
+                );
                 if let Some(c) = copy.as_deref_mut() {
                     c.ticks(start, tick_count, &blob);
                 }
@@ -964,7 +1004,16 @@ fn records(
             // The block of the next chunk row: the first block that does not start before it.
             let mut b = 0;
             while let Some(r) = rows.next()? {
-                let start: i64 = r.get(0)?;
+                let Some(start) = crate::typed::integer_at(r, 0)? else {
+                    corrupt.push(crate::typed::not_integer(
+                        crate::quarantine::Origin::RawChunk,
+                        r.get(1)?,
+                        crate::typed::time_at(r, 0)?,
+                        from,
+                    ));
+                    drop_copy(copy.as_deref_mut());
+                    continue;
+                };
                 while runs.get(b).is_some_and(|(s, _)| *s < start) {
                     b += 1;
                 }
@@ -1545,10 +1594,10 @@ fn next_label_day(
 ) -> rusqlite::Result<Option<Timestamp>> {
     let mut first: Option<i64> = None;
     for g in label_groups(conn)? {
-        let t: Option<i64> = conn.query_row(
+        let t = conn.query_row(
             "SELECT min(block_start) FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2",
             (g.0, from.map_or(i64::MIN, Timestamp::micros)),
-            |r| r.get(0),
+            |r| crate::typed::time_at(r, 0),
         )?;
         first = match (first, t) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1632,22 +1681,46 @@ fn unread_blocks(
 
 /// The spans (µs, `[start, end)`) of the raw rows moved to quarantine since schema v3 whose block meets `[from, to)`
 /// and held samples of an input that places a second in the rollups (item 529): the ticks rows of an input's group and
-/// the chunks of such an input ([`crate::quarantine::raw_rows_in`], one query). A row moved before v3 keeps no series
-/// and is not among them: its seconds read as seconds without the series.
+/// the chunks of such an input ([`crate::quarantine::raw_rows_of_groups`] of the inputs' groups, one query). A row
+/// moved before v3 keeps no series and is not among them: its seconds read as seconds without the series.
+///
+/// Item 633 (BC-3745): at most [`MAX_QUARANTINED_ROWS`] rows are read; past them, the seconds from the start of the
+/// last row read to the end of the range are one unknown span (the rows not read start there or later), so that the
+/// rollups leave them out instead of writing them as seconds without the label.
 fn quarantined_spans(
     conn: &Connection,
     inputs: &Inputs,
     (from, to): (Timestamp, Timestamp),
 ) -> Result<Vec<(i64, i64)>, JobError> {
-    Ok(crate::quarantine::raw_rows_in(conn, from, to)?
+    let read = crate::quarantine::raw_rows_of_groups(
+        conn,
+        &inputs.groups,
+        from,
+        to,
+        MAX_QUARANTINED_ROWS,
+    )?;
+    let rest = read.more.then(|| {
+        let start = read.rows.last().map_or(from, |q| q.block.ts).max(from);
+        (start.micros(), to.micros())
+    });
+    Ok(read
+        .rows
         .into_iter()
         .filter(|q| match q.series {
             Some(s) => inputs.places_seconds(s),
             None => inputs.groups.contains(&q.group),
         })
         .map(|q| (q.block.ts.micros(), q.block.end.micros()))
+        .chain(rest)
         .collect())
 }
+
+/// The most raw rows moved to quarantine that the label rollups read for one day ([`quarantined_spans`], item 633). A
+/// day of the label groups holds six 4 h blocks, each with one ticks row and one chunk per label series, so a store
+/// with a few hundred label series moved whole stays under it; a read holds at most about 1 KB a row (a reason of at
+/// most `quarantine::REASON_BYTES` bytes, then 240 characters), about 4 MB. Only a damaged or tampered file holds more
+/// in one day.
+pub(crate) const MAX_QUARANTINED_ROWS: usize = 4_096;
 
 /// [`write_day`] only when every sealed row the rollups read of the day decodes and none of the day's sealed rows is
 /// in quarantine (the relabel, N3R-F03, N3R-F18): otherwise the stored rollups stay as they are (rollups are kept

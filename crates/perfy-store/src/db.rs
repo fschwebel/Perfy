@@ -9,14 +9,18 @@
 //! views (the schema has none), no writable schema, foreign keys on, cell-size checks on, temporary data in
 //! memory, no memory-mapped I/O, bounded page caches (2,000 KiB for the writer, 512 KiB per reader) and an
 //! explicit busy timeout. Every setting is read back. A file is accepted only if its
-//! `application_id` is Perfy's and its schema is exactly the one below; anything else is refused unchanged.
+//! `application_id` is Perfy's and its schema is exactly the one below; anything else is refused unchanged. SQLite's
+//! planner statistics are the one exception (item 632, [`PLANNER_STATISTICS`]): a writing open of a Perfy file whose
+//! schema is otherwise exact removes them (it keeps them in a file that `PRAGMA quick_check` finds damaged), and a
+//! read-only open refuses a file that holds them.
 
 use perfy_model::units::Unit;
 use rusqlite::config::DbConfig;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
 use std::fmt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// `PRAGMA application_id` of a Perfy database: "PRFY".
@@ -272,6 +276,16 @@ pub enum DbError {
     SchemaMismatch(String),
     /// A hardening setting did not take effect.
     SettingNotApplied(&'static str),
+    /// Item 632: a read-only open of a file that holds SQLite's planner statistics (the named table), which change
+    /// the plans of the store's statements; only a writing open removes them.
+    PlannerStatistics(&'static str),
+    /// Item 632 (review plannerstats-4): the file holds SQLite's planner statistics (`table`) and `PRAGMA quick_check`
+    /// finds it damaged (`check`, its first message, at most [`CHECK_MESSAGE_MAX`] bytes): a writing open keeps them
+    /// rather than freeing pages in the file, and a read-only open refuses the file.
+    DamagedStatistics {
+        table: &'static str,
+        check: String,
+    },
 }
 
 impl fmt::Display for DbError {
@@ -284,6 +298,21 @@ impl fmt::Display for DbError {
             DbError::UnsupportedVersion(v) => write!(f, "unsupported schema version {v}"),
             DbError::SchemaMismatch(name) => write!(f, "schema differs from this build at {name}"),
             DbError::SettingNotApplied(name) => write!(f, "SQLite setting not applied: {name}"),
+            DbError::PlannerStatistics(name) => write!(
+                f,
+                "the file holds SQLite planner statistics ({name}); the running Perfy service will try to remove them \
+                 from its store within about a minute, or an hour after a failed try; they change how the store's \
+                 queries search it; the service's log (%ProgramData%\\Perfy\\logs) says why a try failed; a service that \
+                 is not running will try the next time it starts; when PRAGMA quick_check finds the file damaged, the \
+                 service keeps them, goes on recording, and writes the check's first message and what to do to its \
+                 log; to read a damaged store again, {STORE_STEPS}"
+            ),
+            DbError::DamagedStatistics { table, check } => write!(
+                f,
+                "{STORE_STEPS}; the file is damaged and holds SQLite planner statistics ({table}), which change how the \
+                 store's queries search it: the Perfy service (perfy-collector) keeps them and goes on recording; its \
+                 log (%ProgramData%\\Perfy\\logs) gives the commands; PRAGMA quick_check: \"{check}\""
+            ),
         }
     }
 }
@@ -297,7 +326,9 @@ impl DbError {
             DbError::ForeignDatabase(_)
             | DbError::UnsupportedVersion(_)
             | DbError::SchemaMismatch(_)
-            | DbError::SettingNotApplied(_) => None,
+            | DbError::SettingNotApplied(_)
+            | DbError::PlannerStatistics(_)
+            | DbError::DamagedStatistics { .. } => None,
         }
     }
 }
@@ -326,14 +357,26 @@ pub fn open(path: &Path, access: Access) -> Result<Connection, DbError> {
         }
         Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     };
-    let conn = Connection::open_with_flags(path, flags)?;
-    harden(&conn)?;
+    let mut conn = connect(path, flags)?;
     match access {
         Access::ReadWrite => {
             if is_new(&conn)? {
                 create(&conn)?;
             }
-            check(&conn)?;
+            let found = check(&conn)?;
+            if found.is_empty() {
+                // Statistics an earlier writer of this process kept are gone: nothing to remember for this
+                // connection ([`KeptStatistics::version`] is that of the connection that checked).
+                note_kept(&conn, None);
+            } else {
+                conn = match remove_statistics(conn, path, flags, SCHEMA_VERSION)? {
+                    Removal::Dropped(conn) => {
+                        refuse_statistics(&conn, &check(&conn)?)?;
+                        conn
+                    }
+                    Removal::Kept(conn) => conn,
+                };
+            }
             conn.pragma_update(None, "journal_mode", "WAL")?;
             conn.pragma_update(None, "synchronous", "FULL")?;
             conn.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
@@ -357,10 +400,510 @@ pub fn open(path: &Path, access: Access) -> Result<Connection, DbError> {
                 &(-READER_CACHE_KIB).to_string(),
                 "reader cache_size",
             )?;
-            check(&conn)?;
+            refuse_statistics(&conn, &check(&conn)?)?;
         }
     }
     Ok(conn)
+}
+
+/// A connection to `path` with `flags` and the lockdown of [`harden`].
+fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(path, flags)?;
+    harden(&conn)?;
+    Ok(conn)
+}
+
+/// SQLite's planner statistics tables, each with the SQL text its `ANALYZE` stores when it creates it: `ANALYZE` and
+/// `PRAGMA optimize` write `sqlite_stat1` and, in this build (STAT4), `sqlite_stat4` (`openStatTable` in the bundled
+/// `sqlite3.c`, `CREATE TABLE %Q.%s(%s)` with the columns `tbl,idx,stat` and `tbl,idx,neq,nlt,ndlt,sample`; SQLite
+/// stores the text without the schema name). SQLite loads them with the schema, on every connection, read-only ones
+/// included, and plans each statement with them.
+///
+/// Item 632 (BC-3800): the store never writes them, and the costs the documents state for its statements assume the
+/// plans SQLite chooses without them (each statement's index, in its order). A `sqlite_stat1` row that marks
+/// `episode_end` as `unordered` turned each batch search of the relabel's delete into a scan and a sort of the whole
+/// table, (rows / 4,096) scans in one transaction on the writer thread, and other rows can move any statement to
+/// another index or to a scan. A writing open therefore removes them ([`remove_statistics`]) once the rest of the
+/// schema is found exact, and a read-only open, which cannot remove them, refuses the file
+/// ([`DbError::PlannerStatistics`]); the service's writer opens the store before its readers, so they meet only
+/// statistics written while the service runs, which the writer thread's next maintenance pass removes
+/// ([`remove_new_statistics`]). Only the tables [`planner_statistics`] accepts count.
+///
+/// Review plannerstats-1 and plannerstats-2 (BC-3808): `sqlite_stat2` and `sqlite_stat3`, older forms that this SQLite
+/// neither writes nor reads, are no longer listed, so a table under those names is a foreign object (refused as a
+/// schema mismatch, the file unchanged) as any other: they do not change a plan, and only an old SQLite tool writes
+/// them.
+pub const PLANNER_STATISTICS: [(&str, &str); 2] = [
+    ("sqlite_stat1", "CREATE TABLE sqlite_stat1(tbl,idx,stat)"),
+    (
+        "sqlite_stat4",
+        "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)",
+    ),
+];
+
+/// The longest first message of `PRAGMA quick_check` kept and shown ([`DbError::DamagedStatistics`]), bytes. SQLite
+/// writes the message (page numbers and the names of the schema's objects); the cap bounds what a refusal carries
+/// whatever the file holds.
+pub const CHECK_MESSAGE_MAX: usize = 240;
+
+/// What an administrator does to read a store whose planner statistics the service keeps (the file damaged): the
+/// steps of [`DbError::PlannerStatistics`] and [`DbError::DamagedStatistics`].
+///
+/// Review 632-text-2 (BC-3944): SQLite pairs a `perfy.db-wal` with whatever file is named `perfy.db`, so the log and
+/// the shared-memory file a stopped service may leave go out with the damaged file: a backup put next to them got the
+/// old log's frames at the next open ("database disk image is malformed" in the review's run, SQLite 3.50.4), and a new
+/// store made SQLite delete the log of the file moved out. A backup is copied in, not moved, so that it takes the
+/// folder's permissions, and under the name perfy.db: Perfy ignores one of another name and creates an empty store
+/// (security review 632e-steps-2). In a terminal opened as administrator, not in File Explorer, whose "Continue" at the
+/// access prompt adds an entry to the folder's permissions: the service compares them exactly at start and then refuses
+/// to start (632e-steps-1). The folder is the refused file's own: an administrator command prints the same steps for a
+/// copy of a store, and the service's folder named there sent the reader to the live store (632e-steps-2). The commands
+/// are in the log line ([`store_commands`]).
+///
+/// Review 632-text-1 (BC-3945): the window shows a refusal after "the service cannot answer now: the store
+/// <data>\perfy.db cannot be read: " within 256 bytes (the wire's cap, then the window's), so the steps come first in
+/// [`DbError::DamagedStatistics`] and fit with that prefix up to "start Perfy".
+const STORE_STEPS: &str = "in a terminal opened as administrator (not File Explorer), stop Perfy, move perfy.db, \
+     perfy.db-wal and perfy.db-shm out of its folder, copy any backup in as perfy.db, start Perfy (with no backup, \
+     Perfy will create a new, empty store)";
+
+/// The commands of [`STORE_STEPS`] for the log line of the store at `path` (storage.md section 2 gives the same ones), as
+/// one script block that stops at the first step that fails.
+///
+/// Security reviews 632f-steps-1 and 632f-steps-2: the service starts again only when the three files were moved out
+/// together (when one does not move, those already moved go back), since a `perfy.db` without its log lacks the commits
+/// that only the log holds. The files go to a new folder that only administrators and the system can open: for the
+/// service's store in `$env:ProgramData\Perfy`, whose entries for others do not pass on, and of which the service checks
+/// the folder itself, `data` and `logs` alone at start (`programdata::verify`), as the setup does. In a folder under the
+/// drive's root, every signed-in user could replace the files. An existing folder of that name stops the commands.
+///
+/// Only the service's store names the service and its folder, as `$env:ProgramData\Perfy`: the log's redaction replaces
+/// the folder's own path with `<data>`. The accounts are given by SID, whose names depend on the Windows language.
+pub(crate) fn store_commands(path: &str) -> String {
+    let service = path
+        .to_ascii_lowercase()
+        .ends_with(r"\programdata\perfy\data\perfy.db");
+    let (stop, folder, parent, start) = if service {
+        (
+            "Stop-Service Perfy; ",
+            r#""$env:ProgramData\Perfy\data""#,
+            r"$env:ProgramData\Perfy",
+            "; Start-Service Perfy",
+        )
+    } else {
+        ("", "'<the folder of this perfy.db>'", "$d", "")
+    };
+    format!(
+        "& {{ $ErrorActionPreference = 'Stop'; {stop}$d = {folder}; \
+         $to = \"{parent}\\damaged-$(Get-Date -Format yyyyMMdd-HHmmss)\"; \
+         $null = New-Item -ItemType Directory $to; \
+         $null = icacls $to /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'; \
+         if ($LASTEXITCODE) {{ throw 'icacls failed' }}; \
+         $f = 'perfy.db', 'perfy.db-wal', 'perfy.db-shm' | where {{ Test-Path \"$d\\$_\" }}; \
+         try {{ $f | foreach {{ Move-Item \"$d\\$_\" $to }} }} \
+         catch {{ $f | where {{ Test-Path \"$to\\$_\" }} | foreach {{ Move-Item \"$to\\$_\" $d }}; throw }}; \
+         Copy-Item '<backup file>' \"$d\\perfy.db\"{start} }}"
+    )
+}
+
+/// The most store files whose kept statistics this process remembers ([`kept_statistics`]): a process opens one
+/// store for writing (the service, the console host); tests open many, each in its own process under nextest.
+pub const KEPT_STORES_MAX: usize = 8;
+
+/// Item 632 (review plannerstats-4, BC-3934): the store files of this process whose planner statistics a writing
+/// open or the writer's removal kept, each with the reason ([`KeptWhy`]), keyed by the full path SQLite gives the file
+/// (`Connection::path`, the same for every connection to it). A read-only open of a damaged one in the same process
+/// (each pipe read of the service) refuses it with the check's message ([`DbError::DamagedStatistics`]) rather than with the promise of a removal that the
+/// writer will not make. At most [`KEPT_STORES_MAX`] entries, the oldest dropped first.
+static KEPT: Mutex<Vec<(String, KeptStatistics)>> = Mutex::new(Vec::new());
+
+/// Why planner statistics stay in a file ([`KeptStatistics`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptWhy {
+    /// `PRAGMA quick_check` found the file damaged: the first table kept, and the check's first message, at most
+    /// [`CHECK_MESSAGE_MAX`] bytes.
+    Damaged { table: &'static str, check: String },
+    /// The writing open's removal failed with this SQLite error, and the writer thread tries again (security review
+    /// 632e-lasting-1: the open dropped the error, which nothing reported); `brief`: [`is_brief`].
+    NotRemoved { error: String, brief: bool },
+}
+
+/// Planner statistics kept in a file ([`kept_statistics`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptStatistics {
+    pub why: KeptWhy,
+    /// `PRAGMA data_version` of the writing open's connection, read inside the transaction of that check (`None`: the
+    /// check ran on another connection, the writer's removal at run time, whose version the writer thread reads).
+    ///
+    /// Review 632-memory-2 (BC-3946): the writer thread read it when it started, after the rest of the host's start
+    /// (the writer's resume, the pipe, the providers), so a commit by another program in between was taken as checked
+    /// already and no pass checked the file again until a later commit.
+    pub version: Option<i64>,
+}
+
+/// Records (`Some`) or forgets (`None`) the kept statistics of `conn`'s file.
+fn note_kept(conn: &Connection, kept: Option<KeptStatistics>) {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return;
+    };
+    let mut stores = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    stores.retain(|(stored, _)| stored != path);
+    if let Some(kept) = kept {
+        stores.push((path.to_owned(), kept));
+        while stores.len() > KEPT_STORES_MAX {
+            stores.remove(0);
+        }
+    }
+}
+
+/// The planner statistics of `conn`'s file that a writing open or the writer's removal in this process kept
+/// ([`KEPT`]).
+pub fn kept_statistics(conn: &Connection) -> Option<KeptStatistics> {
+    let path = conn.path().filter(|p| !p.is_empty())?;
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(stored, _)| stored == path)
+        .map(|(_, kept)| kept.clone())
+}
+
+/// `PRAGMA data_version` of `conn`: it changes when another connection commits a change to the file, never for the
+/// connection's own commits.
+pub fn data_version(conn: &Connection) -> Result<i64, DbError> {
+    Ok(conn.pragma_query_value(None, "data_version", |r| r.get(0))?)
+}
+
+/// Whether the removal of planner statistics tries again after `e` ([`is_brief`]: at its next pass; otherwise with a
+/// back-off, `writer_thread`) rather than remembering it as a refusal (review plannerstats-3): every SQLite error (a lock held by another connection, a full disk, an I/O error,
+/// a file that cannot be opened for writing, a `PRAGMA quick_check` that could not read a page, [`check_verdict`]).
+/// Only a check that completed is remembered: the damage `PRAGMA quick_check` reports
+/// ([`DbError::DamagedStatistics`]) and the refusals of the schema check (a foreign object, another version).
+///
+/// Review 632-memory-1 (BC-3933): only a lock and a full disk were tried again, so a page read that failed once during
+/// the check was remembered as damage until another program committed to the file (for the whole run at a writing
+/// open), every read of the store was refused meanwhile with the steps for a damaged file, and an I/O error on the
+/// `DROP` or the `COMMIT` after a sound check left the readers promised a removal that no pass made. An error that
+/// lasts (a disk that fails to read the same page) is reported and repeats the check at most once an hour in the end
+/// (security review 632e-lasting-1).
+pub fn is_transient(e: &DbError) -> bool {
+    e.sqlite().is_some()
+}
+
+/// Whether `e` usually ends within a pass or two (a lock held by another connection, a full disk): it is tried again at
+/// each pass, and reported from its second pass in a row on.
+pub(crate) fn is_brief(e: &DbError) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, DiskFull};
+    e.sqlite()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        .is_some_and(|code| matches!(code, DatabaseBusy | DatabaseLocked | DiskFull))
+}
+
+/// Whether a `PRAGMA quick_check` answer says that the check could not read a page (the bundled `sqlite3.c`), so that
+/// it did not complete and says nothing of the file's damage: `checkTreePage`'s "unable to get the page. error
+/// code=N" with an I/O or out-of-memory code (`N & 0xff` is SQLITE_IOERR or SQLITE_NOMEM; SQLITE_CORRUPT is damage),
+/// and `checkList`'s "failed to get page N" (the page number passed `checkRef`, so the read itself failed).
+/// `checkPtrmap`'s "Failed to read ptrmap key=N" carries no code: it is damage when the key N is itself a pointer-map
+/// page (a statistics table planted on page 2), which are page 2 and every (page size / 5 + 1) pages after it. For
+/// another key the pointer-map page did not read, or holds an entry of no known type (security review 632e-ptrmap-1: one
+/// failed read was remembered as damage): the check does not tell these apart, so it is tried again, with the back-off
+/// and the report of a failed read.
+fn check_unread(answer: &str, page_size: i64) -> bool {
+    let number_after = |label: &str| {
+        let at = answer.find(label)?;
+        let digits: String = answer
+            .get(at.saturating_add(label.len())..)?
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse::<i64>().ok()
+    };
+    let unread_code = |code: i64| {
+        [rusqlite::ffi::SQLITE_IOERR, rusqlite::ffi::SQLITE_NOMEM]
+            .into_iter()
+            .any(|unread| code & 0xff == i64::from(unread))
+    };
+    let maps_every = (page_size.max(0) / 5).saturating_add(1);
+    number_after("unable to get the page. error code=").is_some_and(unread_code)
+        || answer.contains("failed to get page")
+        || number_after("Failed to read ptrmap key=")
+            .is_some_and(|key| key < 2 || (key - 2) % maps_every != 0)
+}
+
+/// The damage `PRAGMA quick_check(1)` reports of a file with pages of `page_size` bytes (`answer`, its first row or the
+/// statement's error): `Ok(None)` when the
+/// file is sound, `Ok(Some(message))` when a completed check found damage, and a SQLite error ([`is_transient`]) when
+/// the statement failed or the check could not read a page ([`check_unread`]; review 632-memory-1, BC-3933): SQLite
+/// reports a page it cannot read inside the answer ("Tree 5 page 7: unable to get the page. error code=266") and
+/// completes the statement, and that answer was taken as damage.
+fn check_verdict(
+    answer: Result<String, rusqlite::Error>,
+    page_size: i64,
+) -> Result<Option<String>, DbError> {
+    let answer = answer?;
+    if answer == "ok" {
+        return Ok(None);
+    }
+    if check_unread(&answer, page_size) {
+        return Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+            Some(format!(
+                "PRAGMA quick_check could not read the file: {}",
+                capped(&answer)
+            )),
+        )));
+    }
+    Ok(Some(answer))
+}
+
+/// `text` cut at [`CHECK_MESSAGE_MAX`] bytes, on a character boundary.
+fn capped(text: &str) -> String {
+    let mut end = text.len().min(CHECK_MESSAGE_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+/// One row of `sqlite_schema` ([`schema_rows`]): type, name, table name, root page (`None`: not an integer) and SQL
+/// text (`None`: NULL).
+type SchemaRow = (String, String, String, Option<i64>, Option<String>);
+
+/// The planner statistics tables of the file ([`PLANNER_STATISTICS`]).
+///
+/// Item 632 (BC-3808): a table under such a name counts as planner statistics, which a writing open drops, only when
+/// the drop removes its row and frees its own pages and nothing else: its row's type is `table`, its name and table
+/// name equal the lowercase name exactly, its SQL text equals byte for byte the text `ANALYZE` stores, it is the only
+/// row of `sqlite_schema` that names it (no index or trigger on it, no automatic index named after it), and its root
+/// page is above 1 and the root page of no other row. Anything else under those names stays among the objects
+/// compared, so the file is refused as a schema mismatch and left unchanged. Every table under those names counted
+/// before: the drop of a planted virtual table failed (no such module), so the service stopped at every start while
+/// each read-only open said that it would remove the table, and the drop of a table planted on another table's root
+/// page freed that table's pages. Review plannerstats-1: a table whose table name, or the name in its SQL text,
+/// differed in letter case loaded (SQLite compares them without case) but its drop deletes the rows of the name in its
+/// text with exact case, so the row stayed while its page was freed, and the writer then reused the page. Review
+/// plannerstats-2: a foreign-key clause in the text made the drop fail (it deletes the table's rows with foreign-key
+/// processing on) while the read-only opens promised the removal. The rows do not show what the root page is (a free
+/// page, a pointer-map page, a page inside another B-tree): [`drop_statistics`] checks the file before it drops.
+fn planner_statistics(rows: &[SchemaRow]) -> Vec<(String, &'static str)> {
+    let owns_its_pages = |(kind, name, table, root, sql): &SchemaRow, text: &str| {
+        let automatic = format!("sqlite_autoindex_{}_", name.to_ascii_lowercase());
+        let naming = rows
+            .iter()
+            .filter(|(_, n, t, _, _)| {
+                t.eq_ignore_ascii_case(name) || n.to_ascii_lowercase().starts_with(&automatic)
+            })
+            .count();
+        kind == "table"
+            && table == name
+            && sql.as_deref() == Some(text)
+            && root.is_some_and(|page| page > 1)
+            && rows.iter().filter(|other| other.3 == *root).count() == 1
+            && naming == 1
+    };
+    PLANNER_STATISTICS
+        .into_iter()
+        .filter_map(|(known, text)| {
+            rows.iter()
+                .find(|row| row.1 == known && owns_its_pages(row, text))
+                .map(|row| (row.1.clone(), known))
+        })
+        .collect()
+}
+
+/// What a writing open did with the planner statistics of a file ([`remove_statistics`]).
+enum Removal {
+    /// Dropped: a new connection to the file, which loaded none.
+    Dropped(Connection),
+    /// Kept, the file damaged ([`DbError::DamagedStatistics`]) or the removal failed with a SQLite error: the connection
+    /// that found them, which plans with them.
+    Kept(Connection),
+}
+
+/// Drops the planner statistics tables of the file of `conn` (schema `version`) and returns a new connection to `path`:
+/// the connection that drops them keeps the statistics it loaded with the schema (a `DROP TABLE` updates its schema in
+/// place, without reading the statistics again), and a new one loads none. The old connection closes without a
+/// checkpoint or a delete of the log files ([`keep_logs_on_close`]), which an administrator command may hold without
+/// delete sharing.
+///
+/// Review plannerstats-4 (BC-3934): a file that `PRAGMA quick_check` finds damaged keeps them, and `conn` is returned
+/// to go on with ([`Removal::Kept`]): the writer records into the file and plans with them, and the read-only opens
+/// refuse it with the check's message ([`kept_statistics`]). A writing open that failed would stop the service at every
+/// start on a store with damage that its statements never reach, once it also holds statistics, while the same store
+/// without statistics starts and records. No page is freed in a file whose page accounting may be wrong.
+///
+/// Review 632-memory-1 (BC-3933): a removal that fails with a SQLite error ([`is_transient`]: a check that could not
+/// run or read, a `DROP` or a `COMMIT` that failed) keeps them too, without a verdict on the file: the read-only opens
+/// say that the service will try to remove them, and the writer thread's first maintenance pass tries again. Such an
+/// error was taken as damage and remembered for the whole run. It is recorded for the writer thread's status, which the
+/// host logs ([`KeptWhy::NotRemoved`], security review 632e-lasting-1).
+fn remove_statistics(
+    conn: Connection,
+    path: &Path,
+    flags: OpenFlags,
+    version: i64,
+) -> Result<Removal, DbError> {
+    match drop_statistics(&conn, version, true) {
+        Ok(_) => {}
+        Err(DbError::DamagedStatistics { .. }) => return Ok(Removal::Kept(conn)),
+        Err(e) if is_transient(&e) => {
+            let why = KeptWhy::NotRemoved {
+                error: e.to_string(),
+                brief: is_brief(&e),
+            };
+            note_kept(&conn, Some(KeptStatistics { why, version: None }));
+            return Ok(Removal::Kept(conn));
+        }
+        Err(e) => return Err(e),
+    }
+    keep_logs_on_close(&conn)?;
+    conn.close().map_err(|(_, e)| DbError::Sqlite(e))?;
+    Ok(Removal::Dropped(connect(path, flags)?))
+}
+
+/// Item 632 (BC-3809): drops the planner statistics written into the store of the writer's connection `conn` while it
+/// runs (an administrator's `ANALYZE`, or a SQLite tool that runs `PRAGMA optimize` when it closes), and returns the
+/// tables dropped (`None`: nothing tried, `conn` holds a transaction). The writer's open removes those it finds at
+/// start, but SQLite gives the statistics to every connection that loads the schema afterwards: each read-only open
+/// refused the store until the next start, and the writer's connection, which reloads its schema when another
+/// connection changes it, planned with them.
+///
+/// A query of `sqlite_schema` on `conn` comes first (one per maintenance pass); only when it finds a table under a
+/// name that starts with `sqlite_stat` does a second connection to the same file check the store as a writing open
+/// does ([`check`], [`planner_statistics`]) and drop the tables ([`drop_statistics`]). The drop from another connection
+/// changes the schema under `conn`, which loads it again, without statistics, at its next statement. The second
+/// connection closes without a checkpoint or a delete of the log files ([`keep_logs_on_close`]). Nothing is done while
+/// `conn` holds a transaction (the drop would wait for it): the next pass tries again. A file refused by the check
+/// (another object, a table under such a name that is not planner statistics) or by `PRAGMA quick_check`
+/// ([`DbError::DamagedStatistics`]) is left unchanged, and the error is returned; the writer thread remembers it until
+/// the file changes (review plannerstats-3).
+pub fn remove_new_statistics(conn: &Connection) -> Result<Option<Vec<&'static str>>, DbError> {
+    if !conn.is_autocommit() {
+        return Ok(None);
+    }
+    let named: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type = 'table' \
+         AND name LIKE 'sqlite\\_stat%' ESCAPE '\\'",
+        [],
+        |r| r.get(0),
+    )?;
+    if named == 0 {
+        note_kept(conn, None);
+        return Ok(Some(Vec::new()));
+    }
+    let path = match conn.path() {
+        Some(path) if !path.is_empty() => Path::new(path),
+        _ => return Ok(Some(Vec::new())),
+    };
+    let other = connect(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    keep_logs_on_close(&other)?;
+    let found = check(&other)?;
+    let dropped = if found.is_empty() {
+        found
+    } else {
+        drop_statistics(&other, SCHEMA_VERSION, false)?
+    };
+    other.close().map_err(|(_, e)| DbError::Sqlite(e))?;
+    Ok(Some(dropped))
+}
+
+/// `PRAGMA quick_check` runs of [`drop_statistics`] in this process (tests: the writer thread remembers a refusal).
+#[cfg(test)]
+pub(crate) static QUICK_CHECKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drops the planner statistics tables of the file of `conn` (schema `version`) in one transaction and returns them.
+/// Inside the transaction (`BEGIN IMMEDIATE`, so no other connection writes meanwhile) it checks the file again as
+/// [`check_objects`] does, runs `PRAGMA quick_check`, drops the tables, and checks that no row of `sqlite_schema` is
+/// left under a name that starts with `sqlite_stat` before it commits. A check that refuses the file, or a row left,
+/// rolls back with the check's error (a schema mismatch for a row left); a `quick_check` that reports damage rolls back
+/// with [`DbError::DamagedStatistics`] and records the message ([`note_kept`]). The file is then unchanged.
+///
+/// Item 632 (BC-3808, review findings 632-correctness-1 and 632-robustness-1): [`planner_statistics`] compares only
+/// the rows of `sqlite_schema`, and two root pages pass it that are not the table's own: a free page (the drop freed
+/// it a second time, and `integrity_check` then failed with "2nd reference to page"; a later allocation could give the
+/// page to two B-trees) and a pointer-map page of the store's incremental auto-vacuum (page 2 and every (page size /
+/// 5 + 1) pages after it: the drop failed with "database disk image is malformed"). The check reads every page once:
+/// about 2 ms per MiB with the file in the OS cache (204 to 212 ms for 107 MiB, SQLite 3.50.4, 2026-12-29), and it runs
+/// only when a file holds statistics: at a writing open, and in the writer's maintenance pass until a refusal, which
+/// the writer thread then remembers until another connection changes the file (review plannerstats-3). Review
+/// plannerstats-1: the check of the rows ran before `BEGIN IMMEDIATE` only, and nothing checked that the drops removed
+/// the rows; both are done here.
+///
+/// `own`: `conn` is the writing open's connection, which goes on as the writer's: the damage is recorded with its
+/// `PRAGMA data_version`, read inside the transaction of the check ([`KeptStatistics::version`]).
+///
+/// Review 632-memory-1 (BC-3933): only a check that completed and found damage gives
+/// [`DbError::DamagedStatistics`]; a check that failed or could not read a page gives its SQLite error
+/// ([`check_verdict`]), which records nothing and is tried again.
+fn drop_statistics(
+    conn: &Connection,
+    version: i64,
+    own: bool,
+) -> Result<Vec<&'static str>, DbError> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let stored: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if stored != version {
+        return Err(DbError::UnsupportedVersion(stored));
+    }
+    let found = check_objects(&tx, version)?;
+    let Some(first) = found.first().copied() else {
+        return Ok(found);
+    };
+    #[cfg(test)]
+    QUICK_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let answer = tx.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0));
+    let page_size: i64 = tx.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    if let Some(damage) = check_verdict(answer, page_size)? {
+        let at = if own { data_version(&tx).ok() } else { None };
+        drop(tx);
+        let check = capped(&damage);
+        note_kept(
+            conn,
+            Some(KeptStatistics {
+                why: KeptWhy::Damaged {
+                    table: first,
+                    check: check.clone(),
+                },
+                version: at,
+            }),
+        );
+        return Err(DbError::DamagedStatistics {
+            table: first,
+            check,
+        });
+    }
+    for name in &found {
+        tx.execute_batch(&format!("DROP TABLE {name}"))?;
+    }
+    let left: i64 = tx.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'sqlite\\_stat%' ESCAPE '\\' \
+         OR tbl_name LIKE 'sqlite\\_stat%' ESCAPE '\\'",
+        [],
+        |r| r.get(0),
+    )?;
+    if left != 0 {
+        return Err(DbError::SchemaMismatch(first.to_owned()));
+    }
+    tx.commit()?;
+    note_kept(conn, None);
+    Ok(found)
+}
+
+/// Refuses a connection whose file holds the planner statistics `found` ([`PLANNER_STATISTICS`]): with the message of
+/// the `PRAGMA quick_check` that kept them when a writer of this process kept them ([`kept_statistics`]).
+fn refuse_statistics(conn: &Connection, found: &[&'static str]) -> Result<(), DbError> {
+    match (
+        found.first().copied(),
+        kept_statistics(conn).map(|kept| kept.why),
+    ) {
+        (Some(table), Some(KeptWhy::Damaged { check, .. })) => {
+            Err(DbError::DamagedStatistics { table, check })
+        }
+        (Some(name), _) => Err(DbError::PlannerStatistics(name)),
+        (None, _) => Ok(()),
+    }
 }
 
 /// Opens a Perfy database of an older schema version (at most this build's) for the migration
@@ -372,8 +915,7 @@ pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
         Access::ReadWrite => OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         Access::ReadOnly => OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     };
-    let conn = Connection::open_with_flags(path, flags)?;
-    harden(&conn)?;
+    let mut conn = connect(path, flags)?;
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(DbError::ForeignDatabase(app));
@@ -382,7 +924,18 @@ pub fn open_older(path: &Path, access: Access) -> Result<Connection, DbError> {
     if !(0..=SCHEMA_VERSION).contains(&version) {
         return Err(DbError::UnsupportedVersion(version));
     }
-    check_objects(&conn, version)?;
+    let found = check_objects(&conn, version)?;
+    if access == Access::ReadWrite && !found.is_empty() {
+        conn = match remove_statistics(conn, path, flags, version)? {
+            Removal::Dropped(conn) => {
+                refuse_statistics(&conn, &check_objects(&conn, version)?)?;
+                conn
+            }
+            Removal::Kept(conn) => conn,
+        };
+    } else {
+        refuse_statistics(&conn, &found)?;
+    }
     match access {
         Access::ReadWrite => {
             conn.pragma_update(None, "synchronous", "FULL")?;
@@ -579,21 +1132,48 @@ pub(crate) fn commit_or_roll_back(conn: &Connection) -> rusqlite::Result<()> {
     })
 }
 
-/// The schema objects (type, name, SQL text) of a connection, sorted by name; SQLite's own objects and
-/// automatic indexes are left out.
+/// The schema objects (type, name, SQL text) of a connection, sorted by name; the automatic indexes of the UNIQUE
+/// constraints are left out (named `sqlite_autoindex_*`, without SQL text: SQLite builds them from the table's text,
+/// which is compared, and refuses such an entry that matches no constraint as an orphan index). Every other object is
+/// listed, SQLite's own tables included. Item 632 (BC-3801): every name that starts with `sqlite_` was left out, so a
+/// file could hold, besides the planner statistics ([`PLANNER_STATISTICS`]), an index with its own SQL text under such
+/// a name (written with `writable_schema`) that SQLite loads and plans with, and the check did not see it.
 fn schema_objects(conn: &Connection) -> Result<Vec<(String, String, String)>, DbError> {
-    let mut statement = conn.prepare(
-        "SELECT type, name, coalesce(sql, '') FROM sqlite_schema \
-         WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
-    )?;
+    Ok(objects_of(&schema_rows(conn)?))
+}
+
+/// The schema objects among `rows`, as [`schema_objects`] lists them.
+fn objects_of(rows: &[SchemaRow]) -> Vec<(String, String, String)> {
+    rows.iter()
+        .filter(|(_, name, _, _, sql)| {
+            !(sql.is_none() && name.to_ascii_lowercase().starts_with("sqlite_autoindex_"))
+        })
+        .map(|(kind, name, _, _, sql)| {
+            (kind.clone(), name.clone(), sql.clone().unwrap_or_default())
+        })
+        .collect()
+}
+
+/// Every row of `sqlite_schema`, sorted by name: read once per check for both [`objects_of`] and
+/// [`planner_statistics`].
+fn schema_rows(conn: &Connection) -> Result<Vec<SchemaRow>, DbError> {
+    let mut statement = conn
+        .prepare("SELECT type, name, tbl_name, rootpage, sql FROM sqlite_schema ORDER BY name")?;
     let rows = statement
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([], |r| {
+            let root = match r.get_ref(3)? {
+                ValueRef::Integer(i) => Some(i),
+                _ => None,
+            };
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, root, r.get(4)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-/// Accepts the database only if it is Perfy's, of this schema version, with exactly this build's schema.
-fn check(conn: &Connection) -> Result<(), DbError> {
+/// Accepts the database only if it is Perfy's, of this schema version, with exactly this build's schema, planner
+/// statistics aside; returns the planner statistics tables it holds ([`check_objects`]).
+fn check(conn: &Connection) -> Result<Vec<&'static str>, DbError> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(DbError::ForeignDatabase(app));
@@ -631,14 +1211,20 @@ fn expected_objects(version: i64) -> Result<&'static [(String, String, String)],
     Ok(kept.get_or_init(|| built))
 }
 
-/// The application id is Perfy's and the schema objects are exactly those of `version`.
-fn check_objects(conn: &Connection, version: i64) -> Result<(), DbError> {
+/// The application id is Perfy's and the schema objects are exactly those of `version`, besides the planner statistics
+/// tables ([`PLANNER_STATISTICS`]), which it returns: the caller removes or refuses them.
+fn check_objects(conn: &Connection, version: i64) -> Result<Vec<&'static str>, DbError> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(DbError::ForeignDatabase(app));
     }
     let expected = expected_objects(version)?;
-    let actual = schema_objects(conn)?;
+    let rows = schema_rows(conn)?;
+    let found = planner_statistics(&rows);
+    let mut actual = objects_of(&rows);
+    actual.retain(|(kind, name, _)| {
+        !(kind == "table" && found.iter().any(|(stored, _)| name == stored))
+    });
     if actual.as_slice() != expected {
         let name = actual
             .iter()
@@ -648,7 +1234,59 @@ fn check_objects(conn: &Connection, version: i64) -> Result<(), DbError> {
             .unwrap_or_else(|| "the list of schema objects".to_owned());
         return Err(DbError::SchemaMismatch(name));
     }
-    Ok(())
+    Ok(found.into_iter().map(|(_, known)| known).collect())
+}
+
+/// Item 632: writes into the store at `path`, through a connection without the lockdown, the planner statistics an
+/// `ANALYZE` leaves (`sqlite_stat1`, and `sqlite_stat4` in this STAT4 build) and a `sqlite_stat1` row for each end
+/// index (`episode_end`, `workload_session_end`) that marks it `unordered` over 10,000,000 rows: SQLite then never
+/// uses the index for a range or an order, so a search on the end scans its table and sorts it.
+#[cfg(test)]
+pub(crate) fn plant_unordered_end_statistics(path: &Path) {
+    let raw = Connection::open(path).expect("raw");
+    raw.execute_batch(
+        "ANALYZE;
+         DELETE FROM sqlite_stat1 WHERE idx IN ('episode_end', 'workload_session_end');
+         INSERT INTO sqlite_stat1 (tbl, idx, stat) VALUES
+             ('episode', 'episode_end', '10000000 1 unordered'),
+             ('workload_session', 'workload_session_end', '10000000 1 unordered');",
+    )
+    .expect("statistics");
+}
+
+/// Three plants of genuine statistics tables (the text `ANALYZE` stores) on a page they do not own, which
+/// `PRAGMA quick_check` finds and the rows of `sqlite_schema` do not show: the pointer-map page 2 of the incremental
+/// auto-vacuum, a free page, and a page inside the B-tree of `job_state` (not its root).
+#[cfg(test)]
+pub(crate) const STATISTICS_ON_PAGES_NOT_THEIR_OWN: [&str; 3] = [
+    "PRAGMA writable_schema = ON;
+     INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES ('table', 'sqlite_stat1',
+         'sqlite_stat1', 2, 'CREATE TABLE sqlite_stat1(tbl,idx,stat)');",
+    // The filler's pages stay in the file, free (incremental auto-vacuum); the last one is a leaf of it.
+    "CREATE TABLE filler (x BLOB);
+     INSERT INTO filler WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+         SELECT zeroblob(3000) FROM n;
+     DROP TABLE filler;
+     PRAGMA writable_schema = ON;
+     INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) SELECT 'table', 'sqlite_stat1',
+         'sqlite_stat1', page_count, 'CREATE TABLE sqlite_stat1(tbl,idx,stat)' FROM pragma_page_count();",
+    // The last page is one of the pages of `job_state` or of its index, not their root.
+    "INSERT INTO job_state (name, done_until)
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         SELECT printf('filler/%04d/%s', i, hex(zeroblob(100))), i FROM n;
+     PRAGMA writable_schema = ON;
+     INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) SELECT 'table', 'sqlite_stat1',
+         'sqlite_stat1', page_count, 'CREATE TABLE sqlite_stat1(tbl,idx,stat)' FROM pragma_page_count();",
+];
+
+/// Sets or clears the read-only attribute of the file at `path`: a connection opened for writing afterwards is opened
+/// read-only by SQLite: its `BEGIN IMMEDIATE` and `PRAGMA quick_check` succeed and its first write (the `DROP` of the
+/// removal) fails with SQLITE_READONLY, while connections already open keep writing.
+#[cfg(test)]
+pub(crate) fn set_read_only(path: &Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).expect("permissions");
 }
 
 #[cfg(test)]
@@ -925,6 +1563,497 @@ mod tests {
             open(&path, Access::ReadOnly),
             Err(DbError::SchemaMismatch(_))
         ));
+    }
+
+    /// The planner statistics tables the file at `path` holds, read without the lockdown.
+    fn statistics_tables(path: &Path) -> Vec<String> {
+        let raw = Connection::open(path).expect("raw");
+        let mut stmt = raw
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE name LIKE 'sqlite\\_stat%' ESCAPE '\\' ORDER BY name",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("names")
+    }
+
+    /// Item 632 (BC-3800): a writing open, the migration's included, removes the planner statistics an `ANALYZE` left
+    /// in a Perfy file (`sqlite_stat1` and `sqlite_stat4`), so that no connection opened after it plans with them.
+    #[test]
+    fn a_writing_open_removes_the_planner_statistics() {
+        let remaining = [false, true].map(|older| {
+            let dir = TestDir::new("db-statistics-removed");
+            let path = dir.join("perfy.db");
+            drop(open(&path, Access::ReadWrite).expect("create"));
+            plant_unordered_end_statistics(&path);
+            let opened = if older {
+                open_older(&path, Access::ReadWrite)
+            } else {
+                open(&path, Access::ReadWrite)
+            };
+            drop(opened.expect("writing open"));
+            statistics_tables(&path)
+        });
+        assert_eq!(remaining, [Vec::<String>::new(), Vec::new()]);
+    }
+
+    /// Item 632 (BC-3800): a read-only open, the migration's included, refuses a Perfy file that holds planner
+    /// statistics with its own reason, and leaves them in the file.
+    #[test]
+    fn a_reading_open_refuses_the_planner_statistics() {
+        let dir = TestDir::new("db-statistics-refused");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        plant_unordered_end_statistics(&path);
+        let reason = |r: Result<Connection, DbError>| r.err().map(|e| e.to_string());
+        let refusal = Some(
+            "the file holds SQLite planner statistics (sqlite_stat1); the running Perfy service will try to remove \
+             them from its store within about a minute, or an hour after a failed try; they change how the store's \
+             queries search it; the service's log (%ProgramData%\\Perfy\\logs) says why a try failed; a service that \
+             is not running will try the next time it starts; when PRAGMA quick_check finds the file damaged, the \
+             service keeps them, goes on recording, and writes the check's first message and what to do to its log; \
+             to read a damaged store again, in a terminal opened as administrator (not File Explorer), stop Perfy, \
+             move perfy.db, perfy.db-wal and perfy.db-shm out of its folder, copy any backup in as perfy.db, start \
+             Perfy (with no backup, Perfy will create a new, empty store)"
+                .to_owned(),
+        );
+        assert_eq!(
+            (
+                reason(open(&path, Access::ReadOnly)),
+                reason(open_older(&path, Access::ReadOnly)),
+                statistics_tables(&path)
+            ),
+            (
+                refusal.clone(),
+                refusal,
+                vec!["sqlite_stat1".to_owned(), "sqlite_stat4".to_owned()]
+            )
+        );
+    }
+
+    /// Item 632: a file refused for another reason (a foreign application id, a newer version, a foreign object)
+    /// keeps its planner statistics: a writing open removes them only from a Perfy file whose schema is otherwise
+    /// exact.
+    #[test]
+    fn a_refused_file_keeps_its_planner_statistics() {
+        let kept = [
+            "PRAGMA application_id = 7;",
+            "PRAGMA user_version = 4;",
+            "CREATE TABLE extra (x INTEGER);",
+        ]
+        .map(|change| {
+            let dir = TestDir::new("db-statistics-kept");
+            let path = dir.join("perfy.db");
+            drop(open(&path, Access::ReadWrite).expect("create"));
+            plant_unordered_end_statistics(&path);
+            Connection::open(&path)
+                .expect("raw")
+                .execute_batch(change)
+                .expect("change");
+            let refused = open(&path, Access::ReadWrite).is_err();
+            (refused, statistics_tables(&path).len())
+        });
+        assert_eq!(kept, [(true, 2); 3]);
+    }
+
+    /// Item 632 (BC-3808): a table planted under a planner statistics name (with `writable_schema`) that is not the
+    /// table `ANALYZE` writes is a foreign object: every writing open, every read-only open and the writer's removal
+    /// at run time refuse the file as a schema mismatch, and the file is left as it was. A virtual table (its drop
+    /// failed with "no such module", so the service stopped at every start while the read-only opens said that it
+    /// would remove the table), an ordinary table on another table's root page, and an ordinary table whose automatic
+    /// index has that root page (each drop freed the pages of `episode`). Review plannerstats-1: a table whose text
+    /// names it in capitals and one whose table name is in capitals (each drop freed its page and committed, the row
+    /// left in `sqlite_schema`). Review plannerstats-2: a table with a foreign-key clause, deferred or on itself, and
+    /// one without a `tbl` column (each drop failed, and the read-only opens promised the removal). `sqlite_stat3`,
+    /// which this SQLite neither writes nor reads.
+    #[test]
+    fn a_table_under_a_statistics_name_that_does_not_own_its_pages_is_refused() {
+        // A table `x` with the rows of a statistics table, renamed in `sqlite_schema` with the given text.
+        let renamed = |name: &str, table: &str, text: &str| {
+            format!(
+                "CREATE TABLE x (tbl, idx, stat);
+                 INSERT INTO x VALUES ('episode', 'episode_end', '10000000 1 unordered');
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET name = '{name}', tbl_name = '{table}', sql = '{text}' WHERE name = 'x';"
+            )
+        };
+        let plant = [
+            "PRAGMA writable_schema = ON;
+             INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) VALUES ('table', 'sqlite_stat1',
+                 'sqlite_stat1', 0, 'CREATE VIRTUAL TABLE sqlite_stat1 USING nosuch(tbl, idx, stat)');"
+                .to_owned(),
+            "PRAGMA writable_schema = ON;
+             INSERT INTO sqlite_schema (type, name, tbl_name, rootpage, sql) SELECT 'table', 'sqlite_stat1',
+                 'sqlite_stat1', rootpage, 'CREATE TABLE sqlite_stat1(tbl,idx,stat)'
+                 FROM sqlite_schema WHERE name = 'episode';"
+                .to_owned(),
+            "CREATE TABLE x (tbl, idx, stat, UNIQUE (tbl));
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET name = 'sqlite_stat1', tbl_name = 'sqlite_stat1',
+                 sql = 'CREATE TABLE sqlite_stat1 (tbl, idx, stat, UNIQUE (tbl))' WHERE name = 'x';
+             UPDATE sqlite_schema SET name = 'sqlite_autoindex_sqlite_stat1_1', tbl_name = 'sqlite_stat1',
+                 rootpage = (SELECT rootpage FROM sqlite_schema WHERE name = 'episode')
+                 WHERE name = 'sqlite_autoindex_x_1';"
+                .to_owned(),
+            renamed(
+                "sqlite_stat1",
+                "sqlite_stat1",
+                "CREATE TABLE SQLITE_STAT1(tbl,idx,stat)",
+            ),
+            renamed(
+                "sqlite_stat1",
+                "SQLITE_STAT1",
+                "CREATE TABLE sqlite_stat1(tbl,idx,stat)",
+            ),
+            renamed(
+                "sqlite_stat1",
+                "sqlite_stat1",
+                "CREATE TABLE sqlite_stat1(tbl, idx, stat, FOREIGN KEY(tbl) REFERENCES nosuch(k) DEFERRABLE \
+                 INITIALLY DEFERRED)",
+            ),
+            renamed(
+                "sqlite_stat1",
+                "sqlite_stat1",
+                "CREATE TABLE sqlite_stat1(tbl, idx, stat, FOREIGN KEY(idx) REFERENCES sqlite_stat1(tbl))",
+            ),
+            renamed(
+                "sqlite_stat1",
+                "sqlite_stat1",
+                "CREATE TABLE sqlite_stat1(tb,idx,stat)",
+            ),
+            renamed(
+                "sqlite_stat3",
+                "sqlite_stat3",
+                "CREATE TABLE sqlite_stat3(tbl,idx,neq,nlt,ndlt,sample)",
+            ),
+        ];
+        let outcomes = plant.map(|change| {
+            let dir = TestDir::new("db-statistics-not-owned");
+            let path = dir.join("perfy.db");
+            drop(open(&path, Access::ReadWrite).expect("create"));
+            Connection::open(&path)
+                .expect("raw")
+                .execute_batch(&change)
+                .expect("plant");
+            let before = std::fs::read(&path).expect("file");
+            let reason = |r: Result<Connection, DbError>| r.err().map(|e| e.to_string());
+            let writing = reason(open(&path, Access::ReadWrite));
+            let reading = reason(open(&path, Access::ReadOnly));
+            let removal = remove_new_statistics(&Connection::open(&path).expect("raw"))
+                .err()
+                .map(|e| e.to_string());
+            let unchanged = std::fs::read(&path).expect("file") == before;
+            let refused = |name: &str| Some(format!("schema differs from this build at {name}"));
+            let named = if change.contains("sqlite_stat3") {
+                "sqlite_stat3"
+            } else {
+                "sqlite_stat1"
+            };
+            (
+                writing == refused(named),
+                reading == refused(named),
+                removal == refused(named),
+                unchanged,
+            )
+        });
+        assert_eq!(outcomes, [(true, true, true, true); 9]);
+    }
+
+    /// Item 632, review plannerstats-1: the texts [`planner_statistics`] accepts are those this build's `ANALYZE`
+    /// stores, byte for byte, so that the statistics an administrator's `ANALYZE` writes are removed and not refused.
+    #[test]
+    fn the_accepted_statistics_texts_are_those_analyze_stores() {
+        let dir = TestDir::new("db-statistics-texts");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        let raw = Connection::open(&path).expect("raw");
+        raw.execute_batch("ANALYZE").expect("analyze");
+        let mut stmt = raw
+            .prepare(
+                "SELECT name, sql FROM sqlite_schema WHERE name LIKE 'sqlite\\_stat%' ESCAPE '\\' ORDER BY name",
+            )
+            .expect("prepare");
+        let stored: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("texts");
+        let accepted: Vec<(String, String)> = PLANNER_STATISTICS
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+            .collect();
+        assert_eq!(stored, accepted);
+    }
+
+    /// Item 632, review findings 632-correctness-1 and 632-robustness-1 (BC-3808): statistics tables on a page they
+    /// do not own (their drop failed with "database disk image is malformed", freed a free page a second time, or
+    /// freed a page that another tree still uses) are never dropped: the `PRAGMA quick_check` before the drop finds
+    /// the damage, and the file is left as it was. Review plannerstats-4 (BC-3934): the writing open then goes on
+    /// with them (it refused the file, so the service stopped at every start and recorded nothing), and the read-only
+    /// opens and the writer's removal refuse with the damage and the check's message.
+    #[test]
+    fn statistics_on_a_page_they_do_not_own_are_kept_and_the_writing_open_goes_on() {
+        let outcomes = STATISTICS_ON_PAGES_NOT_THEIR_OWN.map(|change| {
+            let dir = TestDir::new("db-statistics-damaged");
+            let path = dir.join("perfy.db");
+            drop(open(&path, Access::ReadWrite).expect("create"));
+            Connection::open(&path)
+                .expect("raw")
+                .execute_batch(change)
+                .expect("plant");
+            let before = std::fs::read(&path).expect("file");
+            let damaged = |r: &DbError| {
+                matches!(r, DbError::DamagedStatistics { table: "sqlite_stat1", check } if !check.is_empty())
+            };
+            let writing = open(&path, Access::ReadWrite).map(drop).map_err(|e| e.to_string());
+            let reading = open(&path, Access::ReadOnly).err().is_some_and(|e| damaged(&e));
+            let removal = remove_new_statistics(&Connection::open(&path).expect("raw"))
+                .err()
+                .is_some_and(|e| damaged(&e));
+            let unchanged = std::fs::read(&path).expect("file") == before;
+            (writing, reading, removal, unchanged, statistics_tables(&path))
+        });
+        let kept = (Ok(()), true, true, true, vec!["sqlite_stat1".to_owned()]);
+        assert_eq!(outcomes, [kept.clone(), kept.clone(), kept]);
+    }
+
+    /// Review plannerstats-4 (BC-3934): the read-only refusal of a store whose statistics the writer kept names the
+    /// damage, the check's first message, and what the reader can do; a read-only open of a store whose writer runs
+    /// in another process (an administrator command) says that a damaged file keeps them.
+    #[test]
+    fn the_refusal_of_kept_statistics_names_the_damage_and_what_to_do() {
+        let dir = TestDir::new("db-statistics-damaged-reason");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        Connection::open(&path)
+            .expect("raw")
+            .execute_batch(STATISTICS_ON_PAGES_NOT_THEIR_OWN[1])
+            .expect("plant");
+        let other_process = open(&path, Access::ReadOnly).err().map(|e| e.to_string());
+        let writer = open(&path, Access::ReadWrite).expect("writing open");
+        let check = match kept_statistics(&writer).map(|kept| kept.why) {
+            Some(KeptWhy::Damaged { check, .. }) => check,
+            _ => String::new(),
+        };
+        let reason = open(&path, Access::ReadOnly).err().map(|e| e.to_string());
+        let expected = format!(
+            "in a terminal opened as administrator (not File Explorer), stop Perfy, move perfy.db, perfy.db-wal and \
+             perfy.db-shm out of its folder, copy any backup in as perfy.db, start Perfy (with no backup, Perfy will \
+             create a new, empty store); the file is damaged and holds SQLite planner statistics (sqlite_stat1), \
+             which change how the store's queries search it: the Perfy service (perfy-collector) keeps them and goes \
+             on recording; its log (%ProgramData%\\Perfy\\logs) gives the commands; PRAGMA quick_check: \"{check}\""
+        );
+        assert_eq!(
+            (
+                other_process.is_some_and(|e| {
+                    e.contains(
+                        "when PRAGMA quick_check finds the file damaged, the service keeps them",
+                    )
+                }),
+                check.is_empty(),
+                reason,
+            ),
+            (true, false, Some(expected))
+        );
+    }
+
+    /// Review plannerstats-4: the kept statistics of at most [`KEPT_STORES_MAX`] store files are remembered, the
+    /// oldest forgotten first, and a store whose removal succeeds is forgotten.
+    #[test]
+    fn the_kept_statistics_remember_at_most_their_bound() {
+        let dir = TestDir::new("db-statistics-kept-bound");
+        let conns: Vec<Connection> = (0..=KEPT_STORES_MAX)
+            .map(|i| {
+                let conn = Connection::open(dir.join(&format!("s{i}.db"))).expect("open");
+                note_kept(
+                    &conn,
+                    Some(KeptStatistics {
+                        why: KeptWhy::Damaged {
+                            table: "sqlite_stat1",
+                            check: "damaged".to_owned(),
+                        },
+                        version: None,
+                    }),
+                );
+                conn
+            })
+            .collect();
+        note_kept(&conns[KEPT_STORES_MAX], None);
+        let remembered: Vec<bool> = conns.iter().map(|c| kept_statistics(c).is_some()).collect();
+        let mut expected = vec![true; KEPT_STORES_MAX + 1];
+        expected[0] = false;
+        expected[KEPT_STORES_MAX] = false;
+        assert_eq!(remembered, expected);
+    }
+
+    /// Review 632-memory-1 (BC-3933): a `PRAGMA quick_check` answer is damage only when the check completed; a page it
+    /// could not read (the three reports of the bundled `sqlite3.c`) and a statement that failed are SQLite errors,
+    /// which the removal tries again ([`is_transient`]). Security review 632e-ptrmap-1: a pointer-map entry that did not
+    /// read is damage only for the key of a pointer-map page (with pages of 4,096 bytes: 2, 822, 1642...).
+    #[test]
+    fn a_check_that_could_not_read_a_page_is_tried_again_and_not_damage() {
+        let ioerr = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_READ),
+                None,
+            )
+        };
+        let answers = [
+            Ok("ok".to_owned()),
+            Ok("*** in database main ***\nmax rootpage (86) disagrees with header (43)".to_owned()),
+            Ok(
+                "*** in database main ***\nTree 5 page 7: unable to get the page. error code=266"
+                    .to_owned(),
+            ),
+            Ok(
+                "*** in database main ***\nTree 5 page 7: unable to get the page. error code=7"
+                    .to_owned(),
+            ),
+            Ok(
+                "*** in database main ***\nTree 5 page 7: unable to get the page. error code=11"
+                    .to_owned(),
+            ),
+            Ok("*** in database main ***\nfailed to get page 9".to_owned()),
+            Ok("*** in database main ***\nFailed to read ptrmap key=2".to_owned()),
+            Ok("*** in database main ***\nFailed to read ptrmap key=822".to_owned()),
+            Ok("*** in database main ***\nFailed to read ptrmap key=823".to_owned()),
+            Err(ioerr()),
+        ];
+        let outcomes = answers.map(|answer| match check_verdict(answer, 4096) {
+            Ok(None) => "sound",
+            Ok(Some(_)) => "damage",
+            Err(e) if is_transient(&e) => "tried again",
+            Err(_) => "remembered",
+        });
+        assert_eq!(
+            outcomes,
+            [
+                "sound",
+                "damage",
+                "tried again",
+                "tried again",
+                "damage",
+                "tried again",
+                "damage",
+                "damage",
+                "tried again",
+                "tried again"
+            ]
+        );
+    }
+
+    /// Review 632-memory-1 (BC-3933): a writing open whose removal fails with a SQLite error (here the file is
+    /// read-only, so the `DROP` after a sound check fails with SQLITE_READONLY) keeps the statistics without
+    /// a verdict on the file, records the error for the writer thread's status, and the read-only opens say that the
+    /// service will try to remove them, which its first maintenance pass does. The open failed with that error before,
+    /// and a check that could not read a page was remembered as damage for the whole run.
+    #[test]
+    fn a_writing_open_whose_removal_fails_keeps_the_statistics_and_their_error() {
+        let dir = TestDir::new("db-statistics-removal-fails");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        plant_unordered_end_statistics(&path);
+        set_read_only(&path, true);
+        let writer = open(&path, Access::ReadWrite);
+        let remembered = writer.as_ref().ok().and_then(kept_statistics);
+        let reading = open(&path, Access::ReadOnly).err();
+        let opened = writer.map(drop).map_err(|e| e.to_string());
+        set_read_only(&path, false);
+        assert_eq!(
+            (
+                opened,
+                remembered,
+                reading.is_some_and(|e| matches!(e, DbError::PlannerStatistics("sqlite_stat1")))
+            ),
+            (
+                Ok(()),
+                Some(KeptStatistics {
+                    why: KeptWhy::NotRemoved {
+                        error: "SQLite: attempt to write a readonly database".to_owned(),
+                        brief: false,
+                    },
+                    version: None,
+                }),
+                true
+            )
+        );
+    }
+
+    /// The plan of a search of the episodes by their end, on `conn`, after a statement that reads the file (an
+    /// `EXPLAIN` does not: the schema it plans with is the one `conn` holds, and a statement that reads loads the
+    /// schema again when another connection changed it).
+    fn end_search_plan(conn: &Connection) -> Vec<String> {
+        conn.query_row("SELECT count(*) FROM episode", [], |r| r.get::<_, i64>(0))
+            .expect("read");
+        let mut stmt = conn
+            .prepare("EXPLAIN QUERY PLAN SELECT id FROM episode WHERE end_ts > ?1 ORDER BY end_ts LIMIT 10")
+            .expect("plan");
+        stmt.query_map([0], |r| r.get(3))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("detail")
+    }
+
+    /// Item 632 (BC-3809): planner statistics written into the store while the writer's connection is open (an
+    /// administrator's `ANALYZE`) are dropped by [`remove_new_statistics`] on that connection: the writer's own
+    /// connection plans the search by end on the end index again, and a read-only open, which refused the store
+    /// until the next start, opens it.
+    #[test]
+    fn statistics_written_while_the_writer_runs_are_removed() {
+        let dir = TestDir::new("db-statistics-at-run-time");
+        let path = dir.join("perfy.db");
+        let writer = open(&path, Access::ReadWrite).expect("writer");
+        plant_unordered_end_statistics(&path);
+        let planned_with = end_search_plan(&writer);
+        let refused = open(&path, Access::ReadOnly).err().map(|e| e.to_string());
+        let removed = remove_new_statistics(&writer).expect("removed");
+        let reading = open(&path, Access::ReadOnly).map(|_| ());
+        assert_eq!(
+            (
+                planned_with,
+                refused.is_some(),
+                removed,
+                end_search_plan(&writer),
+                reading.map_err(|e| e.to_string()),
+                statistics_tables(&path)
+            ),
+            (
+                vec![
+                    "SCAN episode".to_owned(),
+                    "USE TEMP B-TREE FOR ORDER BY".to_owned()
+                ],
+                true,
+                Some(vec!["sqlite_stat1", "sqlite_stat4"]),
+                vec!["SEARCH episode USING COVERING INDEX episode_end (end_ts>?)".to_owned()],
+                Ok(()),
+                Vec::<String>::new()
+            )
+        );
+    }
+
+    /// Item 632 (BC-3801): an index under a name reserved to SQLite (`sqlite_*`, written with `writable_schema`) is
+    /// a foreign object. The check left every such name out, so the file opened and SQLite planned with the index.
+    #[test]
+    fn an_index_under_a_reserved_name_is_refused() {
+        let dir = TestDir::new("db-reserved-index");
+        let path = dir.join("perfy.db");
+        drop(open(&path, Access::ReadWrite).expect("create"));
+        Connection::open(&path)
+            .expect("raw")
+            .execute_batch(
+                "CREATE INDEX hidden ON episode (start_ts);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET name = 'sqlite_hidden',
+                     sql = 'CREATE INDEX sqlite_hidden ON episode (start_ts)' WHERE name = 'hidden';",
+            )
+            .expect("hidden index");
+        let reason = open(&path, Access::ReadOnly).err().map(|e| e.to_string());
+        assert_eq!(
+            reason.as_deref(),
+            Some("schema differs from this build at sqlite_hidden")
+        );
     }
 
     #[test]

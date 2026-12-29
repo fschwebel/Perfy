@@ -42,8 +42,11 @@ version or a new schema step (§10).
   objects with three columns added to `quarantine` (`db::V3_COLUMNS`). `perfy-collector migrate`, and every host at
   its start, move an older file to v3 (§11).
 - A file is opened only if its application id is Perfy's, its `user_version` is this build's and its schema
-  objects (type, name, SQL text, SQLite's own objects left out) equal this build's exactly; anything else is
-  refused unchanged (`ForeignDatabase`, `UnsupportedVersion`, `SchemaMismatch`). The migration opens an older file
+  objects (type, name, SQL text; the automatic indexes without SQL text left out, every other object named
+  `sqlite_*` compared since item 632) equal this build's exactly; anything else is refused unchanged
+  (`ForeignDatabase`, `UnsupportedVersion`, `SchemaMismatch`), except SQLite's planner statistics (`sqlite_stat1` and
+  `sqlite_stat4`), which a writing open drops (or keeps in a damaged file) and a read-only open refuses (`PlannerStatistics`; item 632,
+  [storage.md §2](../design/storage.md#2-sqlite-build-and-connection-settings)). The migration opens an older file
   (`db::open_older`) only with the objects of its own version (v0 and v1: v1's). The golden
   `crates/perfy-store/tests/golden/schema-v3.sql` holds the objects; `schema-v2.sql` and `schema-v1.sql` stay as the
   references of v2 and v1 (checked against the objects a file of that version must have) and `schema-v0.sql` as that

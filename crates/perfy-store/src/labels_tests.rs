@@ -809,3 +809,94 @@ fn the_longest_sessions_statement_has_no_window_pass() {
         "{plan:?}"
     );
 }
+
+/// Review 634-tests-1 (BC-3745): no query of the store's shipped code measures a stored column with `length(`,
+/// which reads a TEXT whole (the rule in the doc of `entity_data!`): every size takes `octet_length`, from the
+/// record header. The scan reads each source file of the crate up to its test module (the `*_tests.rs` files and
+/// `testutil.rs` are test code); comments are skipped, and `length(?` measures a bound parameter, not a column.
+#[test]
+fn no_shipped_query_measures_a_stored_column_with_length() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+        .expect("src")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .collect();
+    files.sort();
+    let mut found = Vec::new();
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.ends_with("_tests.rs") || name == "testutil.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(path).expect("source");
+        found.extend(measured_lines(name, &text));
+    }
+    assert_eq!(found, Vec::<String>::new());
+}
+
+/// Review 633-length-scan-1: whether `line`, after the line `previous`, opens the file's test module: a
+/// `#[cfg(test)]` module named `tests` (any visibility). Another `#[cfg(test)]` module (a helper inside a shipped
+/// module, as in `writer.rs` and `capped.rs`) is not the end of the shipped code.
+fn opens_the_test_module(previous: &str, line: &str) -> bool {
+    let code = line.trim_start();
+    let code = code
+        .strip_prefix("pub(crate) ")
+        .or_else(|| code.strip_prefix("pub "))
+        .unwrap_or(code);
+    previous.trim() == "#[cfg(test)]"
+        && code.starts_with("mod tests")
+        && code.trim_end().ends_with('{')
+}
+
+/// The `name:line` of each line of the shipped part of `text` (up to the file's test module,
+/// [`opens_the_test_module`]) that measures a column with `length(`.
+fn measured_lines(name: &str, text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut previous = "";
+    for (n, line) in text.lines().enumerate() {
+        if opens_the_test_module(previous, line) {
+            break;
+        }
+        previous = line;
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        let mut rest = code;
+        while let Some(at) = rest.find("length(") {
+            let measured = !rest[..at].ends_with("octet_") && !rest[at..].starts_with("length(?");
+            if measured {
+                found.push(format!("{name}:{}", n + 1));
+            }
+            rest = &rest[at + "length(".len()..];
+        }
+    }
+    found
+}
+
+/// Review 633-length-scan-1: the scan of shipped code goes on after a `#[cfg(test)]` helper module that is not the
+/// file's test module, and stops at the test module.
+#[test]
+fn the_length_scan_goes_past_a_test_helper_module_and_stops_at_the_test_module() {
+    let source = "\
+mod held {
+    #[cfg(test)]
+    pub(crate) mod count {
+        const A: &str = \"SELECT 1\";
+    }
+}
+// length(commented)
+const SHIPPED: &str = \"SELECT sum(length(data)) FROM t\";
+const BOUND: &str = \"substr(name, 1, length(?1))\";
+const HEADER: &str = \"SELECT sum(octet_length(data)) FROM t\";
+#[cfg(test)]
+mod tests {
+    const B: &str = \"SELECT length(b)\";
+}
+";
+    assert_eq!(measured_lines("fixture.rs", source), ["fixture.rs:8"]);
+}

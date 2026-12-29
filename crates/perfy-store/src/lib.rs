@@ -14,6 +14,7 @@ pub mod catalogue;
 pub mod chunk;
 pub mod compact;
 pub mod crc32c;
+pub mod damaged_key;
 pub mod db;
 pub mod envelope;
 pub mod event;
@@ -24,6 +25,8 @@ pub mod interrupt;
 pub mod inventory;
 pub mod jobs;
 pub mod kept_blocks;
+#[cfg(test)]
+mod key_damage_tests;
 pub mod label_rollup;
 #[cfg(test)]
 pub(crate) mod label_rollup_reference;
@@ -57,6 +60,7 @@ pub mod system_event;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod ticks;
+pub(crate) mod typed;
 pub mod validity;
 pub mod view;
 pub mod writer;

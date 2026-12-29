@@ -190,6 +190,20 @@ pub fn kept_key(start: Timestamp, tick_count: u64) -> String {
     format!("{KEPT_PREFIX}{}/{tick_count}", start.micros())
 }
 
+/// The SQL expression of [`kept_key`] for the ticks row `t`, the prefix bound as `$prefix`: NULL, which names no row,
+/// when the row's start or tick count is not an integer (review 633-correctness-2, BC-3745). `typeof` takes the type
+/// from the record header; the concatenation of a text that a damaged file holds there (STRICT checks the types on
+/// write only) read it whole, once per row and per mark compared.
+macro_rules! kept_key_sql {
+    ($prefix:literal) => {
+        concat!(
+            "CASE WHEN typeof(t.block_start) = 'integer' AND typeof(t.tick_count) = 'integer' THEN ",
+            $prefix,
+            " || t.block_start || '/' || t.tick_count END"
+        )
+    };
+}
+
 /// A sealed block of the label group with seconds of an older version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingBlock {
@@ -199,6 +213,11 @@ pub struct PendingBlock {
 
 /// The sealed blocks of the label group that hold seconds labelled by a version below `version` (or without a
 /// version), newest first, without the blocks kept for `version`.
+///
+/// A ticks row whose start or tick count is not an integer, which only a damaged file holds (STRICT checks the types
+/// on write only), is left out (review 633-correctness-2, BC-3745): `typeof` takes the type from the record header,
+/// where the kept-mark key built from a text (`kept_key_sql!`) read it whole, and `get::<i64>` failed the whole read on
+/// a real. Such a block is not relabelled.
 pub fn pending_blocks(
     conn: &Connection,
     labels: &LabelSeries,
@@ -207,16 +226,17 @@ pub fn pending_blocks(
     let Some(q) = quantized_version(labels, version) else {
         return Ok(Vec::new());
     };
-    let mut st = conn.prepare(
+    let mut st = conn.prepare(concat!(
         "SELECT t.block_start, t.tick_count FROM raw_ticks t \
          JOIN raw_chunk s ON s.series = ?2 AND s.block_start = t.block_start \
          LEFT JOIN raw_chunk v ON v.series = ?3 AND v.block_start = t.block_start \
-         WHERE t.sample_group = ?1 AND s.valid_count > 0 \
+         WHERE t.sample_group = ?1 AND typeof(t.block_start) = 'integer' AND typeof(t.tick_count) = 'integer' \
+         AND s.valid_count > 0 \
          AND (v.id IS NULL OR v.min_value IS NULL OR v.min_value < ?4 OR v.valid_count < s.valid_count) \
-         AND NOT EXISTS (SELECT 1 FROM job_state j WHERE j.name = ?5 || t.block_start || '/' || t.tick_count \
-         AND j.done_until >= ?6) \
-         ORDER BY t.block_start DESC",
-    )?;
+         AND NOT EXISTS (SELECT 1 FROM job_state j WHERE j.name = ",
+        kept_key_sql!("?5"),
+        " AND j.done_until >= ?6) ORDER BY t.block_start DESC"
+    ))?;
     let rows = st.query_map(
         (
             i64::from(labels.group.0),
@@ -618,10 +638,10 @@ pub fn block_end(
     group: GroupId,
     start: Timestamp,
 ) -> rusqlite::Result<Timestamp> {
-    let next: Option<i64> = conn.query_row(
+    let next = conn.query_row(
         "SELECT min(block_start) FROM raw_ticks WHERE sample_group = ?1 AND block_start > ?2",
         (i64::from(group.0), start.micros()),
-        |r| r.get(0),
+        |r| crate::typed::time_at(r, 0),
     )?;
     let day_end = day_start(start).micros().saturating_add(DAY_US);
     let sealed = crate::seal::sealed_until(conn, group)?.map_or(day_end, Timestamp::micros);
@@ -736,12 +756,16 @@ fn key_bytes(values: &[rusqlite::types::ValueRef<'_>]) -> Vec<u8> {
 }
 
 /// What [`delete_replaced_rows`] did: the rows it deleted, the rows its searches read (each stored row that ends
-/// after the first run's start, once per table), and the most ids of rows to delete it held at once.
+/// after the first run's start, once per table), the most ids of rows to delete it held at once, and the steps of a
+/// full table scan and the sorts its searches ran (SQLite's statement counters; both 0 while the searches use the end
+/// index in its order, item 632).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct ReplacedRows {
     deleted: usize,
     read: usize,
     most_held: usize,
+    scan_steps: u64,
+    sorts: u64,
 }
 
 /// The rows of one batch of [`delete_replaced_rows`]: it reads at most this many rows, keeps the ids of those to
@@ -817,6 +841,11 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// entries are out of order (a damaged or crafted file), a batch could end before rows it had already read and the
 /// next batch read them again, without end, on the writer thread, which has no interrupt. With the check, each index
 /// entry is read at most once, so the pass ends whatever the file holds.
+///
+/// Item 632 (BC-3800): the batches read each row once only while both searches use the end index in its order. A
+/// `sqlite_stat1` row in the file that marks the index `unordered` made each search scan or sort its table, (rows /
+/// [`DELETE_BATCH`]) scans per rewrite; the opens keep planner statistics out of every connection
+/// ([`crate::db::PLANNER_STATISTICS`]), and [`ReplacedRows`] counts the scan steps and sorts of the searches.
 fn delete_replaced_rows(
     conn: &Connection,
     rewrite: &Rewrite,
@@ -954,6 +983,15 @@ fn delete_replaced_rows_in_batches(
                 break;
             }
         }
+        for search in [&same_end, &later_end] {
+            let count = |status| u64::try_from(search.get_status(status)).unwrap_or(0);
+            done.scan_steps = done
+                .scan_steps
+                .saturating_add(count(rusqlite::StatementStatus::FullscanStep));
+            done.sorts = done
+                .sorts
+                .saturating_add(count(rusqlite::StatementStatus::Sort));
+        }
     }
     Ok(done)
 }
@@ -1054,6 +1092,24 @@ fn row_spans_sql(table: &str, key: &[&str]) -> String {
     let key = key.join(", ");
     format!(
         "SELECT start_ts, end_ts, {key} FROM {table} WHERE end_ts > ?1 AND start_ts < ?2 ORDER BY end_ts LIMIT ?3"
+    )
+}
+
+/// Deletes the kept marks ([`kept_key`]) of the group's blocks that no longer exist (compacted, deleted by
+/// retention). Item 633 (BC-3745): a name longer than [`jobs::MAX_MARK_NAME_READ`] bytes is no kept mark and is left
+/// unread: `substr` of a stored TEXT reads it whole, up to 10^9 bytes (a CASE evaluates in order, and
+/// `octet_length` takes the length from the record header). A ticks row whose start or tick count is not an integer
+/// keeps no mark, and its text is not read (`kept_key_sql!`, review 633-correctness-2).
+fn delete_stale_kept_marks(conn: &Connection, group: GroupId) -> rusqlite::Result<usize> {
+    conn.execute(
+        concat!(
+            "DELETE FROM job_state WHERE CASE WHEN octet_length(name) > ?3 THEN 0 ELSE \
+             substr(name, 1, length(?1)) = ?1 AND NOT EXISTS (SELECT 1 FROM raw_ticks t \
+             WHERE t.sample_group = ?2 AND job_state.name = ",
+            kept_key_sql!("?1"),
+            ") END"
+        ),
+        (KEPT_PREFIX, i64::from(group.0), jobs::MAX_MARK_NAME_READ),
     )
 }
 
@@ -1211,11 +1267,7 @@ pub(crate) fn apply(
         }
     }
     // Kept marks of blocks that no longer exist (compacted, deleted by retention), and the block's own.
-    tx.execute(
-        "DELETE FROM job_state WHERE substr(name, 1, length(?1)) = ?1 AND NOT EXISTS (SELECT 1 FROM raw_ticks t \
-         WHERE t.sample_group = ?2 AND job_state.name = ?1 || t.block_start || '/' || t.tick_count)",
-        (KEPT_PREFIX, i64::from(rewrite.group.0)),
-    )?;
+    delete_stale_kept_marks(&tx, rewrite.group)?;
     let own = kept_key(start, tick_count);
     match rewrite.kept_for {
         Some(v) => {

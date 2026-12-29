@@ -1382,15 +1382,15 @@ pub fn empty_list_text(declined: usize) -> String {
 /// A day, µs.
 const DAY_US: i64 = 86_400_000_000;
 
-/// When Perfy started recording, from the store's oldest data per tier (`HistorySpan`): the oldest raw sample when it
-/// lies within a day of the oldest data of every tier (the rollups are dated by their UTC day, so the oldest of them is
-/// the start of the first day), else the oldest data (the raw samples of a longer history were deleted); `None` for
-/// an empty store.
+/// When Perfy started recording, from the store's oldest samples (`HistorySpan`): the oldest raw sample when it lies
+/// within a day of the oldest minute rollup (the rollups are dated by their UTC day, so the oldest of them is the start
+/// of the first day), else the oldest minute rollup (the raw samples of a longer history were deleted); `None` for a
+/// store without samples. The history tier is left out (item 633, review span-1): it holds the System-log events that
+/// the first read imports from the 30 days before the install. Every history size that keeps 30 days or more keeps
+/// the minute rollups 30 days or more (`perfy_model::retention::Choice::tiers`), so the 30 days the workload rules read
+/// are seen without it.
 pub(crate) fn recording_start(span: &perfy_wire::settings::HistorySpan) -> Option<Timestamp> {
-    let earliest = [span.raw, span.minute, span.history]
-        .into_iter()
-        .flatten()
-        .min()?;
+    let earliest = [span.raw, span.minute].into_iter().flatten().min()?;
     Some(match span.raw {
         Some(raw) if raw.micros_since(earliest) < DAY_US => raw,
         _ => earliest,
@@ -2524,6 +2524,30 @@ mod tests {
         assert_eq!(
             empty_list_text(3),
             "Nothing else to act on now; 3 declined items are under Declined"
+        );
+    }
+
+    /// Item 633 (review span-1, BC-3812): the history tier of the span starts at the System-log events that the first
+    /// read imports from the 30 days before the install; a store that started 2 h ago still reads as recorded for less
+    /// than a day (counted from the history tier, it read as holding the whole period and the line went).
+    #[test]
+    fn the_recorded_time_leaves_out_the_imported_system_log_events() {
+        use perfy_wire::settings::HistorySpan;
+        let at = Timestamp::from_secs(1_800_000_000);
+        let raw = Timestamp::from_secs(1_800_000_000 - 2 * 3600);
+        let span = HistorySpan {
+            now: at,
+            raw: Some(raw),
+            minute: Some(Timestamp::from_secs(
+                raw.micros() / 1_000_000 / 86_400 * 86_400,
+            )),
+            history: Some(Timestamp::from_secs(1_800_000_000 - 30 * 86_400)),
+        };
+        assert_eq!(
+            recorded_text(Some(&span), at, None).as_deref(),
+            Some(
+                "Perfy has recorded for less than a day so far; workload advice needs a few days of use."
+            )
         );
     }
 

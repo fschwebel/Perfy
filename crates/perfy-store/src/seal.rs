@@ -10,7 +10,7 @@
 
 use crate::chunk::{ChunkError, ChunkSample, encode_chunk};
 use crate::open_block::Columns;
-use crate::ticks::{TicksError, encode_ticks};
+use crate::ticks::{TicksError, decode_ticks, encode_ticks};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::time::Timestamp;
 use rusqlite::{Connection, OptionalExtension};
@@ -43,13 +43,82 @@ pub fn sealed_until_key(group: GroupId) -> String {
 }
 
 /// A group's sealed-until mark: every tick before it is sealed (and refused if it arrives again).
+///
+/// Item 635 (BC-3804): a mark that is not an integer (a real after one flipped bit of its serial type, a text, a blob,
+/// NULL: only a damaged file holds one) is derived from the group's stored blocks ([`derived_sealed_until`]), where
+/// `get::<i64>` failed `Writer::resume` at every start, so the service did not start, and also every raw quarantine
+/// move (`relabel::block_end`) and the readers' rebuild of the open block. Neither the real's floor nor no mark would
+/// do: a 6 to 7 flip of a time gives a real of about 1e-308, whose floor is 0, and a mark of 0 (or none) makes the
+/// start replay the stage ticks already sealed and seal them again.
 pub fn sealed_until(conn: &Connection, group: GroupId) -> rusqlite::Result<Option<Timestamp>> {
-    conn.query_row(
-        "SELECT done_until FROM job_state WHERE name = ?1",
-        [sealed_until_key(group)],
-        |r| r.get(0).map(Timestamp::from_micros),
-    )
-    .optional()
+    let stored = conn
+        .query_row(
+            "SELECT done_until FROM job_state WHERE name = ?1",
+            [sealed_until_key(group)],
+            |r| crate::typed::integer_at(r, 0),
+        )
+        .optional()?;
+    match stored {
+        None => Ok(None),
+        Some(Some(mark)) => Ok(Some(Timestamp::from_micros(mark))),
+        Some(None) => derived_sealed_until(conn, group),
+    }
+}
+
+/// The sealed-until mark of `group` as its stored blocks give it: the end of the block (of the group's span) that holds
+/// the last tick of the group's latest raw ticks block (the row with the latest block start that is an integer),
+/// `None` when the group has none (no seal, or every block deleted by retention). A seal raises the mark to a block
+/// boundary at or after every tick it seals, so the stored mark is never below this one: the start never replays a
+/// tick of the stored blocks as unsealed, and a tick after the stored mark is never refused. The last tick, not the
+/// row's start, gives the block (review 635-tests-3): a day compaction stores a group's day as one row at midnight
+/// that holds the whole day's ticks, so the end of the block of its start (midnight + 4 h) was below ticks that row
+/// holds, and a late tick of that day was sealed again into a 4 h block that overlaps it. When that row's ticks do not
+/// decode (a damaged blob, which the daily job moves to quarantine), the end of the block of its start is taken: the
+/// lower mark, so that no tick after the stored mark is refused. The span is the group's (4 h when its period is not
+/// an integer, the shorter one, so that the mark is never above the stored one). `series.last_ts` gives no such
+/// bound: the stage commits raise it too, to ticks that are not sealed.
+pub(crate) fn derived_sealed_until(
+    conn: &Connection,
+    group: GroupId,
+) -> rusqlite::Result<Option<Timestamp>> {
+    let g = i64::from(group.0);
+    let period = conn
+        .query_row(
+            "SELECT period_us FROM sample_group WHERE id = ?1",
+            [g],
+            |r| crate::typed::integer_at(r, 0),
+        )
+        .optional()?
+        .flatten();
+    let span = period.map_or(BLOCK_4H_US, block_span_us);
+    // `typeof` is read from the record header: a damaged value of another type is passed over unread. The blob is
+    // read up to its cap (`ticks_data!`).
+    let latest = conn
+        .query_row(
+            &format!(
+                "SELECT block_start, {} FROM raw_ticks WHERE sample_group = ?1 \
+                 AND typeof(block_start) = 'integer' ORDER BY block_start DESC LIMIT 1",
+                crate::ticks::ticks_data!("data")
+            ),
+            [g],
+            |r| {
+                let last = crate::ticks::stored(r.get_ref(1)?)
+                    .ok()
+                    .and_then(|blob| decode_ticks(blob).ok())
+                    .and_then(|ticks| ticks.last().copied());
+                Ok((crate::typed::integer_at(r, 0)?, last))
+            },
+        )
+        .optional()?;
+    let Some((Some(start), last)) = latest else {
+        return Ok(None);
+    };
+    let start = Timestamp::from_micros(start);
+    // A last tick before the row's start (only a damaged blob that still decodes holds one) is not taken.
+    let last = last.filter(|t| *t >= start).unwrap_or(start);
+    Ok(Some(Timestamp::from_micros(
+        block_start(last, span).micros().saturating_add(span),
+    )))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,9 +237,10 @@ pub fn encode_block_from<S: AsRef<[ChunkSample]>>(
     })
 }
 
-/// Inserts the rows of a sealed block; rows that already exist are left as they are.
-pub fn insert_block(conn: &Connection, block: &SealedBlock) -> rusqlite::Result<()> {
-    conn.execute(
+/// Inserts the rows of a sealed block; rows that already exist are left as they are. Returns the rows inserted (the
+/// block has one row more than chunks).
+pub fn insert_block(conn: &Connection, block: &SealedBlock) -> rusqlite::Result<usize> {
+    let mut inserted = conn.execute(
         "INSERT INTO raw_ticks (sample_group, block_start, tick_count, data) VALUES (?1, ?2, ?3, ?4) \
          ON CONFLICT (sample_group, block_start) DO NOTHING",
         (
@@ -185,7 +255,7 @@ pub fn insert_block(conn: &Connection, block: &SealedBlock) -> rusqlite::Result<
          VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (series, block_start) DO NOTHING",
     )?;
     for c in &block.chunks {
-        insert.execute((
+        inserted += insert.execute((
             i64::from(c.series.0),
             block.block_start.micros(),
             c.valid_count as i64,
@@ -194,7 +264,7 @@ pub fn insert_block(conn: &Connection, block: &SealedBlock) -> rusqlite::Result<
             &c.blob,
         ))?;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// The process blob of one group and block (storage.md §7), written by the same seal transaction.
@@ -223,7 +293,9 @@ pub fn insert_procs(conn: &Connection, procs: &SealedProcs) -> rusqlite::Result<
     Ok(())
 }
 
-/// Raises a group's sealed-until mark (never lowers it).
+/// Raises a group's sealed-until mark (never lowers it). A stored mark that is not an integer is replaced (item 635):
+/// `max` keeps a text or a blob, which SQLite orders after every number, and the caller's mark is at or after the
+/// one [`sealed_until`] derived for it.
 pub fn set_sealed_until(
     conn: &Connection,
     group: GroupId,
@@ -231,7 +303,8 @@ pub fn set_sealed_until(
 ) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO job_state (name, done_until) VALUES (?1, ?2) \
-         ON CONFLICT (name) DO UPDATE SET done_until = max(done_until, excluded.done_until)",
+         ON CONFLICT (name) DO UPDATE SET done_until = CASE WHEN typeof(done_until) = 'integer' \
+         THEN max(done_until, excluded.done_until) ELSE excluded.done_until END",
         (sealed_until_key(group), until.micros()),
     )?;
     Ok(())

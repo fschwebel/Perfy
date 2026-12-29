@@ -22,7 +22,9 @@
 //! the copy of a row into quarantine (`quarantine::move_row`, which keeps an empty blob in place of a longer one or of
 //! a value that is no blob). Each cap is an upper bound of the longest blob of its kind, computed from the encoder's
 //! limits or, where the encoder leaves its counts to its callers, from the decoder's (storage.md §7, "Blob size
-//! caps"). Item 628: the episode's entity, a text (`labels::entity_data!`, NULL past `labels::MAX_TEXT`). The stage
+//! caps"). Item 628: the episode's entity, a text (`labels::entity_data!`, NULL past `labels::MAX_TEXT`). Item 633:
+//! the quarantine's reason, a text (`quarantine::reason_data!`, a text giving its length past
+//! `quarantine::MAX_REASON_READ`). The stage
 //! rows and the process blocks have no cap: their encoders' limits bound no blob usefully below
 //! SQLite's own limit of 10^9 bytes (a stage blob may exceed it, a process block reach about 0.41 GB).
 //!
@@ -245,6 +247,21 @@ mod tests {
                 // Item 628: the entity, NULL past its cap.
                 && crate::labels::entity_data!()
                     .contains(&format!(" > {} THEN NULL ", crate::labels::MAX_TEXT))
+                // Item 633: the quarantine's reason, not read past its read length and cut at the bytes of
+                // `REASON_CHARS` characters below it.
+                && crate::quarantine::reason_data!("reason").contains(&format!(
+                    " > {} THEN 'reason of ' ",
+                    crate::quarantine::MAX_REASON_READ
+                ))
+                && crate::quarantine::reason_data!("reason").ends_with(&format!(
+                    ", 1, {}) END",
+                    4 * crate::quarantine::REASON_CHARS
+                ))
+                // Review 633-robustness-1: the quarantine's other columns, not read past their read length.
+                && crate::quarantine::column_data!("ts").contains(&format!(
+                    " <= {} THEN ts ",
+                    crate::quarantine::MAX_COLUMN_READ
+                ))
         );
     }
 

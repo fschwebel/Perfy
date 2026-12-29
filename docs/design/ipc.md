@@ -421,9 +421,11 @@ two configuration changes of §6.2, all answered with `Settings`. Layouts in §6
 - Protocol 8 (item 219, DEC-200) adds `HistorySpan` (tag 0x19, no body; any client), answered by `HistorySpan`
   (tag 0x94): the service's clock `now` and, per retention tier, the time of its oldest row as the retention job
   compares it with its cutoff (raw samples and process blocks by block start; minute and hour rollups by UTC day;
-  episodes and sessions by end; events, inventory changes left out, and quarantined rows by time; R476-B3: the oldest
-  such event among the 10 000 oldest event rows, else the next row's time, which is earlier, so the window asks),
-  `None` for an empty tier; every time at or before `now` (a later one is clamped by the service and refused on decode). It is read on the
+  episodes and sessions by end; events, inventory changes left out, quarantined rows and System-log events by time;
+  R476-B3: the oldest such event among the 10 000 oldest event rows, else the next row's time, which is earlier, so
+  the window asks; item 633: the System-log events that the first read imports from the 30 days before the install
+  make the history tier start before Perfy recorded anything, so Advice counts the time recorded from the raw and
+  minute tiers only), `None` for an empty tier; every time at or before `now` (a later one is clamped by the service and refused on decode). It is read on the
   query pool as one of the caller's costly store reads. The window asks it with `Settings` and uses it only to leave
   out the shortening question and the pending-deletion notice when nothing stored would be deleted; without it (a
   service of protocol 7, a read that failed) it asks as before.

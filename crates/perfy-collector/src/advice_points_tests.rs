@@ -3751,10 +3751,12 @@ fn the_chart_replies_keep_the_extent_of_a_block_whose_ticks_are_unknown() {
     );
 }
 
-/// Review 585-robustness-2 (AGENTS.md section 15): a store whose quarantine row in the range does not read (its reason
-/// is not UTF-8, as a damaged page can leave it) still answers both chart replies with the series' columns and gaps,
-/// without a span; before, the whole reply was refused with `Internal`, and every chart of Measurements lost its data.
-/// `query history` prints the history with a line saying that the spans could not be read.
+/// Review 585-robustness-2 (AGENTS.md section 15): a store whose quarantine does not read (the root pages of its table
+/// and of its indexes overwritten, as a damaged disk can leave them: SQLite fails each read with SQLITE_CORRUPT) still
+/// answers both chart replies with the series' columns and gaps, without a span; before, the whole reply was refused
+/// with `Internal`, and every chart of Measurements lost its data. `query history` prints the history with a line
+/// saying that the spans could not be read. A row whose reason is not UTF-8 no longer fails the read (item 635 reads
+/// it lossily), so the damage is to the pages.
 #[test]
 fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
     let store = Store::build("points-585-chart-bad-quarantine");
@@ -3766,13 +3768,7 @@ fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
         1,
         "the moved chunk's span"
     );
-    let conn = open(&store.db, Access::ReadWrite).expect("open");
-    conn.execute(
-        "UPDATE quarantine SET reason = CAST(x'FFFE' AS TEXT) WHERE origin = 'raw_chunk'",
-        [],
-    )
-    .expect("damage the quarantine row");
-    drop(conn);
+    damage_the_quarantine(&store);
     let (data, coverage) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
     let history = history_text(&store);
     assert_eq!(
@@ -3787,6 +3783,39 @@ fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
         (&moved.data, (Vec::new(), 0), (Vec::new(), 0), true),
         "{history}"
     );
+}
+
+/// Overwrites the root pages of the quarantine table and of its indexes in the store's file, after a checkpoint that
+/// leaves no log: every read of the quarantine then fails with SQLITE_CORRUPT, whichever index its plan uses.
+fn damage_the_quarantine(store: &Store) {
+    use std::io::{Seek, SeekFrom, Write};
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    let roots = conn
+        .prepare(
+            "SELECT rootpage FROM sqlite_master WHERE tbl_name = 'quarantine' AND rootpage > 1",
+        )
+        .expect("root pages")
+        .query_map([], |r| r.get::<_, i64>(0))
+        .expect("root pages")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("root pages");
+    assert!(!roots.is_empty(), "the quarantine's pages");
+    let page = conn
+        .query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+        .expect("page size");
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .expect("checkpoint");
+    drop(conn);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&store.db)
+        .expect("file");
+    for root in roots {
+        let at = u64::try_from((root - 1) * page).expect("offset");
+        file.seek(SeekFrom::Start(at)).expect("seek");
+        file.write_all(&vec![0xA5; usize::try_from(page).expect("size")])
+            .expect("garbage");
+    }
 }
 
 /// Review 585-tests-3: the not-read form of `QuerySeries` read through a connection's kept blocks (the path of a pipe

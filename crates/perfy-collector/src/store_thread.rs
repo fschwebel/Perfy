@@ -171,6 +171,30 @@ mod tests {
         }
     }
 
+    /// Item 632 (BC-3809): the refusal of a store that holds planner statistics says that the running service will try to
+    /// remove them within about a minute, or an hour after a failed try (`REMOVAL_DELAY_MAX`), which the window shows
+    /// whole after its prefixes (73 bytes of the 253 it keeps). The service's and the console host's writer threads run a maintenance pass
+    /// every [`MAINTENANCE_EVERY`] (`layout.rs`), each due that long after the previous one started, once the commands
+    /// queued meanwhile are handled (review 632-tests-1, perfy-store's
+    /// `the_next_timed_pass_is_due_every_after_the_start_of_the_previous_one`), and each pass removes them first
+    /// (perfy-store's `a_maintenance_pass_removes_statistics_written_while_the_service_runs`).
+    #[test]
+    fn the_statistics_refusal_states_the_maintenance_delay() {
+        let text = perfy_store::db::DbError::PlannerStatistics("sqlite_stat1").to_string();
+        let shown = text.get(..180).unwrap_or_default();
+        assert_eq!(
+            (
+                MAINTENANCE_EVERY <= Duration::from_secs(60),
+                perfy_store::writer_thread::REMOVAL_DELAY_MAX <= Duration::from_secs(3600),
+                shown.contains(
+                    "will try to remove them from its store within about a minute, or an hour after a failed try"
+                )
+            ),
+            (true, true, true),
+            "{shown}"
+        );
+    }
+
     /// The host's thread runs the maintenance at start: samples of the previous day are sealed and the
     /// daily job runs; the shutdown commits what is pending.
     #[test]
@@ -211,6 +235,8 @@ mod tests {
             last_stage_commit: None,
             processes: Default::default(),
             repair: None,
+            rows_left: None,
+            statistics_kept: None,
         };
         assert_eq!(
             status_line(&st, after_midnight(), 3661),

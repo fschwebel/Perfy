@@ -84,32 +84,53 @@ pub fn for_each_sealed(
     let mut rows = st.query((lower_day, to.micros(), DAILY_ABOVE_PERIOD_US, lower_4h))?;
     while let Some(r) = rows.next()? {
         crate::interrupt::check()?;
-        let (id, group, start, blob): (i64, i64, i64, Vec<u8>) =
-            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
-        let (tick_count, row_count): (i64, i64) = (r.get(4)?, r.get(5)?);
-        let Ok(group) = u16::try_from(group).map(GroupId) else {
+        let id: i64 = r.get(0)?;
+        let int = |i| crate::typed::integer_at(r, i);
+        // Item 635 (BC-3804, BC-3426): a group that is not a u16 integer, a start that is not an integer, or data
+        // that is no blob, makes the block corrupt (left out, moved to quarantine by the daily job), where `get`
+        // failed the whole read, and the day's process aggregates with it on every daily run. A block whose group was
+        // no u16 was skipped unreported, so it was neither aggregated nor moved, and the raw retention deleted it with
+        // its day. A count that is not an integer checks nothing, and the block is read.
+        let group = int(1)?.and_then(|g| u16::try_from(g).ok()).map(GroupId);
+        let (Some(group), Some(start)) = (group, int(2)?) else {
+            corrupt.push(crate::typed::not_integer(
+                Origin::ProcBlock,
+                id,
+                crate::typed::time_at(r, 2)?,
+                from,
+            ));
             continue;
         };
+        let counts = int(4)?.zip(int(5)?);
         let corrupt_row = |reason: String| CorruptRow {
             origin: Origin::ProcBlock,
             id,
             ts: Timestamp::from_micros(start),
             reason,
         };
-        match decode_proc_block(&blob) {
+        let blob = match r.get_ref(3)? {
+            rusqlite::types::ValueRef::Blob(b) => b,
+            _ => {
+                corrupt.push(corrupt_row("data that is no blob".to_owned()));
+                continue;
+            }
+        };
+        match (decode_proc_block(blob), counts) {
             // T4-F06: a block that decodes but disagrees with its row's counts is corrupt too.
-            Ok(ticks) if !counts_match(&ticks, tick_count, row_count) => {
+            (Ok(ticks), Some((tick_count, row_count)))
+                if !counts_match(&ticks, tick_count, row_count) =>
+            {
                 let rows: usize = ticks.iter().map(|t| t.rows.len()).sum();
                 corrupt.push(corrupt_row(format!(
                     "{} ticks and {rows} rows for a row of {tick_count} ticks and {row_count} rows",
                     ticks.len()
                 )));
             }
-            Ok(ticks) => f(
+            (Ok(ticks), _) => f(
                 group,
                 ticks.into_iter().filter(|t| in_range(t.tick)).collect(),
             ),
-            Err(e) => corrupt.push(corrupt_row(e.to_string())),
+            (Err(e), _) => corrupt.push(corrupt_row(e.to_string())),
         }
     }
     Ok(())
@@ -147,7 +168,7 @@ pub fn sealed_blocks(
     let lower_4h = from.micros().saturating_sub(BLOCK_4H_US);
     let lower_day = from.micros().saturating_sub(BLOCK_DAY_US);
     let mut st = conn.prepare(
-        "SELECT b.id, b.block_start, b.tick_count, b.row_count, length(b.data) FROM proc_block b \
+        "SELECT b.id, b.block_start, b.tick_count, b.row_count, octet_length(b.data) FROM proc_block b \
          LEFT JOIN sample_group g ON g.id = b.sample_group \
          WHERE b.sample_group = ?5 AND b.block_start > ?1 AND b.block_start < ?2 \
          AND b.block_start > (CASE WHEN g.period_us IS NOT NULL AND g.period_us <= ?3 THEN ?4 ELSE ?1 END) \
@@ -165,8 +186,9 @@ pub fn sealed_blocks(
             Ok(ProcBlockId {
                 id: r.get(0)?,
                 block_start: r.get(1)?,
-                tick_count: r.get(2)?,
-                row_count: r.get(3)?,
+                // -1, which no row stores, for a count that is not an integer (item 635).
+                tick_count: crate::typed::integer_at(r, 2)?.unwrap_or(-1),
+                row_count: crate::typed::integer_at(r, 3)?.unwrap_or(-1),
                 bytes: r.get(4)?,
             })
         },
@@ -198,7 +220,11 @@ pub struct InstanceInfo {
     pub last_ts: Timestamp,
 }
 
-/// The stored instances among `ids` (unknown ids are left out).
+/// The stored instances among `ids` (unknown ids are left out). Item 635 (BC-3747, BC-3804): the image name is decoded
+/// lossily (for display; the daily aggregates key an image by its id, [`instance_images`]), a pid, creation time,
+/// parent pid or time stored as a real is taken at its floor, and an instance whose pid, creation time, parent pid or
+/// times hold no number (a text, a blob, NULL, an infinite real) is left out as unknown (a parent that is not an
+/// integer is unknown), where `get` failed the whole read.
 pub fn instances(
     conn: &Connection,
     ids: impl IntoIterator<Item = i64>,
@@ -212,19 +238,49 @@ pub fn instances(
     for id in ids {
         let mut rows = st.query([id])?;
         if let Some(r) = rows.next()? {
+            let time = |i| crate::typed::time_at(r, i);
+            let (Some(pid), Some(create_time), Some(parent_pid), Some(first_ts), Some(last_ts)) =
+                (time(1)?, time(2)?, time(4)?, time(6)?, time(7)?)
+            else {
+                continue;
+            };
             out.insert(
                 id,
                 InstanceInfo {
                     id,
-                    pid: r.get(1)?,
-                    create_time: r.get(2)?,
-                    image: r.get(3)?,
-                    parent_pid: r.get(4)?,
-                    parent: r.get(5)?,
-                    first_ts: Timestamp::from_micros(r.get(6)?),
-                    last_ts: Timestamp::from_micros(r.get(7)?),
+                    pid,
+                    create_time,
+                    image: crate::typed::text_at(r, 3)?,
+                    parent_pid,
+                    parent: crate::typed::integer_at(r, 5)?,
+                    first_ts: Timestamp::from_micros(first_ts),
+                    last_ts: Timestamp::from_micros(last_ts),
                 },
             );
+        }
+    }
+    Ok(out)
+}
+
+/// The image id (`proc_image.id`) of each stored instance among `ids` (unknown ids are left out, and so is an
+/// instance whose stored image names no image): what the daily process aggregates key an image by. Item 635
+/// (BC-3747, BC-3804): keyed by the name that [`instances`] decodes lossily, the aggregates of an image whose name was
+/// not UTF-8 matched no `proc_image` row and were never written, and an instance with a damaged pid, creation time or
+/// time was left out with its rows; the `proc_day` mark moved past the day all the same, and the raw retention then
+/// deleted the day's process blocks. The image id is a row id, always an integer, and no other column is read.
+pub fn instance_images(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = i64>,
+) -> rusqlite::Result<BTreeMap<i64, i64>> {
+    let ids: BTreeSet<i64> = ids.into_iter().collect();
+    let mut st = conn.prepare(
+        "SELECT g.id FROM proc_instance i JOIN proc_image g ON g.id = i.image WHERE i.id = ?1",
+    )?;
+    let mut out = BTreeMap::new();
+    for id in ids {
+        let mut rows = st.query([id])?;
+        if let Some(r) = rows.next()? {
+            out.insert(id, r.get(0)?);
         }
     }
     Ok(out)
@@ -744,5 +800,49 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    /// Item 634 (BC-3745): a TEXT value in the `data` column of a process block (STRICT checks a type only on write)
+    /// is named by its byte length, `octet_length()` from the record header, without being read: under a SQLite
+    /// heap limit of 2 MiB, a TEXT of 3 MiB gives its identity where `length()` read it whole and failed for lack of
+    /// memory. In a process of its own, as the heap limit is the process's.
+    #[test]
+    fn a_text_value_in_a_process_block_is_named_without_being_read() {
+        use crate::inventory::tests::fresh;
+        const NAME: &str =
+            "proc_query::tests::a_text_value_in_a_process_block_is_named_without_being_read";
+        const TEXT: i64 = 3 * 1024 * 1024;
+        if !fresh::is_child(NAME) {
+            return fresh::run(NAME);
+        }
+        let dir = TestDir::new("proc-text-block");
+        let (w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        w.connection()
+            .execute(
+                "INSERT INTO proc_block (sample_group, block_start, tick_count, row_count, data) \
+                 VALUES (1, ?1, 1, 1, zeroblob(3))",
+                [BASE],
+            )
+            .expect("block");
+        drop(w);
+        let path = dir.join("perfy.db");
+        // Only STRICT goes: the column keeps the TEXT as it is.
+        let changed = crate::testutil::loosened(
+            &path,
+            "proc_block",
+            ("BLOB", "BLOB"),
+            &format!("UPDATE proc_block SET data = printf('%.*c', {TEXT}, 'x')"),
+        );
+        let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("open");
+        let limit = crate::testutil::heap_limit(&conn, 2 * 1024 * 1024);
+        let named = sealed_blocks(&conn, G1, ts(BASE), ts(BASE + DAY))
+            .map(|blocks| blocks.iter().map(|b| b.bytes).collect::<Vec<_>>())
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            (changed, limit, named),
+            (1, 2 * 1024 * 1024, Ok(vec![TEXT])),
+            "the TEXT set; the heap limit set; the block named by its length"
+        );
     }
 }

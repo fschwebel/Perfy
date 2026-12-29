@@ -555,6 +555,163 @@ fn an_undecodable_recording_change_is_not_the_one_kept() {
     );
 }
 
+/// Item 635 (BC-3804): times stored as reals in the history tier (a quarantine row on day 100, and the newest recording
+/// change before the cutoff, on day 392: one flipped bit of an integer's serial type, which SQLite does not check on
+/// read) leave the history pass going: the daily job ends without an error, and both go with the other rows of
+/// their days (a real alone names no day to delete).
+/// Read with `get::<i64>`, either row failed the pass (`retention::days_before`, `recording_in_force`) on every daily
+/// run, and the history tier was kept from then on.
+#[test]
+fn times_stored_as_reals_leave_the_history_pass_going() {
+    let dir = TestDir::new("retention-real-times");
+    let (w, _) = fill(dir.path());
+    drop(w);
+    let path = dir.join("perfy.db");
+    // Only STRICT goes: the INTEGER column keeps a real as it is.
+    let strict = ("ts INTEGER NOT NULL", "ts INTEGER NOT NULL");
+    let inserted = (
+        crate::testutil::loosened(
+            &path,
+            "quarantine",
+            strict,
+            &format!(
+                "INSERT INTO quarantine (ts, origin, origin_id, reason, data) \
+                 VALUES ({}.5, 'proc_block', 1, 'real time', x'')",
+                BASE + 100 * DAY + 12 * HOUR
+            ),
+        ),
+        crate::testutil::loosened(
+            &path,
+            "event",
+            strict,
+            &format!(
+                "INSERT INTO event (ts, kind, data) VALUES ({}.5, 9, x'01')",
+                BASE + 392 * DAY + 20 * HOUR
+            ),
+        ),
+    );
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("writer");
+    crate::testutil::no_flush(&w);
+    let ran = w
+        .run_daily(ts(TODAY + HOUR), &one_week())
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+    let reals: i64 = w
+        .connection()
+        .query_row(
+            "SELECT (SELECT count(*) FROM quarantine WHERE typeof(ts) = 'real') \
+             + (SELECT count(*) FROM event WHERE typeof(ts) = 'real')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!((inserted, ran, reals), ((1, 1), Ok(()), 0));
+}
+
+/// Item 633 (BC-3745): the history pass reads the quarantine's time through `column_data!` (its listing and its
+/// delete): a TEXT of 9 MiB in a time, as a damaged or tampered file holds it (STRICT checks a type only on write), is
+/// not read under a SQLite heap limit of 8 MiB, where both statements loaded it whole. The pass deletes the row of
+/// the old day, keeps the row with the text, and ends without an error. In a process of its own, as the heap limit
+/// is the process's.
+#[test]
+fn the_history_pass_reads_no_long_text_of_the_quarantine() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str = "retention::tests::the_history_pass_reads_no_long_text_of_the_quarantine";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    const LIMIT: i64 = 8 << 20;
+    let dir = TestDir::new("retention-long-text");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush_conn(w.connection());
+    drop(w);
+    let path = dir.join("perfy.db");
+    let inserted = crate::testutil::loosened(
+        &path,
+        "quarantine",
+        ("ts INTEGER NOT NULL", "ts INTEGER NOT NULL"),
+        &format!(
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES \
+             (printf('%.*c', 9437184, 'x'), 'proc_block', 1, 'text', x''), \
+             ({}, 'proc_block', 2, 'old', x'')",
+            BASE + DAY
+        ),
+    );
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let limit = crate::testutil::heap_limit(&conn, LIMIT);
+    let ran = run_pass(
+        &conn,
+        &HISTORY,
+        BASE + 10 * DAY,
+        &mut LeftRows::default(),
+        &crate::jobs::Deadline::none(),
+    )
+    .map_err(|e| e.to_string());
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM quarantine WHERE typeof(ts) = 'text'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        (limit, inserted, ran, left),
+        (LIMIT, 2, Ok((1, 1, true)), 1)
+    );
+}
+
+/// Review 633-robustness-2 (BC-3812): the history pass reads the session end, which no index orders, through
+/// `typed::time_data!` (its listing and its delete): a TEXT of 9 MiB there is not read under a SQLite heap limit of
+/// 8 MiB, where both statements loaded it whole and failed the pass on every daily run. The pass deletes the session
+/// of the old day, keeps the one with the text, and ends without an error. In a process of its own, as the heap limit
+/// is the process's.
+#[test]
+fn the_history_pass_reads_no_long_text_in_a_session_end() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str = "retention::tests::the_history_pass_reads_no_long_text_in_a_session_end";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    const LIMIT: i64 = 8 << 20;
+    let dir = TestDir::new("retention-long-session-end");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush_conn(w.connection());
+    drop(w);
+    let path = dir.join("perfy.db");
+    let inserted = crate::testutil::loosened(
+        &path,
+        "session",
+        ("end_ts INTEGER", "end_ts INTEGER"),
+        &format!(
+            "INSERT INTO session (boot, start_ts, end_ts) VALUES \
+             (1, 1, printf('%.*c', 9437184, 'x')), (2, 1, {})",
+            BASE + DAY
+        ),
+    );
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let limit = crate::testutil::heap_limit(&conn, LIMIT);
+    let ran = run_pass(
+        &conn,
+        &HISTORY,
+        BASE + 10 * DAY,
+        &mut LeftRows::default(),
+        &crate::jobs::Deadline::none(),
+    )
+    .map_err(|e| e.to_string());
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM session WHERE typeof(end_ts) = 'text'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(
+        (limit, inserted, ran, left),
+        (LIMIT, 2, Ok((1, 1, true)), 1)
+    );
+}
+
 /// Item 192 (I3): a pass binds the kept row by its name `:keep`, whatever the statement's other parameters, and
 /// refuses a statement with a parameter it does not bind instead of running it with a NULL.
 #[test]
@@ -1019,4 +1176,38 @@ fn the_pending_deletion_from_keep_everything_names_raw_and_minute_data() {
             "{old:?}"
         );
     }
+}
+
+/// Item 635 (BC-3931): the end of a recent episode is a real in its index entry
+/// only (about 8.8e-309, below every cutoff; the record is intact). A delete of 1970-01-01, the day of the real's floor,
+/// would remove the row: SQLite does not compare the entry with the record when the table has no foreign key. The
+/// history pass names no day for such an entry, ends without an error and keeps the row.
+#[test]
+fn a_recent_row_whose_index_entry_is_a_real_is_not_deleted_by_the_history_pass() {
+    let dir = TestDir::new("retention-real-entry");
+    let path = dir.join("perfy.db");
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let recent = BASE + 20 * DAY;
+    conn.execute(
+        "INSERT INTO episode (resource, entity, start_ts, end_ts, sustained, tags, confidence, version, top) \
+         VALUES (1, 'e', ?1, ?1 + 1000000, 0, 0, 0.5, 1, x'')",
+        [recent],
+    )
+    .expect("episode");
+    let episode = conn.last_insert_rowid();
+    drop(conn);
+    crate::testutil::flip_serial_type(&path, "episode_end", episode, 0);
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let ran = run_pass(
+        &conn,
+        &HISTORY,
+        BASE + 10 * DAY,
+        &mut LeftRows::default(),
+        &crate::jobs::Deadline::none(),
+    )
+    .map_err(|e| e.to_string());
+    let stored: i64 = conn
+        .query_row("SELECT count(*) FROM episode NOT INDEXED", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!((ran, stored), (Ok((0, 0, true)), 1));
 }

@@ -404,8 +404,9 @@ fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
     let blocks = quarantine::raw_blocks_of(w.connection(), GroupId(1), s, day.0, day.1, 16)
         .expect("blocks")
         .blocks;
-    let listed = quarantine::rows_in(w.connection(), Origin::RawChunk, day.0, day.1)
+    let listed = quarantine::rows_in(w.connection(), Origin::RawChunk, day.0, day.1, 16)
         .expect("rows")
+        .rows
         .len();
     assert_eq!(
         (moved, blocks, listed),
@@ -1318,5 +1319,63 @@ fn a_restart_after_the_row_numbered_with_the_smallest_id_rewrites_it_once() {
     assert_eq!(
         (first, rest, pending, block_versions(&path)),
         (1, 1, false, vec![(i64::MIN, current), (7, current)])
+    );
+}
+
+/// Item 633 (BC-3745): `clear_position` tests each `job_state` name by its prefix after its length, which the record
+/// header gives: a name of 9 MiB (only a damaged or crafted file holds one; nothing limits the length of a TEXT) is
+/// left unread under a SQLite heap limit of 8 MiB, where `name = ?` and `substr` loaded it whole. The target is
+/// deleted; the other marks and the long name stay. The mark between them in key order keeps the deleted row off
+/// the long name's neighbours: SQLite's b-tree delete loads the long key when it deletes the row right after it, which
+/// no statement controls. In a process of its own, as the heap limit is the process's.
+#[test]
+fn a_long_job_state_name_is_not_read_when_the_saved_position_is_cleared() {
+    use crate::inventory::tests::fresh;
+    const NAME: &str =
+        "migrate::tests::a_long_job_state_name_is_not_read_when_the_saved_position_is_cleared";
+    if !fresh::is_child(NAME) {
+        return fresh::run(NAME);
+    }
+    let dir = TestDir::new("migrate-long-mark-name");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    drop(w);
+    let path = dir.join("perfy.db");
+    let long = format!("{POSITION_PREFIX}long");
+    {
+        let conn = db::open(&path, Access::ReadWrite).expect("open");
+        for (name, until) in [
+            (POSITION_TARGET_KEY.to_owned(), 11),
+            ("migrate/rewrite_b".to_owned(), 12),
+            ("rollup/other".to_owned(), 13),
+            (long.clone(), 14),
+        ] {
+            conn.execute(
+                "INSERT INTO job_state (name, done_until) VALUES (?1, ?2)",
+                (name, until),
+            )
+            .expect("mark");
+        }
+    }
+    crate::testutil::oversize(
+        &path,
+        &format!(
+            "UPDATE job_state SET name = '{long}' || printf('%.*c', ?1, 'x') WHERE name = '{long}'"
+        ),
+        9 * 1024 * 1024,
+    );
+    let conn = db::open(&path, Access::ReadWrite).expect("open");
+    let limit = crate::testutil::heap_limit(&conn, 8 * 1024 * 1024);
+    let cleared = clear_position(&conn).map_err(|e| e.to_string());
+    let left: Vec<i64> = conn
+        .prepare("SELECT done_until FROM job_state WHERE done_until BETWEEN 11 AND 14 ORDER BY done_until")
+        .expect("marks")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(
+        (limit, cleared, left),
+        (8 * 1024 * 1024, Ok(()), vec![12, 13, 14])
     );
 }

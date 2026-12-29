@@ -82,7 +82,8 @@ pub struct PendingChange {
 /// v8 (item 219): the oldest data the store holds per retention tier, so that the window asks before a shortening
 /// only when it deletes something (`None`: the tier holds nothing). A tier's time is a row's time as the retention job
 /// compares it with its cutoff: raw samples and process blocks by block start, minute and hour rollups by UTC day,
-/// episodes and sessions by end, events and quarantined rows by time. Every time is at or before `now`.
+/// episodes and sessions by end, events, quarantined rows and System-log events by time. Every time is at or before
+/// `now`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistorySpan {
     /// The service's clock when it read the store.
@@ -91,7 +92,9 @@ pub struct HistorySpan {
     pub raw: Option<Timestamp>,
     /// Minute rollups (numeric and label).
     pub minute: Option<Timestamp>,
-    /// Hour rollups, events, episodes, sessions and process aggregates (the inventory is kept whatever the choice).
+    /// Hour rollups, events, episodes, sessions, process aggregates, quarantined rows and System-log events (the
+    /// inventory is kept whatever the choice). The System-log events of the 30 days before the install make it start
+    /// before Perfy recorded anything.
     pub history: Option<Timestamp>,
 }
 

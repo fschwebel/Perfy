@@ -368,6 +368,11 @@ pub fn run_with(
     // its older blobs later, in its maintenance passes.
     adopt_legacy_store(&args.data_dir, &db_path, log)?;
     migrate_older_store(&args.data_dir, &db_path, log)?;
+    // Item 632 (BC-3800): the writer opens the store before any reader of it, the replay's check included: its
+    // writing open removes the planner statistics a file may hold (it keeps them in a damaged file, and the writer
+    // thread's status reports it), which every read-only open refuses.
+    let conn = db::open(&db_path, Access::ReadWrite)
+        .map_err(|e| format!("cannot open the database: {e}"))?;
     if let Some(r) = &replay {
         r.check_store(&db_path)?;
     }
@@ -387,8 +392,6 @@ pub fn run_with(
         // S6-L1: the switch starts not yet known (stopped); a replay never stops.
         layout.recording.set_stopped(false);
     }
-    let conn = db::open(&db_path, Access::ReadWrite)
-        .map_err(|e| format!("cannot open the database: {e}"))?;
     let mut writer = Writer::resume(conn, StagePolicy::default())
         .map_err(|e| format!("cannot resume the writer: {e}"))?;
     // The pipe comes first: a taken name stops the host before the runtime or the writer thread runs.
@@ -1636,6 +1639,9 @@ fn published(statuses: Vec<ProviderStatus>, held: bool) -> Vec<ProviderStatus> {
         .collect()
 }
 
+/// The most distinct lines on kept planner statistics that [`StoreWatch`] remembers as logged.
+const STATISTICS_LINES_MAX: usize = 8;
+
 /// Logs the writer thread's errors and disk-full transitions once each, and each state of the repair of the stored
 /// Ryzen Master records (the store thread itself has no logger; its status carries them).
 #[derive(Default)]
@@ -1648,6 +1654,11 @@ struct StoreWatch {
     daily_done: Option<Option<perfy_model::time::Timestamp>>,
     /// Item 301: the repair's state last logged.
     repair: Option<perfy_store::rmsdk_repair::Progress>,
+    /// Item 635: the writer's line on the rows that a damaged key keeps in place, last seen.
+    rows_left: Option<(i64, String)>,
+    /// Item 632: the writer's lines on planner statistics it keeps, each logged once: the latest
+    /// [`STATISTICS_LINES_MAX`], until the statistics are gone.
+    statistics_kept: Vec<String>,
 }
 
 /// What a writer status says changed in the stored telemetry the Advice reads, since the previous status (item 254:
@@ -1687,10 +1698,37 @@ impl StoreWatch {
         };
         if let Some(e) = &st.last_error
             && st.last_error != self.last_error
+            // Logged at Warn below.
+            && !st
+                .rows_left
+                .as_ref()
+                .is_some_and(|(_, line)| *e == perfy_store::writer_thread::rows_left_error(line))
         {
             log.error("store", e);
         }
         self.last_error.clone_from(&st.last_error);
+        // Item 635 (BC-3931): one line per UTC day on the rows that a damaged key keeps in place.
+        if let Some((_, line)) = &st.rows_left
+            && st.rows_left != self.rows_left
+        {
+            log.warn("store", line);
+        }
+        self.rows_left.clone_from(&st.rows_left);
+        // Item 632 (review plannerstats-3 and plannerstats-4, security review 632e-lasting-1, BC-3933): planner statistics
+        // the writer keeps (the file damaged or refused by the check, or a removal that failed), once per distinct
+        // line, also when two errors alternate; not `last_error`, which the Health page reads as "Writes failed"
+        // (BC-2988).
+        match &st.statistics_kept {
+            Some(line) if !self.statistics_kept.contains(line) => {
+                log.warn("store", line);
+                if self.statistics_kept.len() >= STATISTICS_LINES_MAX {
+                    self.statistics_kept.remove(0);
+                }
+                self.statistics_kept.push(line.clone());
+            }
+            Some(_) => {}
+            None => self.statistics_kept.clear(),
+        }
         self.last_stage_commit = st.last_stage_commit;
         let full = st.disk_full_since.is_some();
         if full != self.disk_full {
@@ -1954,6 +1992,7 @@ pub fn watch_stdin() -> mpsc::Receiver<HostCommand> {
 #[cfg(test)]
 mod store_watch_tests {
     use super::StoreWatch;
+    use perfy_model::log::Level;
     use perfy_model::time::Timestamp;
     use perfy_store::writer_thread::WriterStatus;
 
@@ -2038,6 +2077,68 @@ mod store_watch_tests {
                 "nothing flagged"
             );
         }
+    }
+
+    /// Item 635 (BC-3931): the rows that a damaged key keeps in place are logged at Warn once per UTC day, however many
+    /// statuses repeat the line, and not again at Error for the writer's last error, which holds the same line.
+    #[test]
+    fn the_store_watch_logs_the_rows_left_once_per_day() {
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(Level::Warn);
+        log.add_target(Box::new(memory.clone()), Level::Warn, false);
+        let left = |day: i64| WriterStatus {
+            rows_left: Some((day, "raw_chunk 3".to_owned())),
+            last_error: Some(perfy_store::writer_thread::rows_left_error("raw_chunk 3")),
+            ..WriterStatus::default()
+        };
+        let mut watch = StoreWatch::default();
+        for st in [left(1), left(1), left(2)] {
+            watch.check(&st, &log);
+        }
+        let levels: Vec<String> = memory
+            .lines()
+            .iter()
+            .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(levels, vec!["WARN".to_owned(); 2]);
+    }
+
+    /// Item 632 (review plannerstats-3 and plannerstats-4, BC-3933): planner statistics the writer keeps are logged
+    /// at Warn once per distinct line, however many statuses repeat it and in whatever order, and no line is logged at Error (review 632-tests-2:
+    /// an Error line is what a failed write gives). That the writer's last error stays clear is tested in perfy-store
+    /// (`writer_thread::tests::a_damaged_store_with_planner_statistics_starts_and_records`).
+    #[test]
+    fn the_store_watch_logs_kept_statistics_once_per_line() {
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(Level::Warn);
+        log.add_target(Box::new(memory.clone()), Level::Warn, false);
+        let kept = |line: &str| WriterStatus {
+            statistics_kept: Some(line.to_owned()),
+            ..WriterStatus::default()
+        };
+        let mut watch = StoreWatch::default();
+        for st in [
+            kept("damaged"),
+            kept("damaged"),
+            kept("other"),
+            kept("damaged"),
+        ] {
+            watch.check(&st, &log);
+        }
+        // A record reads `<UTC> <LEVEL> <key>: <message>`: the level of each line logged.
+        let levels: Vec<String> = memory
+            .lines()
+            .iter()
+            .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_owned())
+            .collect();
+        let logged = memory
+            .lines()
+            .iter()
+            .filter(|l| l.contains("damaged") || l.contains("other"))
+            .count();
+        assert_eq!((logged, levels), (2, vec!["WARN".to_owned(); 2]));
     }
 }
 
