@@ -153,8 +153,10 @@ pub fn amd_runtimes() -> Vec<(String, RuntimeState)> {
 pub struct StoreFacts {
     pub file_bytes: Option<u64>,
     pub wal_bytes: Option<u64>,
-    /// `PRAGMA quick_check` rows: `["ok"]` when healthy.
+    /// `PRAGMA quick_check` rows: `["ok"]` when healthy; of every other table while `quarantine_set_aside`.
     pub quick_check: Result<Vec<String>, String>,
+    /// The store keeps a damaged quarantine table that an upgrade set aside (BC-3976).
+    pub quarantine_set_aside: bool,
     pub series: usize,
     pub raw_bytes_per_sample: Option<f64>,
     pub mb_per_day: Option<f64>,
@@ -495,6 +497,7 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         file_bytes: size(db),
         wal_bytes: size(Path::new(&wal)).or(Some(0)),
         quick_check: view.quick_check().map_err(ctx("quick_check")),
+        quarantine_set_aside: view.quarantine_set_aside().unwrap_or(false),
         series: entries.len(),
         raw_bytes_per_sample: efficiency.as_ref().and_then(|e| e.raw_bytes_per_sample()),
         mb_per_day: efficiency.as_ref().and_then(|e| e.day_mb()),
@@ -1003,6 +1006,21 @@ pub fn render(r: &Report) -> String {
                 Err(e) => e.clone(),
             };
             out.push_str(&format!("  quick_check: {}\n", shown(&check)));
+            // BC-3976: no problem of its own, since nothing can be done about it; other damage is, by the line above.
+            if f.quarantine_set_aside {
+                out.push_str(&format!(
+                    "  quarantine: the upgrade to schema version 3 found the table of the rows moved to quarantine \
+                     damaged. Perfy uses a new table and keeps the damaged one in the store as {}: it does not read it, \
+                     and no history setting deletes it. The check above is that of every other table{}. The store file \
+                     no longer shrinks when data is deleted; Perfy uses its free space again\n",
+                    perfy_store::quarantine_step::SET_ASIDE,
+                    if check == "ok" {
+                        ": recording and the other data are not affected"
+                    } else {
+                        ""
+                    }
+                ));
+            }
             out.push_str(&format!(
                 "  efficiency: {} B per raw sample, {} per day, {} after one year\n",
                 opt(f.raw_bytes_per_sample, 3, ""),
@@ -1236,4 +1254,4 @@ pub fn run(
 
 #[cfg(test)]
 #[path = "doctor_tests.rs"]
-mod tests;
+pub(crate) mod tests;

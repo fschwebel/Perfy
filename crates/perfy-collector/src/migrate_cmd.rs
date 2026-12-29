@@ -19,6 +19,10 @@ fn describe(plan: &Plan) -> String {
     for step in &plan.steps {
         let _ = writeln!(out, "schema step: {step}");
     }
+    // BC-3976: what the step to v3 does with a damaged quarantine.
+    if let Some(damage) = &plan.quarantine {
+        let _ = writeln!(out, "schema step to v3, planned: {damage}");
+    }
     for ((blob, version), n) in &plan.blobs {
         let v = version.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
         let state = match version {
@@ -32,7 +36,7 @@ fn describe(plan: &Plan) -> String {
     for (blob, n) in &plan.undecodable {
         let _ = writeln!(
             out,
-            "{blob:?}: {n} older row(s) do not decode and are left as they are"
+            "{blob:?}: {n} older row(s) do not decode or hold another damaged value, and are left as they are"
         );
     }
     out
@@ -88,6 +92,13 @@ pub fn run(data_dir: &Path, db: &Path, dry_run: bool) -> Result<String, String> 
         return Ok(out);
     }
     if dry_run {
+        // BC-3976: only a table with the columns of v3 shows a record whose header seems to hold one more column.
+        if plan.file_version < 3 {
+            out.push_str(
+                "schema step to v3: a dry run does not see every damage of a stored quarantine row; when the migration \
+                 finds more, it copies the rows to a new table and keeps the old one as quarantine_damaged\n",
+            );
+        }
         let _ = write!(
             out,
             "dry run: {} row(s) would be rewritten",
@@ -106,6 +117,9 @@ pub fn run(data_dir: &Path, db: &Path, dry_run: bool) -> Result<String, String> 
         return Ok(out);
     }
     let report = migrate::migrate(db).map_err(|e| format!("migration stopped: {e}"))?;
+    if let Some(damage) = &report.quarantine {
+        let _ = writeln!(out, "schema step to v3, done: {damage}");
+    }
     for (blob, n) in &report.rewritten {
         let _ = writeln!(out, "{blob:?}: {n} row(s) rewritten");
     }
@@ -117,9 +131,14 @@ pub fn run(data_dir: &Path, db: &Path, dry_run: bool) -> Result<String, String> 
         );
     }
     for (blob, ids) in &report.skipped {
+        let shown: Vec<i64> = ids
+            .iter()
+            .copied()
+            .take(perfy_store::quarantine_step::NAMED_MAX)
+            .collect();
         let _ = writeln!(
             out,
-            "{blob:?}: {} row(s) do not decode, left as they are (ids {ids:?})",
+            "{blob:?}: {} row(s) left as they are, which do not decode or hold another damaged value (the first ids: {shown:?})",
             ids.len()
         );
     }
@@ -313,6 +332,51 @@ mod tests {
             )
             .expect("v0 store");
         legacy
+    }
+
+    /// BC-3976: a dry run says what the step to schema v3 would do with a damaged quarantine, a row or the whole table,
+    /// and changes nothing; the migration then says that it did it.
+    #[test]
+    fn a_damaged_quarantine_is_reported_by_the_dry_run_and_the_migration() {
+        let row = "damaged quarantine table replaced by a new one with the 1 row(s) that read, damaged values \
+                   restored or replaced in 1 of them (row 1: origin restored to raw_chunk)";
+        let table = "damaged quarantine table replaced by a new one with the 0 row(s) that read; the damaged table \
+                     stays in the store as quarantine_damaged, which Perfy does not read";
+        for (page, what) in [(false, row), (true, table)] {
+            let dir = TestDir::new("migrate-cmd-quarantine");
+            let db = dir.join("perfy.db");
+            let conn = open(&db, Access::ReadWrite).expect("create");
+            conn.execute_batch(
+                "PRAGMA ignore_check_constraints = ON; \
+                 INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES (5, 'raw_chunj', 7, 'r', x'01'); \
+                 ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; \
+                 ALTER TABLE quarantine DROP COLUMN sample_group; PRAGMA user_version = 2;",
+            )
+            .expect("v2 store");
+            let root: u32 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_schema WHERE name = 'quarantine'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("root");
+            drop(conn);
+            let root = root as usize;
+            let mut file = std::fs::read(&db).expect("read");
+            if page {
+                file[(root - 1) * 4096..root * 4096].fill(0);
+                std::fs::write(&db, &file).expect("damage");
+            }
+            let planned = run(dir.path(), &db, true).expect("dry run");
+            assert_eq!(std::fs::read(&db).expect("read"), file, "unchanged");
+            let done = run(dir.path(), &db, false).expect("migrate");
+            assert!(
+                planned.contains(&format!("schema step to v3, planned: {what}\n"))
+                    && done.contains(&format!("schema step to v3, done: {what}\n"))
+                    && done.ends_with("migrated\n"),
+                "{planned}\n{done}"
+            );
+        }
     }
 
     /// FZ-6: `migrate` moves `perfy.v0.db` to `perfy.db` and then migrates it to the current schema.

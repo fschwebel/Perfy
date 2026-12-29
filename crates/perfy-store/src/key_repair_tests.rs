@@ -5,7 +5,9 @@ use super::*;
 use crate::db::{Access, open};
 use crate::jobs::JobPolicy;
 use crate::key_damage_tests::{Store, index_of, kept, resumed, store};
-use crate::testutil::{BASE, DAY, HOUR, KeyPart, flip_key_bit, ts};
+use crate::testutil::{
+    BASE, DAY, HOUR, KeyPart, break_record_header, flip_key_bit, make_older, ts,
+};
 use crate::writer::Writer;
 use perfy_testkit::TestDir;
 use std::path::Path;
@@ -118,6 +120,53 @@ fn a_key_that_nothing_proves_is_left_whatever_was_sealed_after_the_damage() {
     assert_eq!(
         outcomes,
         vec![(refused("raw_chunk", NOT_PROVEN, REST_DAYS), true); 6]
+    );
+}
+
+/// BC-3976: the ticks row beside the block of a damaged entry was moved to the quarantine of a v2 store. Its absence
+/// proves nothing, also when the quarantine row itself was damaged, so that the step to v3 left it in the table it set
+/// aside: the key of another series, whose group has its ticks there, is not taken for the right one.
+#[test]
+fn a_row_that_a_quarantine_set_aside_may_hold_proves_no_key() {
+    let store = store("key-repair-set-aside", true);
+    let id = chunk(&store, LAST, NEWEST);
+    let ticks = store.id(&format!(
+        "SELECT t.id FROM raw_ticks t JOIN series s ON s.sample_group = t.sample_group \
+         WHERE s.id = {LAST} AND t.block_start = {NEWEST}"
+    ));
+    let mut w = resumed(&store.db()).expect("writer");
+    let moved = w.quarantine(&[crate::quarantine::CorruptRow {
+        origin: crate::quarantine::Origin::RawTicks,
+        id: ticks,
+        ts: ts(NEWEST),
+        reason: "test".to_owned(),
+    }]);
+    assert_eq!(moved.expect("moved"), 1);
+    make_older(w.connection(), 2);
+    drop(w);
+    let outcomes = [false, true].map(|damaged| {
+        let copy = TestDir::new("key-repair-set-aside-copy");
+        let path = copy.join("perfy.db");
+        std::fs::copy(store.db(), &path).expect("copy");
+        if damaged {
+            break_record_header(&path, "quarantine", 1);
+        }
+        let step = crate::migrate::migrate_schema(&path).expect("step");
+        let index = index_of("raw_chunk");
+        assert!(flip_key_bit(&path, index, id, 0, KeyPart::Value, SILENT));
+        let w = resumed(&path).expect("writer");
+        let before = keys(w.connection());
+        let (_, report) = check(w.connection(), &mut KeyCheck::default(), BASE);
+        (
+            step.quarantine.map(|d| (d.copied, d.kept)),
+            report,
+            keys(w.connection()) == before,
+        )
+    });
+    let left = || refused("raw_chunk", NOT_PROVEN, REST_DAYS);
+    assert_eq!(
+        outcomes,
+        [(None, left(), true), (Some((0, true)), left(), true)]
     );
 }
 

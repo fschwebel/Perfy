@@ -26,6 +26,15 @@ pub enum Origin {
 }
 
 impl Origin {
+    /// Every origin: the names that the CHECK of the quarantine table lists.
+    pub(crate) const ALL: [Origin; 5] = [
+        Origin::Stage,
+        Origin::RawTicks,
+        Origin::RawChunk,
+        Origin::Rollup,
+        Origin::ProcBlock,
+    ];
+
     pub fn table(self) -> &'static str {
         match self {
             Origin::Stage => "stage",
@@ -327,8 +336,10 @@ pub fn starts_in(
 
 /// Whether a sealed row (`raw_ticks` or `raw_chunk`, of any group or series) whose block starts in
 /// `[from, to)` was moved to quarantine: rollups written before the move hold seconds that the rows no longer have,
-/// so they are not written again from what is left (the relabel, N3R-F18). With a damaged page in the table, whether the
-/// event of a move of any origin lies in the range ([`quarantine_events::any`]).
+/// so they are not written again from what is left (the relabel, N3R-F18). Also for every day rolled up before the step to
+/// schema v3 when it set a damaged table aside: rows that did not read are not in the new one
+/// ([`crate::quarantine_step::hides_rows`], BC-3976). With a damaged page in the table, whether the event of a move of any
+/// origin lies in the range ([`quarantine_events::any`]).
 ///
 /// To be asked before the transaction that writes: inside one, SQLite refuses every later write of a transaction in
 /// which a statement met a damaged page.
@@ -337,6 +348,9 @@ pub fn holds_sealed_rows(
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<bool> {
+    if crate::quarantine_step::hides_rows(conn, from)? {
+        return Ok(true);
+    }
     let read = conn.query_row(
         concat!(
             "SELECT EXISTS (SELECT 1 FROM quarantine WHERE ",

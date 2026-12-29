@@ -40,7 +40,8 @@ version or a new schema step (§10).
   series and block end (item 529; `perfy_store::db::SCHEMA_VERSION`). Schema v1 has the objects of v0 as they stood
   at the freeze; schema v2 has v1's objects and the `system_event` table (`db::V2_OBJECTS`); schema v3 has v2's
   objects with three columns added to `quarantine` (`db::V3_COLUMNS`). `perfy-collector migrate`, and every host at
-  its start, move an older file to v3 (§11).
+  its start, move an older file to v3 (§11). A v3 file may hold one table more, `quarantine_damaged`: a quarantine of
+  v2 that the step to v3 found damaged and could not empty, with v2's columns (`quarantine_step::SET_ASIDE`; §11).
 - A file is opened only if its application id is Perfy's, its `user_version` is this build's and its schema
   objects (type, name, SQL text, SQLite's own objects left out but for an index with an SQL text under one of its
   names, item 632) equal this build's exactly; anything else is refused unchanged (`ForeignDatabase`,
@@ -476,6 +477,11 @@ added column into the stored table text its own way, so both run ALTER TABLE ADD
 the rows moved before keep NULL there, every other row stays as it is and no blob changes (crash-tested at
 `migrate.before_commit`: a crash leaves version 2 unchanged). The move to quarantine fills the columns for a raw row
 ([../design/storage.md](../design/storage.md) §4). A build before v3 meets a v3 store as one before v2 meets a v2 store
-above ("unsupported schema version 3"). Tests: `migrate_tests.rs`
+above ("unsupported schema version 3"). SQLite validates the table before it adds a column and refuses it for one row
+that breaks a constraint or one page that does not read, which only a damaged file holds: the step then copies the rows
+that read to a new table, their damaged values replaced, and drops the old one, or keeps it as `quarantine_damaged`
+when it may hold anything that the copy does not, in
+one transaction with `user_version` (BC-3976, `quarantine_step`; the rules and the limits are in
+[../design/storage.md](../design/storage.md) §13). Tests: `quarantine_step_tests.rs`, `migrate_tests.rs`
 `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows`, `host_fault_tests.rs`
 `os_a_host_started_on_an_older_store_migrates_it_and_serves`.

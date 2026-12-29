@@ -379,7 +379,9 @@ pub struct VacuumPass {
 /// Returns free pages to the file system, `step` pages per transaction and at most `budget` pages in this
 /// pass, if the last complete vacuum is at least `every_days` days before `today`. The `vacuum` mark is set
 /// to `today` only once the free list is empty, so a pass that stops at its budget, or fails, is continued
-/// by the next call.
+/// by the next call. Never while the store holds a damaged quarantine table that the step to schema v3 set aside
+/// ([`crate::quarantine_step`], BC-3976): the vacuum moves pages of it, and SQLite then writes the pointer-map entry of
+/// each page that a damaged pointer names, one of another table included. The free pages are used again all the same.
 pub fn vacuum_if_due(
     conn: &Connection,
     today: Timestamp,
@@ -387,6 +389,12 @@ pub fn vacuum_if_due(
     step: u32,
     budget: u64,
 ) -> rusqlite::Result<VacuumPass> {
+    if crate::quarantine_step::is_present(conn)? {
+        return Ok(VacuumPass {
+            released: 0,
+            complete: true,
+        });
+    }
     let due = crate::jobs::mark(conn, VACUUM_KEY)?.is_none_or(|last| {
         today.micros().saturating_sub(last.micros()) >= every_days.saturating_mul(DAY_US)
     });

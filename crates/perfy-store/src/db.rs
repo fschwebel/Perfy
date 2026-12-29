@@ -9,7 +9,9 @@
 //! views (the schema has none), no writable schema, foreign keys on, cell-size checks on, temporary data in
 //! memory, no memory-mapped I/O, bounded page caches (2,000 KiB for the writer, 512 KiB per reader) and an
 //! explicit busy timeout. Every setting is read back. A file is accepted only if its
-//! `application_id` is Perfy's and its schema is exactly the one below; anything else is refused unchanged.
+//! `application_id` is Perfy's and its schema is exactly the one below; anything else is refused unchanged. One table
+//! may be there or not: the damaged quarantine that the step to v3 set aside (`quarantine_step::SET_ASIDE`, BC-3976),
+//! with exactly the text it has then.
 
 use perfy_model::units::Unit;
 use rusqlite::config::DbConfig;
@@ -252,6 +254,32 @@ fn schema_texts(version: i64) -> Option<&'static [&'static str]> {
     }
 }
 
+/// The text of the `quarantine` table of schema v2, as SQLite stores it.
+pub(crate) fn v2_quarantine() -> Result<&'static str, DbError> {
+    expected_objects(2)?
+        .iter()
+        .find(|(_, name, _)| name == "quarantine")
+        .map(|(_, _, sql)| sql.as_str())
+        .ok_or_else(|| DbError::SchemaMismatch("quarantine".to_owned()))
+}
+
+/// Whether `object` is the one object that a file of schema v3 or later may hold besides those of its version: the
+/// quarantine table of v2 that the step to v3 found damaged and renamed (`quarantine_step::replace`, BC-3976), whose
+/// text is `v2`, that table's, under the new name, quoted as SQLite's ALTER TABLE writes it (test
+/// `quarantine_step::tests::the_schema_check_accepts_no_other_table_than_the_one_set_aside`).
+fn is_set_aside(object: &(String, String, String), v2: &str) -> bool {
+    const NAME: &str = crate::quarantine_step::SET_ASIDE;
+    let (kind, name, sql) = object;
+    let stored = sql
+        .strip_prefix("CREATE TABLE \"")
+        .and_then(|s| s.strip_prefix(NAME))
+        .and_then(|s| s.strip_prefix("\" "));
+    kind == "table"
+        && name == NAME
+        && stored.is_some()
+        && stored == v2.strip_prefix("CREATE TABLE quarantine ")
+}
+
 /// How a connection may use the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
@@ -436,14 +464,20 @@ pub fn fold_log(conn: &Connection) -> Result<(), DbError> {
     Ok(())
 }
 
-/// The application id and `user_version` of the file at `path`, read through a hardened read-only connection
-/// without the schema check of [`open`] (the migration decides from them what to do).
-pub fn probe(path: &Path) -> Result<(i64, i64), DbError> {
+/// A hardened read-only connection on the file at `path`, without the schema check of [`open`].
+pub(crate) fn open_unchecked(path: &Path) -> Result<Connection, DbError> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     harden(&conn)?;
+    Ok(conn)
+}
+
+/// The application id and `user_version` of the file at `path`, read without the schema check of [`open`] (the
+/// migration decides from them what to do).
+pub fn probe(path: &Path) -> Result<(i64, i64), DbError> {
+    let conn = open_unchecked(path)?;
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     Ok((app, version))
@@ -650,14 +684,23 @@ fn expected_objects(version: i64) -> Result<&'static [(String, String, String)],
     Ok(kept.get_or_init(|| built))
 }
 
-/// The application id is Perfy's and the schema objects are exactly those of `version`.
+/// The application id is Perfy's and the schema objects are exactly those of `version`, besides a quarantine table set
+/// aside ([`is_set_aside`]).
 fn check_objects(conn: &Connection, version: i64) -> Result<(), DbError> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     if app != APPLICATION_ID {
         return Err(DbError::ForeignDatabase(app));
     }
     let expected = expected_objects(version)?;
-    let actual = schema_objects(conn)?;
+    let mut actual = schema_objects(conn)?;
+    if version >= 3
+        && actual
+            .iter()
+            .any(|(_, name, _)| name == crate::quarantine_step::SET_ASIDE)
+    {
+        let v2 = v2_quarantine()?;
+        actual.retain(|o| !is_set_aside(o, v2));
+    }
     if actual.as_slice() != expected {
         let name = actual
             .iter()

@@ -1334,6 +1334,52 @@ fn os_a_host_started_on_an_older_store_migrates_it_and_serves() {
     }
 }
 
+/// BC-3976: a host started on a store of schema v2 whose quarantine is damaged, one row of it or its whole page,
+/// migrates it, serves and keeps the other rows. The start stopped on `store-migrate-failed`, at every start.
+#[test]
+fn os_a_host_started_on_a_v2_store_with_a_damaged_quarantine_serves() {
+    for page in [false, true] {
+        let dir = TestDir::new("host-damaged-quarantine");
+        let db_path = dir.join("data").join(crate::datadir::DB_FILE);
+        std::fs::create_dir_all(dir.join("data")).expect("data dir");
+        db::open(&db_path, Access::ReadWrite)
+            .expect("create")
+            .execute_batch(
+                "INSERT INTO event (ts, kind, data) VALUES (1, 99, X'00'); PRAGMA ignore_check_constraints = ON; \
+                 INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES (5, 'raw_chunj', 7, 'r', x'01');",
+            )
+            .expect("rows");
+        if page {
+            crate::doctor::tests::damaged_v2_quarantine(&db_path);
+        } else {
+            db::open(&db_path, Access::ReadWrite)
+                .expect("open")
+                .execute_batch(
+                    "ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; \
+                     ALTER TABLE quarantine DROP COLUMN sample_group; PRAGMA user_version = 2;",
+                )
+                .expect("v2 store");
+        }
+        let (status, result, out) = with_host(&dir, Vec::new(), |name| {
+            let mut client = connect(name);
+            client.request(Request::Status, Duration::from_secs(10))
+        });
+        assert!(matches!(status, Ok(Reply::Status(_))), "{status:?}\n{out}");
+        assert_eq!(result, Ok(()), "{out}");
+        let conn = db::open(&db_path, Access::ReadOnly).expect("a v3 store");
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).expect("count") };
+        assert_eq!(
+            (
+                count("SELECT count(*) FROM event WHERE kind = 99"),
+                count("SELECT count(*) FROM quarantine WHERE origin = 'raw_chunk'"),
+                count("SELECT count(*) FROM sqlite_schema WHERE name = 'quarantine_damaged'"),
+            ),
+            (1, i64::from(!page), i64::from(page)),
+            "the page damaged: {page}"
+        );
+    }
+}
+
 /// R2-F02: a host started on an older store runs only the schema step before it serves; the blob rewrite is
 /// the writer's, later. Here the store holds a process blob of a version newer than this build's, which stops
 /// the rewrite: the host still starts, serves and migrates the schema, and the blob stays as it is.

@@ -1149,6 +1149,82 @@ fn failed_migration(dir: &TestDir) -> std::path::PathBuf {
     db
 }
 
+/// The fixture's store as a store of schema v2 whose quarantine table does not read (its page zeroed).
+pub(crate) fn damaged_v2_quarantine(db: &std::path::Path) {
+    let conn = open(db, Access::ReadWrite).expect("open");
+    conn.execute_batch(
+        "ALTER TABLE quarantine DROP COLUMN block_end; ALTER TABLE quarantine DROP COLUMN series; \
+         ALTER TABLE quarantine DROP COLUMN sample_group; PRAGMA user_version = 2;",
+    )
+    .expect("v2 store");
+    let (page, size): (u32, u32) = conn
+        .query_row(
+            "SELECT rootpage, (SELECT page_size FROM pragma_page_size) FROM sqlite_schema WHERE name = 'quarantine'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("root page");
+    drop(conn);
+    let (page, size) = (page as usize, size as usize);
+    let mut file = std::fs::read(db).expect("read");
+    file[(page - 1) * size..page * size].fill(0);
+    std::fs::write(db, file).expect("write");
+}
+
+/// BC-3976: `doctor` checks every other table of a store whose damaged quarantine an upgrade set aside. It explains the
+/// table, which is no problem of its own, and says that the other data are not affected only when that check is ok; a
+/// damaged row of another table is a problem, which the check of the whole file does not reach.
+#[test]
+fn a_quarantine_set_aside_by_an_upgrade_is_explained_and_hides_no_other_damage() {
+    let dir = TestDir::new("doctor-set-aside");
+    let db = fixture(&dir, false);
+    let marker = [0xD7, 1, 0xD7, 2, 0xD7, 3, 0xD7, 4];
+    open(&db, Access::ReadWrite)
+        .expect("open")
+        .execute(
+            "INSERT INTO stage (id, t0, t1, data) VALUES (900, 1, 2, ?1)",
+            [marker.as_slice()],
+        )
+        .expect("stage row");
+    damaged_v2_quarantine(&db);
+    perfy_store::migrate::migrate_schema(&db).expect("the step to v3");
+    let read = || {
+        let r = gather(&db, sources(false), Timestamp::from_secs(NOW));
+        let text = render(&r);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("  quarantine: "))
+            .unwrap_or_default()
+            .to_owned();
+        (
+            problems(&r),
+            line.contains("in the store as quarantine_damaged") && !line.contains(" \u{20}\u{20}"),
+            line.contains("the other data are not affected"),
+        )
+    };
+    let sound = read();
+    // The type of the row's data, the byte before its `t1` (one byte): a blob read as a text.
+    let mut file = std::fs::read(&db).expect("read");
+    let at = file
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the stage row");
+    assert_eq!(file[at - 2], 12 + 2 * marker.len() as u8);
+    file[at - 2] ^= 1;
+    std::fs::write(&db, file).expect("write");
+    assert_eq!(
+        (sound, read()),
+        (
+            (Vec::new(), true, true),
+            (
+                vec!["store: quick_check found 1 problem(s)".to_owned()],
+                true,
+                false
+            )
+        )
+    );
+}
+
 /// Freeze review I4 (BC-821): the migration problem reads as one sentence, without the run of spaces a lost
 /// line continuation left in it.
 #[test]

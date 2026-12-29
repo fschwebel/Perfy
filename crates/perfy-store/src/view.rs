@@ -320,13 +320,56 @@ impl StoreView {
         )?)
     }
 
-    /// `PRAGMA quick_check`: the rows SQLite reports, `["ok"]` for a healthy database.
+    /// `PRAGMA quick_check`: the rows SQLite reports, `["ok"]` for a healthy database. In a store that keeps a damaged
+    /// quarantine table ([`StoreView::quarantine_set_aside`]), those of every other table, checked by itself: the check
+    /// of the whole file ends at the damaged table, or fills its 100 messages with it, and would hide any other damage.
     pub fn quick_check(&self) -> Result<Vec<String>, ViewError> {
-        let mut st = self.conn.prepare("PRAGMA quick_check")?;
-        let rows = st
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        if !self.quarantine_set_aside()? {
+            let mut st = self.conn.prepare("PRAGMA quick_check")?;
+            let rows = st
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(rows);
+        }
+        let tables = self
+            .conn
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name <> ?1 AND name NOT LIKE 'sqlite\\_%' \
+                 ESCAPE '\\' ORDER BY name",
+            )?
+            .query_map([crate::quarantine_step::SET_ASIDE], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        let mut found = Vec::new();
+        let mut st = self
+            .conn
+            .prepare("SELECT quick_check FROM pragma_quick_check(?1)")?;
+        for table in tables {
+            let mut rows = st.query([&table])?;
+            loop {
+                match rows.next() {
+                    Ok(Some(r)) => match r.get::<_, String>(0)? {
+                        ok if ok == "ok" => {}
+                        message => found.push(message),
+                    },
+                    Ok(None) => break,
+                    // The rows read before it stay, and so does the check of the other tables.
+                    Err(e) => {
+                        found.push(format!("{table}: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            found.push("ok".to_owned());
+        }
+        Ok(found)
+    }
+
+    /// Whether the store keeps a damaged quarantine table that the step to schema v3 set aside
+    /// ([`crate::quarantine_step::SET_ASIDE`], BC-3976).
+    pub fn quarantine_set_aside(&self) -> Result<bool, ViewError> {
+        Ok(crate::quarantine_step::is_present(&self.conn)?)
     }
 
     /// `PRAGMA page_size`, `page_count` and `freelist_count` in the view's snapshot (pages still in the WAL

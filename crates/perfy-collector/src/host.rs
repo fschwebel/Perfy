@@ -267,7 +267,7 @@ fn migrate_older_store(
         return Ok(());
     }
     let started = Instant::now();
-    let steps = migrate::migrate_schema(db_path).map_err(|e| {
+    let done = migrate::migrate_schema(db_path).map_err(|e| {
         let text = format!(
             "{MIGRATE_FAILED}: cannot migrate the database from schema version {version}: {e}"
         );
@@ -284,9 +284,13 @@ fn migrate_older_store(
              writer rewrites the older blobs in its maintenance passes",
             db::SCHEMA_VERSION,
             started.elapsed().as_secs_f64(),
-            steps.len()
+            done.steps.len()
         ),
     );
+    // BC-3976: a damaged quarantine does not stop the start; the log says what became of it.
+    if let Some(damage) = &done.quarantine {
+        log.warn("store", &format!("schema step to v3: {damage}"));
+    }
     Ok(())
 }
 

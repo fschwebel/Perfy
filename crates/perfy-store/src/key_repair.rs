@@ -977,8 +977,9 @@ fn moved_starts(conn: &Connection, keys: &HashSet<Key>) -> rusqlite::Result<Hash
 }
 
 /// Whether the rows that a seal writes beside a block of `key` are stored: the ticks of the group for a chunk and a
-/// process block, a chunk of the group for a ticks row. `None` when a raw row of that start was moved to quarantine:
-/// its absence proves nothing.
+/// process block, a chunk of the group for a ticks row. `None` when a raw row of that start was moved to quarantine, or
+/// may be in a quarantine that the step to schema v3 set aside ([`crate::quarantine_step::may_hold`], BC-3976): its
+/// absence proves nothing.
 fn beside(
     conn: &Connection,
     table: Table,
@@ -986,7 +987,10 @@ fn beside(
     moved: &HashSet<i64>,
     key: Key,
 ) -> rusqlite::Result<Option<bool>> {
-    if moved.contains(&key.1) {
+    // The longest block that starts there: the event of a row whose start was damaged is at its first tick.
+    let from = Timestamp::from_micros(key.1);
+    let to = Timestamp::from_micros(key.1.saturating_add(BLOCK_DAY_US));
+    if moved.contains(&key.1) || crate::quarantine_step::may_hold(conn, from, to)? {
         return Ok(None);
     }
     let Some(group) = catalogue.group(table, key.0) else {

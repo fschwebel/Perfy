@@ -9,8 +9,8 @@
 //!   which keeps every schema object (v1 is v0 as it stood at the freeze, checked against v1's objects by
 //!   [`db::open_older`]) and sets `user_version` to 1; G-01 (item 409) the step from v1 to v2, which adds the
 //!   `system_event` table; item 529 the step from v2 to v3, which adds the `quarantine` columns of a raw row's group,
-//!   series and block end. Each step runs in its own transaction, with `user_version` set in the same transaction,
-//!   so a crash leaves either version.
+//!   series and block end and gets past a damaged quarantine ([`quarantine_step`], BC-3976). Each step runs in its own
+//!   transaction, with `user_version` set in the same transaction, so a crash leaves either version.
 //! - Blobs: every stored blob whose format version is older than the version this build writes is decoded and
 //!   written again at the current version ([`reencode`]); a blob already at the current version is left as it
 //!   is, so a second run changes nothing. The values are the decoded values (the quantized LSBs do not change),
@@ -32,6 +32,7 @@
 //! writer continues it in its maintenance passes on its own connection, with a row and time budget per pass,
 //! until the [`REWRITE_KEY`] mark says this build's versions are reached. Failpoint `migrate.before_commit`.
 
+use crate::bytes::DecodeError;
 use crate::capped::CappedBlob;
 use crate::chunk::{chunk_data, decode_chunk, encode_chunk};
 use crate::db::{self, Access, DbError};
@@ -40,10 +41,12 @@ use crate::failpoint;
 use crate::labels::{self, SessionRow, summary_data};
 use crate::procs::{self, decode_proc_block, encode_proc_block};
 use crate::quarantine::{self, CorruptRow, Origin};
+use crate::quarantine_step::{self, Damage};
 use crate::rollup::{self, rollup_data};
 use crate::stage::{self, decode_stage, encode_stage};
 use crate::ticks::{decode_ticks, encode_ticks, ticks_data};
 use perfy_model::time::Timestamp;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -97,10 +100,11 @@ fn v1_to_v2(conn: &Connection) -> rusqlite::Result<()> {
 /// before, which keeps no attribution: the readers of a raw series read such a block as samples without a value, and
 /// no reader names it (`quarantine::rows_in` lists the row by its start, and only the process blocks' readers use
 /// it). The same statements
-/// as in a new database ([`db::V3_COLUMNS`]), so the migrated file has exactly the v3 objects; ALTER TABLE ADD COLUMN
-/// writes no row.
+/// as in a new database ([`db::V3_COLUMNS`]), so the migrated file has exactly the v3 objects. ALTER TABLE ADD COLUMN
+/// writes no row, but SQLite refuses it on a table that holds one damaged row: [`run_step`] then has a second way
+/// (BC-3976).
 fn v2_to_v3(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(db::V3_COLUMNS)
+    quarantine_step::add_columns(conn)
 }
 
 /// A kind of stored blob that has more than one format version.
@@ -197,11 +201,16 @@ impl Blob {
     }
 
     /// The blob of a row as [`Blob::value_sql`] selects it in column 0: its bytes, or why its size cap refused it
-    /// unread (also a value that is no blob). A stage row or a process block that is no blob is an error, as it was.
+    /// unread (also a value that is no blob, BC-701: read with its type, it failed the plan and the whole rewrite).
     fn read(self, r: &rusqlite::Row<'_>) -> rusqlite::Result<CappedBlob> {
         let value = r.get_ref(0)?;
+        let blob_or = |what| match value {
+            ValueRef::Blob(b) => Ok(b),
+            _ => Err(DecodeError::Invalid(what)),
+        };
         let stored = match self {
-            Blob::Stage | Blob::Processes => return Ok(Ok(r.get(0)?)),
+            Blob::Stage => blob_or("stage row value that is no blob"),
+            Blob::Processes => blob_or("process block value that is no blob"),
             Blob::Chunk => crate::chunk::stored(value),
             Blob::Ticks => crate::ticks::stored(value),
             Blob::Rollup => rollup::stored(value),
@@ -331,12 +340,14 @@ pub struct Plan {
     pub build_version: i64,
     /// The schema steps to apply.
     pub steps: Vec<&'static str>,
+    /// What the step to v3 would do with a damaged quarantine table (BC-3976); `None` for a sound one.
+    pub quarantine: Option<Damage>,
     /// Rows per blob kind and format version.
     pub blobs: BTreeMap<(Blob, Option<u8>), u64>,
-    /// Older rows that do not decode and that the migration leaves as they are, per blob kind: the kinds
+    /// Older rows that the migration leaves as they are, per blob kind: those that do not decode, of the kinds
     /// without a quarantine origin (session summaries; the other kinds' undecodable rows are moved to
-    /// quarantine by the migration). Counted apart, so that the plan after a migration that skipped them is a
-    /// no-op (track S follow-up 5).
+    /// quarantine by the migration), and those that SQLite refuses to write again ([`refuses_write_sql`]). Counted
+    /// apart, so that the plan after a migration that skipped them is a no-op (track S follow-up 5).
     pub undecodable: BTreeMap<Blob, u64>,
 }
 
@@ -393,23 +404,50 @@ fn checked(path: &Path) -> Result<(i64, Vec<&'static SchemaStep>), MigrateError>
     Ok((version, schema_steps(version, db::SCHEMA_VERSION)?))
 }
 
+/// The SQL condition that SQLite refuses to write a row of `blob`'s table again with a new blob (BC-3977): another
+/// column holds a value of a type that is not its own (NULL aside, which it does not check in a column that the UPDATE
+/// does not set). The tables are STRICT, so only a damaged file holds such a value.
+fn refuses_write_sql(conn: &Connection, blob: Blob) -> rusqlite::Result<String> {
+    let (table, column) = blob.column();
+    let mut st = conn.prepare("SELECT name, type FROM pragma_table_info(?1) WHERE name <> ?2")?;
+    let tests = st
+        .query_map([table, column], |r| {
+            let (name, kind): (String, String) = (r.get(0)?, r.get(1)?);
+            let types = match kind.as_str() {
+                "INTEGER" => "'integer'",
+                "REAL" => "'real', 'integer'",
+                "TEXT" => "'text'",
+                _ => "'blob'",
+            };
+            Ok(format!("typeof({name}) NOT IN ({types}, 'null')"))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tests.join(" OR "))
+}
+
 fn count_blobs(conn: &Connection, plan: &mut Plan) -> Result<(), MigrateError> {
     for blob in Blob::ALL {
         let (table, _) = blob.column();
-        let mut st = conn.prepare(&format!("SELECT {} FROM {table}", blob.value_sql()))?;
+        let mut st = conn.prepare(&format!(
+            "SELECT {}, {} FROM {table}",
+            blob.value_sql(),
+            refuses_write_sql(conn, blob)?
+        ))?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
             // A blob longer than its kind's cap (item 518) has no version that can be read: it does not decode.
             let bytes = blob.read(r)?;
             let version = bytes.as_deref().ok().and_then(|b| blob.version_of(b));
             *plan.blobs.entry((blob, version)).or_default() += 1;
-            // Only a kind with no quarantine origin is decoded here (session summaries, small): the migration
-            // leaves its undecodable rows in place, so they are not work to do.
-            if blob.origin().is_none()
-                && version.is_none_or(|v| v < blob.current())
-                && bytes.map_or(true, |b| reencode(blob, &b).is_err())
-            {
-                *plan.undecodable.entry(blob).or_default() += 1;
+            // Only a kind with no quarantine origin (session summaries, small) and a row that SQLite does not write
+            // again are decoded here: the migration leaves the first in place when it does not decode, the second
+            // when it does, so they are not work to do (BC-802).
+            let refused: bool = r.get(1)?;
+            if version.is_none_or(|v| v < blob.current()) && (refused || blob.origin().is_none()) {
+                let decodes = bytes.is_ok_and(|b| reencode(blob, &b).is_ok());
+                if decodes && refused || !decodes && blob.origin().is_none() {
+                    *plan.undecodable.entry(blob).or_default() += 1;
+                }
             }
         }
     }
@@ -423,6 +461,7 @@ pub fn plan(path: &Path) -> Result<Plan, MigrateError> {
         file_version,
         build_version: db::SCHEMA_VERSION,
         steps: steps.iter().map(|s| s.what).collect(),
+        quarantine: None,
         blobs: BTreeMap::new(),
         undecodable: BTreeMap::new(),
     };
@@ -431,6 +470,9 @@ pub fn plan(path: &Path) -> Result<Plan, MigrateError> {
     } else {
         db::open_older(path, Access::ReadOnly)?
     };
+    if steps.iter().any(|s| s.from == 2) {
+        plan.quarantine = quarantine_step::plan(path)?;
+    }
     count_blobs(&conn, &mut plan)?;
     Ok(plan)
 }
@@ -439,12 +481,15 @@ pub fn plan(path: &Path) -> Result<Plan, MigrateError> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Report {
     pub steps: Vec<&'static str>,
+    /// What the step to v3 did with a damaged quarantine table (BC-3976); `None` for a sound one.
+    pub quarantine: Option<Damage>,
     /// Rows rewritten per blob kind.
     pub rewritten: BTreeMap<Blob, u64>,
     /// Rows whose blob does not decode, moved to quarantine, per blob kind (T4-F02).
     pub quarantined: BTreeMap<Blob, u64>,
-    /// Rows whose blob does not decode and that have no quarantine origin (session summaries), left as they
-    /// are: their ids per blob kind.
+    /// Rows left as they are: their ids per blob kind. Those whose blob does not decode and that have no quarantine
+    /// origin (session summaries), and those of any kind that SQLite does not write again, because another of their
+    /// columns holds a damaged value (BC-701, BC-3977); their older blob still decodes.
     pub skipped: BTreeMap<Blob, Vec<i64>>,
     /// Item 635 (BC-3931): rows whose blob does not decode and that a damaged key kept in their tables, not moved to
     /// quarantine ([`crate::damaged_key`]).
@@ -597,11 +642,101 @@ impl Budget {
     };
 }
 
+/// Why a schema step failed.
+enum StepError {
+    /// Its own statements did.
+    Work(DbError),
+    /// Its transaction did: BEGIN, `user_version` or COMMIT, or SQLite had ended it.
+    Transaction(DbError),
+}
+
+/// Runs `work`, one schema step from version `from`, in its own transaction with its `user_version`; an error leaves the
+/// file as it was.
+///
+/// After some errors (a read error of the disk, a full disk) SQLite ends the transaction by itself, and each later
+/// statement would commit on its own: the transaction must still be open after `work` and after `user_version`, whatever
+/// `work` returned.
+fn in_step<T>(
+    conn: &Connection,
+    from: i64,
+    work: impl FnOnce() -> Result<T, DbError>,
+) -> Result<T, StepError> {
+    let of_transaction = |e: rusqlite::Error| StepError::Transaction(e.into());
+    let still_open = || {
+        if conn.is_autocommit() {
+            return Err(of_transaction(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ABORT_ROLLBACK),
+                Some("the transaction of the schema step ended before its commit".to_owned()),
+            )));
+        }
+        Ok(())
+    };
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(of_transaction)?;
+    let result = work().map_err(StepError::Work).and_then(|done| {
+        still_open()?;
+        conn.pragma_update(None, "user_version", from.saturating_add(1))
+            .map_err(of_transaction)?;
+        failpoint::hit(FAILPOINT);
+        still_open()?;
+        Ok(done)
+    });
+    match result {
+        Ok(done) => {
+            db::commit_or_roll_back(conn).map_err(of_transaction)?;
+            Ok(done)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+/// Runs `step` on `conn`, the connection of the store at `path`. The step to v3 has a second way, in a transaction of
+/// its own, on a quarantine table that its statements refuse ([`quarantine_step::replace`], what it did is returned);
+/// an error of the first transaction, or of the disk, never leads there.
+pub(crate) fn run_step(
+    path: &Path,
+    conn: &Connection,
+    step: &SchemaStep,
+) -> Result<Option<Damage>, DbError> {
+    let done = match in_step(conn, step.from, || Ok((step.apply)(conn)?)) {
+        Err(StepError::Work(DbError::Sqlite(e)))
+            if step.from == 2 && quarantine_step::refuses(&e) =>
+        {
+            let unreadable = quarantine_step::is_corrupt(&e);
+            in_step(conn, step.from, || {
+                quarantine_step::replace(path, conn, unreadable)
+            })
+            .map(Some)
+        }
+        done => done.map(|()| None),
+    };
+    done.map_err(|e| {
+        // The copy of a large table fills the log before it fails, and the connection leaves it on the disk when it
+        // closes (`db::keep_logs_on_close`): folded, it holds nothing of the step, whose transaction was rolled back.
+        let _ = db::fold_log(conn);
+        match e {
+            StepError::Work(e) | StepError::Transaction(e) => e,
+        }
+    })
+}
+
+/// What the schema steps did ([`migrate_schema`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchemaReport {
+    /// The steps applied, in order.
+    pub steps: Vec<&'static str>,
+    /// What the step to v3 did with a damaged quarantine table (BC-3976); `None` for a sound one.
+    pub quarantine: Option<Damage>,
+}
+
 /// Runs only the schema steps of the database at `path` (R2-F02: what a host does at start, before the writer
 /// opens the store); returns the steps applied. Each step runs in its own transaction with its `user_version`.
-pub fn migrate_schema(path: &Path) -> Result<Vec<&'static str>, MigrateError> {
+pub fn migrate_schema(path: &Path) -> Result<SchemaReport, MigrateError> {
     let (_, steps) = checked(path)?;
-    let mut done = Vec::new();
+    let mut done = SchemaReport::default();
     if steps.is_empty() {
         return Ok(done);
     }
@@ -609,21 +744,10 @@ pub fn migrate_schema(path: &Path) -> Result<Vec<&'static str>, MigrateError> {
     let conn = db::open_older(path, Access::ReadWrite)?;
     db::keep_logs_on_close(&conn)?;
     for step in steps {
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> rusqlite::Result<()> {
-            (step.apply)(&conn)?;
-            conn.pragma_update(None, "user_version", step.from.saturating_add(1))?;
-            failpoint::hit(FAILPOINT);
-            Ok(())
-        })();
-        match result {
-            Ok(()) => db::commit_or_roll_back(&conn)?,
-            Err(e) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(e.into());
-            }
+        if let Some(damage) = run_step(path, &conn, step)? {
+            done.quarantine = Some(damage);
         }
-        done.push(step.what);
+        done.steps.push(step.what);
     }
     db::fold_log(&conn)?;
     Ok(done)
@@ -632,8 +756,10 @@ pub fn migrate_schema(path: &Path) -> Result<Vec<&'static str>, MigrateError> {
 /// Migrates the database at `path` to this build's format: the schema steps, then every older blob. No writer
 /// may run on it. A second run does nothing.
 pub fn migrate(path: &Path) -> Result<Report, MigrateError> {
+    let schema = migrate_schema(path)?;
     let mut report = Report {
-        steps: migrate_schema(path)?,
+        steps: schema.steps,
+        quarantine: schema.quarantine,
         ..Report::default()
     };
     let conn = db::open(path, Access::ReadWrite)?;
@@ -710,6 +836,7 @@ pub fn rewrite_pass(
             continue;
         }
         let mut corrupt = Vec::new();
+        let mut refused = Vec::new();
         let mut last = cursor.last_id;
         let mut rewritten = 0u64;
         // The batch's transaction, opened by its first change (a batch of current blobs writes nothing).
@@ -747,8 +874,18 @@ pub fn rewrite_pass(
                             conn.execute_batch("BEGIN IMMEDIATE")?;
                             open = true;
                         }
-                        write.execute((new, id))?;
-                        rewritten = rewritten.saturating_add(1);
+                        match write.execute((new, id)) {
+                            Ok(_) => rewritten = rewritten.saturating_add(1),
+                            // BC-3977: an UPDATE of a STRICT table checks the type of every column of the row, so a
+                            // value damaged in another column refuses it, before anything is written.
+                            Err(e)
+                                if e.sqlite_error_code()
+                                    == Some(rusqlite::ErrorCode::ConstraintViolation) =>
+                            {
+                                refused.push(*id);
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                     Ok(None) => {}
                     // T4-F02: one undecodable row must not stop the rewrite of every later row for good.
@@ -779,6 +916,9 @@ pub fn rewrite_pass(
         }
         if rewritten > 0 {
             *report.rewritten.entry(blob).or_default() += rewritten;
+        }
+        if !refused.is_empty() {
+            report.skipped.entry(blob).or_default().extend(refused);
         }
         for (id, why) in corrupt {
             match blob.origin() {
@@ -820,4 +960,4 @@ pub fn rewrite_pass(
 
 #[cfg(test)]
 #[path = "migrate_tests.rs"]
-mod tests;
+pub(crate) mod tests;

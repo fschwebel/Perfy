@@ -260,7 +260,7 @@ fn a_v1_store_moves_to_v2_and_keeps_its_data() {
     assert_eq!(db::probe(&path).expect("probe").1, 1, "still version 1");
     assert_eq!(raw(&path).1, before, "the crash changed nothing");
     assert_eq!(
-        migrate_schema(&path).expect("the schema steps"),
+        migrate_schema(&path).expect("the schema steps").steps,
         [
             "schema v1 to v2 (G-01: the system_event table of the System-log events)",
             "schema v2 to v3 (item 529: the group, series and block end of a quarantined raw row)"
@@ -370,7 +370,7 @@ fn a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows() {
         "the crash changed nothing"
     );
     assert_eq!(
-        migrate_schema(&path).expect("the schema step"),
+        migrate_schema(&path).expect("the schema step").steps,
         ["schema v2 to v3 (item 529: the group, series and block end of a quarantined raw row)"]
     );
     let (version, after) = raw(&path);
@@ -523,7 +523,7 @@ fn migrate_child() {
 }
 
 /// Runs [`migrate_child`] on `path` with the migration failpoint armed; returns its exit code.
-fn crash_migration(path: &Path) -> Option<i32> {
+pub(crate) fn crash_migration(path: &Path) -> Option<i32> {
     std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads", "1"])
         .env(CHILD_DB, path)
@@ -785,6 +785,67 @@ fn store_with_older_blocks(dir: &TestDir) -> std::path::PathBuf {
     }
     drop(w);
     dir.join("perfy.db")
+}
+
+/// BC-701, BC-3977: one damaged row of a table does not stop the blob rewrite, nor the plan. A blob whose serial type
+/// reads as a text or an integer is moved to quarantine, as one that does not decode; a row that SQLite does not write
+/// again, because another of its columns holds a value of a wrong type, is left as it is with its older blob, which
+/// every build decodes, and no plan counts it as work. The other rows are rewritten. Before, the plan and the rewrite
+/// both failed on the first, and the rewrite failed on the second, in every run.
+#[test]
+fn one_damaged_row_does_not_stop_the_blob_rewrite() {
+    use crate::testutil::loosened;
+    let mut out = Vec::new();
+    for damage in [
+        "data = 'a text'",
+        "data = 7",
+        "row_count = 2.5",
+        "tick_count = 'two'",
+    ] {
+        let dir = TestDir::new("migrate-damaged-row");
+        let path = store_with_older_blocks(&dir);
+        let changed = loosened(
+            &path,
+            "proc_block",
+            (" CHECK (row_count >= 0)", ""),
+            &format!("UPDATE proc_block SET {damage} WHERE block_start = 1"),
+        );
+        let planned = plan(&path).map(|p| p.to_rewrite());
+        let report = migrate(&path);
+        out.push((
+            damage,
+            changed,
+            planned.map_err(|e| e.to_string()),
+            report
+                .map(|r| (r.rewritten, r.quarantined, r.skipped))
+                .map_err(|e| e.to_string()),
+            plan(&path).map(|p| p.is_noop()).map_err(|e| e.to_string()),
+        ));
+    }
+    let two = || BTreeMap::from([(Blob::Processes, 2)]);
+    let moved = || {
+        Ok((
+            two(),
+            BTreeMap::from([(Blob::Processes, 1)]),
+            BTreeMap::new(),
+        ))
+    };
+    let left = || {
+        Ok((
+            two(),
+            BTreeMap::new(),
+            BTreeMap::from([(Blob::Processes, vec![2])]),
+        ))
+    };
+    assert_eq!(
+        out,
+        [
+            ("data = 'a text'", 1, Ok(3), moved(), Ok(true)),
+            ("data = 7", 1, Ok(3), moved(), Ok(true)),
+            ("row_count = 2.5", 1, Ok(2), left(), Ok(true)),
+            ("tick_count = 'two'", 1, Ok(2), left(), Ok(true)),
+        ]
+    );
 }
 
 /// R2-F02: a writer opened on a store with older blobs rewrites them in its maintenance passes, never more

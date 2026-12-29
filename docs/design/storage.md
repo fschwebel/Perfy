@@ -150,7 +150,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   §11); a store of v1 keeps every row. It is 3 since the quarantine keeps a raw row's place (item 529): the step from
   v2 to v3 adds the `quarantine` columns `sample_group`, `series` and `block_end` (`db::V3_COLUMNS`, the same
   statements as in a new database, so that SQLite writes the same table text), in one transaction with
-  `user_version` 3; ALTER TABLE ADD COLUMN writes no row, and the rows moved before keep NULL there. The move
+  `user_version` 3; ALTER TABLE ADD COLUMN writes no row, and the rows moved before keep NULL there. A damaged
+  quarantine table does not stop the step (BC-3976, §13): a store can then also hold the table `quarantine_damaged`.
+  The move
   (`quarantine::move_row`) fills them from the row it moves, in the transaction of the move: the group of the ticks
   row or of the chunk's series, the chunk's series, and `relabel::block_end` of the row's block (the next block's
   start, the end of its UTC day or the group's sealed-until mark), read while the row is still stored, since a later
@@ -1301,7 +1303,8 @@ Resolution = max(sensor LSB, analysis step):
     the record is then out of its place.
   - When both copies stay possible, the rows that a seal writes together decide: the ticks of a chunk's or a process
     block's group at that start, or the chunks of a ticks row's group, exist for one of the two only (not asked when a raw
-    row of that start was moved to quarantine).
+    row of that start was moved to quarantine, or may be in a damaged quarantine that the step to schema v3 set aside,
+    §13).
   - A record is taken as the damaged copy only when its blob decodes with the row's count and, for ticks and processes,
     starts in the block. An entry that names no row, or a row that has its own entry, belongs to the row that no entry
     names and whose record holds the entry's key.
@@ -1788,7 +1791,12 @@ Resolution = max(sensor LSB, analysis step):
   later starts do not scan again; until then each committed batch saves its position (`migrate/rewrite_target`
   and `migrate/rewrite_at/<table>.<column>`, removed at the end), so a restart goes on from there instead of the
   first row (freeze review I2); an error (a blob newer than this build) ends the rewrite until the next start
-  and is reported as the writer's last error. A schema step that fails (R2-F05: disk full during the step, a v0
+  and is reported as the writer's last error. Two kinds of damaged row do not end it (BC-701, BC-3977): a value
+  that is no blob is moved to quarantine as a blob that does not decode, and a row that SQLite does not write again,
+  because another of its columns holds a value of a wrong type (an UPDATE of a STRICT table checks them all), is left
+  with its older blob, which every build decodes; `perfy-collector migrate` lists the first 32 ids of these rows, the
+  service does not log them. A row whose record does not read still ends the rewrite, and the plan of `migrate`, at that
+  row in every run. A schema step that fails (R2-F05: disk full during the step, a v0
   file whose objects differ) stops the start as before, now with the stable code `store-migrate-failed` in the
   collector log and the event log, and an exit of cause `migrate` in `host-exits.txt`; `doctor` lists it and
   reports it as a problem while the store does not open. The host does not stay up degraded for it (it has no
@@ -1801,6 +1809,77 @@ Resolution = max(sensor LSB, analysis step):
   Tested: `host::fault_tests::os_a_host_started_on_an_older_store_migrates_it_and_serves`,
   `os_a_host_serves_an_older_store_before_its_blobs_are_rewritten`, `migrate::tests::the_writer_rewrites_older_blobs_within_its_budget_per_pass`,
   `a_maintenance_pass_rewrites_older_blobs`.
+- The step to schema v3 on a damaged quarantine table (`perfy-store` `quarantine_step`, BC-3976, 2026-12-29).
+  ALTER TABLE ADD COLUMN validates the whole table when it is STRICT or has a CHECK (`pragma_quick_check`, once per
+  column added), so one row with a value of a wrong type, a NULL or an unknown origin, or one page that does not read,
+  failed the step at every start, for a table that recording and serving do not need. A row whose record does not read
+  passed it, and then failed every reader of the table. The step has two ways, each a whole transaction with
+  `user_version` 3:
+  1. The plain statements, then a read that every row's record parses: all that a sound table needs.
+  2. Only when SQLite refuses the table in the first way or meets damage in it (SQLITE_CORRUPT): the table is renamed
+     `quarantine_damaged`, a new `quarantine` is created, and every row that reads is copied with its id, from the first
+     one on and from the last one back, on a read-only connection of its own. Damaged values are replaced in the copy.
+     A value whose bytes are still in the row is restored from them (the type of a value is a number in the row's
+     header): a start or a row id read as a real, a text or a blob, a reason read as a blob, data read as a text, an
+     origin with one damaged character. Otherwise the start and the row id become 0, the reason or the data empty, and
+     the origin the one of the data's envelope, else `stage`, whose quarantine rows no reader looks up. The row's
+     reason ends with what was done ("... (damaged row, step to schema v3: origin restored to raw_chunk)"). On damaged
+     pages a row with several damaged values is not copied: a damaged page pointer can lead to the rows of another
+     table. The old table is dropped in the same transaction only when `quick_check` finds its pages sound, no page or
+     record failed the first way, every row was copied, and each damaged row had one damaged value, restored from its
+     bytes. Otherwise it stays: it may hold bytes that the copy does not (one flipped bit in a record's header can make
+     the row read with other values), and DROP TABLE fails on a damaged page or follows a damaged pointer. Two messages of
+     `quick_check` do not say whether a page is damaged or was not given by the disk; the check then runs once more.
+
+  Any other failure fails the step and leaves the file as it was, and the next start tries again: a read error of the
+  disk, a file in use, a full disk, a failed write. After some of them SQLite ends the transaction by itself, so the
+  step checks that it is still open before `user_version` and before COMMIT (a read error in each read is a test; host
+  starts were checked by hand with a page of the table locked by another process). A sector of the table that never reads
+  therefore keeps the service down, as before. The log, which a large copy fills before it fails, is folded and
+  truncated. The host logs what the second way did (a `store` warning), and `migrate` and its `--dry-run` print it. The
+  dry run says that it does not see every damage: a record whose header seems to hold one column more shows only in a
+  table with the columns of v3.
+
+  While `quarantine_damaged` is in the store:
+  - The schema check accepts it, in a store of v3 only, with exactly v2's columns, and no other table; only the step
+    from v2 makes it, so a store has at most one. No statement reads or deletes its rows, the history retention
+    included.
+  - The incremental vacuum does not run: it moves pages, and moving an interior page of the damaged table writes the
+    pointer-map entry of each page it names, one of another table included, which a later move then follows. The free
+    pages are used again; the file does not shrink.
+  - `quarantine::holds_sealed_rows` answers yes for every day whose rollups may have been written at the step, so the
+    relabel does not write those days' rollups again: a row that did not read may have been moved from one of them. The
+    mark `quarantine/set_aside` keeps the end of the last such day, taken from the later mark of the rollups and of the
+    label rollups, not from the PC's clock; only when neither reads as an integer, from the raw ticks and the stage
+    rows. The step needs none of these tables: one that does not read is left out.
+  - A raw row missing from a block with the `Quarantine` event of a move proves no key right or damaged for the daily
+    repair (§10, `key_repair::beside`): it may be in the damaged table.
+  - `doctor` checks each other table by itself and reports those checks: the check of the whole file ends at the damaged
+    table and would hide other damage.
+  - A later schema step that creates a table or an index must expect a page of `quarantine_damaged` right after the last
+    root page, where `auto_vacuum` puts a new root. CREATE TABLE moves such a page, so the step to v3 itself fails when
+    that page belongs to the quarantine and it or its parent does not read.
+
+  Checked on every single bit of the headers, cell pointers and rows (the first 64 bytes of each) of the root pages of
+  four quarantine tables, 3,816 bits: a leaf page with four small rows, one with data of 900 bytes and a reason of 74, one
+  with data of 20,000 bytes, and an interior page. The plain statements refuse 1,238 of these tables and leave a row that
+  does not read in 467; the step now moves the store with each bit, no sound row that still reads is lost, the readers of
+  the table answer, and every other table passes `quick_check`. In 497 cases the old table is gone and the damaged row is
+  whole; in 1,208 it stays. The dry run did not foresee 2 of them.
+
+  At most one row's reason and data are held at a time (tested with rows of 1 MiB under a heap limit of 8 MiB). The copy
+  needs room for a second table in the file and in the log. Time for 100,000 rows with 200 and 4,000 bytes of data (test
+  build, one run on the development PC under load, 2026-12-29): a sound table 1.3 s and 5.4 s, one damaged row 3.8 s and
+  12 s, every row damaged 1.2 s and 13 s, one leaf page that does not read 4.9 s and 10 s.
+
+  Not covered:
+  - Two damaged rows on sound pages, one that SQLite refuses and one whose record seems to hold one column more: the
+    second is copied as it reads, and the old table is dropped.
+  - A damaged overflow pointer: the statements accept it, since the row's record parses, so it stays in the table as in
+    earlier versions, and so does its risk in the vacuum.
+
+  Tests: `quarantine_step_tests.rs`, `host_fault_tests.rs`
+  `os_a_host_started_on_a_v2_store_with_a_damaged_quarantine_serves`.
 - Store file name (FZ-6, DEC-133): the frozen v1 store is `perfy.db` (`datadir::DB_FILE`); the development store
   was `perfy.v0.db` (`datadir::LEGACY_DB_FILE`). While it holds the data directory's `perfy.lock`, the host (before
   the schema step above) and `perfy-collector migrate` move an existing store: when `perfy.db` is absent and
