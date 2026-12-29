@@ -3358,7 +3358,12 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       the bound gave 16,760 s for 27,000 s of spans, a third 6,520 s and a fourth 0 s, which the rules read as a read
       error; tests `eval_spans_tests::absorbing_two_identical_holders_past_the_bound_keeps_the_seconds_of_their_spans`
       and `absorbing_four_identical_holders_past_the_bound_reads_as_no_read_error`). A series that holds an extent
-      counts at least 1 s. So an evaluation holds at most 85 holders of 4,096 extents, or one per series, 16 bytes each
+      counts at least 1 s. A holder finds a series by a map of its metric and entity and the series that holds the most
+      extents by an ordered set of the series' extent counts, so an add costs a few steps whatever the number of series
+      (item 638, 2026-12-29, BC-3770: each add scanned every series twice, 595,853,646 visits for 40,000 extents of
+      20,000 crafted series, 315,900 units now; test
+      `eval_spans_tests::the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent`, which counts the work).
+      So an evaluation holds at most 85 holders of 4,096 extents, or one per series, 16 bytes each
       plus the set's nodes; a span's cause is shared (`Arc<str>`) by the spans of one row of a read and by every copy of
       a span; and the readers that gathered the spans of many reads before adding them (the RAM's days, a drive's reads,
       the VRAM history's GPUs, and H1-01's days, an AI session's GPUs and an NVMe episode's drives) add each read's

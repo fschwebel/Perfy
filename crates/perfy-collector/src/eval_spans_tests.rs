@@ -351,3 +351,111 @@ fn under_the_bound_a_holder_keeps_each_extent_once_and_the_first_cause() {
         (4, vec![(20, "mem.commit: the first block")], true, false)
     );
 }
+
+/// Item 638 (BC-3770, finding spans-4): the work of the adds of a holder past its bound, counted in units (a series or
+/// an extent visited, a map or set operation: `advice_reads::work_done`), never in timings.
+fn work_of(f: impl FnOnce()) -> u64 {
+    let before = crate::advice_reads::work_done();
+    f();
+    crate::advice_reads::work_done().saturating_sub(before)
+}
+
+/// Many series of two extents each, as a crafted store of wired-link series gives (the catalogue sets their number
+/// without a cap): every add past the bound makes room, and the work stays a few units per extent added. Before item
+/// 638 each add scanned every series twice (the series' index and the series that holds the most): 595,853,646 units
+/// for these 20,000 series (measured with the counter), about 14,900 per extent; with the lookups, 315,900, under 8 per extent.
+#[test]
+fn the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent() {
+    let mut held = NotReadSeries::default();
+    let work = work_of(|| {
+        for k in 0..20_000_i64 {
+            held.add(
+                &format!("net.wired.{k}"),
+                "",
+                &spans(k * 100, 2, "the block"),
+            );
+        }
+    });
+    assert_eq!(
+        (
+            work <= 10 * 40_000,
+            held.is_consistent(),
+            held.extents() <= 20_001
+        ),
+        (true, true, true),
+        "{work} units"
+    );
+}
+
+/// One series that fills the bound and many one-extent series after it: each halving of the big series frees half its
+/// extents, so the work of the halvings stays a few units per extent added.
+#[test]
+fn the_work_of_halvings_stays_a_few_units_per_extent() {
+    let mut held = NotReadSeries::default();
+    let work = work_of(|| {
+        for chunk in 0..30_i64 {
+            held.add(
+                "disk.write.bytes",
+                "SSD",
+                &spans(chunk * 10_000, 1_000, "the block"),
+            );
+        }
+        for k in 0..6_000_i64 {
+            held.add(&format!("m{k}"), "", &spans(k * 10, 1, "the block"));
+        }
+    });
+    assert_eq!(
+        (
+            work <= 10 * 36_000,
+            held.is_consistent(),
+            held.extents() <= 6_001
+        ),
+        (true, true, true),
+        "{work} units"
+    );
+}
+
+/// The series made room in is the first of those that hold the most extents, as the scan chose it.
+#[test]
+fn room_is_made_in_the_first_of_the_series_that_hold_the_most() {
+    let mut held = NotReadSeries::default();
+    held.add("a", "", &spans(0, 2_048, "the block"));
+    held.add("b", "", &spans(100_000, 2_048, "the block"));
+    held.add("c", "", &spans(200_000, 1, "the block"));
+    assert_eq!(
+        (
+            held.extents_of("a"),
+            held.extents_of("b"),
+            held.extents_of("c"),
+            held.is_consistent()
+        ),
+        (1_024, 2_048, 1, true)
+    );
+}
+
+/// Mixed adds over 50 series, repeated extents and an absorbed holder, past the bound: the structures that find a
+/// series and the largest one stay in step with the series, and the bound holds.
+#[test]
+fn the_lookups_stay_in_step_with_the_series_through_adds_halvings_and_absorbs() {
+    let mut held = NotReadSeries::default();
+    let mut other = NotReadSeries::default();
+    let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+    for step in 0..30_000_u64 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let k = (seed >> 33) % 50;
+        let start = i64::try_from((seed >> 12) % 4_000).expect("start") * 7;
+        let into = if step % 5 == 0 { &mut other } else { &mut held };
+        into.add(
+            &format!("m{}", k % 7),
+            &format!("e{k}"),
+            &spans(start, 3, "the block"),
+        );
+    }
+    held.absorb(&other);
+    assert_eq!(
+        (held.is_consistent(), held.extents() <= MAX_HELD_SPANS + 50),
+        (true, true)
+    );
+}
