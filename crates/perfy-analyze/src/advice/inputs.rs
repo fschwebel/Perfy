@@ -64,6 +64,10 @@ pub struct MemorySummary {
     /// days is then a lower bound: it can show that the pressure recurs, never that it does not. With one other day
     /// it is that day's peak, which may be the one extreme day (N4-DSR-F-02, BC-950), so it shows neither.
     pub peak_days_not_checked: u32,
+    /// Item 611 (review 611-robustness-1, BC-820): the seconds that the walk down each day's seconds skipped, above the
+    /// day's peak or on a day that gave none, because their process rows did not read (L3: whether a stress tool ran
+    /// then is not known). The typical peak may then be too low; D4 states it in its own evidence.
+    pub peak_seconds_unreadable: u64,
     /// The process with the most private bytes in the second of the typical peak, when process rows exist.
     pub peak_holder: Option<CommitHolder>,
     /// Seconds with commit ≥ 90 % of the limit (`commit_high`, [PAL]), stress-tool seconds left out.

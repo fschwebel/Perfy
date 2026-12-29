@@ -517,6 +517,11 @@ pub struct WorkloadTelemetry {
     /// checked for a stress tool, which its own Inputs line names). X.memory states them in its own item, since the
     /// reply's cap of Inputs lines may cut the line that names them. BOUND: at most one per day of the window.
     pub memory_need_days_left_out: Vec<Date>,
+    /// Item 611 (review 611-robustness-1, BC-820): the minutes that H1-01's walk down each day's minutes skipped,
+    /// above the day's peak or on a day that gave none, because their process rows did not read (whether a stress tool
+    /// ran then is not known), when [`WorkloadTelemetry::memory_need`] is sized: the typical daily peak may then be too
+    /// low. 0 otherwise. X.memory states them in its own item, as it does the days left out.
+    pub memory_need_minutes_unread: u64,
     /// Per game (the game of its GAME sessions, [`SessionSummary::game_image`]), the session peaks of its own GPU memory, local +
     /// non-local (H1-02): GAME.vram sizes the GPU class from it.
     pub game_vram: Vec<GameVram>,
@@ -639,6 +644,7 @@ impl WorkloadTelemetry {
             stress_tools: Vec::new(),
             memory_need: None,
             memory_need_days_left_out: Vec::new(),
+            memory_need_minutes_unread: 0,
             game_vram: Vec::new(),
             game_vram_holders: None,
             cooling: None,
@@ -5731,41 +5737,66 @@ pub const RAM_SIZE_NOT_GIVEN: &str = "No RAM size is given: the commit peak over
      memory they reserved and may never use), and the memory in use cannot exceed the installed RAM, so neither shows \
      how much more is needed.";
 
+/// The caveats of X.memory's typical daily peak (items 611 and 559, BC-3494, BC-820): the days H1-01 left out of the
+/// need ([`WorkloadTelemetry::memory_need_days_left_out`]) and the minutes its walk skipped because their process rows
+/// did not read ([`WorkloadTelemetry::memory_need_minutes_unread`], review 611-robustness-1). [`cross`] puts them
+/// right after the item's first line of memory shortage, ahead of the per-workload lines, so that neither the reply's
+/// cap of 16 Inputs lines, which may cut the Inputs lines that name them, nor the wire's cap of 16 evidence lines,
+/// which keeps the first 15 of a longer list (review 611-correctness-1: X.memory can hold 17 or more), leaves a peak
+/// or a "No RAM purchase" without its caveat.
+fn memory_need_caveats(t: &WorkloadTelemetry) -> Vec<Evidence> {
+    let mut out = Vec::new();
+    let left_out = &t.memory_need_days_left_out;
+    if !left_out.is_empty() {
+        let whose = if left_out.len() == 1 { "its" } else { "their" };
+        let so = if t.memory_need.is_some() {
+            "may be too low"
+        } else {
+            "is not known"
+        };
+        out.push(ev(
+            "mem.commit",
+            format!(
+                "daily peaks of memory use: {} because {whose} memory data could not be read, so the typical daily \
+                 peak {so}",
+                words::days_left_out(left_out)
+            ),
+        ));
+    }
+    if t.memory_need.is_some() && t.memory_need_minutes_unread > 0 {
+        let n = t.memory_need_minutes_unread;
+        out.push(ev(
+            "mem.commit",
+            format!(
+                "daily peaks of memory use: {n} of the days' highest {} left out because {} process rows could not \
+                 be read to tell whether a stress tool ran, so the typical daily peak may be too low",
+                if n == 1 { "minute" } else { "minutes" },
+                if n == 1 { "its" } else { "their" }
+            ),
+        ));
+    }
+    out
+}
+
 /// X.memory's RAM purchase, `None` with a note when nothing should be bought. REL-F06 (BC-3151): without a size. H1-01
 /// sized a kit from [`MEM_MARGIN`] × the typical daily peak of memory use, the larger of commit and the memory in use
 /// without stress-tool minutes ([`WorkloadTelemetry::memory_need`]); commit overstates the need and the memory in use
 /// cannot exceed the RAM, so neither measures how much more is needed ([`RAM_SIZE_NOT_GIVEN`]). That peak still
 /// decides whether the RAM step is given: below the installed RAM with the margin, the RAM was not full at the typical
 /// daily peak (an overstated peak that fits leaves the conclusion true), and the pressure comes from programs holding
-/// memory together. Nothing either when the memory is soldered (LPDDR).
-///
-/// Items 611 and 559 (BC-3494, BC-820): the days H1-01 left out of the need (`left_out`,
-/// [`WorkloadTelemetry::memory_need_days_left_out`]) are stated in the item, next to the peak they may understate or
-/// with the missing peaks, so that the reply's cap of 16 Inputs lines, which may cut the Inputs line that names them,
-/// never leaves a peak or a "No RAM purchase" without its caveat.
+/// memory together. Nothing either when the memory is soldered (LPDDR). The caveats of the peak are
+/// [`memory_need_caveats`].
 fn memory_purchase(
     ctx: &Ctx<'_>,
     need: Option<Peaks>,
-    left_out: &[Date],
     board_max_gb: Option<u64>,
     item: &mut TelemetryItem,
 ) -> Option<String> {
-    let whose = if left_out.len() == 1 { "its" } else { "their" };
     let Some(peaks) = need else {
         item.missing.push(
             "daily peaks of mem.commit and mem.available (to compare with the installed RAM)"
                 .to_owned(),
         );
-        if !left_out.is_empty() {
-            item.evidence.push(ev(
-                "mem.commit",
-                format!(
-                    "daily peaks of memory use: {} because {whose} memory data could not be read, so the typical \
-                     daily peak is not known",
-                    words::days_left_out(left_out)
-                ),
-            ));
-        }
         return None;
     };
     let typical = peaks.typical();
@@ -5782,16 +5813,6 @@ fn memory_purchase(
             super::plural(peaks.n as usize, "day", "days"),
         ),
     ));
-    if !left_out.is_empty() {
-        item.evidence.push(ev(
-            "mem.commit",
-            format!(
-                "daily peaks of memory use: {} because {whose} memory data could not be read, so the typical daily \
-                 peak may be too low",
-                words::days_left_out(left_out)
-            ),
-        ));
-    }
     let Some(m) = installed_memory(ctx.inv()) else {
         item.missing
             .push("inventory memory.N.size (installed RAM)".to_owned());
@@ -5973,6 +5994,8 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
                 words::pct(share)
             ),
         ));
+        // Items 611 and 559 (review 611-correctness-1): the caveats of the typical daily peak, early in the list.
+        item.evidence.extend(memory_need_caveats(t));
         for (w, a) in &whole.workloads {
             let s = a.share(a.on_seconds(kind(ResourceKind::Mem)));
             if s > 0.0 {
@@ -6054,7 +6077,6 @@ fn cross(ctx: &Ctx<'_>, aggs: &[(Workload, Agg)], out: &mut Vec<TelemetryItem>) 
         let kit = memory_purchase(
             ctx,
             t.memory_need,
-            &t.memory_need_days_left_out,
             max.map(|(_, m)| u64::from(m)),
             &mut item,
         );

@@ -633,6 +633,7 @@ fn commit_check(ram: u64, peak: u64, limit: u64, mode: &str, config: &str) -> It
             commit_limit_at_peak_bytes: limit,
             peak_days: 3,
             peak_days_not_checked: 0,
+            peak_seconds_unreadable: 0,
             peak_holder: None,
             commit_high_seconds: 3_600,
             commit_high_not_checked: 0,

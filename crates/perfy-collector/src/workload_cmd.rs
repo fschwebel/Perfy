@@ -4027,6 +4027,13 @@ pub(crate) fn telemetry_read(
         LeftOutNeed::Sized | LeftOutNeed::NotSized => minutes.days_left_out.clone(),
         LeftOutNeed::Other => Vec::new(),
     };
+    // Item 611 (review 611-robustness-1, BC-820): the minutes the peak walk skipped because their process rows did not
+    // read, for X.memory's own item, when they may lower a sized need.
+    let memory_need_minutes_unread = if memory_need.is_some() {
+        minutes.unreadable
+    } else {
+        0
+    };
     mark("telemetry: memory need");
     // DEC-152: the cool-start clock first, an optional input (a read error leaves the per-episode reference alone).
     let (learned, cool) = match crate::advice_cmd::optional(cool_start_clock(
@@ -4129,6 +4136,7 @@ pub(crate) fn telemetry_read(
         stress_tools,
         memory_need,
         memory_need_days_left_out,
+        memory_need_minutes_unread,
         game_vram,
         game_vram_holders,
         cooling,

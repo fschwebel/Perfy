@@ -305,6 +305,7 @@ fn this_machine_week() -> WorkloadTelemetry {
         stress_tools: Vec::new(),
         memory_need: None,
         memory_need_days_left_out: Vec::new(),
+        memory_need_minutes_unread: 0,
         game_vram: Vec::new(),
         game_vram_holders: None,
         cooling: None,
@@ -949,6 +950,7 @@ fn random_telemetry(rng: &mut Rng) -> WorkloadTelemetry {
         stress_tools: Vec::new(),
         memory_need,
         memory_need_days_left_out: Vec::new(),
+        memory_need_minutes_unread: 0,
         game_vram,
         game_vram_holders: None,
         // COOLING-REF: any clocks, absurd ones included, give valid texts.

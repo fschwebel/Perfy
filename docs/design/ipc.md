@@ -285,9 +285,14 @@ relabel's share, the note of merged runs: `perfy_wire::advice::is_read_back`), t
 platform facts line before it (item 559), and leave out the others from the last one back
 (`perfy_wire::advice::capped_keeping`, item 597): first the notes of the events read that are not read back, which follow
 the paragraph, then the optional lines (the samples not read, the stress hours and the like), which the evaluation writes
-just before the platform facts line (item 559); a caveat that changes an item's conclusion is therefore stated in the
-item as well, never only in an optional line: the days left out of X.memory's daily memory peaks and of D4's workload
-labels are evidence lines of those items (items 611 and 575, BC-820, [advisor.md](advisor.md) §3 D4 and §12.2b). The
+just before the platform facts line (item 559). The caveats of an optional line that an item's conclusion rests on
+are therefore also evidence lines of that item, placed among its first lines so that the cap of 16 evidence lines,
+which keeps the first 15 of a longer list, keeps them: for X.memory's typical daily memory peak, the days left out and
+the minutes whose process rows did not read; for D4, the days left out of its workload labels and the seconds above a
+day's commit peak whose process rows did not read (items 611 and 575, BC-820, reviews 611-correctness-1 and
+611-robustness-1, [advisor.md](advisor.md) §3 D4 and §12.2b). Not yet for every item: the seconds of the AI and game
+sessions left out of AI.vram's and GAME.vram's session peaks are named only in their optional Inputs lines (BC-3818,
+open). The
 reply holds at most 16 Inputs lines in every case: with more than 15 lines to keep, the last Inputs line and the lines
 read back are kept first, then the platform facts line, each group cut from its last line back, and "... and n more"
 counts the rest (`perfy_wire::advice::Keep`, item 559, BC-3822; before, such a list was cut as any list, its first 15

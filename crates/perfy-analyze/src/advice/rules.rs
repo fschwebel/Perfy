@@ -2437,9 +2437,12 @@ fn gib_of_mib(mib: u64) -> String {
 
 /// D4's missing input when no label of the high-commit seconds is known (I3): the Inputs paragraph names why, a read
 /// error of the labels or the days a block of them left out (item 575; review 575-correctness-1: "a read error"
-/// named a cause the Inputs line did not show when days were left out).
+/// named a cause the Inputs line did not show when days were left out). Review 611-tests-2: it no longer points to the
+/// Inputs paragraph ("named in the inputs"), whose labels line is an optional line that the reply's cap of Inputs lines
+/// cuts first; the days left out are D4's own evidence ([`d4_labels_left_out`]), and a read error's text is named only
+/// in that optional line.
 pub const D4_LABELS_MISSING: &str =
-    "telemetry label.workload of the high-commit seconds (not read, named in the inputs)";
+    "telemetry label.workload of the high-commit seconds (not read)";
 
 /// D4's evidence line of the days whose workload labels were left out (items 575 and 559): "workload labels of the
 /// high-commit seconds: 1 day left out (2026-10-05) because a block of its labels could not be read, so the workload
@@ -2644,6 +2647,22 @@ fn d4_item(inv: Inv<'_>, telemetry: &Telemetry) -> Item {
             super::date::utc_text(m.to)
         ),
     ));
+    // Item 611 (review 611-robustness-1, BC-820): the seconds above a day's peak whose process rows did not read, next to
+    // the peak they may lower; the Inputs line of the stress tools names them too, but the reply's cap of Inputs lines
+    // cuts it first.
+    if m.peak_seconds_unreadable > 0 {
+        let n = m.peak_seconds_unreadable;
+        g.evidence.push(Evidence::telemetry(
+            "mem.commit",
+            format!(
+                "daily commit peaks: {n} of the days' highest {} left out because {} process rows could not be read \
+                 to tell whether a stress tool ran, so the {} may be too low",
+                if n == 1 { "second" } else { "seconds" },
+                if n == 1 { "its" } else { "their" },
+                if m.peak_days > 1 { "typical peak" } else { "peak" }
+            ),
+        ));
+    }
     if let Some(s) = &m.stress {
         g.evidence.push(Evidence::telemetry(
             "mem.commit",

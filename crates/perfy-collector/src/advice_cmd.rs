@@ -1910,7 +1910,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
     holders.want(wanted);
     let seconds = seconds_in.len() as u64;
     let mut stress_best: Option<(f64, CommitHolder)> = None;
-    let (mut not_checked, mut unreadable) = (0u64, 0u64);
+    let (mut not_checked, mut unreadable, mut peak_unreadable) = (0u64, 0u64, 0u64);
     // N4-COL-01 (BC-2686): days whose walk met a candidate a bound left unchecked.
     let mut days_not_checked = 0u32;
     // The peak of each UTC day without the stress-tool seconds: walk the day's seconds from the highest commit
@@ -1941,8 +1941,12 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
                     days_not_checked = days_not_checked.saturating_add(1);
                     break;
                 }
-                // L3: not a peak candidate; the day's peak falls to the next second of a readable hour.
-                Stress::Unreadable => unreadable += 1,
+                // L3: not a peak candidate; the day's peak falls to the next second of a readable hour. Item 611
+                // (review 611-robustness-1): counted apart, for D4's own evidence.
+                Stress::Unreadable => {
+                    unreadable += 1;
+                    peak_unreadable += 1;
+                }
             }
         }
     }
@@ -2043,6 +2047,7 @@ fn memory_with<F: FnMut(i64) -> Result<Option<HourRows>, String>>(
         commit_limit_at_peak_bytes: peak_limit as u64,
         peak_days: u32::try_from(peaks.len()).unwrap_or(u32::MAX),
         peak_days_not_checked: days_not_checked,
+        peak_seconds_unreadable: peak_unreadable,
         peak_holder: typical.and_then(|_| holder_at(view, peak_t)),
         commit_high_seconds: high,
         commit_high_not_checked: high_not_checked,
@@ -4645,6 +4650,8 @@ mod tests {
             10 + 10,
             "10 peak candidates walked and 10 high seconds"
         );
+        // Item 611 (review 611-robustness-1): the peak candidates apart, for D4's own evidence.
+        assert_eq!(s.peak_seconds_unreadable, 10);
         assert_eq!(
             m.read_error.as_deref(),
             Some("process rows: disk I/O error")
@@ -5117,7 +5124,7 @@ mod tests {
         holders.want(wanted);
         let seconds = seconds_in.len() as u64;
         let mut stress_best: Option<(f64, CommitHolder)> = None;
-        let (mut not_checked, mut unreadable) = (0u64, 0u64);
+        let (mut not_checked, mut unreadable, mut peak_unreadable) = (0u64, 0u64, 0u64);
         // N4-COL-01 (BC-2686): days whose walk met a candidate a bound left unchecked.
         let mut days_not_checked = 0u32;
         // The peak of each UTC day without the stress-tool seconds: walk the day's seconds from the highest commit
@@ -5149,7 +5156,10 @@ mod tests {
                         break;
                     }
                     // L3: not a peak candidate; the day's peak falls to the next second of a readable hour.
-                    Stress::Unreadable => unreadable += 1,
+                    Stress::Unreadable => {
+                        unreadable += 1;
+                        peak_unreadable += 1;
+                    }
                 }
             }
         }
@@ -5250,6 +5260,7 @@ mod tests {
             commit_limit_at_peak_bytes: peak_limit as u64,
             peak_days: u32::try_from(peaks.len()).unwrap_or(u32::MAX),
             peak_days_not_checked: days_not_checked,
+            peak_seconds_unreadable: peak_unreadable,
             peak_holder: typical.and_then(|_| holder_at(view, peak_t)),
             commit_high_seconds: high,
             commit_high_not_checked: high_not_checked,

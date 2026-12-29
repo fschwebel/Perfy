@@ -89,6 +89,7 @@ fn ram(bytes: u64) -> Telemetry {
             commit_limit_at_peak_bytes: 0,
             peak_days: 0,
             peak_days_not_checked: 0,
+            peak_seconds_unreadable: 0,
             peak_holder: None,
             commit_high_seconds: 0,
             commit_high_not_checked: 0,

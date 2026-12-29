@@ -1483,6 +1483,167 @@ fn x_memory_states_the_day_left_out_of_a_peak_not_known_when_the_reply_cuts_its_
     );
 }
 
+/// Review 611-correctness-1 (BC-820): X.memory's caveats of its typical daily peak (a day left out, minutes whose
+/// process rows did not read) come early in its evidence, so that the wire's cap of 16 evidence lines, which keeps the
+/// first 15 of a longer list, keeps them. Memory short in all 8 workloads, on 3 days with 10 min or more, 900 s of it
+/// not checked for a stress tool (which decide the verdict, so the item names them), a sized need with one day left
+/// out and 12 minutes unread: 18 lines or more. Before, the day's line came after the peak line, 16th of 17, and the
+/// wire replaced it with "... and 2 more".
+#[test]
+fn x_memory_keeps_the_caveats_of_its_peak_when_the_wire_cuts_its_evidence() {
+    use perfy_analyze::advice::workload_rules::{WorkloadInputs, evaluate};
+    let now = T0 + 8 * DAY;
+    let day = |n: i64| Date::of(Timestamp::from_secs(now - (n + 1) * DAY));
+    let mem = ResourceRef::new(ResourceKind::Mem, "");
+    let agg = |w: Workload, n: i64, on: u64| DayAggregate {
+        workload: w,
+        day: day(n),
+        seconds: 3600,
+        confidence_sum: 0.8 * 3600.0,
+        confidence_n: 3600,
+        states: vec![(State::Limited, 3600)],
+        dominant: Vec::new(),
+        on: vec![(mem.clone(), on)],
+        tags: Vec::new(),
+        overlaps: None,
+    };
+    let mut days: Vec<DayAggregate> = (0..3).map(|n| agg(Workload::Ai, n, 900)).collect();
+    for w in [
+        Workload::Vr,
+        Workload::Game,
+        Workload::Build,
+        Workload::Render,
+        Workload::Vm,
+        Workload::Media,
+        Workload::Other,
+    ] {
+        days.push(agg(w, 0, 60));
+    }
+    // Without the 900 s not checked, the first day keeps 7 × 60 s, under 10 min: 2 days, so they decide the verdict.
+    let not_checked = CrossDay {
+        workload: Workload::Ai,
+        day: day(0),
+        stress_seconds: 0,
+        stress_mem_on: 0,
+        stress_commit_on: 0,
+        stress_cpu_on: 0,
+        stress_thermal: 0,
+        stress_deficit: 0,
+        thermal_read: 0,
+        thermal_deficit: 0,
+        stress_power: [0; 4],
+        power_read: 0,
+        power_unread: 0,
+        thermal_power_unread: 0,
+        probable_read: 0,
+        probable_temp: 0,
+        unchecked: Unchecked {
+            mem_on: 900,
+            mem_hours: 1 << 10,
+            ..Unchecked::default()
+        },
+    };
+    let gib = 1u64 << 30;
+    let t = WorkloadTelemetry {
+        days,
+        versions: vec![1],
+        cross_days: vec![not_checked],
+        memory_need: Peaks::of(&[
+            (Timestamp::from_secs(now - DAY), 70 * gib),
+            (Timestamp::from_secs(now - 2 * DAY), 60 * gib),
+        ]),
+        memory_need_days_left_out: vec![day(4)],
+        memory_need_minutes_unread: 12,
+        ..WorkloadTelemetry::empty(
+            Timestamp::from_secs(now - 7 * DAY),
+            Timestamp::from_secs(now),
+        )
+    };
+    let facts = perfy_analyze::advice::PlatformFacts::builtin();
+    let a = evaluate(&WorkloadInputs {
+        now: Timestamp::from_secs(now),
+        telemetry: &t,
+        day0: None,
+        inventory: None,
+        facts: &facts,
+        history: None,
+        power_limits: None,
+    });
+    let x = a
+        .cross
+        .iter()
+        .find(|i| i.rule.id() == "X.memory")
+        .expect("X.memory");
+    let wire = crate::ipc::advice_wire::telemetry_item(x);
+    let kept: Vec<&str> = wire.evidence.iter().map(|l| l.value.as_str()).collect();
+    let day_line = format!(
+        "daily peaks of memory use: 1 day left out ({}) because its memory data could not be read, so the typical \
+         daily peak may be too low",
+        day(4)
+    );
+    let minutes_line = "daily peaks of memory use: 12 of the days' highest minutes left out because their process \
+                        rows could not be read to tell whether a stress tool ran, so the typical daily peak may be \
+                        too low";
+    assert_eq!(
+        (
+            x.evidence.len() > perfy_wire::advice::MAX_EVIDENCE,
+            kept.contains(&day_line.as_str()),
+            kept.contains(&minutes_line),
+        ),
+        (true, true, true),
+        "{kept:#?}"
+    );
+}
+
+/// Item 611 (review 611-robustness-1, BC-820): X.memory states in its own evidence the minutes that H1-01's peak walk
+/// skipped because their process rows did not read, as it states the days left out: the Inputs line that names them
+/// is an optional line, which the reply's cap of Inputs lines cuts first. Four days of 50 idle minutes and 700 s of
+/// memory pressure; the process rows of the third day's block from 08:00 do not read (an injected fault), so none of
+/// that day's minutes is a peak candidate and the other days size the peak. Before, only that Inputs line named them.
+#[test]
+fn x_memory_states_the_peak_minutes_whose_process_rows_did_not_read() {
+    let dir = TestDir::new("workload-ram-minutes-unread");
+    let f5 = traces::f5();
+    let base = fixture_common::base(0);
+    let mut inputs: Vec<SecondInput> = (0..4)
+        .flat_map(|d| (0..50).map(move |m| (d, m)))
+        .flat_map(|(d, m)| hold(&base, d * DAY + 9 * 3600 + m * 60, 1))
+        .collect();
+    inputs.extend(daily(&f5[0], 4, 700, "blender.exe"));
+    inputs.sort_by_key(|i| i.t);
+    let view = replayed_with(&dir, &inputs, &TWO_32_DDR5);
+    let now = Timestamp::from_secs(T0 + 4 * DAY + 12 * 3600);
+    let hour = (T0 + 2 * DAY + 10 * 3600).div_euclid(3600);
+    let e = crate::advice_cmd::evaluate_bounded(
+        &view,
+        now,
+        None,
+        &crate::advice_cmd::StressHours::default().failing_at(hour),
+    )
+    .expect("advice");
+    let x = e
+        .workload
+        .cross
+        .iter()
+        .find(|i| i.rule.id() == "X.memory")
+        .expect("X.memory");
+    let wire = crate::ipc::advice_wire::telemetry_item(x);
+    let line = wire
+        .evidence
+        .iter()
+        .map(|l| l.value.as_str())
+        .find(|l| l.contains("of the days' highest minutes left out"));
+    assert_eq!(
+        line.map(|l| l.ends_with(
+            " left out because their process rows could not be read to tell whether a stress tool ran, so the \
+             typical daily peak may be too low"
+        )),
+        Some(true),
+        "{:#?}",
+        wire.evidence
+    );
+}
+
 /// H1-01 with H1-04: a day whose highest minute had a stress tool running takes its next minute without one.
 #[test]
 fn the_daily_memory_peak_skips_stress_tool_minutes() {

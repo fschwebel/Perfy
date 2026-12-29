@@ -426,7 +426,12 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   checked: one checked day's peak may be the one extreme day, so with one, D4 gives insufficient evidence too
   (N4-DSR-F-02). An hour whose rows do not read is unknown (L3, BC-977): its
   seconds are not peak candidates, the day's peak falls to the next second of a readable hour, and the Inputs
-  paragraph names the error. A stored process block of the analysed group that does not decode is such a read for
+  paragraph names the error. D4 also states the seconds so skipped in its own evidence, next to its typical peak
+  (`MemorySummary::peak_seconds_unreadable`; item 611, review 611-robustness-1, BC-820): "daily commit peaks: 240 of
+  the days' highest seconds left out because their process rows could not be read to tell whether a stress tool ran,
+  so the typical peak may be too low", since the Inputs line of the stress tools is an optional line, which the
+  reply's cap of Inputs lines cuts first ([ipc.md](ipc.md) §6.3; test
+  `advice_points_tests::d4_states_the_peak_seconds_whose_process_rows_did_not_read`). A stored process block of the analysed group that does not decode is such a read for
   the hours of its 4 h block, for D4, H1-01 and H1-04 alike (item 503; before, its hours read as having process rows
   and no stress tool), and so is one that the daily job's process step or an upgrade's blob rewrite moved to
   quarantine (item 513, BC-3401; before, its hours read as having no process rows from then on); another group's
@@ -465,8 +470,9 @@ Day-0 rules run from the first inventory snapshot and need no telemetry. Evidenc
   of a day left out count in the labels' shares as "labels not read" (review
   575-tests-1): 1 000 s labelled Local AI next to a day of 3 000 s left out is 25 % of the seconds, not 100 %, so it
   gives no "unload the models" step. When every day of high seconds is left out, the labels are a missing input of
-  D4, "telemetry label.workload of the high-commit seconds (not read, named in the inputs)", the words D4 uses after a
-  read error too (I3). One without a high-commit second leaves out nothing. Item 575 (BC-3494): from item 530 to item 575 such a block was a read error of the labels of the whole
+  D4, "telemetry label.workload of the high-commit seconds (not read)", the words D4 uses after a
+  read error too (I3); since review 611-tests-2 they no longer end "named in the inputs", as the labels line that names
+  a read error is an optional Inputs line, which the reply's cap cuts first. One without a high-commit second leaves out nothing. Item 575 (BC-3494): from item 530 to item 575 such a block was a read error of the labels of the whole
   window, for as long as a quarantined block stayed in it.
 - Above the cap: when 1.25 × (typical peak − RAM) exceeds the RAM, D4 advises no pagefile. It says the commit peak
   is unusual and names the process with the most private bytes in that second ("The commit charge (the memory
@@ -2779,7 +2785,9 @@ request).
   alone keeps its memory (the peaks, the AI process) and is left out of the offload medians only, as a second whose
   offload is unknown ("GPU memory of the AI processes while offloaded: N s of the AI sessions whose tags were not
   read, left out (...)"); the item's review found that leaving it out whole lost the day's AI session from the peaks
-  and from the VRAM history.
+  and from the VRAM history. These lines are optional Inputs lines, which the reply's cap of Inputs lines cuts first,
+  and AI.vram does not repeat them in its own item yet, so a reply over the cap can show its session need without them
+  (BC-3818, open; review 611-tests-1).
 - Names: GPU vendor and device id, disk model with its medium from the inventory's `disk.N.class` (else SSD when
   the disk has NVMe health series), `Wi-Fi` or `wired` for an interface.
 - The GAME seconds (item 408; `workload_cmd::headroom_and_game_seconds`, `GameFold`, since item 504;
@@ -2961,13 +2969,24 @@ request).
   1 day left out (2026-10-05), so the RAM need is sized from the other days and may be too low if the peak fell on
   that day (...)"; at most three dates, then "and N more"). With every day that holds memory data left out, no need
   is sized ("..., 3 days left out (...), so the RAM need is not sized (...)"). X.memory states the same days in its
-  own evidence, next to the peak or with the missing peaks (`WorkloadTelemetry::memory_need_days_left_out`; items 611
-  and 559, BC-820): "daily peaks of memory use: 1 day left out (2026-10-05) because its memory data could not be
-  read, so the typical daily peak may be too low", or "... so the typical daily peak is not known". The reply's cap
-  of 16 Inputs lines cuts the line of samples not read before any other line of the paragraph ([ipc.md](ipc.md) §6.3), so
-  without that evidence line a reply over the cap showed a peak, or a "No RAM purchase" note, sized without a day and
-  no word of it (security review of 2026-12-28, finding inputs-1; tests
-  `workload_cmd_tests::x_memory_states_the_day_left_out_of_a_*_when_the_reply_cuts_its_inputs_line`). A day with
+  own evidence (`WorkloadTelemetry::memory_need_days_left_out`; items 611 and 559, BC-820): "daily peaks of memory
+  use: 1 day left out (2026-10-05) because its memory data could not be read, so the typical daily peak may be too
+  low", or "... so the typical daily peak is not known". The reply's cap of 16 Inputs lines cuts the line of samples
+  not read before any other line of the paragraph ([ipc.md](ipc.md) §6.3), so without that evidence line a reply over
+  the cap showed a peak, or a "No RAM purchase" note, sized without a day and no word of it (security review of
+  2026-12-28, finding inputs-1; tests
+  `workload_cmd_tests::x_memory_states_the_day_left_out_of_a_*_when_the_reply_cuts_its_inputs_line`). The same holds
+  for the minutes the walk skipped because their process rows did not read (L3: whether a stress tool ran then is
+  not known, so the day's peak falls to a lower minute), which only the optional line of the daily memory peaks named
+  ("N peak-candidate minutes unknown"): with a sized need, X.memory states them too
+  (`WorkloadTelemetry::memory_need_minutes_unread`, review 611-robustness-1): "daily peaks of memory use: 62 of the
+  days' highest minutes left out because their process rows could not be read to tell whether a stress tool ran, so
+  the typical daily peak may be too low" (test `workload_cmd_tests::x_memory_states_the_peak_minutes_whose_process_rows_did_not_read`).
+  Both lines come right after the item's first line of memory shortage, ahead of the per-workload lines: X.memory can
+  hold 17 evidence lines or more (cause and when, up to 8 workloads, the recurrence, the data period, the peak, the
+  seconds not checked for a stress tool), and the wire keeps the first 15 of a longer list (review
+  611-correctness-1; test `workload_cmd_tests::x_memory_keeps_the_caveats_of_its_peak_when_the_wire_cuts_its_evidence`).
+  A day with
   fewer than 60 minutes of
   memory data gives no peak when another day has 60 or more; a day left out counts as such a day when its minutes
   read plus its minutes not read reach 60, so the shorter days are still left out, and with only shorter days left
@@ -3005,7 +3024,9 @@ request).
   VRAM holders cause the spill) or exceeds every class; without the per-process data the item lists it as missing.
   Item 514 (BC-977): a second in a stored block of a holder series that does not decode is left out for every holder
   and counted, and the Inputs paragraph names it ("GPU memory of the games' main processes: N s of their sessions not
-  read, left out (...)"); before, only that series read as no value there.
+  read, left out (...)"); before, only that series read as no value there. That line is an optional Inputs line,
+  which the reply's cap of Inputs lines cuts first, and GAME.vram does not repeat it in its own item yet (BC-3818, open;
+  review 611-tests-1).
 - AI VRAM (H1-03): `AI.vram` sizes from the AI process's local + non-local GPU memory per AI session
   (`AiPlacement::sessions`): 1.15 × the second-highest session peak, with ≥ 2 sessions, compared with the installed
   VRAM. No purchase, with a note pointing to `AI.vramtaken` and `AI.kvgrowth`, when the need fits; a session whose

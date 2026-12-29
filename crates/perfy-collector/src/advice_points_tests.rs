@@ -2912,9 +2912,37 @@ fn h1_01_does_not_blame_the_day_left_out_for_a_need_not_checked_for_a_stress_too
             notes.minutes.days_not_checked,
             parts.iter().any(|p| p.starts_with(&named)),
             parts.iter().any(|p| p.contains("not sized")),
+            // Review 611-tests-3: nor does X.memory's own evidence, which names only the days that decide the need.
+            telemetry.memory_need_days_left_out.is_empty(),
         ),
-        (None, 2, true, false),
+        (None, 2, true, false, true),
         "{named}\n{parts:#?}"
+    );
+}
+
+/// Item 611 (review 611-robustness-1, BC-820): D4 states in its own evidence, next to its typical peak, the seconds
+/// above a day's peak whose process rows did not read, since the Inputs line of the stress tools that names them is an
+/// optional line, which the reply's cap of Inputs lines cuts first. The process rows of the first day's block from
+/// 20:00 do not read (an injected fault): its 240 ticks at 38 GiB (20:00 to 22:00, one every 30 s) are no peak
+/// candidates, and that day's peak falls to 16 GiB. Before, only that Inputs line named them.
+#[test]
+fn d4_states_the_peak_seconds_whose_process_rows_did_not_read() {
+    let store = Store::build("points-611-d4-peak-unread");
+    let e = crate::advice_cmd::evaluate_bounded(
+        &store.view(),
+        ts(END),
+        None,
+        &crate::advice_cmd::StressHours::default().failing_at((T0 + 20 * H).div_euclid(H)),
+    )
+    .expect("advice");
+    let d4 = crate::ipc::advice_wire::day0_item(day0(&e, RuleId::D4));
+    let evidence: Vec<&str> = d4.evidence.iter().map(|l| l.value.as_str()).collect();
+    assert!(
+        evidence.contains(
+            &"daily commit peaks: 240 of the days' highest seconds left out because their process rows could not \
+              be read to tell whether a stress tool ran, so the typical peak may be too low"
+        ),
+        "{evidence:#?}"
     );
 }
 

@@ -1652,6 +1652,7 @@ fn memory(commit_peak: u64, high_seconds: u64, pressure_seconds: u64) -> Telemet
             commit_high_not_checked: 0,
             peak_days: 1,
             peak_days_not_checked: 0,
+            peak_seconds_unreadable: 0,
             peak_holder: None,
             stress: None,
             available_min_bytes: Some(18_900_000_000),
