@@ -618,6 +618,17 @@ impl StoreView {
         Ok(crate::quarantine::rows_in(&self.conn, origin, from, to)?)
     }
 
+    /// Whether a row of `origin` moved to quarantine starts in `[from, to)`, without reading the rows
+    /// ([`crate::quarantine::starts_in`], item 646).
+    pub fn quarantined_any(
+        &self,
+        origin: crate::quarantine::Origin,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<bool, ViewError> {
+        Ok(crate::quarantine::starts_in(&self.conn, origin, from, to)?)
+    }
+
     /// The raw rows moved to quarantine whose block meets `[from, to)` and held samples of `series` of `group`, each
     /// block once and at most `max` blocks ([`crate::quarantine::raw_blocks_of`], items 529 and 609).
     pub fn quarantined_blocks(

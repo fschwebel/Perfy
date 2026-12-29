@@ -79,8 +79,11 @@ impl StoredRead {
     /// (before item 625, one per stretch of each span, cause included: spans times stretches with overlapping spans);
     /// one interrupt check per group, per span and per [`CONVERT_CHECK_EVERY`] stretches; for each block of a group,
     /// one read of a label series over the block (at most one UTC day), more only while a series gives no point there,
-    /// then at most one ticks row or two rollup rows per label series ([`block_ticks`]), the ticks of one block held at
-    /// a time (review 625-robustness-1: before, every block's ticks were kept until the end of the call).
+    /// then the quarantine queries of [`ticks_row_moved`] (one existence test, and only when it finds a moved ticks
+    /// row, up to one listing of at most [`crate::advice_reads::MAX_MOVED_BLOCKS`] + 1 rows per label series, item
+    /// 646) and at most one ticks row or two rollup rows per label series and UTC day ([`block_ticks`]), the ticks of
+    /// one block held at a time (review 625-robustness-1: before, every block's ticks were kept until the end of the
+    /// call).
     pub(crate) fn left_out(&self, view: &StoreView) -> Result<Vec<UnreadSpan>, String> {
         let mut ticks = BlockTickReads::new(view);
         self.left_out_with(|block| ticks.of(block))
@@ -329,6 +332,14 @@ pub(crate) enum BlockTicks {
     /// No series gives a point, no ticks row of the block is known to be unread, and no stored rollup of a label series
     /// holds a sample in the block: the block holds no known tick (its raw rows and its day's rollups were deleted, or
     /// it held none).
+    ///
+    /// Item 646, residual (finding timeline-4): a block whose chunk of every label series failed to decode, or was
+    /// moved to quarantine, before its day's first daily job is counted by no numeric rollup of the label series (the
+    /// job rolls the day up before the writer moves the rows it met). Once the raw retention has deleted its day, it
+    /// gives `None`, and its minutes read as Not recorded instead of Not read. Such a block is not taken as of unknown
+    /// ticks: here it cannot be told from a moved block whose day's rollups are gone, for which `None` is the answer
+    /// (`advice_reads_tests::a_moved_label_block_without_raw_rows_or_rollups_has_no_not_read_span`), and only a damaged
+    /// store makes the chunk of every label series of a block fail.
     None,
 }
 
@@ -343,9 +354,12 @@ pub(crate) enum BlockTicks {
 /// ([`rollup_ticks`]), which outlive the raw rows: before, a block moved to quarantine gave [`BlockTicks::None`] once
 /// the raw retention had deleted its day, while its quarantine row and its day's label rollups stayed.
 ///
-/// BOUND: one read of a series over the block while the reads give no point, at most one per label series; then one
-/// ticks row of at most [`perfy_store::ticks::MAX_BLOB`] bytes, or at most two rollup rows per label series and UTC day
-/// of the block, read by the day's midnight key whatever else the store holds ([`rollup_ticks`], item 643).
+/// BOUND: one read of a series over the block while the reads give no point, at most one per label series; then
+/// (item 646) the quarantine queries of [`ticks_row_moved`]: one existence test of a moved ticks row starting in the
+/// block, and only when it finds one, at most one listing per label series of at most
+/// [`crate::advice_reads::MAX_MOVED_BLOCKS`] + 1 moved blocks; then one ticks row of at most
+/// [`perfy_store::ticks::MAX_BLOB`] bytes, or at most two rollup rows per label series and UTC day of the block, read by
+/// the day's midnight key whatever else the store holds ([`rollup_ticks`], item 643).
 pub(crate) fn block_ticks(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
@@ -418,7 +432,8 @@ fn ticks_of_row(view: &StoreView, (from, to): (i64, i64)) -> Result<BlockTicks, 
 /// ([`BlockTicks::Buckets`]). Every label series shares the group's ticks, so a bucket counted by any of them held a
 /// tick; a series whose chunk was moved before the day's rollups counts none there, the others do.
 /// [`BlockTicks::Unreadable`] when a rollup row of the level read does not decode (the ticks it held are unknown);
-/// [`BlockTicks::None`] without any bucket.
+/// [`BlockTicks::None`] without any bucket, also for a block whose chunk of every label series failed or was moved
+/// before its day's first daily job, which no rollup counts (item 646, a residual stated at [`BlockTicks::None`]).
 ///
 /// BOUND: per UTC day of the block (one: a block never crosses midnight), at most two rollup rows per label series
 /// (L1, then L2 when the day holds no L1 row), each decoded and dropped before the next, of at most
@@ -529,15 +544,28 @@ pub(crate) mod seam {
 /// ([`StoreView::quarantined`] names no group) and every label series listed a row, chunk or not, so a block whose
 /// label chunks were all moved read as without known ticks. False without a series or without any ticks row moved
 /// there.
+///
+/// Item 646 (BC-3893): the first step asks only whether a ticks row of any group starts in the block
+/// ([`StoreView::quarantined_any`], an `EXISTS` that stops at the first such row); before, it read every such row with
+/// its reason ([`StoreView::quarantined`]) only to test whether the list was empty, about 1 GB for 10^6 crafted rows
+/// (estimated) within the pool's 5 s time-out. When one starts there, the label series' listings decide, whatever
+/// the number of other groups' ticks rows: those never make the block's ticks unknown.
+///
+/// BOUND: one existence test (no row held; without an index on the start, a test that finds no row visits every
+/// quarantine row), then, only when it finds one, at most one listing per label series of at most
+/// [`crate::advice_reads::MAX_MOVED_BLOCKS`] + 1 rows, the first listing read whole deciding.
 fn ticks_row_moved(
     view: &StoreView,
     series: &[&perfy_store::catalogue::SeriesEntry],
     (from, to): (Timestamp, Timestamp),
 ) -> Result<bool, String> {
+    if series.is_empty() {
+        return Ok(false);
+    }
     let moved = view
-        .quarantined(perfy_store::quarantine::Origin::RawTicks, from, to)
+        .quarantined_any(perfy_store::quarantine::Origin::RawTicks, from, to)
         .map_err(ctx("quarantine"))?;
-    if moved.is_empty() || series.is_empty() {
+    if !moved {
         return Ok(false);
     }
     for e in series {
@@ -800,8 +828,10 @@ const MINUTE_US: i64 = 60_000_000;
 /// overlapping blocks come from a damaged store).
 ///
 /// BOUND: one quarantine query per label series; for each block, one read of a label series over its whole extent (at
-/// most one UTC day), more only while a series gives no point there, then at most one ticks row or two rollup rows per
-/// label series ([`block_ticks`]); each minute of the range visited at most once.
+/// most one UTC day), more only while a series gives no point there, then the quarantine queries of
+/// [`ticks_row_moved`] (one existence test, and only when it finds a moved ticks row, up to one listing of at most
+/// [`crate::advice_reads::MAX_MOVED_BLOCKS`] + 1 rows per label series, item 646) and at most one ticks row or two
+/// rollup rows per label series and UTC day ([`block_ticks`]); each minute of the range visited at most once.
 /// Item 609 (review 609-robustness-1): a range that meets more moved blocks of a series than
 /// [`crate::advice_reads::MAX_MOVED_BLOCKS`] gives one span over the range ([`UnreadSpan::past_bound`]), whose ticks
 /// are taken as unknown without a read: every minute of it that holds no second in the rollups is left out.

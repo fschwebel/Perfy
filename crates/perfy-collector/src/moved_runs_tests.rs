@@ -749,6 +749,37 @@ fn moved_label_chunks_at_another_groups_moved_ticks_row_leave_the_label_ticks_kn
     );
 }
 
+/// Item 646 (BC-3893): the test of a moved label ticks row asks only whether a ticks row of any group starts in the
+/// block, and then the label series' listings decide: more moved ticks rows of another group than
+/// `MAX_MOVED_BLOCKS` + 1 starting in a block whose every label chunk was moved leave it without a known tick (the
+/// label series' listings, read whole, hold no label ticks row), and the label group's own ticks row moved makes its
+/// ticks unknown. A bounded read of the moved ticks rows of every group, cut at its bound, would have taken the first
+/// block as of unknown ticks.
+#[test]
+fn many_moved_ticks_rows_of_other_groups_leave_the_label_block_ticks_known() {
+    let store = LabelStore::build("moved-runs-646-other-groups");
+    let block = (T0 + DAY + 12 * H, T0 + DAY + 16 * H);
+    for e in store.series() {
+        store.rows_moved("raw_chunk", LABEL_GROUP.id, Some(e.id), &[block]);
+    }
+    let bound = i64::try_from(MAX_MOVED_BLOCKS).expect("bound");
+    let others: Vec<(i64, i64)> = (0..bound + 2).map(|k| (block.0 + k, block.1)).collect();
+    store.rows_moved("raw_ticks", G, None, &others);
+    let ticks = || {
+        crate::timeline::block_ticks(&store.view(), &store.series(), (block.0 * US, block.1 * US))
+            .expect("ticks")
+    };
+    let with_other_groups = ticks();
+    store.ticks_moved(&[block]);
+    assert_eq!(
+        (with_other_groups, ticks()),
+        (
+            crate::timeline::BlockTicks::None,
+            crate::timeline::BlockTicks::Unreadable
+        )
+    );
+}
+
 /// Item 643 (BC-3890): the ticks of a label block without raw rows come from its day's rollup row of each label series,
 /// read by the day's midnight key, whatever rows the store holds at a `day` inside the day (D + k µs, which no writer
 /// stores). With 2,000 such L1 rows of `label.state`, each holding a sample at 13:00, and its midnight row holding one

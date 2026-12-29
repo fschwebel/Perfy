@@ -102,6 +102,43 @@ pub fn rows_in(
     rows.collect()
 }
 
+/// The longest origin, in bytes, that [`starts_in`] reads: the longest name of [`Origin::table`] is `proc_block`, 10
+/// bytes; a longer text, which only a damaged file holds, is none of them and is not read.
+const ORIGIN_READ: usize = 16;
+
+/// Item 646 (BC-3893): whether a row of `origin` moved to quarantine starts in `[from, to)`: the answer [`rows_in`]
+/// gives by being empty or not, without reading the rows. A caller that only needs to know whether such a row exists
+/// (`perfy-collector` `timeline::ticks_row_moved`) read them all with their reasons cut at [`REASON_CHARS`]
+/// characters, sorted in SQLite's sorter and then held in the returned list (estimated at about 1 GB for 10^6 rows,
+/// which only a damaged or tampered file holds; the test below shows 10^5 rows failing under a heap limit of 8 MiB). A
+/// row whose start is not an integer, which only a damaged file holds, starts at no time and does not count.
+///
+/// BOUND: `EXISTS` stops at the first matching row and holds no row. The table has no index on `ts`, so a test that
+/// finds none visits every row of the table (time in the number of rows, constant memory). The start and the origin
+/// are tested through `typeof` and `octet_length`, which SQLite answers from the row's header: a text or blob there,
+/// which only a damaged file holds, is not loaded (an origin of more than [`ORIGIN_READ`] bytes, a start that is not
+/// an integer), and the reason is never read.
+pub fn starts_in(
+    conn: &Connection,
+    origin: Origin,
+    from: Timestamp,
+    to: Timestamp,
+) -> rusqlite::Result<bool> {
+    if from >= to {
+        return Ok(false);
+    }
+    crate::interrupt::check()?;
+    conn.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM quarantine WHERE \
+             CASE WHEN typeof(origin) = 'text' AND octet_length(origin) <= {ORIGIN_READ} THEN origin = ?1 ELSE 0 END \
+             AND CASE WHEN typeof(ts) = 'integer' THEN ts >= ?2 AND ts < ?3 ELSE 0 END)"
+        ),
+        (origin.table(), from.micros(), to.micros()),
+        |r| r.get(0),
+    )
+}
+
 /// Whether a sealed row (`raw_ticks` or `raw_chunk`, of any group or series) whose block starts in
 /// `[from, to)` was moved to quarantine: rollups written before the move hold seconds that the rows no longer have,
 /// so they are not written again from what is left (the relabel, N3R-F18).
@@ -1234,6 +1271,136 @@ mod tests {
                 Ok(16)
             ),
             "the heap limit set; every reader returned its rows with the reasons cut"
+        );
+    }
+
+    /// Item 646 (BC-3893): `starts_in` tells whether a row of its origin starts in the range, its start included and
+    /// its end excluded; rows of other origins do not count, nor do a row whose start is a real and one whose origin
+    /// is a longer text, which only a damaged file holds.
+    #[test]
+    fn the_existence_test_finds_a_row_of_its_origin_that_starts_in_the_range() {
+        let dir = TestDir::new("quarantine-starts-in");
+        let (w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        drop(w);
+        let at = |hours: i64| BASE + hours * HOUR;
+        let rows = [
+            format!(
+                "({}, 'raw_ticks', 1, 'ticks', x'', 1, NULL, {})",
+                at(1),
+                at(2)
+            ),
+            format!(
+                "({}, 'raw_ticks', 2, 'ticks', x'', 1, NULL, {})",
+                at(3),
+                at(4)
+            ),
+            format!("({}, 'raw_chunk', 3, 'chunk', x'', 1, 1, {})", at(5), at(6)),
+            format!(
+                "({}, 'proc_block', 4, 'proc', x'', NULL, NULL, NULL)",
+                at(7)
+            ),
+            format!(
+                "({}.5, 'raw_ticks', 5, 'real start', x'', 1, NULL, {})",
+                at(9),
+                at(10)
+            ),
+            format!(
+                "({}, 'raw_ticks and more', 6, 'long origin', x'', 1, NULL, {})",
+                at(11),
+                at(12)
+            ),
+        ];
+        let inserted = loosened(
+            &dir.join("perfy.db"),
+            "quarantine",
+            (
+                "origin TEXT NOT NULL CHECK (origin IN ('stage', 'raw_ticks', 'raw_chunk', 'rollup', 'proc_block'))",
+                "origin TEXT NOT NULL",
+            ),
+            &format!(
+                "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                 VALUES {}",
+                rows.join(", ")
+            ),
+        );
+        let conn =
+            crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+        let found = |from: i64, to: i64| {
+            starts_in(&conn, Origin::RawTicks, ts(from), ts(to)).expect("exists")
+        };
+        assert_eq!(
+            (
+                inserted,
+                found(BASE, BASE + DAY),
+                found(at(1), at(1) + 1),
+                found(BASE, at(1)),
+                found(at(4), at(9)),
+                found(at(9), at(13)),
+                found(at(3), at(1)),
+            ),
+            (6, true, true, false, false, false, false)
+        );
+    }
+
+    /// Item 646 (BC-3893): with SQLite's heap limited to 8 MiB, `starts_in` answers over 10^5 moved ticks rows that
+    /// start in the range (reasons of 240 characters) and over a row whose start, and one whose origin, is a text of
+    /// 9 MiB, which only a damaged file holds; `rows_in`, which the timeline read only to test whether it was empty,
+    /// fails out of memory there. Alone in a process of its own: the heap limit is the whole process's.
+    #[test]
+    fn the_existence_test_holds_no_row() {
+        use crate::inventory::tests::fresh;
+        const NAME: &str = "quarantine::tests::the_existence_test_holds_no_row";
+        if !fresh::is_child(NAME) {
+            return fresh::run(NAME);
+        }
+        const LIMIT: i64 = 8 << 20;
+        let dir = TestDir::new("quarantine-starts-in-memory");
+        let (w, _) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        w.connection()
+            .execute(
+                "WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k < 99999) \
+                 INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                 SELECT ?1 + k, 'raw_ticks', k, printf('%.*c', 240, 'x'), x'', 1, NULL, ?2 FROM n",
+                (BASE, BASE + HOUR),
+            )
+            .expect("rows");
+        drop(w);
+        let big = "printf('%.*c', 9437184, 'x')";
+        let damaged = loosened(
+            &dir.join("perfy.db"),
+            "quarantine",
+            (
+                "origin TEXT NOT NULL CHECK (origin IN ('stage', 'raw_ticks', 'raw_chunk', 'rollup', 'proc_block'))",
+                "origin TEXT NOT NULL",
+            ),
+            &format!(
+                "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+                 VALUES ({big}, 'raw_ticks', 1, 'start', x'', 1, NULL, {e}), ({s}, {big}, 2, 'origin', x'', 1, NULL, {e})",
+                s = BASE + 2 * HOUR,
+                e = BASE + 3 * HOUR
+            ),
+        );
+        let conn =
+            crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+        let limit = crate::testutil::heap_limit(&conn, LIMIT);
+        let found = |from: i64| {
+            starts_in(&conn, Origin::RawTicks, ts(from), ts(BASE + DAY)).map_err(|e| e.to_string())
+        };
+        let listed = rows_in(&conn, Origin::RawTicks, ts(BASE), ts(BASE + DAY))
+            .map(|r| r.len())
+            .map_err(|e| e.to_string());
+        assert_eq!(
+            (
+                damaged,
+                limit,
+                found(BASE),
+                found(BASE + HOUR),
+                listed.as_ref().is_err_and(|e| e.contains("out of memory"))
+            ),
+            (2, LIMIT, Ok(true), Ok(false), true),
+            "the existence test answers within the limit; the listing ({listed:?}) does not"
         );
     }
 }

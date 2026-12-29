@@ -519,18 +519,25 @@ filled by `perfy-collector` `ipc::timeline_wire::timeline_not_read`). Layout in 
   moved (30 days by default), the quarantine row and the label rollups remaining, its ticks are taken from the day's
   numeric rollups of the label series (item 592): the buckets in which one of them holds a sample, a minute each while
   the minute rollups are kept (365 days by default), an hour each after (the hour rollups, kept with the rest of the
-  history), the block not read whole when such a rollup does not decode, and no span once both are deleted. Per
+  history), the block not read whole when such a rollup does not decode, and no span once both are deleted. A
+  block whose chunk of every label series failed to decode or was moved before its day's first daily job is counted
+  by no numeric rollup (the job rolls the day up before the writer moves the rows it met): once the raw retention has
+  deleted its day it gives no span either, and the window words its minutes "Not recorded" instead of "Not read", a
+  residual that only a damaged store gives (item 646, `timeline::BlockTicks::None`). Per
   second, such a moved chunk of a deleted day gives no span, as its stretches come from ticks no longer stored. A
   block whose label ticks row was moved keeps its ticks unknown at every age (its quarantine row stays with the
   history): per second it is not read whole, per minute every minute of it without a second in the rollups is named
   (`advice_reads_tests::a_moved_label_ticks_row_whose_raw_day_was_deleted_keeps_its_block_not_read_whole`). Cost: per
-  second, a span with skipped ticks costs no other read;
-  a block whose span holds none costs one read of a label series over the block (at most one UTC day). Per minute, one
-  quarantine query per label series and one read of a label series over each block left out (at most one UTC day
-  each), then for a block without a point one ticks row or at most two rollup rows per label series (the day's minute
-  and hour rows, read by their midnight key: a row stored at a `day` that is not a UTC midnight, which no writer
-  stores, is not read, item 643), on the query pool under its 5 s time-out; this cost was not measured on a release
-  build. Spans that overlap or touch are merged, cut to the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The
+  second, a span with skipped ticks costs no other read; a block whose span holds none costs one read of a label
+  series over the block (at most one UTC day), more only while a series gives no point there. Per minute, one
+  quarantine query per label series, then the same reads for each block left out. In both views, a block without a
+  point then costs one test of whether a moved ticks row of any group starts in it (an `EXISTS` that stops at the
+  first such row and holds none; the quarantine has no index on the start, so a test that finds none visits every
+  quarantine row), and only when one does, up to one listing of at most 1,025 moved blocks per label series (the first
+  listing read whole decides, item 646); then, unless that listing finds the label ticks row moved, one ticks row or
+  at most two rollup rows per label series and UTC day (the day's minute and hour rows, read by their midnight key: a
+  row stored at a `day` that is not a UTC midnight, which no writer stores, is not read, item 643). All of it runs on
+  the query pool under its 5 s time-out; this cost was not measured on a release build. Spans that overlap or touch are merged, cut to the reply's range, sent in time order, the newest 256 kept and the rest counted (`not_read_spans`). The
   per-minute `Timeline` and `query timeline` carry the note that names the first such block, as the per-second ones
   do; a note names a block's seconds left out (from its first span to its last) and counts the other blocks, not the
   spans a block is cut into.
