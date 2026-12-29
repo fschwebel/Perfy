@@ -1005,3 +1005,174 @@ fn a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it() {
         (expected.clone(), expected)
     );
 }
+
+/// A raw row of [`moved_rows`]: its group, its series' metric (`None`: a ticks row), and its block's start and end (µs
+/// after T0).
+type MovedRow = (GroupId, Option<&'static str>, i64, i64);
+
+/// The live store of the compile scenario (240 s from T0) with a 10 s `cpu.ppt.limit` series of the Ryzen Master SDK
+/// (its 1 s series left out), and `rows` in quarantine, as a damaged or tampered file can hold them. Gives the seconds
+/// that one slice over the whole store leaves out (first, last, how many) and the blocks of slower groups the stream
+/// then holds.
+fn left_out_beside(name: &str, rows: &[MovedRow]) -> (Vec<(i64, i64, u64)>, usize) {
+    use crate::relabel::tests::slow_live;
+    let h = slow_live(
+        name,
+        &["rmsdk"],
+        ("cpu.ppt.limit", "rmsdk", EntityKey::cpu_package(0)),
+        142.0,
+    );
+    let db = h.dir.join("perfy.db");
+    let from = Timestamp::from_secs(T0);
+    let to = Timestamp::from_secs(T0 + 240);
+    let id = |metric: &str| {
+        let view = StoreView::open(&db).expect("view");
+        let entries = view.series().expect("catalogue");
+        entries
+            .iter()
+            .find(|e| e.metric == metric)
+            .map(|e| i64::from(e.id.0))
+            .expect("series")
+    };
+    let metrics: BTreeSet<&str> = rows.iter().filter_map(|r| r.1).collect();
+    let ids: BTreeMap<&str, i64> = metrics.into_iter().map(|m| (m, id(m))).collect();
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+    conn.execute_batch("BEGIN").expect("begin");
+    for (k, (group, metric, start, end)) in rows.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+             VALUES (?1, ?2, ?3, 'spoiled', x'', ?4, ?5, ?6)",
+            (
+                from.micros() + start,
+                if metric.is_some() { "raw_chunk" } else { "raw_ticks" },
+                k as i64,
+                i64::from(group.0),
+                metric.and_then(|m| ids.get(m)),
+                from.micros() + end,
+            ),
+        )
+        .expect("insert");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    drop(conn);
+    let view = StoreView::open(&db).expect("view");
+    let (mut stream, _) =
+        InputStream::open(&view, from, to, to, References::Ignore).expect("stream");
+    stream.next(&view, to).expect("inputs");
+    let after = |t: Timestamp| t.micros() / 1_000_000 - T0;
+    (
+        stream
+            .not_read
+            .iter()
+            .map(|n| (after(n.first), after(n.last), n.seconds))
+            .collect(),
+        stream.slow_unread.len(),
+    )
+}
+
+const S: i64 = 1_000_000;
+const DAY: i64 = 86_400 * S;
+
+/// Security review recompute-4: two moved rows of one block start with different ends, the series' chunk (its stored end
+/// damaged, 100 s after the start) and the group's ticks row (the whole day). Every sample of the day is unread, and the
+/// seconds that use one keep their labels: 230, as with the ticks row alone. The stream held the first row's block only,
+/// so from the sample of 100 s on it found no block for the sample, and the seconds were relabelled without the series.
+#[test]
+fn two_moved_rows_of_one_start_and_different_ends_leave_out_the_longer_block() {
+    use crate::relabel::tests::SLOW_GROUP;
+    let ticks = (SLOW_GROUP, None, 0, DAY);
+    let chunk = (SLOW_GROUP, Some("cpu.ppt.limit"), 0, 100 * S);
+    let alone = left_out_beside("recompute-slow-one-end", &[ticks]).0;
+    let both = left_out_beside("recompute-slow-two-ends", &[chunk, ticks]).0;
+    let seconds = |runs: &[(i64, i64, u64)]| {
+        (
+            runs.first().map(|r| r.0),
+            runs.last().map(|r| r.1),
+            runs.iter().map(|r| r.2).sum::<u64>(),
+        )
+    };
+    assert_eq!(
+        (seconds(&alone), seconds(&both)),
+        ((Some(10), Some(239), 230), (Some(10), Some(239), 230))
+    );
+}
+
+/// Security review recompute-1: as many moved ticks rows of the slower group as one read takes (8,192), each a block of
+/// its own that starts 1 µs after the one before, which only a damaged or tampered file holds. The stream held one entry
+/// per row and slow series, checked against every other, and searched them at every second. The rows past the bound of
+/// blocks are one block over the range read: every second is left out, and one block is held.
+#[test]
+fn moved_slow_rows_past_the_bound_of_blocks_are_one_block() {
+    use crate::relabel::tests::SLOW_GROUP;
+    let n = i64::try_from(MAX_QUARANTINED_READ).expect("bound");
+    let rows: Vec<MovedRow> = (0..n).map(|k| (SLOW_GROUP, None, k, DAY)).collect();
+    assert_eq!(
+        left_out_beside("recompute-slow-many-moved", &rows),
+        (vec![(0, 239, 240)], 1)
+    );
+}
+
+/// The same for the analysed group: 8,192 moved chunks of `cpu.busy`, each a block of its own. Each second was looked up
+/// among them, and noted for the source of each.
+#[test]
+fn moved_rows_of_the_analysed_group_past_the_bound_of_blocks_are_one_block() {
+    let n = i64::try_from(MAX_QUARANTINED_READ).expect("bound");
+    let rows: Vec<MovedRow> = (0..n)
+        .map(|k| (ANALYSED_GROUP, Some("cpu.busy"), k, 4 * 3600 * S - k))
+        .collect();
+    assert_eq!(
+        left_out_beside("recompute-many-moved", &rows).0,
+        [(0, 239, 240)]
+    );
+}
+
+/// Measures one slice of 1,800 s (a relabel slice) of an ordinary store, and of a store with 8,192 moved ticks rows of
+/// a slower group that holds 1,000 series the mapper reads, the crafted case of security review recompute-1.
+#[test]
+fn slow_bench_a_slice_with_moved_rows_of_a_slower_group() {
+    use crate::relabel::tests::{f10d, live};
+    let h = live("bench-recompute-slice", &f10d(0), false);
+    let db = h.dir.join("perfy.db");
+    let inputs = f10d(0);
+    let from = inputs[0].t;
+    let to = Timestamp::from_micros(from.micros() + 1_800 * S);
+    let bench = |what: &str| {
+        let view = StoreView::open(&db).expect("view");
+        let mut took: Vec<f64> = (0..15)
+            .map(|_| {
+                let (mut stream, _) =
+                    InputStream::open(&view, from, to, to, References::Ignore).expect("stream");
+                let started = std::time::Instant::now();
+                let inputs = stream.next(&view, to).expect("inputs");
+                std::hint::black_box(inputs);
+                started.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        println!(
+            "BENCH a slice of 1,800 s, {what}: median {:.1} ms, best {:.1} ms (15 runs)",
+            took[7], took[0]
+        );
+    };
+    bench("nothing moved");
+    let group = GroupId(4);
+    {
+        let mut w = crate::relabel::tests::writer(&db);
+        w.register_group(group, "30s", 30 * S).expect("group");
+        for k in 0..1_000 {
+            let entity = EntityKey::disk(&format!("model {k}"), "S1").expect("entity");
+            let desc = perfy_model::metrics::desc("disk.temp", entity, "nvme").expect("desc");
+            w.register_series(&desc, group, from).expect("series");
+        }
+    }
+    let conn = perfy_store::db::open(&db, perfy_store::db::Access::ReadWrite).expect("open");
+    conn.execute(
+        "WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k < 8191) \
+         INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+         SELECT ?1 + k, 'raw_ticks', k, 'spoiled', x'', ?2, NULL, ?3 FROM n",
+        (from.micros(), i64::from(group.0), T0 * S + DAY),
+    )
+    .expect("insert");
+    drop(conn);
+    bench("8,192 moved ticks rows of a group of 1,000 series");
+}

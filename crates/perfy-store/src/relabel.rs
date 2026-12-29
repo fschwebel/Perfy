@@ -1032,6 +1032,29 @@ pub struct RowSpan {
     pub end: Timestamp,
 }
 
+/// The [`RowSpan::key`] of the sessions of `workload`.
+pub fn session_key(workload: u8) -> u64 {
+    key_hash(&key_bytes(&[rusqlite::types::ValueRef::Integer(
+        i64::from(workload),
+    )]))
+}
+
+/// The [`RowSpan::key`] of the episodes of a resource, `resource` on `entity`.
+pub fn episode_key(resource: u8, entity: &str) -> u64 {
+    use rusqlite::types::ValueRef;
+    key_hash(&key_bytes(&[
+        ValueRef::Integer(i64::from(resource)),
+        ValueRef::Text(entity.as_bytes()),
+    ]))
+}
+
+fn key_hash(key: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
 /// The most rows of each table [`row_spans`] returns: 65,536 of 32 bytes, 2 MiB per table.
 pub const ROW_SPANS_MAX: usize = 1 << 16;
 
@@ -1046,7 +1069,6 @@ pub fn row_spans(
     from: Timestamp,
     to: Timestamp,
 ) -> rusqlite::Result<Vec<RowSpan>> {
-    use std::hash::{Hash, Hasher};
     let mut out = Vec::new();
     for (table, key) in ROW_TABLES {
         let key_count = key.len();
@@ -1062,11 +1084,9 @@ pub fn row_spans(
             if k.is_empty() {
                 continue;
             }
-            let mut h = std::hash::DefaultHasher::new();
-            k.hash(&mut h);
             out.push(RowSpan {
                 session: table == "workload_session",
-                key: h.finish(),
+                key: key_hash(&k),
                 start: Timestamp::from_micros(row.get(0)?),
                 end: Timestamp::from_micros(row.get(1)?),
             });

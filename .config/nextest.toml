@@ -132,6 +132,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::a_quarantined_label_row_in_the_warm_up_is_stepped_as_one_that_does_not_decode)
     | test(=relabel::tests::a_rewrite_applied_twice_is_stale_the_second_time)
     | test(=relabel::tests::a_relabel_of_a_store_whose_quarantine_does_not_read_gives_the_live_labels)
+    | test(=relabel::tests::a_relabel_after_a_kept_block_stores_no_row_beside_one_that_runs_on_from_it)
     | test(=relabel::tests::an_aged_f10d_store_is_relabelled_to_the_live_labels)
     | test(=relabel::tests::an_interrupted_relabel_resumes_to_the_same_end)
     | test(=relabel::tests::an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled)

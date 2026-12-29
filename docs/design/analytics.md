@@ -1091,6 +1091,19 @@ before it runs as a service (AGENTS.md §6).
     `a_quarantined_process_block_keeps_its_labels_after_the_daily_job`). The quarantine keeps no group: a
     quarantined block at a start where the analysed group has a stored block is another group's, one at another
     start counts as the analysed group's (process rows come from the 1 s group alone).
+  - A stored row that begins at a second such a block leaves out stays (N3R-F03), also when it runs on past the block
+    into seconds that are relabelled. The replay starts there with nothing open, so its own session or episode of the
+    same key begins at a relabelled second; it was stored beside the older row, the same seconds in two rows for good,
+    counted twice by the readers that add rows up (security review recompute-2, BC-3700). The rewrite's rows of a key
+    are now cut to the time that no such row covers (`relabel_staying::StayingRows`, from the rows the plan reads for
+    the restart rule, 32 bytes a row more, 4 MiB at the bound): the replay's session is ended where the stored one ends,
+    or where one begins within it, so that the rest is a session of its own seconds, and an episode is split. A part
+    shorter than a session (60 s) or an episode (10 s) is dropped, as the classifier drops one. The stored row keeps
+    what the older version said of the seconds it covers, while their labels are of this version. Two limits: a row of
+    another key is not cut (an older GAME session beside a BUILD session of this version), and the part of a row past
+    a stored one that ends after the block is in no row, since it begins at no second of the block. Test
+    `a_relabel_after_a_kept_block_stores_no_row_beside_one_that_runs_on_from_it`: F10d with the 00:00 process block
+    undecodable stores no second row from 04:00 to 04:23, and with the older rows ending at 04:10 its own from there.
   - A stored block of the analysed group in which the samples of a series whose values can change the labels do not
     decode (item 528, BC-977) is such a block too for the relabel: its seconds get no input (`recompute::NotRead`, the
     replay steps over them and the relabel keeps their labels), with the same consequences for the replay and the
@@ -1145,7 +1158,10 @@ before it runs as a service (AGENTS.md §6).
     first slice reads the rows moved to quarantine over the three periods before it: the seconds left out are the same
     whether the range is read whole or in slices (tests
     `the_seconds_that_use_an_undecodable_slow_block_are_the_same_read_whole_or_in_slices`, across midnight in 25 s
-    slices, and `a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it`). Before, such a block read as the
+    slices, and `a_streams_first_slice_reads_a_moved_slow_block_that_ends_before_it`). A block is known by its start and
+    its end (security review recompute-4: two moved rows of one start, the first with a damaged end, left the seconds
+    after that end read without the series), and a sample the mapper reports as unread leaves its seconds out also when
+    no block holds it. Before, such a block read as the
     series missing for those seconds: the relabel rewrote their labels without it, and Explain named its source missing
     where the store holds samples it could not read.
   - A raw row moved to quarantine is such a block (item 528's second part, BC-977): the recompute (the relabel's
@@ -1158,7 +1174,13 @@ before it runs as a service (AGENTS.md §6).
     slice of the replay, in the stream's read and in the relabel's read of the stored versions, and twice per Explain,
     in the stream's read and in its read of the stored versions; each read takes at most 8 192 rows
     (`MAX_QUARANTINED_READ`, every row it meets counted, one whose group or series is out of range included), and a
-    range with more fails its read rather than read the rest as seconds without the series. It takes each span from the
+    range with more fails its read rather than read the rest as seconds without the series. Of these rows it holds each
+    block once and at most 64 blocks of a series, or of a group's ticks rows (`recompute_moved::MovedRows`; an ordinary
+    store gives a read two or three): with more, the whole range is one block that was not read. The blocks of the
+    slower groups that the next slices can still use are held under a bound of the same kind, a ticks row's once for
+    its group (`recompute_moved::SlowBlocks`), and so are the blocks of the analysed group a slice looks its seconds up
+    in and those of the reference clocks (256; security review recompute-1, item 615: 8 192 rows over one second made
+    an entry per row and slow series, each compared with all the others). It takes each span from the
     stored block end, the block the row had at the move, never the block a later compaction made around it (BC-3490),
     cut at the end of the block's UTC day, past which no block reaches (`quarantine::raw_rows_of_groups`: a damaged end
     far in the future made every later second unknown, so the relabel kept every later label). The slower groups' rows

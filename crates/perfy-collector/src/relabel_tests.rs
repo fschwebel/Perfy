@@ -4423,6 +4423,96 @@ fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
     );
 }
 
+/// The rows of `rows` (start, end, version) that overlap a later one of the list.
+fn overlaps(rows: &[(Timestamp, Timestamp, u32)]) -> usize {
+    rows.iter()
+        .enumerate()
+        .map(|(i, a)| {
+            rows.iter()
+                .skip(i + 1)
+                .filter(|b| a.0 < b.1 && b.0 < a.1)
+                .count()
+        })
+        .sum()
+}
+
+/// Security review recompute-2 (BC-3700), the mirrored case of
+/// [`an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled`]: F10d's aged store with the process
+/// block of 00:00 undecodable, the block before the one that is relabelled. The GAME session and the episodes of the
+/// older version begin in the kept block and run on to 04:23, so they stay. The replay starts cold at 04:00: its own
+/// session and episode began there, at a relabelled second, and were stored beside the older ones, 23 minutes in two
+/// rows for good. The rewrite now stores no row over the seconds the older ones cover. When the older rows end at
+/// 04:10 instead, its rows begin there: every second lies in one row, and the session's counts are those of its own
+/// 797 seconds.
+#[test]
+fn a_relabel_after_a_kept_block_stores_no_row_beside_one_that_runs_on_from_it() {
+    let block = at(4 * 3600);
+    let ends = [None, Some(at(4 * 3600 + 600))];
+    let found: Vec<_> = ends
+        .into_iter()
+        .map(|end| {
+            let dir = TestDir::new("relabel-staying");
+            let db = f10d_live(&dir, false);
+            age(&db);
+            corrupt_proc_block(&db, ANALYSED_GROUP, at(0));
+            if let Some(end) = end {
+                let conn = open(&db, Access::ReadWrite).expect("open");
+                for table in ["episode", "workload_session"] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET end_ts = ?1 WHERE end_ts > ?1"),
+                        [end.micros()],
+                    )
+                    .expect("shorter rows");
+                }
+            }
+            let aged = row_spans(&db);
+            let stats = relabel_all(&db);
+            let (episodes, sessions) = row_spans(&db);
+            let new = |rows: &[(Timestamp, Timestamp, u32)]| -> Vec<(Timestamp, Timestamp)> {
+                rows.iter()
+                    .filter(|r| r.2 == NOW)
+                    .map(|r| (r.0, r.1))
+                    .collect()
+            };
+            let kept = |rows: &[(Timestamp, Timestamp, u32)]| {
+                rows.iter()
+                    .filter(|r| r.2 != NOW)
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            let seconds: Vec<u32> = rows(&db)
+                .1
+                .iter()
+                .filter(|s| s.version == NOW)
+                .map(|s| s.seconds)
+                .collect();
+            (
+                (stats.relabelled, stats.kept),
+                (kept(&episodes), kept(&sessions)) == aged,
+                overlaps(&sessions),
+                (new(&episodes), new(&sessions)),
+                seconds,
+            )
+        })
+        .collect();
+    let end = at(4 * 3600 + 1397);
+    let from = at(4 * 3600 + 600);
+    assert!(from > block && end > from);
+    assert_eq!(
+        found,
+        [
+            ((1397, 1500), true, 0, (Vec::new(), Vec::new()), Vec::new()),
+            (
+                (1397, 1500),
+                true,
+                0,
+                (vec![(from, end)], vec![(from, end)]),
+                vec![797]
+            ),
+        ]
+    );
+}
+
 /// Item 513 (513-correctness-1, BC-3401): the next daily job moves the undecodable 04:00 process block to quarantine
 /// (its process step reads the completed day) and compacts the label day, whose block is then pending again. The
 /// second relabel still leaves the quarantined block's seconds out: they keep their labels of version 4, the block
