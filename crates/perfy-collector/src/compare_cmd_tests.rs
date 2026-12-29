@@ -403,10 +403,41 @@ fn compare_means_ignore_implausible_samples() {
         &view,
         &[e],
         (Timestamp::from_secs(T0), Timestamp::from_secs(T0 + 10)),
-        &mut Vec::new(),
+        &mut crate::advice_reads::NotReadSeries::default(),
     )
     .expect("mean");
     assert_eq!(mean, Some(50.0));
+}
+
+/// Item 637 (BC-3771): a unit's means over 10 CPU temperature series with 1,000 moved ticks rows of their group in the
+/// unit's day hold at most `MAX_HELD_SPANS` extents of not-read spans; before, a list held the 10,000 spans of every
+/// series and 4 h piece read.
+#[test]
+fn compare_means_hold_their_not_read_spans_within_the_bound() {
+    let dir = TestDir::new("compare-637-spans");
+    let t0 = 1_790_985_600_i64;
+    let rows: Vec<(i64, i64)> = (0..1_000)
+        .map(|k| (t0 + 60 + 80 * k, t0 + 62 + 80 * k))
+        .collect();
+    let view = StoreView::open(&crate::workload_cmd::span_lists_tests::cpu_store(
+        &dir, 10, &rows,
+    ))
+    .expect("view");
+    let entries = view.series().expect("catalogue");
+    let series: Vec<&SeriesEntry> = entries.iter().collect();
+    let mut held = NotReadSeries::default();
+    mean_of(
+        &view,
+        &series,
+        (Timestamp::from_secs(t0), Timestamp::from_secs(t0 + 86_400)),
+        &mut held,
+    )
+    .expect("mean");
+    assert!(
+        (1..=crate::advice_reads::MAX_HELD_SPANS).contains(&held.extents()),
+        "{}",
+        held.extents()
+    );
 }
 
 /// H4-03 (BC-1053): every raise of the classifier version has its row in `LABEL_CHANGES`, so the next raise must

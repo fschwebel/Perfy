@@ -653,6 +653,13 @@ fn record_field(metric: &str) -> bool {
 /// half of the cross scan's label time on the 14-day measure store, docs/dev/overhead.md §8). Item 514 (BC-977): the
 /// seconds of a block of a series read that does not decode are left out and their span is returned
 /// ([`StoredRead::unread`]).
+///
+/// Item 637 (BC-3771): BOUND of the spans returned: one read's bound (its corrupt rows plus 5,120 spans, item 609) per
+/// label series read, those of the label group that `wanted` accepts, whose number the catalogue gives (one per label
+/// field, package and resource of each source written; a crafted catalogue can hold more). The callers keep them for
+/// one range at a time (a Compare piece or a cross-scan block of at most 4 h, a timeline or Explain request) and
+/// need each span's block, cause and kind, so no holder replaces them; the range's label points are held beside them
+/// (`by_tick`), one per series and tick.
 pub(crate) fn stored_labels(
     view: &StoreView,
     entries: &[perfy_store::catalogue::SeriesEntry],

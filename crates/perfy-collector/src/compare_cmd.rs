@@ -18,7 +18,7 @@
 //!   against one Compiling session comparable when both windows were mostly general use (LE-05). No coolant
 //!   series exists yet, so the coolant check is reported as not checked.
 
-use crate::advice_reads::{UnreadSeconds, UnreadSpan};
+use crate::advice_reads::{NotReadSeries, UnreadSeconds};
 use crate::timeline::RowsLeftOut;
 use crate::workload_cmd::Names;
 use perfy_analyze::compare::{self, Comparison, Metric, Side, Unit};
@@ -455,19 +455,21 @@ fn pieces(from: Timestamp, to: Timestamp) -> impl Iterator<Item = (Timestamp, Ti
 
 /// The mean of the usable samples of `series` over `[from, to)`. Item 530 (BC-977): the samples of a stored block that
 /// does not decode are left out of it and their spans added to `unread` (named in the side's "not checked" line);
-/// before, they read as seconds without a sample, and nothing said that the mean left them out.
+/// before, they read as seconds without a sample, and nothing said that the mean left them out. Item 637 (BC-3771):
+/// each read's spans go to the holder as the read returns them ([`NotReadSeries`], at most
+/// [`crate::advice_reads::MAX_HELD_SPANS`] extents); before, a list gathered those of every series and piece read.
 fn mean_of(
     view: &StoreView,
     series: &[&SeriesEntry],
     (from, to): (Timestamp, Timestamp),
-    unread: &mut Vec<UnreadSpan>,
+    unread: &mut NotReadSeries,
 ) -> Result<Option<f64>, String> {
     let (mut sum, mut n) = (0.0, 0u64);
     for e in series {
         for (a, b) in pieces(from, to) {
             crate::advice_cmd::checkpoint()?;
             let read = crate::advice_reads::read_known(view, e, a, b).map_err(ctx("read"))?;
-            unread.extend(read.unread);
+            unread.add(&e.metric, &e.entity, &read.unread);
             for p in read.points {
                 if let Some(v) = p.usable().filter(|v| v.is_finite()) {
                     sum += v;
@@ -509,7 +511,7 @@ fn complete(
 ) -> Result<(), String> {
     // Item 530 (BC-977): each mean leaves out the samples of its series that did not read; the unit's seconds that
     // some mean left out are counted once.
-    let mut spans: Vec<UnreadSpan> = Vec::new();
+    let mut spans = NotReadSeries::default();
     for (m, series) in [
         (Metric::CpuTemp, &sources.cpu_temp),
         (Metric::GpuTemp, &sources.gpu_temp),
@@ -519,10 +521,8 @@ fn complete(
             u.values.push((m, v));
         }
     }
-    means_unread.add(
-        crate::advice_reads::span_seconds(&spans),
-        spans.first().map(|s| &*s.cause),
-    );
+    let left_out = spans.seconds();
+    means_unread.add(left_out.seconds, left_out.cause.as_deref());
     let length = (u.end.micros_since(u.start) / SECOND_US).max(1);
     u.values.push((Metric::Duration, length as f64));
     let mut limiters: BTreeMap<String, u64> = BTreeMap::new();

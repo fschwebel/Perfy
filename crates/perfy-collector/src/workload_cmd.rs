@@ -1090,7 +1090,10 @@ impl<'a> ClockSeries<'a> {
 
     /// The usable values of `[from, to)` by second; a value outside a physical range (a clock outside
     /// `signals::clock_mhz`, as the classifier reads it, N3C-F05; a temperature outside −40 to 200 °C) or not finite
-    /// is no reading. Item 514: a block that does not decode is a read error ([`read_kept_spans`]).
+    /// is no reading. Item 514: a block that does not decode is a read error ([`read_kept_spans`]). Item 637
+    /// (BC-3771): the read stops at the first series whose read gives a span, whose cause names the error, so it
+    /// holds at most one read's spans (its corrupt rows plus 5,120, item 609); before, it kept the spans of every
+    /// CPU series of the catalogue over the block's 4 h 15 min range in a list and used only the first.
     fn read(
         &self,
         view: &StoreView,
@@ -1098,28 +1101,35 @@ impl<'a> ClockSeries<'a> {
         to: Timestamp,
         reads: &mut SeriesReads,
     ) -> Result<Clocks, String> {
-        let (clocks, unread) = self.read_kept(view, from, to, true, |_| true, reads)?;
-        match unread.first() {
-            Some(u) => Err(format!("clocks: {}", u.cause)),
-            None => Ok(clocks),
-        }
+        self.read_kept(
+            view,
+            (from, to),
+            true,
+            |_| true,
+            reads,
+            &mut |unread| match unread.first() {
+                Some(u) => Err(format!("clocks: {}", u.cause)),
+                None => Ok(()),
+            },
+        )
     }
 
     /// [`ClockSeries::read`], keeping only the seconds `keep` accepts (N3C-F11), and the frequency only with `freq`.
     /// On several packages each package's load is read too, for the clock package of each second ([`clock_of`]).
-    /// Item 514 (BC-977): with the spans of a block that does not decode and holds a kept second
-    /// ([`read_kept_spans`]); before, its seconds read as seconds without a clock or a temperature.
+    /// Item 514 (BC-977): each read's spans of a block that does not decode and holds a kept second
+    /// ([`read_kept_spans`]) go to `unread` as the read returns them; before, its seconds read as seconds without a
+    /// clock or a temperature. Item 637 (BC-3771): `unread` checks them and drops them, and an error it returns ends
+    /// the read; before, the spans of every series read were gathered in a list returned with the clocks.
     fn read_kept(
         &self,
         view: &StoreView,
-        from: Timestamp,
-        to: Timestamp,
+        (from, to): (Timestamp, Timestamp),
         freq: bool,
         keep: impl Fn(i64) -> bool,
         reads: &mut SeriesReads,
-    ) -> Result<(Clocks, Vec<UnreadSpan>), String> {
+        unread: &mut impl FnMut(Vec<UnreadSpan>) -> Result<(), String>,
+    ) -> Result<Clocks, String> {
         let mut out = Clocks::new();
-        let mut unknown: Vec<UnreadSpan> = Vec::new();
         // Per second, each package's (load, clock).
         let mut packages: BTreeMap<i64, PackageClocks> = BTreeMap::new();
         let several = self
@@ -1135,9 +1145,8 @@ impl<'a> ClockSeries<'a> {
         let temp_ids: Vec<(u16, &SeriesEntry)> = self.temp.iter().map(|e| (0, *e)).collect();
         for (ids, what) in [(busy_ids, 0), (freq_ids, 1), (&temp_ids, 2)] {
             for (package, e) in ids {
-                let (points, unread) =
-                    read_kept_spans(reads, view, e, (from, to), &keep, "clocks")?;
-                unknown.extend(unread);
+                let (points, spans) = read_kept_spans(reads, view, e, (from, to), &keep, "clocks")?;
+                unread(spans)?;
                 for p in points {
                     let second = p.ts.micros().div_euclid(1_000_000);
                     if !keep(second) {
@@ -1181,7 +1190,7 @@ impl<'a> ClockSeries<'a> {
                 e.0 = clock_of(readings);
             }
         }
-        Ok((out, unknown))
+        Ok(out)
     }
 }
 
@@ -1346,6 +1355,82 @@ pub(crate) fn is_cpu_or_bios_change(key: &str) -> bool {
 const RUN_BEFORE_S: i64 = 15;
 const RUN_AFTER_S: i64 = 70;
 
+/// The µs `[from, to)` of the seconds the cool-start clock keeps around a run that starts at the second `s0`: from
+/// [`RUN_BEFORE_S`] (and one) before it to [`RUN_AFTER_S`] after it. Both ends grow with `s0`.
+fn run_kept(s0: i64) -> (i64, i64) {
+    (
+        s0.saturating_sub(RUN_BEFORE_S + 1)
+            .saturating_mul(1_000_000),
+        s0.saturating_add(RUN_AFTER_S).saturating_mul(1_000_000),
+    )
+}
+
+/// Item 637 (BC-3771): the runs of one UTC day of the cool-start clock that a span read meets, each with the cause of
+/// the first span read that meets its kept seconds ([`run_kept`]), the cause it is left out for. Each read's spans
+/// are checked against the runs as the read returns them and then dropped. BOUND: one cause per run of the day (at
+/// most [`COOL_STARTS_MAX`]), shared with the span it comes from (`Arc<str>`), and the runs' kept seconds. Before, the
+/// day's spans of every CPU series read (each read's bound times the series of the catalogue) were kept in a list
+/// until the runs were checked against it.
+#[derive(Debug)]
+struct RunCauses {
+    /// Each run's kept µs `[from, to)` with its index in the day, in time order: both ends in order ([`run_kept`]).
+    kept: Vec<(i64, i64, usize)>,
+    /// By index in the day: the cause of the first span that met the run.
+    cause: Vec<Option<std::sync::Arc<str>>>,
+    /// Runs without a cause yet.
+    open: usize,
+}
+
+impl RunCauses {
+    /// No run of `day` (run starts) met yet.
+    fn new(day: &[Timestamp]) -> RunCauses {
+        let mut kept: Vec<(i64, i64, usize)> = day
+            .iter()
+            .enumerate()
+            .map(|(k, t)| {
+                let (a, b) = run_kept(t.micros().div_euclid(1_000_000));
+                (a, b, k)
+            })
+            .collect();
+        kept.sort_unstable();
+        RunCauses {
+            kept,
+            cause: vec![None; day.len()],
+            open: day.len(),
+        }
+    }
+
+    /// Gives each run that a span of `spans` meets and that none met before the cause of the first such span.
+    fn mark(&mut self, spans: &[UnreadSpan]) {
+        for u in spans {
+            if self.open == 0 {
+                return;
+            }
+            // The runs that start before the span ends and end after it starts (a contiguous range, both ends of the
+            // kept seconds being in order).
+            let first = self.kept.partition_point(|(_, b, _)| *b <= u.from);
+            let end = self.kept.partition_point(|(a, _, _)| *a < u.to);
+            for (_, _, k) in self.kept.get(first..end).unwrap_or_default() {
+                if let Some(c @ None) = self.cause.get_mut(*k) {
+                    *c = Some(std::sync::Arc::clone(&u.cause));
+                    self.open = self.open.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    /// The cause the run of index `k` of the day is left out for, `None` when no span met it.
+    fn of(&self, k: usize) -> Option<&str> {
+        self.cause.get(k).and_then(|c| c.as_deref())
+    }
+
+    /// The causes held (the tests of the bound).
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.cause.iter().flatten().count()
+    }
+}
+
 /// N3C-F11: the seconds of `windows` (sorted `[start, end)` ranges, merged) that contain `s`.
 fn in_windows(windows: &[(i64, i64)], s: i64) -> bool {
     let i = windows.partition_point(|(a, _)| *a <= s);
@@ -1465,14 +1550,15 @@ pub(crate) fn cool_start_clock(
         let keep = |s: i64| in_windows(&merged, s);
         // Item 514 (BC-977, BC-2509): the spans of a stored block of a series read that does not decode and holds a kept
         // second; a run whose kept seconds meet one is left out and counted, and the clock is learned from the other
-        // runs. Before, such a run read as one without its reference, temperature or limit.
-        let mut unknown: Vec<UnreadSpan> = Vec::new();
+        // runs. Before, such a run read as one without its reference, temperature or limit. Item 637 (BC-3771): each
+        // read's spans are checked against the runs as the read returns them, and each run keeps one cause.
+        let mut left_out = RunCauses::new(&day);
         let mut plain = SeriesReads::plain();
         let mut references: BTreeMap<i64, f64> = BTreeMap::new();
         for e in &references_of {
             let (points, unread) =
                 read_kept_spans(&mut plain, view, e, (lo, hi), &keep, "reference clock")?;
-            unknown.extend(unread);
+            left_out.mark(&unread);
             for p in points {
                 let s = p.ts.micros().div_euclid(1_000_000);
                 if let Some(mhz) = clock_mhz(p.usable().map(|hz| hz / 1e6)).filter(|_| keep(s)) {
@@ -1484,12 +1570,14 @@ pub(crate) fn cool_start_clock(
         let fallback = day
             .iter()
             .any(|t| stored_from.is_none_or(|f| t.micros() < f));
-        let (clocks, unread) = ids.read_kept(view, lo, hi, fallback, keep, &mut plain)?;
-        unknown.extend(unread);
+        let clocks = ids.read_kept(view, (lo, hi), fallback, keep, &mut plain, &mut |unread| {
+            left_out.mark(&unread);
+            Ok(())
+        })?;
         let mut limit_at: BTreeMap<i64, f64> = BTreeMap::new();
         for e in &limits {
             let (points, unread) = read_kept_spans(&mut plain, view, e, (lo, hi), &keep, "limits")?;
-            unknown.extend(unread);
+            left_out.mark(&unread);
             for p in points {
                 let s = p.ts.micros().div_euclid(1_000_000);
                 if let Some(v) = temperature_limit_c(p.usable()).filter(|_| keep(s)) {
@@ -1498,18 +1586,11 @@ pub(crate) fn cool_start_clock(
                 }
             }
         }
-        for start in day {
+        for (k, start) in day.into_iter().enumerate() {
             let s0 = start.micros().div_euclid(1_000_000);
-            // The run's kept seconds, as `windows` keeps them.
-            let kept = (
-                s0.saturating_sub(RUN_BEFORE_S + 1)
-                    .saturating_mul(1_000_000),
-                s0.saturating_add(RUN_AFTER_S).saturating_mul(1_000_000),
-            );
-            if let Some(u) = unknown.iter().find(|u| u.meets(kept.0, kept.1)) {
+            if let Some(cause) = left_out.of(k) {
                 read.not_read += 1;
-                read.not_read_cause
-                    .get_or_insert_with(|| u.cause.to_string());
+                read.not_read_cause.get_or_insert_with(|| cause.to_owned());
                 continue;
             }
             read.read += 1;
@@ -4172,6 +4253,10 @@ pub fn tag_of_bit(bit: u8) -> Option<Tag> {
 #[cfg(test)]
 #[path = "workload_cmd_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "span_lists_tests.rs"]
+pub(crate) mod span_lists_tests;
 
 /// 249 (AR-08): NVMe `nvme_thermal` episodes whose composite temperature is read, at most.
 const NVME_TEMP_EPISODES: usize = 32;

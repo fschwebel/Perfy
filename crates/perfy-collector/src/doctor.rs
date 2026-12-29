@@ -342,23 +342,28 @@ fn percentile_95(sorted: &[f64]) -> Option<f64> {
     sorted.get(rank - 1).copied()
 }
 
+/// What [`collector_values`] gives: the values by tick (µs) and the spans of the read.
+type CollectorValues = (Vec<(i64, f64)>, Vec<crate::advice_reads::UnreadSpan>);
+
 /// The valid values of the series (`metric`, source `collector`) over `[from, to)`, by tick (µs) in time order. Item
 /// 530 (BC-977): the spans of the range whose samples did not read (a stored block that does not decode) are added to
-/// `unread`; before, they read as seconds without a sample.
+/// `unread`; before, they read as seconds without a sample. Item 637 (BC-3771): to a holder
+/// ([`crate::advice_reads::NotReadSeries`], at most `MAX_HELD_SPANS` extents) as the read returns them, and the read's
+/// spans are returned too, for a reader that checks them against its latest value.
 fn collector_values(
     view: &StoreView,
     entries: &[perfy_store::catalogue::SeriesEntry],
     metric: &str,
     (from, to): (Timestamp, Timestamp),
-    unread: &mut Vec<crate::advice_reads::UnreadSpan>,
-) -> Option<Vec<(i64, f64)>> {
+    unread: &mut crate::advice_reads::NotReadSeries,
+) -> Option<CollectorValues> {
     let e = entries
         .iter()
         .find(|e| e.metric == metric && e.source == "collector")?;
     let read = crate::advice_reads::read_known(view, e, from, to).ok()?;
     let values = read.usable();
-    unread.extend(read.unread);
-    Some(values)
+    unread.add(&e.metric, &e.entity, &read.unread);
+    Some((values, read.unread))
 }
 
 fn self_cost(
@@ -368,8 +373,9 @@ fn self_cost(
 ) -> Option<SelfCostFacts> {
     let from = Timestamp::from_micros(now.micros().saturating_sub(SELF_COST_WINDOW_US));
     let to = Timestamp::from_micros(now.micros().saturating_add(1));
-    let mut unread = Vec::new();
-    let cpu_values = collector_values(view, entries, "self.cpu.time", (from, to), &mut unread)?;
+    let mut unread = crate::advice_reads::NotReadSeries::default();
+    let (cpu_values, _) =
+        collector_values(view, entries, "self.cpu.time", (from, to), &mut unread)?;
     let mut sorted: Vec<f64> = cpu_values.iter().map(|p| p.1).collect();
     sorted.sort_by(f64::total_cmp);
     let cpu = percentile_95(&sorted).map(|p95| {
@@ -378,15 +384,13 @@ fn self_cost(
     });
     // Item 530: the latest value is not known when a block after it (or, without a value, any block) did not read.
     let mut last = |metric: &str| {
-        let mut spans = Vec::new();
-        let values = collector_values(view, entries, metric, (from, to), &mut spans)?;
+        let (values, spans) = collector_values(view, entries, metric, (from, to), &mut unread)?;
         let latest = values.last().copied();
-        let after = match latest {
-            Some((t, _)) => crate::advice_reads::unread_after(&spans, t),
-            None => spans.clone(),
+        let known = match latest {
+            Some((t, _)) => crate::advice_reads::unread_after(&spans, t).is_empty(),
+            None => spans.is_empty(),
         };
-        unread.extend(spans);
-        latest.filter(|_| after.is_empty()).map(|(_, v)| v)
+        latest.filter(|_| known).map(|(_, v)| v)
     };
     let (working_set, private_bytes, handles, threads) = (
         last("self.mem.working_set"),
@@ -395,13 +399,10 @@ fn self_cost(
         last("self.threads"),
     );
     let relabel = collector_values(view, entries, "self.relabel.busy", (from, to), &mut unread)
+        .map(|(v, _)| v)
         .filter(|v| !v.is_empty())
         .map(|v| v.iter().map(|p| p.1).sum::<f64>() / v.len() as f64);
-    let mut not_read = crate::advice_reads::UnreadSeconds::default();
-    not_read.add(
-        crate::advice_reads::span_seconds(&unread),
-        unread.first().map(|u| &*u.cause),
-    );
+    let not_read = unread.seconds();
     Some(SelfCostFacts {
         cpu,
         working_set,

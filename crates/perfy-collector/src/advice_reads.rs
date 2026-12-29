@@ -1244,6 +1244,9 @@ pub(crate) struct SeriesReads {
     /// The reference of the tests: the cross scan reads every label series of the catalogue, as before item 504.
     #[cfg(test)]
     every_label: bool,
+    /// The series reads made (the tests of item 637's bound).
+    #[cfg(test)]
+    pub(crate) made: usize,
 }
 
 impl SeriesReads {
@@ -1252,6 +1255,8 @@ impl SeriesReads {
             kept,
             #[cfg(test)]
             every_label: false,
+            #[cfg(test)]
+            made: 0,
         }
     }
 
@@ -1272,6 +1277,7 @@ impl SeriesReads {
         SeriesReads {
             kept: None,
             every_label: true,
+            made: 0,
         }
     }
 
@@ -1288,6 +1294,7 @@ impl SeriesReads {
         SeriesReads {
             kept: Some(DecodedBlocks::new(0)),
             every_label: true,
+            made: 0,
         }
     }
 
@@ -1299,6 +1306,10 @@ impl SeriesReads {
         from: Timestamp,
         to: Timestamp,
     ) -> Result<RawRead, ViewError> {
+        #[cfg(test)]
+        {
+            self.made = self.made.saturating_add(1);
+        }
         match &mut self.kept {
             Some(kept) => view.read_series_kept(id, from, to, kept),
             None => view.read_series(id, from, to),
