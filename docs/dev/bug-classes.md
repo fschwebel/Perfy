@@ -2123,6 +2123,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     store writers, added three writers without `no_flush` (two in perfy-collector `moved_runs_tests.rs`, one in
     perfy-store `quarantine.rs`); each pick's gate failed on the scan, and the calls were added in the picks'
     resolutions, gated before each commit.
+  - batch 30 (6280f417), 2026-12-29: item 585's review fix, which cuts every `query_known` span to its block's ticks,
+    and item 611's day-length rule, each gated on its own base, failed together in one test of item 611 (a day left out
+    counted by its block's extent); the outcome on the combined tree was right and the test's fixture was fixed.
 
 ### BC-120 Hardware left selected on an error path
 
@@ -7334,8 +7337,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `day_fills`, `latest_fill`, `day_rates`), D17 (`advice_cmd::drive_free`), D16 (`health_span`'s envelope before its
     window), H1-01 (`workload_cmd::memory_need`) and the doctor's gap list. Fixed: they read through
     `advice_reads::query_known`, whose spans reach `Telemetry::not_read`, the Inputs lines and the doctor's "not read in
-    the 1 s timeline" section (BC-3546). Open: the window's charts and the Records page's highest minute (BC-3546's
-    instances).
+    the 1 s timeline" section (BC-3546). Open: the Records page's highest minute (BC-3546's instance). Since closed: the
+    window's charts, by item 585 (ff6f994d, 8c2842a1; below).
   - item 558 (57e5f662, review fixes 930ca074), 2026-12-22: an optional read that failed whole passed the rules its
     default input (an empty list, `None`), which D11, D12, D14, D15, D16, D17 and D18 took for a store without data.
     Fixed: `advice_cmd::read_errors` passes a `NotRead::read_error` entry for each failed read (BC-3549).
@@ -7349,6 +7352,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     The review fix (610-tests-1) makes H1-01's statements (advisor.md sections 12.2b and 12.5a, the doc comments of
     `memory_need` and `query_known`) name the series whose moved block withheld the need (BC-3494); since item 611 such
     a block leaves out only its UTC day.
+  - item 585 (ff6f994d, then 8c2842a1 after its review), 2026-12-29: the chart replies of the UI pipe
+    (`ipc::handlers::query_envelopes`) sent stored data that do not decode, or were moved to quarantine, as gaps without
+    a span, so the window's charts, the navigator and the charts' cursor texts drew and worded such time as no data, and
+    the console host's `query history` printed only a count of the rows that do not decode. Fixed as in BC-3546:
+    protocol 11's `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` carry each series' spans, which the window draws
+    and words as not read.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -22751,6 +22760,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   can change (before or after the readings read) before withholding a verdict.
   Since item 584: for each `quarantined_blocks` caller that reads envelopes, check that it splits the moved block at
   `QueryResult::raw_from`, and that a moved part a held span already covers is not listed again.
+  Since item 585: also check the pipe replies and the CLI printers built from `query_series`; a raw block's span must
+  not run past its group's last tick (cut it to the ticks row, as the Timeline does), and a span read that fails must
+  leave the data it annotates, never refuse it.
 - **Prevention**: read envelopes through `advice_reads::query_known` and handle the spans as item 530's readers do
   (`NotReadSeries`, `Telemetry::not_read`, a not-read part on an existing Inputs line). Use `NotRead::oldest` for a span
   that precedes every reading read but has readings read after it. Drop cut gap pieces no longer than the gap limit.
@@ -22763,6 +22775,13 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   fail with the moved rows ignored but for the guard `h1_01_reads_a_chunk_moved_after_its_days_rollup_from_the_rollup`,
   and `h1_01_counts_a_chunk_moved_from_a_day_whose_rollup_does_not_decode_once` (2 spans instead of 1 with the
   containment check turned to equality); perfy-store `query_tests::a_query_names_where_it_read_rollups_and_raw_data`.
+  Chart replies (item 585): perfy-collector
+  `advice_points_tests::the_chart_replies_name_a_block_that_does_not_decode_as_not_read`,
+  `the_chart_replies_name_a_moved_chunk_on_a_raw_range_as_not_read` and
+  `the_chart_replies_read_a_chunk_moved_on_a_rolled_up_day_from_its_rollup`, which fail with `envelope_unread` returning
+  no span; `the_chart_replies_cut_a_block_that_does_not_decode_to_its_ticks` and
+  `the_chart_replies_cut_a_moved_chunk_to_its_ticks`, which fail without the tick cut;
+  `the_chart_replies_keep_their_data_when_the_spans_do_not_read` and `query_history_names_the_spans_not_read`.
 - **Instances**:
   - item 557 (bf03d5de), 2026-12-22: D11, D17, D16's envelope before its window, H1-01 and the doctor's gap list
     (fixed).
@@ -22775,11 +22794,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     once the row no longer decoded; there the moved row reads as not read, while the row left in place reads as a gap,
     review 584-tests-2). A moved part that a held span covers (a day whose rollup does not decode) adds no second span
     (review 584-tests-1). Left: a rollup row moved to quarantine keeps no series and still reads as a gap.
-  - Open (next step 585): `ipc::handlers::query_envelopes` (the `QuerySeries`, `QuerySeriesMeans` and
-    `QuerySeriesCoverage` replies): the window's charts draw such rows as gaps; the fix is a wire change, next to
-    item 531.
+  - item 585 (ff6f994d, then 8c2842a1 after its review), 2026-12-29: `ipc::handlers::query_envelopes` (the
+    `QuerySeries`, `QuerySeriesMeans` and `QuerySeriesCoverage` replies) dropped `QueryResult::corrupt` and took no span
+    from a raw row moved to quarantine, so the window's charts drew such time as a gap worded as no data. Fixed:
+    protocol 11's `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead` carry each series' spans
+    (`advice_reads::envelope_unread`), and Measurements' charts, the navigator's track, the power chart's value at the
+    cursor and the CPU chart's heat-strip hover draw and word them as not read. Review 585-correctness-1: a raw block's
+    span ran to the end of its extent (the next block's start or midnight), so the hours after its last tick with the PC
+    off read as not read; it is now cut to its group's ticks (`TickCut`), for every reader of `query_known` too (D17's
+    test figure: 14,550 s instead of 43,200 s). Review 585-robustness-2: a span read that fails leaves the series
+    without a span instead of refusing the chart.
+  - item 585, class search (ff6f994d, 8c2842a1): perfy-collector `query::render_history` (`query history`) printed only
+    a count of the rows that do not decode and nothing for a moved row. It now lists the spans (test
+    `advice_points_tests::query_history_names_the_spans_not_read`) and prints a line when they cannot be read.
   - Open (next step 586): `perfy_store::record::minute_record`: the Records page's highest minute leaves
     such days out without saying so.
+  - item 585's integration (6280f417), 2026-12-29: the cut of a raw block's span to its ticks also applies to H1-01's
+    day-length rule (item 611): a day left out counts the minutes its block held ticks, so a short day left out no
+    longer drops the other short days; X.memory's unsized-peak test relied on the block's extent and now gives its day
+    62 ticked minutes; regression test
+    `workload_cmd::tests::a_short_day_left_out_of_the_memory_need_leaves_the_other_short_days_their_peaks`, which fails
+    without the cut.
 
 ### BC-3547 Not-read entries keyed by a disk's model apply to every drive of that model
 
