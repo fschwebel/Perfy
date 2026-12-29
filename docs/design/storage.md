@@ -109,8 +109,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
 | `proc_instance` | PID, CreateTime (UNIQUE with PID), image, parent PID, parent instance (ON DELETE SET NULL), first and last timestamp |
 | `proc_block` | sample group, block start (UNIQUE together), tick count, row count, process blob (§7) |
 | `proc_day` | daily aggregates per UTC day and image (WITHOUT ROWID) |
-| `session` | boot id, start, end, clean shutdown |
-| `event` | timestamp, kind, entity, data: status transitions, TimeStep, gaps, change events, quarantine, disk full |
+| `session` | boot id, start, end, clean shutdown: reserved and never written, so the store holds no start or stop of the service (item 552); only the retention and the statistics read it |
+| `event` | timestamp, kind, entity, data: clock steps, disk-full episodes, quarantined rows, suspends and resumes, inventory changes, annotations, marks, and changes of the recording and of the history size (`event::EventKind`); neither a source's status transitions nor the gaps, which are inferred from the ticks (§5), are stored (item 552) |
 | `inventory_snapshot` | id, timestamp, snapshot blob: inventory snapshots ([sensors.md](sensors.md) §12), stored only when their facts change (M2b.10) |
 | `job_state` | job name, done-until timestamp (also each group's sealed-until mark, `seal/<group id>`) |
 | `quarantine` | rows moved aside because they failed to decode: timestamp, origin table and row id, reason, blob (M1a.20); since schema v3 (item 529), for a row of `raw_chunk` or `raw_ticks`, its sample group, its series (a chunk) and its block's end at the move, NULL in the rows of the other origins and in those moved before v3 |
@@ -293,8 +293,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   an instance change sets RESET and makes that delta invalid.
 - Each sample has a validity bit and flags: RESET (1), CLAMPED (2), STALE (4), LATE (8), ESTIMATED (16),
   SOURCE_ERROR (32) *(bit values from the storage research; fixed at M1a)*.
-- Gaps are inferred where the tick interval exceeds 1.5 × the group period, and labelled from the session and event
-  tables (suspend, crash, service stop, disk full). Implementation (M1b.24, `event.rs`): event kinds 4 `Suspend`
+- Gaps are inferred where the tick interval exceeds 1.5 × the group period, and labelled from the `event` table
+  (recording stopped, sleep, disk full, clock step). A stop or a crash of the service leaves no event, so its gap
+  reads as no data (item 552). Implementation (M1b.24, `event.rs`): event kinds 4 `Suspend`
   (no payload; `ts` = when the collector handled the Suspend) and 5 `Resume` (payload: a varint with bit 0
   "assumed after the suspend timeout" and bit 1 "a Suspend time follows", then that time as a zigzag varint;
   `ts` = when the Resume was handled), written by the collector's sink through `FrameSender::event` and
@@ -306,7 +307,7 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   the Suspend time a Resume carries, to the Resume; without a Resume, to the gap's end; a Resume with neither, from
   the start of the gap that holds it or the Resume before it), a disk-full episode (its first failure to its end
   tick), a forward clock step (its time less the step to its time); a part that nothing explains is no data (the
-  collector was not running, or a source had no data; sessions arrive later). Before, the whole gap took the cause
+  collector was not running, or a source had no data; which one is not stored). Before, the whole gap took the cause
   of any event inside it, so a hole of one series of 3 h around a sleep of 10 s was a sleep of 3 h, and a gap of
   minute buckets whose Suspend and Resume lay in the partly filled minutes beside it was no data. Two margins
   (`QueryResult::gap_slack`, `event::GapSlack`): the join, 2.5 times the series' period and at least a minute, is the

@@ -11,8 +11,9 @@ code and the other code files cited are unchanged at 2c6e8047)
 Status: open. Items 618 to 622 (2026-12-28) fixed the six Minor findings (A-01, A-02 with R-B-04, A-03, R-B-01 and
 R-B-02), and item 619 also R-B-05 (question Q2: option B, decided 2026-12-28). Item 623 (2026-12-28) fixed the Low and
 Info findings that need no decision, then the renames of question Q3 (decided 2026-12-28): A-10 with R-B-06, A-16, A-17
-with R-B-21, R-B-09 and R-B-18. A-06, A-08, A-19, R-B-15 and R-B-24 wait for a decision each. Next steps in section 7,
-questions in section 8.
+with R-B-21, R-B-09 and R-B-18, and on 2026-12-29 the four others that change a rule or a text: A-08, A-19, R-B-15 and
+R-B-24. Only A-06 is open: it is decided and waits for the next classifier version (next step 689). Next
+steps in section 7, questions in section 8.
 
 ## 1. Scope and method
 
@@ -665,7 +666,8 @@ Next steps in [PROGRESS.md](../../dev/PROGRESS.md), from item 594:
 - 620 POWER-TILE-REASON: A-03 (question Q1).
 - 621 EVENT-SOURCE-SILENT: R-B-01.
 - 622 SOURCES-SUMMARY-COUNT: R-B-02.
-- 623 TEXT-AUDIT-LOW: the other 33 Low findings and the 3 Info findings, sections 4 and 5 (question Q3).
+- 623 TEXT-AUDIT-LOW: the other 33 Low findings and the 3 Info findings, sections 4 and 5 (question Q3), apart from A-06
+  (next step 689).
 
 ## 8. Open questions
 
@@ -712,5 +714,12 @@ Decided 2026-12-28: B. Item 623 applied the renames: the components are named by
 reader has to install it) with the catalogue's list of what it reads on Now and Components, Tctl left out while PawnIO
 reads it; About's cost card says "Private memory" and the health card's CPU share "of the whole CPU"; Compare's
 caption is "Sessions:" with the sentence and intro as proposed; the runs mode, whose Sessions row is disabled, asks
-for the label instead, and the result counts sessions, or runs for a label, where it counted units. A-06, A-08, A-19,
-R-B-15 and R-B-24 are open.
+for the label instead, and the result counts sessions, or runs for a label, where it counted units.
+
+Decided 2026-12-29, one by one. A-08, A-19, R-B-15 and R-B-24 are done by item 623. A-08: one rule for every list of
+shares (largest remainders, "under 1 %"), in tenths on Compare, on Advice and in the report. A-19: the key as proposed,
+one line above the unfolded trace. R-B-15: one line that starts with "Not read now:", or "Partly read now:" beside a
+current value, and gives the cause, without the list of measurements proposed. R-B-24: as proposed. A-06: in a second
+without disk operations the missing latency will count as available, with the next classifier version
+(next step 689), because the change alone would relabel the stored history for a few percent of shown
+confidence.
