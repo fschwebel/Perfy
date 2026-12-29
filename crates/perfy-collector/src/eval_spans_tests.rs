@@ -225,6 +225,73 @@ fn absorbed_holders_stay_within_the_bound() {
     );
 }
 
+/// Item 644 (BC-3770, finding spans-2): two identical holders past the bound absorbed into one (two drives of one
+/// model in `advice_drive`) give their series the seconds of its spans, in its entry and on the Inputs line; before,
+/// the second holder's merged gaps were subtracted again and both gave 0 s, which reads as a read error.
+#[test]
+fn absorbing_two_identical_holders_past_the_bound_keeps_the_seconds_of_their_spans() {
+    let mut own = NotReadSeries::default();
+    own.add(
+        "disk.write.bytes",
+        "SSD",
+        &spans(0, 5_400, "disk.write.bytes: the block"),
+    );
+    let mut all = NotReadSeries::default();
+    all.absorb(&own);
+    all.absorb(&own);
+    assert_eq!(
+        (
+            all.entries().iter().map(|n| n.seconds).collect::<Vec<_>>(),
+            all.seconds().seconds,
+        ),
+        (vec![5_400 * 5], 5_400 * 5)
+    );
+}
+
+/// Item 644: a holder absorbed whose spans lie in the gaps another holder merged keeps at least its own seconds.
+#[test]
+fn a_holder_absorbed_into_the_merged_gaps_of_another_keeps_its_seconds() {
+    // Spans of 5 s, 10 s apart: past the bound, the halving merges the 5 s gaps between them.
+    let mut first = NotReadSeries::default();
+    first.add(
+        "disk.write.bytes",
+        "SSD",
+        &spans(0, 5_400, "disk.write.bytes: the block"),
+    );
+    // Spans of 1 s inside those gaps, as many.
+    let mut second = NotReadSeries::default();
+    let inside: Vec<UnreadSpan> = (0..5_400)
+        .map(|k| span(10 * k + 6, 10 * k + 7, "disk.write.bytes: another block"))
+        .collect();
+    second.add("disk.write.bytes", "SSD", &inside);
+    let mut all = NotReadSeries::default();
+    all.absorb(&first);
+    all.absorb(&second);
+    let seconds = all.entries().first().map_or(0, |n| n.seconds);
+    assert!(seconds >= 5_400 * 5, "{seconds}");
+}
+
+/// Item 644: a series that holds only an empty extent counts 1 s, never the 0 s of a read error.
+#[test]
+fn a_series_that_holds_an_empty_extent_counts_one_second() {
+    let mut held = NotReadSeries::default();
+    held.add(
+        "mem.commit",
+        "mem",
+        &[span(100, 100, "mem.commit: the block")],
+    );
+    assert_eq!(
+        (
+            held.entries()
+                .iter()
+                .map(|n| (n.seconds, n.is_read_error()))
+                .collect::<Vec<_>>(),
+            held.seconds().seconds,
+        ),
+        (vec![(1, false)], 1)
+    );
+}
+
 /// Under the bound a holder keeps each extent once and the cause of each series' first span, as before item 616.
 #[test]
 fn under_the_bound_a_holder_keeps_each_extent_once_and_the_first_cause() {

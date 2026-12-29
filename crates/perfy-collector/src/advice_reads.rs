@@ -825,6 +825,10 @@ pub(crate) fn unread_after(unread: &[UnreadSpan], t: i64) -> Vec<UnreadSpan> {
 /// hold about 205,000 spans, each twice and with its own copy of a cause of up to about 1 KB. A stored block reads as
 /// one span per window, so an ordinary store holds a few spans per series; a holder reaches the bound only with
 /// thousands of damaged or moved blocks in its windows. The holders of one evaluation: advisor.md §12.5a.
+///
+/// Residuals past the bound: a span added later inside a merged gap is taken as counted already; a holder absorbed
+/// into another ([`NotReadSeries::absorb`], item 644) gives each series at least the larger of the two counts and at
+/// most the union of its extents; and a series that holds an extent counts at least 1 s ([`NotReadSeries::entries`]).
 pub(crate) const MAX_HELD_SPANS: usize = 4_096;
 
 /// Item 530 (BC-977): the series of a reader whose samples did not all read, each with the spans of its blocks that do
@@ -927,14 +931,31 @@ impl NotReadSeries {
 
     /// Adds every series of `other` with its extents, its merged gaps and its cause (a drive's own reads to those of
     /// every drive).
+    ///
+    /// Item 644 (BC-3770): the gaps of `other` are added only up to a floor: a series absorbed never counts fewer
+    /// seconds than the larger of its own count before and the count of `other`'s series, both exact up to the
+    /// residuals of [`MAX_HELD_SPANS`] (its gaps are limited to the union of its extents less that count). Before, the
+    /// other holder's gaps were added whole even where the series already held those extents or where its spans or
+    /// gaps overlapped them, so its seconds dropped below those of its spans, down to 0, which the rules read as a read
+    /// error ([`perfy_analyze::advice::inputs::NotRead::is_read_error`]): two drives of one model past the bound
+    /// (`advice_drive`, review finding spans-2). Residual: where the two holders' spans differ, the series counts at
+    /// least the larger count and at most the union of its extents, not the exact union of both holders' spans.
     pub(crate) fn absorb(&mut self, other: &NotReadSeries) {
         for s in &other.series {
             let i = self.series_of(&s.metric, &s.entity, &s.cause);
+            let before = self.series.get(i).map_or(0, NotReadOf::micros);
             for &x in &s.extents {
                 self.hold(i, x);
             }
             if let Some(own) = self.series.get_mut(i) {
-                own.gaps = own.gaps.saturating_add(s.gaps);
+                // A halving keeps a series' count (it adds a gap's µs to both its union and its gaps) and an extent
+                // held adds to the union, so `before` stays below the union; the series' extents cover those of `s`,
+                // so `s`'s count does too.
+                let floor = before.max(s.micros());
+                let room = extent_micros(own.extents.iter().copied())
+                    .saturating_sub(floor)
+                    .max(0);
+                own.gaps = own.gaps.saturating_add(s.gaps).min(room);
             }
         }
     }
@@ -1024,13 +1045,16 @@ impl NotReadSeries {
     /// entry of its disk: review 530-correctness-4, a model cut at 64 bytes or with an escaped character matched no
     /// disk, which was then judged as fully read. The rules' texts are sanitised where they are written; the cause is
     /// cut here, as it holds the reason a store read gave.
+    ///
+    /// Item 644 (BC-3770): a series that holds an extent counts at least 1 s, as 0 s reads as a read error
+    /// ([`perfy_analyze::advice::inputs::NotRead::is_read_error`]) and a read error is never held here.
     pub(crate) fn entries(&self) -> Vec<perfy_analyze::advice::inputs::NotRead> {
         self.series
             .iter()
             .map(|s| perfy_analyze::advice::inputs::NotRead {
                 metric: s.metric.clone(),
                 entity: s.entity.clone(),
-                seconds: micros_to_seconds(s.micros()),
+                seconds: micros_to_seconds(s.micros()).max(u64::from(!s.extents.is_empty())),
                 cause: perfy_model::sanitize::text(&s.cause, 240),
                 oldest: false,
             })
@@ -1048,9 +1072,11 @@ impl NotReadSeries {
             .iter()
             .fold(0_i64, |sum, s| sum.saturating_add(s.gaps));
         let most = self.series.iter().map(NotReadOf::micros).max().unwrap_or(0);
+        // Item 644: at least 1 s when a series holds an extent, as [`NotReadSeries::entries`] counts it.
+        let held = self.series.iter().any(|s| !s.extents.is_empty());
         let mut out = UnreadSeconds::default();
         out.add(
-            micros_to_seconds(union.saturating_sub(gaps).max(most).min(union)),
+            micros_to_seconds(union.saturating_sub(gaps).max(most).min(union)).max(u64::from(held)),
             self.series.first().map(|s| &*s.cause),
         );
         out
