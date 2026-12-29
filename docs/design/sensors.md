@@ -2425,7 +2425,7 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   | `NeedsElevation` | requires admin rights |
   | `NeedsUserSession` | only readable in a user session (agent) |
   | `NoUserLoggedOn` | no interactive session |
-  | `NoAgentInSession` | the active console session has no agent |
+  | `NoAgentInSession` | the active console session has no agent; only the collector derives it (its own count of the session's agents), so the same code received from a peer reads as `Transient` (item 648) |
   | `VendorRuntimeMissing` | vendor DLL or VC runtime not found in the expected place |
   | `VersionNotAllowListed` | vendor file version not on the allow-list |
   | `SignatureInvalid` | signature missing, invalid or wrong signer |
@@ -2443,7 +2443,7 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   | `Contended` | bus mutex unavailable or timed out |
   | `Transient` | temporary failure; retried |
   | `ExposedToNonAdmins` | the hardware driver (PawnIO, §10) opens for non-administrators |
-  | `PartRestarting` | a part of the collector host (its runtime or its store) keeps failing; the host runs without it and retries it once the oldest of its recorded exits is an hour old (D30, DEC-136) |
+  | `PartRestarting` | a part of the collector host (its runtime or its store) keeps failing; the host runs without it and retries it once the oldest of its recorded exits is an hour old (D30, DEC-136); only the collector derives it, so the same code received from a peer reads as `Transient` (item 648) |
   | `StopNotRecorded` (25) | the broker's safety stop (`UnexpectedSideEffect`) whose mark (`RmsdkDisabled`, `PawnioDisabled`) it could not write: held in the broker's memory and written again at every recheck; set by the collector from the broker's status code `CODE_MARK_NOT_WRITTEN` (OFF-EDGE, DEC-173; [ipc.md](ipc.md) §8) |
   | `RecordingStopped` (26) | the user stopped recording in Settings (#88, DEC-184): the collector holds its sources; only the collector derives it, so the same code received from a peer reads as `Transient` |
 

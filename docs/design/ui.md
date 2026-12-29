@@ -3204,7 +3204,9 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   report" use the window's own session. A failed query of the command's session keeps the console words. A part of
   the agent's merged GPU status whose reason is `NoAgentInSession` is worded the same way (item 579,
   `source_names::gpu_reason_line` and `own_words` take the session): About's Sources rows and Components say Explain's
-  sentence, and the reports' status cells the phrase of `AgentSession::no_agent_short`.
+  sentence, and the reports' status cells the phrase of `AgentSession::no_agent_short`. Since item 648 the agent's
+  merged detail cannot carry that reason: only the collector derives `NoAgentInSession` (ipc.md section 8,
+  BC-3896), so `source_names::vendor_parts` reads such a part as `Transient`, a failed read, in both sessions.
   The session pair (`perfy_win::session::current_session`, `active_console_session`, `Local::agent_session`) is
   read at start, at each connection, at each status reply (every 5 to 6 s while connected) and in `App::start_agent`
   just before each start of the agent (buttons, start after recording is on), never per frame: a Remote Desktop

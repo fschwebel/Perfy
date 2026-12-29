@@ -915,11 +915,12 @@ fn a_gpu_library_without_a_gpu_of_its_vendor_is_not_used_in_the_report() {
     }
 }
 
-/// Item 579 (BC-3594): the agent's GPU sources whose status is a merged one with a missing agent in each vendor's
-/// part are worded for the command's session in `perfy report`'s sources, as the sources whose own status says it
-/// are (item 576); the console session keeps the reason's description.
+/// Item 648 (BC-3896): only the collector derives `NoAgentInSession`, so the agent's GPU sources whose status is a
+/// merged one with that reason in each vendor's part read as a failed read (`Transient`) in `perfy report`'s
+/// sources, in both sessions, and never say that no agent runs (it replaces item 579's wording of such a part for the
+/// command's session).
 #[test]
-fn a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report() {
+fn an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_the_report() {
     use perfy::ui::agent_session::{AgentSession, OTHER_NO_AGENT_SHORT};
     use perfy_model::identity::SourceName;
     use perfy_model::status::{ReasonCode, SourceStatus};
@@ -951,24 +952,18 @@ fn a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report() 
             declines: &Declines::new(),
         })
     };
-    let console = report(AgentSession::Console);
-    assert!(
-        console
-            .contains("\n  - nvml: unavailable: the Perfy agent is not running in this session\n"),
-        "{console}"
-    );
-    let other = report(AgentSession::Other);
-    assert!(
-        other.contains(&format!(
-            "\n  - nvml: unavailable: {OTHER_NO_AGENT_SHORT}\n"
-        )),
-        "{other}"
-    );
-    assert!(
-        other.contains(&format!(
-            "\n  - adlx: unavailable: {OTHER_NO_AGENT_SHORT}\n"
-        )),
-        "{other}"
-    );
-    assert!(!other.contains("not running in this session"), "{other}");
+    let failed = ReasonCode::Transient.describe();
+    for session in [AgentSession::Console, AgentSession::Other] {
+        let text = report(session);
+        for id in ["adlx", "nvml"] {
+            assert!(
+                text.contains(&format!("\n  - {id}: unavailable: {failed}\n")),
+                "{session:?} {id}: {text}"
+            );
+        }
+        assert!(
+            !text.contains("not running in this session") && !text.contains(OTHER_NO_AGENT_SHORT),
+            "{session:?}: {text}"
+        );
+    }
 }

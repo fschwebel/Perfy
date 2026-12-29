@@ -496,8 +496,9 @@ pub fn vendor_parts(detail: &str) -> Option<Vec<VendorPart<'_>>> {
             None => (body, None),
         };
         let (code, text) = own.split_once(": ").unwrap_or((own, ""));
-        // As the collector takes a peer's reason (security review of #120, L-1): no agent text makes the window say
-        // that a safety stop is not recorded or that recording is stopped.
+        // As the collector takes a peer's reason (security review of #120, L-1; item 648, BC-3896): no agent text
+        // makes the window say that a safety stop is not recorded, that recording is stopped, that the service could
+        // not query Windows, that no agent runs in the session or that Perfy tries a part again within the hour.
         let reason = ReasonCode::all()
             .iter()
             .copied()
@@ -649,7 +650,8 @@ impl OwnWords {
 /// one, a part whose reason is not known), and for a state other than Ok without a part of its own: the report then
 /// says the status as received. `session` words a part whose reason is `NoAgentInSession` for a window that is not
 /// in the session whose agent the collector counts (item 579); the console session gives the reason's description
-/// byte for byte.
+/// byte for byte. Since item 648, [`vendor_parts`] reads an agent's `NoAgentInSession` part as `Transient` (only the
+/// collector derives that reason), so no part of a merged detail reaches this wording.
 pub fn own_words(session: AgentSession, id: &str, status: &SourceStatus) -> Option<OwnWords> {
     use crate::ui::tone::{Standing, standing};
     let own = own_status(id, status)?;
@@ -767,7 +769,8 @@ pub fn with_detail(sentence: &str, detail: &str) -> String {
 /// parts of `id` ([`is_own_part`]) come first, each a sentence ([`part_sentence`]); the others follow, each headed
 /// by the name of the source it concerns ("AMD GPU (ADLX): The driver repeats the same sample of ..."), so that a
 /// row says what is its own and what is another's. `session` words `NoAgentInSession` for a window that is not in
-/// the session whose agent the collector counts (item 579).
+/// the session whose agent the collector counts (item 579); since item 648, [`vendor_parts`] reads an agent's
+/// `NoAgentInSession` part as `Transient`, so no part of a merged detail reaches that wording.
 pub fn gpu_reason_line(
     session: AgentSession,
     id: &str,
@@ -1057,30 +1060,29 @@ mod tests {
         }
     }
 
-    /// Item 579 (BC-3594): a part of the agent's merged GPU status whose reason is `NoAgentInSession` is worded for
-    /// the window's session in a row's reason line and in a text report's own words; the console session gives the
-    /// same text as before, and the parts of other reasons do not depend on the session.
+    /// Item 648 (BC-3896): the agent writes its merged GPU status detail, and only the collector derives
+    /// `NoAgentInSession` (its own count of the console session's agents). A part of the detail with that reason
+    /// therefore reads as a failed read (`Transient`, as `vendor_parts` takes a peer's reason) in a row's reason
+    /// line and in a text report's own words, the same in both sessions, and never says that no agent runs (it
+    /// replaces item 579's wording of such a part for the window's session). The parts of other reasons do not
+    /// depend on the session.
     #[test]
-    fn a_merged_part_without_an_agent_is_worded_for_the_window_s_session() {
+    fn an_agents_merged_part_without_an_agent_reads_as_a_failed_read_in_both_sessions() {
         let detail = "adlx: NoAgentInSession; nvml: NoAgentInSession: late";
         let none = |_: u32| None;
         let line = |session| gpu_reason_line(session, "adlx", detail, &none).expect("a line");
-        assert_eq!(
-            line(AgentSession::Console),
-            format!(
-                "{} NVIDIA GPU (NVML): {} {TECHNICAL_DETAIL}: late",
-                AgentSession::Console.no_agent_sentence(),
-                AgentSession::Console.no_agent_sentence()
-            )
-        );
-        assert_eq!(
-            line(AgentSession::Other),
-            format!(
-                "{} NVIDIA GPU (NVML): {} {TECHNICAL_DETAIL}: late",
-                AgentSession::Other.no_agent_sentence(),
-                AgentSession::Other.no_agent_sentence()
-            )
-        );
+        for session in [AgentSession::Console, AgentSession::Other] {
+            assert_eq!(
+                line(session),
+                format!(
+                    "{} NVIDIA GPU (NVML): {} {TECHNICAL_DETAIL}: late",
+                    source_reason_sentence_in(session, "adlx", ReasonCode::Transient),
+                    source_reason_sentence_in(session, "nvml", ReasonCode::Transient)
+                ),
+                "{session:?}"
+            );
+        }
+        assert_eq!(line(AgentSession::Other), line(AgentSession::Console));
         let merged = SourceStatus::Unavailable {
             reason: ReasonCode::NoAgentInSession,
             detail: detail.to_owned(),
@@ -1090,24 +1092,19 @@ mod tests {
                 .expect("words")
                 .text(&|t, r| format!("{t} (code {})", r.code()))
         };
-        assert_eq!(
-            words(AgentSession::Console, "nvml"),
-            "unavailable: the Perfy agent is not running in this session (late) (code 6)"
-        );
-        assert_eq!(
-            words(AgentSession::Other, "nvml"),
-            format!(
-                "unavailable: {} (late) (code 6)",
-                AgentSession::Other.no_agent_short()
-            )
-        );
-        assert_eq!(
-            words(AgentSession::Other, "adlx"),
-            format!(
-                "unavailable: {} (code 6)",
-                AgentSession::Other.no_agent_short()
-            )
-        );
+        let failed = ReasonCode::Transient.describe();
+        for session in [AgentSession::Console, AgentSession::Other] {
+            assert_eq!(
+                words(session, "nvml"),
+                format!("unavailable: {failed} (late) (code 22)"),
+                "{session:?}"
+            );
+            assert_eq!(
+                words(session, "adlx"),
+                format!("unavailable: {failed} (code 22)"),
+                "{session:?}"
+            );
+        }
         // Another reason reads the same in both sessions.
         let refused = SourceStatus::Unavailable {
             reason: ReasonCode::SignatureInvalid,

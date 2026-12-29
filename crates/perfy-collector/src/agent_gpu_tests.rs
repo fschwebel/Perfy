@@ -260,6 +260,34 @@ fn the_agents_gpu_status_is_the_source_status() {
     assert!(p.sample(&f.ctx(), &mut FrameWriter::new()).is_ok());
 }
 
+/// Item 648 (BC-3896): an agent that is connected and counted cannot make the window say that no agent runs in the
+/// session, or promise that Perfy tries a part again within the hour: its `NoAgentInSession` and `PartRestarting`,
+/// in any status, reach the source as `Transient`.
+#[test]
+fn an_agents_reason_that_only_the_collector_derives_is_transient() {
+    let f = fixture();
+    let mut p = f.provider();
+    let id = f.agent();
+    for reason in [ReasonCode::NoAgentInSession, ReasonCode::PartRestarting] {
+        for status in [
+            SourceStatus::Unavailable {
+                reason,
+                detail: "sent by the agent".to_owned(),
+            },
+            SourceStatus::Disabled { reason },
+        ] {
+            f.hub
+                .apply(id, AgentMessage::GpuStatus(status.clone()))
+                .unwrap();
+            assert_eq!(
+                absent(p.sample(&f.ctx(), &mut FrameWriter::new())),
+                Some(ReasonCode::Transient),
+                "{status:?}"
+            );
+        }
+    }
+}
+
 /// SG3a-03: values of a GPU whose edge temperature stays more than 10 °C from D3DKMT's for 10 s are not used;
 /// item 309 (ING-07): from the first disagreeing second they are not written as readings (STALE; before, the
 /// first 9 s were written with flag NONE).

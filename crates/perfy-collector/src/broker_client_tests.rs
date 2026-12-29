@@ -1408,14 +1408,21 @@ fn the_unwritten_mark_code_alone_makes_a_stop_not_recorded() {
         absent_reason(&st(State::Unavailable, by_config, 0)),
         ReasonCode::Transient
     );
-    // Item 648 (BC-3896): BrokerNotRunning is the collector's own (its link, its query of the service manager), so
-    // a status of any state that carries it is Transient.
-    for state in [State::Disabled, State::Unavailable, State::Starting] {
-        assert_eq!(
-            absent_reason(&st(state, Some(ReasonCode::BrokerNotRunning), 0)),
-            ReasonCode::Transient,
-            "{state:?}"
-        );
+    // Item 648 (BC-3896): BrokerNotRunning (its link, its query of the service manager), NoAgentInSession (its count
+    // of the console session's agents) and PartRestarting (its host's parts) are the collector's own, so a status of
+    // any state that carries one of them is Transient.
+    for reason in [
+        ReasonCode::BrokerNotRunning,
+        ReasonCode::NoAgentInSession,
+        ReasonCode::PartRestarting,
+    ] {
+        for state in [State::Disabled, State::Unavailable, State::Starting] {
+            assert_eq!(
+                absent_reason(&st(state, Some(reason), 0)),
+                ReasonCode::Transient,
+                "{reason:?} {state:?}"
+            );
+        }
     }
     // L-1 (security review of #120): StopNotRecorded is derived here only. Sent by the broker itself, or by a
     // helper whose status the broker republishes, it is Transient, with or without the code.
@@ -1521,26 +1528,15 @@ fn both_providers_forward_a_stop_whose_mark_is_not_written() {
     broker.join().unwrap();
 }
 
-/// Item 648 (BC-3896): a helper whose vendor code sends `Unavailable{BrokerNotRunning}` with the detail of the
-/// collector's own failed query of the service manager (item 619) cannot make a provider answer with that reason:
-/// it reaches the answer of both providers as `Transient`, with the detail it carried.
-#[test]
-fn a_relayed_not_running_reason_with_the_not_queried_detail_is_transient() {
-    let detail = format!(
-        "{}: Win32 error 1722",
-        perfy_model::source_names::BROKER_NOT_QUERIED
-    );
+/// The reasons the PawnIO and the Ryzen Master SDK providers answer once a fake broker relays, for both sources,
+/// `Unavailable{reason}` with `detail` (a detail that starts with `prefix`, which the answers before the status
+/// arrives do not carry).
+fn answers_to_a_relayed_status(reason: ReasonCode, detail: &str, prefix: &str) -> [ReasonCode; 2] {
     let (go, wait) = std::sync::mpsc::channel::<()>();
-    let relayed = detail.clone();
+    let relayed = detail.to_owned();
     let (name, broker) = fake_broker(move |p| {
-        let status = |detail: &str| {
-            Body::Status(Status::new(
-                State::Unavailable,
-                Some(ReasonCode::BrokerNotRunning),
-                0,
-                detail,
-            ))
-        };
+        let status =
+            |detail: &str| Body::Status(Status::new(State::Unavailable, Some(reason), 0, detail));
         write(p, &ack(0));
         write(p, &rec(1, Source::Pawnio, 0, status(&relayed)));
         write(p, &rec(2, Source::Rmsdk, 0, status(&relayed)));
@@ -1548,9 +1544,7 @@ fn a_relayed_not_running_reason_with_the_not_queried_detail_is_transient() {
     });
     let mut client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
     let mut pawnio = client.pawnio();
-    // The wire caps a status's detail: the start of the received text is what the answer carries. The answers
-    // before the status arrives have other details.
-    let prefix = perfy_model::source_names::BROKER_NOT_QUERIED;
+    // The wire caps a status's detail: the start of the received text is what the answer carries.
     let poll = |p: &mut dyn Provider| {
         let end = Instant::now() + Duration::from_secs(20);
         loop {
@@ -1564,12 +1558,37 @@ fn a_relayed_not_running_reason_with_the_not_queried_detail_is_transient() {
             std::thread::sleep(Duration::from_millis(20));
         }
     };
-    assert_eq!(poll(&mut pawnio), ReasonCode::Transient);
-    assert_eq!(poll(&mut client), ReasonCode::Transient);
+    let answers = [poll(&mut pawnio), poll(&mut client)];
     go.send(()).unwrap();
     drop(pawnio);
     drop(client);
     broker.join().unwrap();
+    answers
+}
+
+/// Item 648 (BC-3896): a helper whose vendor code sends `Unavailable{BrokerNotRunning}` with the detail of the
+/// collector's own failed query of the service manager (item 619) cannot make a provider answer with that reason:
+/// it reaches the answer of both providers as `Transient`, with the detail it carried.
+#[test]
+fn a_relayed_not_running_reason_with_the_not_queried_detail_is_transient() {
+    let prefix = perfy_model::source_names::BROKER_NOT_QUERIED;
+    let detail = format!("{prefix}: Win32 error 1722");
+    assert_eq!(
+        answers_to_a_relayed_status(ReasonCode::BrokerNotRunning, &detail, prefix),
+        [ReasonCode::Transient; 2]
+    );
+}
+
+/// Item 648 (BC-3896): `PartRestarting` is the collector host's own part that it tries again within the hour (D30,
+/// R28-F02). A helper that sends `Unavailable{PartRestarting}` cannot make a provider answer with it, so the window
+/// never promises a retry that the broker does not make.
+#[test]
+fn a_relayed_part_restarting_reason_is_transient() {
+    let detail = "relayed part restarting";
+    assert_eq!(
+        answers_to_a_relayed_status(ReasonCode::PartRestarting, detail, detail),
+        [ReasonCode::Transient; 2]
+    );
 }
 
 /// #88 (plan review §3.1): while recording is stopped the connection thread makes no attempt and the link is down

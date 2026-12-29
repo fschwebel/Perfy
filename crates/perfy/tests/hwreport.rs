@@ -1080,28 +1080,25 @@ fn status_with_merged_no_agent_parts() -> StatusReply {
     status
 }
 
-/// Item 579 (BC-3594): a part of the agent's merged GPU status whose reason is `NoAgentInSession` is worded for the
-/// command's session in the Sources table, like the sources whose own status says it (item 576); the console session
-/// keeps the reason's description.
+/// Item 648 (BC-3896): only the collector derives `NoAgentInSession`, so a part of the agent's merged GPU status with
+/// that reason reads as a failed read (`Transient`) in the Sources table, in both sessions, and never says that no
+/// agent runs (it replaces item 579's wording of such a part for the command's session).
 #[test]
-fn a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report() {
+fn an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_the_report() {
     use perfy::ui::agent_session::{AgentSession, OTHER_NO_AGENT_SHORT};
-    let console = report_in(&status_with_merged_no_agent_parts(), AgentSession::Console);
-    assert!(
-        console
-            .contains("| unavailable: the Perfy agent is not running in this session (code 6) |"),
-        "{console}"
-    );
-    let other = report_in(&status_with_merged_no_agent_parts(), AgentSession::Other);
-    assert!(
-        other.contains(&format!(
-            "| unavailable: {} (code 6) |",
-            escaped(OTHER_NO_AGENT_SHORT)
-        )),
-        "{other}"
-    );
-    assert!(
-        !other.contains("the Perfy agent is not running in this session"),
-        "{other}"
-    );
+    let failed = escaped(ReasonCode::Transient.describe());
+    for session in [AgentSession::Console, AgentSession::Other] {
+        let text = report_in(&status_with_merged_no_agent_parts(), session);
+        assert!(
+            text.contains(&format!("| unavailable: {failed} (code 22) |")),
+            "{session:?}: {text}"
+        );
+        assert!(
+            !text.contains(&format!(
+                "| unavailable: {} (code 6) |",
+                escaped(OTHER_NO_AGENT_SHORT)
+            )) && !text.contains("| unavailable: the Perfy agent is not running in this session"),
+            "{session:?}: {text}"
+        );
+    }
 }

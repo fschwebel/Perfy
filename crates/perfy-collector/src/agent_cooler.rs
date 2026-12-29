@@ -271,6 +271,35 @@ mod tests {
         }
     }
 
+    /// Item 648 (BC-3896): a connected agent cannot make the window say that no agent runs in the session, or promise
+    /// that Perfy tries a part again within the hour: its `NoAgentInSession` and `PartRestarting` reach the source
+    /// as `Transient`.
+    #[test]
+    fn an_agents_reason_that_only_the_collector_derives_is_transient() {
+        let now = 100 * FREQ;
+        let h = hub(now);
+        let mut p = CoolerProvider::new(Arc::clone(&h));
+        let id = h.register(identity()).unwrap();
+        for reason in [ReasonCode::NoAgentInSession, ReasonCode::PartRestarting] {
+            let status = SourceStatus::Unavailable {
+                reason,
+                detail: "sent by the agent".to_owned(),
+            };
+            h.apply(id, AgentMessage::CoolerStatus(status)).unwrap();
+            let r = p.sample(&ctx(now), &mut FrameWriter::new());
+            assert!(
+                matches!(
+                    r,
+                    Err(ProviderError::Absent {
+                        reason: ReasonCode::Transient,
+                        ..
+                    })
+                ),
+                "{reason:?}: {r:?}"
+            );
+        }
+    }
+
     /// A listed cooler that sends no status report: the agent's Degraded state reaches the source with its reason
     /// and the detail that names the model, and no value is written.
     #[test]

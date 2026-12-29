@@ -88,16 +88,20 @@ impl ReasonCode {
     }
 
     /// The reason as the collector takes it from a peer (the broker, a helper through it, an agent): a reason only
-    /// the collector derives, `StopNotRecorded` (from the broker's code, DEC-173), `RecordingStopped` (#88) or
-    /// `BrokerNotRunning` (the collector's own link to the broker, and its own failed query of the service manager,
-    /// item 619), becomes `Transient`, so no peer can make the window say a safety stop is not recorded, that
-    /// recording is stopped, or that the service could not query Windows (security review of #120, L-1; item 648).
-    /// Every other reason is kept.
+    /// the collector derives becomes `Transient`. These are `StopNotRecorded` (from the broker's code, DEC-173),
+    /// `RecordingStopped` (#88), `BrokerNotRunning` (the collector's own link to the broker, and its own failed query
+    /// of the service manager, item 619), `NoAgentInSession` (the collector's own count of the agents of the console
+    /// session) and `PartRestarting` (a part of the collector host that failed and that the host tries again, D30,
+    /// R28-F02). No peer can then make the window say that a safety stop is not recorded, that recording is stopped,
+    /// that the service could not query Windows, that no agent runs in the session, or that Perfy will try a part
+    /// again within the hour (security review of #120, L-1; item 648). Every other reason is kept.
     pub const fn received(self) -> ReasonCode {
         match self {
             ReasonCode::StopNotRecorded
             | ReasonCode::RecordingStopped
-            | ReasonCode::BrokerNotRunning => ReasonCode::Transient,
+            | ReasonCode::BrokerNotRunning
+            | ReasonCode::NoAgentInSession
+            | ReasonCode::PartRestarting => ReasonCode::Transient,
             other => other,
         }
     }
@@ -226,7 +230,8 @@ mod tests {
     }
 
     /// L-1 (security review of #120, item 648): only the collector derives `StopNotRecorded`, `RecordingStopped`
-    /// (#88) and `BrokerNotRunning`; from a peer they are `Transient`, and every other reason is kept as received.
+    /// (#88), `BrokerNotRunning`, `NoAgentInSession` and `PartRestarting`; from a peer they are `Transient`, and
+    /// every other reason is kept as received.
     #[test]
     fn a_received_reason_never_is_one_only_the_collector_derives() {
         for &r in ReasonCode::all() {
@@ -236,6 +241,8 @@ mod tests {
                 ReasonCode::StopNotRecorded
                     | ReasonCode::RecordingStopped
                     | ReasonCode::BrokerNotRunning
+                    | ReasonCode::NoAgentInSession
+                    | ReasonCode::PartRestarting
             ) {
                 assert_eq!(got, ReasonCode::Transient);
             } else {

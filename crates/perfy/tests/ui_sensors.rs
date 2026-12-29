@@ -2075,31 +2075,36 @@ fn merged_without_agent() -> impl DataSource + 'static {
     source.with_status(status).with_inventory(inventory)
 }
 
-/// Item 579 (BC-3594): a part of the agent's merged GPU status whose reason is `NoAgentInSession` is worded for the
-/// window's session in About's Sources rows and under Components' GPU, as a source whose own status says it is
-/// (item 565); the console session keeps its words. In both themes.
+/// Item 648 (BC-3896): only the collector derives `NoAgentInSession`, so a part of the agent's merged GPU status with
+/// that reason reads as a failed read (`Transient`) in About's Sources rows and under Components' GPU, in both
+/// sessions, and never says that no agent runs (it replaces item 579's wording of such a part for the window's
+/// session). In both themes.
 #[test]
-fn a_merged_gpu_part_without_an_agent_is_worded_for_the_window_s_session() {
+fn an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_both_sessions() {
     for look in [DARK, LIGHT] {
         for session in [AgentSession::Console, AgentSession::Other] {
-            let own = session.no_agent_sentence();
+            let failed = |id| {
+                perfy::ui::source_names::source_reason_sentence_in(
+                    session,
+                    id,
+                    ReasonCode::Transient,
+                )
+            };
+            let expected = format!("{} NVIDIA GPU (NVML): {}", failed("adlx"), failed("nvml"));
             let local = || FixedLocal::new(facts(AgentOffer::Available)).in_session(session);
             let about = sensors(merged_without_agent(), look, local());
             let comps = components(merged_without_agent(), look, local());
-            assert_eq!(
-                value_of(&about, "adlx reason"),
-                format!("{own} NVIDIA GPU (NVML): {own}"),
-                "{session:?}"
-            );
-            // Item 623 (R-B-22): the fixture's only GPU is AMD's, so NVIDIA's library has no device.
+            assert_eq!(value_of(&about, "adlx reason"), expected, "{session:?}");
+            // NVIDIA's own part is a failed read too, not a missing agent: item 623's line for a library without a
+            // device (R-B-22) follows a missing agent or device only, so the row says the failed read.
             assert_eq!(
                 value_of(&about, "nvml reason"),
-                perfy::ui::pages::sensors::unused_library_line("no NVIDIA GPU"),
+                format!("{} AMD GPU (ADLX): {}", failed("nvml"), failed("adlx")),
                 "{session:?}"
             );
             assert_eq!(
                 value_of(&comps, "GPU: adlx reason"),
-                format!("{own} NVIDIA GPU (NVML): {own}"),
+                expected,
                 "{session:?}"
             );
         }
