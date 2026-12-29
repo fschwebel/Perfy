@@ -26,6 +26,7 @@
 use crate::compact::{self, CompactReport};
 use crate::damaged_key::{LeftRows, delete_rows, whole_or_by_row};
 use crate::failpoint;
+use crate::key_repair::{Compared, KeyCheck, KeyRepairs};
 use crate::proc_jobs::{self, ProcJobReport};
 use crate::quarantine::CorruptRow;
 use crate::reader::{ReadError, read_samples};
@@ -237,6 +238,8 @@ pub struct JobReport {
     /// The rows that a damaged key kept in place in this run (item 635, BC-3931, [`crate::damaged_key`]): a move, a
     /// compaction or a delete met an index entry that does not match its row.
     pub left: LeftRows,
+    /// What the check of the block tables' keys repaired, or could not (item 635, [`crate::key_repair`]).
+    pub keys: KeyRepairs,
     /// Process aggregates and retention.
     pub procs: ProcJobReport,
     /// Label rollups (M6b).
@@ -322,23 +325,26 @@ pub fn run_daily_keeping(
     disk_full: bool,
 ) -> Result<JobReport, JobError> {
     let mut report = JobReport::default();
-    run_daily_into(conn, now, policy, keep, disk_full, &mut report)?;
+    let mut keys = KeyCheck::default();
+    run_daily_into(conn, now, policy, keep, disk_full, &mut keys, &mut report)?;
     Ok(report)
 }
 
 /// [`run_daily_keeping`] into `report`, which keeps what the steps did also when one of them failed: the steps
 /// after a failed one still run and move their marks past the corrupt rows they meet, so the caller quarantines
-/// `report.corrupt` whatever the result (BC-2509).
+/// `report.corrupt` whatever the result (BC-2509). `keys` says where the check of the block tables' keys stands on the
+/// UTC day of `now` ([`crate::key_repair`]); the caller keeps it for the next call.
 pub fn run_daily_into(
     conn: &Connection,
     now: Timestamp,
     policy: &JobPolicy,
     keep: &Keep,
     disk_full: bool,
+    keys: &mut KeyCheck,
     report: &mut JobReport,
 ) -> Result<(), JobError> {
     let deadline = Deadline::after(policy.pass_budget);
-    if !steps(conn, now, policy, keep, report, &deadline)? {
+    if !steps(conn, now, policy, keep, keys, report, &deadline)? {
         report.pending = true;
         return Ok(());
     }
@@ -366,13 +372,29 @@ fn steps(
     now: Timestamp,
     policy: &JobPolicy,
     keep: &Keep,
+    keys: &mut KeyCheck,
     report: &mut JobReport,
     deadline: &Deadline,
 ) -> Result<bool, JobError> {
     let today = day_start(now);
     let oldest = Timestamp::from_micros(cutoff(today.micros(), policy.raw_days));
     let mut failed = None;
-    // First, so that the rows no step meets are reported before the steps run (BC-3807): a row whose real start is in
+    // Before every search of the steps (item 635, BC-3931): the damaged keys whose right value is proven are repaired, so
+    // that the rollups, the compaction and the retention find every intact row. The others stay, and the steps go past
+    // them.
+    let from = mark(conn, ROLLUP_KEY)?
+        .zip(mark(conn, compact::COMPACT_KEY)?)
+        .map_or(i64::MIN, |(rolled, compacted)| {
+            rolled.min(compacted).micros()
+        });
+    let compared = Compared {
+        from,
+        until: oldest.micros(),
+    };
+    if !keys.run(conn, today.micros(), compared, deadline, &mut report.keys) {
+        return Ok(false);
+    }
+    // Then, so that the rows no step meets are reported before the steps run (BC-3807): a row whose real start is in
     // a day the raw retention deletes in this run would be gone before the writer moves it.
     settle(
         crate::quarantine::stray_rows(conn)

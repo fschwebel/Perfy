@@ -1656,6 +1656,8 @@ struct StoreWatch {
     repair: Option<perfy_store::rmsdk_repair::Progress>,
     /// Item 635: the writer's line on the rows that a damaged key keeps in place, last seen.
     rows_left: Option<(i64, String)>,
+    /// Item 635: the writer's line on damaged keys repaired or not, last seen.
+    keys_repaired: Option<String>,
     /// Item 632: the writer's lines on planner statistics it keeps, each logged once: the latest
     /// [`STATISTICS_LINES_MAX`], until the statistics are gone.
     statistics_kept: Vec<String>,
@@ -1714,6 +1716,13 @@ impl StoreWatch {
             log.warn("store", line);
         }
         self.rows_left.clone_from(&st.rows_left);
+        // Item 635: the damaged keys the daily check met, once per line (a table more on a day makes a new one).
+        if let Some(line) = &st.keys_repaired
+            && st.keys_repaired != self.keys_repaired
+        {
+            log.warn("store", line);
+        }
+        self.keys_repaired.clone_from(&st.keys_repaired);
         // Item 632 (review plannerstats-3 and plannerstats-4, security review 632e-lasting-1, BC-3933): planner statistics
         // the writer keeps (the file damaged or refused by the check, or a removal that failed), once per distinct
         // line, also when two errors alternate; not `last_error`, which the Health page reads as "Writes failed"
@@ -2102,6 +2111,30 @@ mod store_watch_tests {
             .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_owned())
             .collect();
         assert_eq!(levels, vec!["WARN".to_owned(); 2]);
+    }
+
+    /// Item 635: what the daily check of the keys repaired, or could not, is logged at Warn once per line, and a line that
+    /// changes (another table of the day) again.
+    #[test]
+    fn the_store_watch_logs_the_key_repairs_once_per_line() {
+        let memory = perfy_model::log::Memory::default();
+        let log = crate::logging::null();
+        log.set_level(Level::Warn);
+        log.add_target(Box::new(memory.clone()), Level::Warn, false);
+        let st = |line: Option<&str>| WriterStatus {
+            keys_repaired: line.map(str::to_owned),
+            ..WriterStatus::default()
+        };
+        let mut watch = StoreWatch::default();
+        for line in [
+            None,
+            Some("raw_ticks"),
+            Some("raw_ticks"),
+            Some("raw_ticks; raw_chunk"),
+        ] {
+            watch.check(&st(line), &log);
+        }
+        assert_eq!(memory.lines().len(), 2, "{:?}", memory.lines());
     }
 
     /// Item 632 (review plannerstats-3 and plannerstats-4, BC-3933): planner statistics the writer keeps are logged

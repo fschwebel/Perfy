@@ -236,6 +236,7 @@ mod tests {
             processes: Default::default(),
             repair: None,
             rows_left: None,
+            keys_repaired: None,
             statistics_kept: None,
         };
         assert_eq!(

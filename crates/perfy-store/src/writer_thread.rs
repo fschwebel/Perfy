@@ -202,6 +202,9 @@ pub struct WriterStatus {
     /// Item 635 (BC-3931): the stored rows that a damaged key keeps in place, as the log line of the last daily job that
     /// met some and the start (µs) of its UTC day (`Writer::rows_left`): the host logs each new one at Warn.
     pub rows_left: Option<(i64, String)>,
+    /// Item 635: the log line on the damaged keys that the last check met, repaired or not (`Writer::key_repairs`); the
+    /// host logs each new one at Warn.
+    pub keys_repaired: Option<String>,
     /// Item 632 (review plannerstats-3 and plannerstats-4, security review 632e-lasting-1): while the store keeps
     /// planner statistics that the writer's open or its last removal refused, or failed, to drop, the log line that says
     /// why (the host logs each distinct line once at Warn).
@@ -643,6 +646,9 @@ impl State {
             processes: self.writer.proc_stats(),
             repair: self.writer.repair_progress(),
             rows_left: self.writer.rows_left().cloned(),
+            keys_repaired: Some(self.writer.key_repairs())
+                .filter(|k| !k.is_empty())
+                .map(ToString::to_string),
             statistics_kept: self.statistics_kept.clone(),
         }
     }

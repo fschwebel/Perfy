@@ -50,6 +50,7 @@ use crate::db::DbError;
 use crate::event::{self, Event};
 use crate::failpoint;
 use crate::jobs::{self, JobError, JobPolicy, JobReport};
+use crate::key_repair::{KeyCheck, KeyRepairs};
 use crate::labels::{self, EpisodeRow, SessionRow};
 use crate::open_block::{BlockError, OpenBlock, SeriesInfo, last_ticks};
 use crate::proc_catalogue::ProcCatalogue;
@@ -403,6 +404,9 @@ pub struct Writer {
     left: LeftRows,
     /// The last such line and its UTC day ([`Writer::rows_left`]).
     left_line: Option<(i64, String)>,
+    /// Where the day's check of the block tables' keys stands, and what it did (item 635, [`crate::key_repair`]).
+    keys: KeyCheck,
+    key_repairs: (Option<i64>, KeyRepairs),
 }
 
 impl Writer {
@@ -435,6 +439,8 @@ impl Writer {
             catalogue: catalogue::Revision::default(),
             left: LeftRows::default(),
             left_line: None,
+            keys: KeyCheck::default(),
+            key_repairs: (None, KeyRepairs::default()),
         }
     }
 
@@ -1241,6 +1247,18 @@ impl Writer {
         self.left_line.as_ref()
     }
 
+    /// Makes the daily job of `now`'s UTC day run without the check of the keys, as when it could not repair them.
+    #[cfg(test)]
+    pub(crate) fn without_key_check(&mut self, now: Timestamp) {
+        self.keys = KeyCheck::done(crate::rollup::day_start(now).micros());
+    }
+
+    /// What the last check of the block tables' keys that met a damaged one did, on its UTC day (item 635,
+    /// [`crate::key_repair`]): at most one entry per table and day.
+    pub fn key_repairs(&self) -> &KeyRepairs {
+        &self.key_repairs.1
+    }
+
     /// Makes the line of the rows left since the last one, once the UTC day of `now` has none yet.
     fn report_left(&mut self, now: Timestamp) {
         let day = crate::rollup::day_start(now).micros();
@@ -1277,7 +1295,24 @@ impl Writer {
         }
         let mut report = JobReport::default();
         let disk_full = self.disk_full().is_some();
-        let result = jobs::run_daily_into(&self.conn, now, policy, &keep, disk_full, &mut report);
+        let result = jobs::run_daily_into(
+            &self.conn,
+            now,
+            policy,
+            &keep,
+            disk_full,
+            &mut self.keys,
+            &mut report,
+        );
+        let day = Some(crate::rollup::day_start(now).micros());
+        if !report.keys.is_empty() {
+            if self.key_repairs.0 != day {
+                self.key_repairs = (day, KeyRepairs::default());
+            }
+            let (_, done) = &mut self.key_repairs;
+            done.repaired.extend(report.keys.repaired.iter().cloned());
+            done.refused.extend(report.keys.refused.iter().cloned());
+        }
         // Retention may have deleted instances, also in a run that failed at another step (retention runs
         // after a failed step, S-F06): look the committed ones up again from now on.
         self.procs.forget_committed();

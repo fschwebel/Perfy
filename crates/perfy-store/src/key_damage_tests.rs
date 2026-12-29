@@ -26,15 +26,15 @@ const MINUTE: i64 = 60 * SECOND;
 /// value, the process rows of group 1 and the samples its minute rollups count, each read 4 h at a time (a read that
 /// fails gives none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Kept {
-    raw: usize,
+pub(crate) struct Kept {
+    pub(crate) raw: usize,
     labels: usize,
     procs: usize,
     rolled: u64,
 }
 
 impl Kept {
-    fn at_least(self, other: Kept) -> bool {
+    pub(crate) fn at_least(self, other: Kept) -> bool {
         self.raw >= other.raw
             && self.labels >= other.labels
             && self.procs >= other.procs
@@ -50,13 +50,13 @@ fn value_of(s: SeriesId) -> f64 {
 /// A closed store with nine hours of samples a minute apart on `BASE`'s day (blocks at 0 h, 4 h and 8 h) and five on the
 /// next one, of group 1 (with process rows) and of two label series, all sealed. `compacted`: the first day's daily
 /// job ran, so that its blocks are day blocks.
-struct Store {
+pub(crate) struct Store {
     dir: TestDir,
     raw: Vec<SeriesId>,
-    labels: Vec<SeriesId>,
+    pub(crate) labels: Vec<SeriesId>,
 }
 
-fn store(name: &str, compacted: bool) -> Store {
+pub(crate) fn store(name: &str, compacted: bool) -> Store {
     let dir = TestDir::new(name);
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
     no_flush(&w);
@@ -92,12 +92,12 @@ fn store(name: &str, compacted: bool) -> Store {
 }
 
 impl Store {
-    fn db(&self) -> PathBuf {
+    pub(crate) fn db(&self) -> PathBuf {
         self.dir.join("perfy.db")
     }
 
     /// The row id that `sql` selects.
-    fn id(&self, sql: &str) -> i64 {
+    pub(crate) fn id(&self, sql: &str) -> i64 {
         rusqlite::Connection::open(self.db())
             .expect("open")
             .query_row(sql, [], |r| r.get(0))
@@ -105,14 +105,14 @@ impl Store {
     }
 }
 
-fn resumed(path: &Path) -> Result<Writer, String> {
+pub(crate) fn resumed(path: &Path) -> Result<Writer, String> {
     let conn = open(path, Access::ReadWrite).map_err(|e| e.to_string())?;
     let w = Writer::resume(conn, StagePolicy::default()).map_err(|e| e.to_string())?;
     no_flush(&w);
     Ok(w)
 }
 
-fn kept(w: &Writer, store: &Store) -> Kept {
+pub(crate) fn kept(w: &Writer, store: &Store) -> Kept {
     let windows = || (0..18).map(|k| (ts(BASE + k * 4 * HOUR), ts(BASE + (k + 1) * 4 * HOUR)));
     let samples = |ids: &[SeriesId]| {
         ids.iter()
@@ -171,8 +171,9 @@ fn kept(w: &Writer, store: &Store) -> Kept {
 type Damage = (&'static str, i64, usize, KeyPart, u32);
 
 /// What a copy of `store` with `damage` keeps after the daily jobs of the two days after its data; when the first call
-/// of a job fails, it is called once more, as the writer thread does a minute later.
-fn run_case(store: &Store, damage: Option<Damage>) -> Kept {
+/// of a job fails, it is called once more, as the writer thread does a minute later. Without `repair`, the daily check of
+/// the keys does not run, as when it cannot repair them.
+fn run_case(store: &Store, damage: Option<Damage>, repair: bool) -> Kept {
     let copy = TestDir::new("key-damage-case");
     let path = copy.join("perfy.db");
     std::fs::copy(store.db(), &path).expect("copy");
@@ -185,7 +186,11 @@ fn run_case(store: &Store, damage: Option<Damage>) -> Kept {
     };
     for day in [2, 3] {
         for _ in 0..2 {
-            let _ = w.run_daily(ts(BASE + day * DAY + 10 * MINUTE), &JobPolicy::default());
+            let now = ts(BASE + day * DAY + 10 * MINUTE);
+            if !repair {
+                w.without_key_check(now);
+            }
+            let _ = w.run_daily(now, &JobPolicy::default());
         }
     }
     kept(&w, store)
@@ -217,7 +222,7 @@ fn targets(store: &Store, start: i64) -> [(&'static str, i64); 3] {
     ]
 }
 
-fn index_of(table: &str) -> &'static str {
+pub(crate) fn index_of(table: &str) -> &'static str {
     match table {
         "raw_ticks" => "sqlite_autoindex_raw_ticks_1",
         "raw_chunk" => "sqlite_autoindex_raw_chunk_1",
@@ -248,8 +253,19 @@ enum Part {
 }
 
 /// One case: whether the damaged block is a compacted day (else the 4 h block at 4 h of a day not compacted yet), the
-/// table, the copy, the column, the part and the bit; then what the build before item 635 kept and what this one does.
-type Case = (bool, &'static str, Which, Part, KeyPart, u32, Kept, Kept);
+/// table, the copy, the column, the part and the bit; then what the build before item 635 kept, what this one keeps when
+/// it does not repair the key, and what it keeps.
+type Case = (
+    bool,
+    &'static str,
+    Which,
+    Part,
+    KeyPart,
+    u32,
+    Kept,
+    Kept,
+    Kept,
+);
 
 const fn kept_of(raw: usize, labels: usize, procs: usize, rolled: u64) -> Kept {
     Kept {
@@ -262,77 +278,78 @@ const fn kept_of(raw: usize, labels: usize, procs: usize, rolled: u64) -> Kept {
 
 #[rustfmt::skip]
 const CASES: [Case; 52] = [
-    (false, "raw_ticks", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_ticks", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_ticks", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_ticks", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_ticks", Entry, Owner, Type, 0, kept_of(2280, 1680, 1680, 1080), kept_of(2520, 1680, 1680, 1080)),
-    (false, "raw_ticks", Entry, Start, Type, 0, kept_of(1080, 1680, 1680, 0), kept_of(1800, 1680, 1680, 1080)),
-    (false, "raw_ticks", Entry, Start, Value, 20, kept_of(1800, 1680, 1680, 1800), kept_of(1800, 1680, 1680, 1800)),
-    (false, "raw_ticks", Entry, Start, Value, 44, kept_of(720, 1680, 1680, 720), kept_of(1620, 1680, 1680, 720)),
-    (false, "raw_chunk", Record, Owner, Value, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_chunk", Record, Owner, Value, 5, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_chunk", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_chunk", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_chunk", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "raw_chunk", Entry, Owner, Value, 0, kept_of(1920, 1680, 1680, 1920), kept_of(2220, 1680, 1680, 1920)),
-    (false, "raw_chunk", Entry, Owner, Value, 5, kept_of(1440, 1680, 1680, 1920), kept_of(2220, 1680, 1680, 1920)),
-    (false, "raw_chunk", Entry, Start, Type, 0, kept_of(2280, 1680, 1680, 2280), kept_of(2280, 1680, 1680, 2280)),
-    (false, "raw_chunk", Entry, Start, Value, 20, kept_of(2280, 1680, 1680, 2280), kept_of(2280, 1680, 1680, 2280)),
-    (false, "raw_chunk", Entry, Start, Value, 44, kept_of(2280, 1680, 1680, 1920), kept_of(2280, 1680, 1680, 1920)),
-    (false, "proc_block", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "proc_block", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "proc_block", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "proc_block", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "proc_block", Entry, Owner, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520)),
-    (false, "proc_block", Entry, Start, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520)),
-    (false, "proc_block", Entry, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (false, "proc_block", Entry, Start, Value, 44, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520)),
-    (true, "raw_ticks", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_ticks", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_ticks", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_ticks", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_ticks", Entry, Owner, Type, 0, kept_of(900, 1680, 1680, 2520), kept_of(900, 1680, 1680, 2520)),
-    (true, "raw_ticks", Entry, Start, Type, 0, kept_of(900, 1680, 1680, 2520), kept_of(900, 1680, 1680, 2520)),
-    (true, "raw_ticks", Entry, Start, Value, 20, kept_of(900, 1680, 1680, 2520), kept_of(900, 1680, 1680, 2520)),
-    (true, "raw_ticks", Entry, Start, Value, 44, kept_of(0, 1680, 1680, 1620), kept_of(900, 1680, 1680, 1620)),
-    (true, "raw_chunk", Record, Owner, Value, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_chunk", Record, Owner, Value, 5, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_chunk", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_chunk", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_chunk", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "raw_chunk", Entry, Owner, Value, 0, kept_of(1980, 1680, 1680, 2220), kept_of(1440, 1680, 1680, 2220)),
-    (true, "raw_chunk", Entry, Owner, Value, 5, kept_of(1680, 1680, 1680, 1920), kept_of(1440, 1680, 1680, 1920)),
-    (true, "raw_chunk", Entry, Start, Type, 0, kept_of(1980, 1680, 1680, 2520), kept_of(1980, 1680, 1680, 2520)),
-    (true, "raw_chunk", Entry, Start, Value, 20, kept_of(1980, 1680, 1680, 2520), kept_of(1980, 1680, 1680, 2520)),
-    (true, "raw_chunk", Entry, Start, Value, 44, kept_of(1980, 1680, 1680, 2220), kept_of(1980, 1680, 1680, 2220)),
-    (true, "proc_block", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "proc_block", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "proc_block", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "proc_block", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "proc_block", Entry, Owner, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520)),
-    (true, "proc_block", Entry, Start, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520)),
-    (true, "proc_block", Entry, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
-    (true, "proc_block", Entry, Start, Value, 44, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520)),
+    (false, "raw_ticks", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Entry, Owner, Type, 0, kept_of(2280, 1680, 1680, 1080), kept_of(2520, 1680, 1680, 1080), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Entry, Start, Type, 0, kept_of(1080, 1680, 1680, 0), kept_of(1800, 1680, 1680, 1080), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Entry, Start, Value, 20, kept_of(1800, 1680, 1680, 1800), kept_of(1800, 1680, 1680, 1800), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_ticks", Entry, Start, Value, 44, kept_of(720, 1680, 1680, 720), kept_of(1620, 1680, 1680, 720), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Record, Owner, Value, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Record, Owner, Value, 5, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Entry, Owner, Value, 0, kept_of(1920, 1680, 1680, 1920), kept_of(2220, 1680, 1680, 1920), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Entry, Owner, Value, 5, kept_of(1440, 1680, 1680, 1920), kept_of(2220, 1680, 1680, 1920), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Entry, Start, Type, 0, kept_of(2280, 1680, 1680, 2280), kept_of(2280, 1680, 1680, 2280), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Entry, Start, Value, 20, kept_of(2280, 1680, 1680, 2280), kept_of(2280, 1680, 1680, 2280), kept_of(2520, 1680, 1680, 2520)),
+    (false, "raw_chunk", Entry, Start, Value, 44, kept_of(2280, 1680, 1680, 1920), kept_of(2280, 1680, 1680, 1920), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Entry, Owner, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Entry, Start, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Entry, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (false, "proc_block", Entry, Start, Value, 44, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Entry, Owner, Type, 0, kept_of(900, 1680, 1680, 2520), kept_of(900, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Entry, Start, Type, 0, kept_of(900, 1680, 1680, 2520), kept_of(900, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Entry, Start, Value, 20, kept_of(900, 1680, 1680, 2520), kept_of(900, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_ticks", Entry, Start, Value, 44, kept_of(0, 1680, 1680, 1620), kept_of(900, 1680, 1680, 1620), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Record, Owner, Value, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Record, Owner, Value, 5, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Entry, Owner, Value, 0, kept_of(1980, 1680, 1680, 2220), kept_of(1440, 1680, 1680, 2220), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Entry, Owner, Value, 5, kept_of(1680, 1680, 1680, 1920), kept_of(1440, 1680, 1680, 1920), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Entry, Start, Type, 0, kept_of(1980, 1680, 1680, 2520), kept_of(1980, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Entry, Start, Value, 20, kept_of(1980, 1680, 1680, 2520), kept_of(1980, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "raw_chunk", Entry, Start, Value, 44, kept_of(1980, 1680, 1680, 2220), kept_of(1980, 1680, 1680, 2220), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Record, Owner, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Record, Start, Type, 0, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Record, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Record, Start, Value, 44, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Entry, Owner, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Entry, Start, Type, 0, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Entry, Start, Value, 20, kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520), kept_of(2520, 1680, 1680, 2520)),
+    (true, "proc_block", Entry, Start, Value, 44, kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1200, 2520), kept_of(2520, 1680, 1680, 2520)),
 ];
 
-/// The cases that keep less than the build before. The damaged entry is out of order in its index and misleads the
-/// searches near it; which intact rows they pass over depends on where the entry stands among the index pages. After
-/// the damage and before any job, 1,140 and 900 raw samples were found; the deletes and inserts of the day compactions
-/// move the entry, and where they left it more of the others were found in the build before than in this one.
+/// The cases that keep less than the build before when the key is not repaired. The damaged entry is out of order in its
+/// index and misleads the searches near it; which intact rows they pass over depends on where the entry stands among the
+/// index pages. After the damage and before any job, 1,140 and 900 raw samples were found; the deletes and inserts of the
+/// day compactions move the entry, and where they left it more of the others were found in the build before than in this
+/// one.
 const KNOWN_LESS: [(bool, &str, Which, Part, KeyPart, u32); 2] = [
     (true, "raw_chunk", Entry, Owner, Value, 0),
     (true, "raw_chunk", Entry, Owner, Value, 5),
 ];
 /// Item 635 (BC-3931), findings keys-1 and keys-2 of its security review among them (the serial type of a start or of a
 /// group in a record; a series in a record that becomes an unused id): what the daily jobs leave readable after one
-/// damaged copy of a key, against the build before.
+/// damaged copy of a key, against the build before, without the daily check of the keys and with it.
 #[test]
 fn one_damaged_copy_of_a_block_key_costs_no_sample_that_was_read_before() {
     let stores = [store("key-damage", false), store("key-damage", true)];
-    let undamaged = stores.each_ref().map(|s| run_case(s, None));
+    let undamaged = stores.each_ref().map(|s| run_case(s, None, true));
     let mut wrong = Vec::new();
-    for (compacted, table, copy, part, key_part, bit, before, now) in CASES {
+    for (compacted, table, copy, part, key_part, bit, before, left, now) in CASES {
         let store = &stores[usize::from(compacted)];
         let start = if compacted { BASE } else { BASE + 4 * HOUR };
         let (_, id) = targets(store, start)
@@ -344,9 +361,13 @@ fn one_damaged_copy_of_a_block_key_costs_no_sample_that_was_read_before() {
             Entry => (index_of(table), 0),
         };
         let column = first + usize::from(part == Start);
-        let got = run_case(store, Some((btree, id, column, key_part, bit)));
+        let damage = Some((btree, id, column, key_part, bit));
+        let got = [false, true].map(|repair| run_case(store, damage, repair));
         let case = (compacted, table, copy, part, key_part, bit);
-        if got != now || !(got.at_least(before) || KNOWN_LESS.contains(&case)) {
+        if got != [left, now]
+            || !now.at_least(before)
+            || !(left.at_least(before) || KNOWN_LESS.contains(&case))
+        {
             wrong.push((case, got));
         }
     }
@@ -402,7 +423,11 @@ fn slow_every_bit_of_a_block_key() {
                         };
                         let store = &stores[usize::from(*compacted)];
                         let k = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            run_case(store, Some(*damage))
+                            run_case(
+                                store,
+                                Some(*damage),
+                                std::env::var("PERFY_KEY_DAMAGE_LEFT").is_err(),
+                            )
                         }));
                         let k = k.map_or("panic".to_owned(), |k| {
                             format!("{} {} {} {}", k.raw, k.labels, k.procs, k.rolled)

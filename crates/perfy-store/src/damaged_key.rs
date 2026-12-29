@@ -14,7 +14,8 @@
 //! writer's status give (one log line per UTC day).
 //!
 //! `REINDEX` is no answer to the failure: it copies the record's key to the index, and when the record is the damaged
-//! copy, a row that every read found is found by none any more.
+//! copy, a row that every read found is found by none any more. The daily job repairs, before its steps, the keys of the
+//! block tables whose right copy is proven ([`crate::key_repair`]); this module is for the others.
 
 use rusqlite::{Connection, Params, Statement};
 use std::collections::BTreeSet;

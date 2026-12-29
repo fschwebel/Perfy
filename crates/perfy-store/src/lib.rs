@@ -27,6 +27,7 @@ pub mod jobs;
 pub mod kept_blocks;
 #[cfg(test)]
 mod key_damage_tests;
+pub mod key_repair;
 pub mod label_rollup;
 #[cfg(test)]
 pub(crate) mod label_rollup_reference;

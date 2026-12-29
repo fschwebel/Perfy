@@ -798,6 +798,11 @@ impl StoreView {
         Ok(crate::relabel::ticks_row(&self.conn, group, start)?)
     }
 
+    /// The repairs of damaged keys the store has had ([`crate::relabel::Rewrite::repairs`]).
+    pub fn key_repairs(&self) -> Result<Option<i64>, ViewError> {
+        Ok(crate::key_repair::repairs(&self.conn)?)
+    }
+
     /// The end of a sealed block ([`crate::relabel::block_end`]).
     pub fn block_end(
         &self,

@@ -408,6 +408,8 @@ pub struct LabelBlock {
     pub versions: Vec<Option<u32>>,
     /// Whether each tick has a valid state.
     pub states: Vec<bool>,
+    /// The repairs of damaged keys the store has had ([`crate::key_repair::repairs`]), read before the rows.
+    pub repairs: Option<i64>,
 }
 
 impl LabelBlock {
@@ -428,6 +430,7 @@ pub fn read_label_block(
     labels: &LabelSeries,
     start: Timestamp,
 ) -> Result<Option<LabelBlock>, RelabelError> {
+    let repairs = crate::key_repair::repairs(conn)?;
     let Some((ticks_blob, tick_count)) = ticks_row(conn, labels.group, start)? else {
         return Ok(None);
     };
@@ -460,6 +463,7 @@ pub fn read_label_block(
         ticks_blob,
         versions,
         states,
+        repairs,
     }))
 }
 
@@ -562,6 +566,9 @@ pub struct Rewrite {
     /// `Stale` instead of inserting its rows again (N3R-F04). A chunk refused by its size cap is known by its row and
     /// length (item 518): the kept record of its block applies while they are unchanged.
     pub labels_read: Option<(SeriesId, ChunkRead)>,
+    /// The repairs of damaged keys the store had had when the plan read the block ([`LabelBlock::repairs`]): a repair
+    /// since then makes chunks readable that the plan did not find, so the rewrite is `Stale` (item 635).
+    pub repairs: Option<i64>,
 }
 
 /// The runs of consecutive ticks whose `mask` is set, each as `[first tick, last tick + 1 µs)`. A run also ends
@@ -604,6 +611,7 @@ impl Rewrite {
             kept_for: None,
             replace_rows_in: Vec::new(),
             labels_read: None,
+            repairs: None,
         }
     }
 
@@ -1132,7 +1140,7 @@ pub(crate) fn apply(
         Ok(None) | Err(RelabelError::Corrupt(_)) => return Ok(Applied::Stale),
         Err(e) => return Err(e),
     };
-    if ticks_blob != rewrite.ticks_blob {
+    if ticks_blob != rewrite.ticks_blob || crate::key_repair::repairs(&tx)? != rewrite.repairs {
         return Ok(Applied::Stale);
     }
     // N3R-F04: the labels must still be the ones the plan read (a first application changed the versions).

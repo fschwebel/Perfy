@@ -1515,14 +1515,16 @@ fn one_copy_writer(
 /// the rows a damaged key kept in place, by table and id.
 type OneCopyRun = (bool, Vec<(&'static str, i64)>);
 
-/// [`OneCopyRun`] of the store of [`one_copy_writer`].
+/// [`OneCopyRun`] of the store of [`one_copy_writer`], its damaged key not repaired before the steps.
 fn retention_of_one_copy(
     name: &str,
     pick: impl FnOnce(&Connection) -> (&'static str, i64, usize),
 ) -> Result<OneCopyRun, String> {
     let (_dir, mut w) = one_copy_writer(name, pick);
+    let now = ts(BASE + 40 * DAY + 10 * MINUTE);
+    w.without_key_check(now);
     let report = w
-        .run_daily(ts(BASE + 40 * DAY + 10 * MINUTE), &JobPolicy::default())
+        .run_daily(now, &JobPolicy::default())
         .map_err(|e| e.to_string())?;
     let left = report.left.rows().collect();
     let passed = mark(w.connection(), RETENTION_RAW_KEY)
@@ -1643,6 +1645,7 @@ fn a_row_whose_index_entry_alone_is_damaged_stays_and_the_other_corrupt_rows_are
     )
     .expect("writer");
     no_flush(&w);
+    w.without_key_check(ts(BASE + 2 * DAY));
     let left = w
         .run_daily(ts(BASE + 2 * DAY + 10 * MINUTE), &JobPolicy::default())
         .map(|report| report.left.rows().collect::<Vec<_>>())
@@ -1711,6 +1714,7 @@ fn the_rows_left_are_reported_once_per_utc_day() {
     let (_dir, mut w) = one_copy_writer("jobs-635-left-daily", pick);
     let mut lines = Vec::new();
     for at in [2 * DAY, 2 * DAY + HOUR, 3 * DAY] {
+        w.without_key_check(ts(BASE + at));
         w.run_daily(ts(BASE + at + 10 * MINUTE), &JobPolicy::default())
             .expect("job");
         lines.push(w.rows_left().map(|(day, line)| {
@@ -1819,6 +1823,7 @@ fn a_chunk_row_whose_record_alone_is_damaged_leaves_the_compaction_going() {
     )
     .expect("writer");
     no_flush(&w);
+    w.without_key_check(ts(BASE + DAY));
     let left = w
         .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
         .map(|r| r.left.rows().collect::<Vec<_>>())

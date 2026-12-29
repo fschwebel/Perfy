@@ -149,7 +149,7 @@ fn entry_at(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Entry>> {
 
 /// What a walk of the unique indexes of the raw tables found ([`order_of_indexes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Order {
+pub(crate) enum Order {
     /// Every entry reads, is a pair of integers and is in its place.
     Sound,
     /// An entry is out of its place.
@@ -159,9 +159,9 @@ enum Order {
 }
 
 /// Walks the unique indexes of the raw tables in their order. One damaged entry out of order (one flipped bit) misleads
-/// the searches by key near it, and which rows they pass over depends on where the index pages stand. Cost: 57 ms for
-/// 1,000,000 entries (storage.md section 10), once in each call that has a day to compact.
-fn order_of_indexes(conn: &Connection) -> rusqlite::Result<Order> {
+/// the searches by key near it, and which rows they pass over depends on where the index pages stand. Cost: 0.13 s
+/// for 1,000,000 chunks (storage.md section 10), once in each call that has a day to compact.
+pub(crate) fn order_of_indexes(conn: &Connection) -> rusqlite::Result<Order> {
     let mut order = Order::Sound;
     for index in &RAW {
         let mut st = conn.prepare(index.walk[0])?;

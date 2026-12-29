@@ -975,6 +975,8 @@ pub(crate) struct PlannedBlock {
     /// The `label.version` series and its chunk in the block (N3R-F04); a chunk longer than its size cap is known by
     /// its row and length (item 518).
     pub labels_read: (SeriesId, ChunkRead),
+    /// The repairs of damaged keys the store had had, read before the rows (item 635).
+    pub repairs: Option<i64>,
 }
 
 /// Reads the block a plan is about to read. A ticks row longer than its size cap (refused unread, item 518) is a
@@ -982,6 +984,7 @@ pub(crate) struct PlannedBlock {
 /// that row unchanged ([`keep`]).
 fn planned_block(db: &Path, start: Timestamp) -> Result<Option<PlannedBlock>, PlanError> {
     let view = sealed(db)?;
+    let repairs = view.key_repairs().map_err(|e| e.to_string())?;
     let Some(labels) = view.label_series().map_err(|e| e.to_string())? else {
         return Ok(None);
     };
@@ -999,6 +1002,7 @@ fn planned_block(db: &Path, start: Timestamp) -> Result<Option<PlannedBlock>, Pl
         start,
         ticks_blob,
         labels_read: (labels.version, version),
+        repairs,
     }))
 }
 
@@ -1010,6 +1014,7 @@ pub(crate) fn keep(
     block: &PlannedBlock,
 ) -> Result<Applied, RelabelRefusal> {
     let mut rewrite = Rewrite::new(block.group, block.start, block.ticks_blob.clone(), version);
+    rewrite.repairs = block.repairs;
     rewrite.kept_for = Some(version);
     rewrite.labels_read = Some(block.labels_read.clone());
     sender.relabel(rewrite)

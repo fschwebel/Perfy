@@ -1258,6 +1258,7 @@ pub(crate) fn plan_block_with(
     }
     stats.rewrite_bytes = u64::try_from(rewrite_bytes).unwrap_or(u64::MAX);
     let mut rewrite = Rewrite::new(labels.group, a, block.ticks_blob.clone(), version);
+    rewrite.repairs = block.repairs;
     rewrite.chunks = chunks;
     rewrite.episodes = episodes;
     rewrite.sessions = sessions;

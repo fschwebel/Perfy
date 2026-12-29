@@ -149,6 +149,7 @@ fn the_status_counts_frames_pending_samples_and_every_seal() {
             processes: Default::default(),
             repair: None,
             rows_left: None,
+            keys_repaired: None,
             statistics_kept: None,
         }
     );
