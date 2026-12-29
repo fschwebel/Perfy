@@ -1797,6 +1797,104 @@ fn a_not_checked_row_says_why_until_it_is_open_in_both_themes() {
     }
 }
 
+/// Whether a value text is a current one: a figure without an age ("Load 71.9 %", not "–" or "71.9 %, 21 s old").
+fn is_current(value: &str) -> bool {
+    value.contains(|c: char| c.is_ascii_digit()) && !value.contains(" old")
+}
+
+/// Review of item 623: "Partly read now" and "Not read now" follow the values a row shows, closed or open, not the state
+/// of its sources. Every row that can be Not checked is drawn twice with the same status: with the values of the sources
+/// that still give them, where the line says "Partly", and with none for a minute, where it says "Not" although Windows'
+/// counters are Ok or PawnIO is Degraded. In both themes.
+#[test]
+fn a_not_checked_row_is_partly_read_only_beside_a_current_value_in_both_themes() {
+    use perfy::ui::model::Domain;
+    use perfy::ui::pages::components::{values_name, why_name};
+    let degraded = SourceStatus::Degraded {
+        reason: ReasonCode::Contended,
+        detail: String::new(),
+    };
+    let changes = [
+        ("adlx", unavailable(ReasonCode::NoAgentInSession)),
+        ("adl", unavailable(ReasonCode::NoAgentInSession)),
+        ("kraken", unavailable(ReasonCode::NoAgentInSession)),
+        ("rmsdk", unavailable(ReasonCode::Transient)),
+        ("nvme", unavailable(ReasonCode::Hung)),
+        ("wlan", unavailable(ReasonCode::Hung)),
+        ("battery", unavailable(ReasonCode::NotPresent)),
+        ("pawnio", degraded),
+    ];
+    // An unavailable source gave no value since the window connected.
+    let given = |trace| {
+        ["adlx", "adl", "kraken", "rmsdk", "nvme", "wlan"]
+            .into_iter()
+            .fold(trace, |t, source| silenced_source(t, source, 86_400))
+    };
+    let machine = |trace| {
+        let mut source = TraceSource::new(trace);
+        let status = status_with(&mut source, &changes);
+        source
+            .with_status(status)
+            .with_inventory(inventory(&THIS_MACHINE))
+    };
+    for look in [DARK, LIGHT] {
+        for (trace, head) in [
+            (given(fixture_trace()), "Partly read now: "),
+            (silenced(fixture_trace(), |_| true, 60), "Not read now: "),
+        ] {
+            let mut h = source_harness(machine(trace), look);
+            open(&mut h, "Components");
+            tall(&mut h);
+            let rows = [
+                ("CPU", Domain::Cpu),
+                ("GPU", Domain::Gpu),
+                ("Memory", Domain::Memory),
+                ("BIOS and board", Domain::Board),
+                ("Storage", Domain::Disk),
+                ("Network", Domain::Network),
+                ("Cooling", Domain::Cooling),
+            ];
+            let closed = rows.map(|(title, _)| {
+                (
+                    value_of(&h, &values_name(title)),
+                    value_of(&h, &why_name(title)),
+                )
+            });
+            open_component_rows(&mut h);
+            for ((title, domain), (values, why)) in rows.into_iter().zip(closed) {
+                // The live values of the open row, by their names (the name itself is a label that reads as it is).
+                let names: Vec<String> = h
+                    .state()
+                    .model
+                    .series
+                    .values()
+                    .filter(|s| s.domain == domain)
+                    .map(|s| s.caption())
+                    .collect();
+                let shown = values.split(" \u{b7} ").any(is_current)
+                    || names.iter().any(|name| {
+                        h.query_all_by_label(name).any(|n| {
+                            n.accesskit_node()
+                                .value()
+                                .is_some_and(|v| v != *name && is_current(&v))
+                        })
+                    });
+                assert_eq!(shown, head.starts_with("Partly"), "{title}: {values}");
+                assert!(why.starts_with(head), "{title}: {why} beside {values}");
+            }
+            // The open row's line of the Degraded source says the same.
+            let board = lines(&h, Component::Board);
+            let read = head.trim_end_matches(": ").to_lowercase();
+            assert!(
+                board
+                    .iter()
+                    .any(|l| l.starts_with(&format!("Temperatures, voltages and fans: {read}. "))),
+                "{board:?}"
+            );
+        }
+    }
+}
+
 /// Item 623 (R-B-15): the reason in another session than the console's is one short sentence, its steps staying on the
 /// open row; a longer one than the row is cut with an ellipsis inside the narrowest window, whole in its value. In
 /// both themes.

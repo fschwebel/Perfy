@@ -16,6 +16,8 @@ use eframe::egui::{
     self, CornerRadius, FontId, Rect, Response, RichText, Role, Sense, Ui, WidgetInfo,
 };
 
+use std::borrow::Cow;
+
 /// The accessible name of a row's button: `Component: CPU`.
 pub fn button_name(title: &str) -> String {
     format!("Component: {title}")
@@ -38,7 +40,7 @@ pub fn why_name(title: &str) -> String {
 
 /// The one-line reason under a row.
 pub struct Reason<'a> {
-    pub text: &'a str,
+    pub text: Cow<'a, str>,
     /// A limitation is in the text colour, any other reason weak.
     pub limit: bool,
     /// `CPU limitation`, `GPU reason`.
@@ -227,11 +229,11 @@ pub fn row(ui: &mut Ui, row: &Row<'_>, open: bool) -> Response {
         place(
             ui,
             Rect::from_min_max(egui::pos2(text_left, l.top()), l.right_bottom()),
-            RichText::new(reason.text).color(colour),
+            RichText::new(reason.text.as_ref()).color(colour),
             Some(&reason.name),
             Fit::Cut,
         )
-        .on_hover_text(reason.text);
+        .on_hover_text(reason.text.as_ref());
     }
     response
 }

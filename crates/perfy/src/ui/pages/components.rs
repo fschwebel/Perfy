@@ -40,6 +40,7 @@ use crate::ui::support::{self, Component, State};
 use crate::ui::tone::Tone;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Which live series a component shows.
@@ -304,15 +305,20 @@ pub fn chip(state: State) -> Option<(&'static str, kit::Tone)> {
 }
 
 /// The one-line reason under a row: the first limitation line of a Partial or Not supported component, the first
-/// off line of an Off one, why a Not checked one cannot be judged now (item 623, R-B-15; `None` when nothing says why,
-/// and while the row is `open`, whose first line says it); `None` otherwise.
-pub fn reason(row: &support::Row, open: bool) -> Option<row::Reason<'_>> {
+/// off line of an Off one, why a Not checked one cannot be judged now, beside what the row shows (`shows_a_value`:
+/// whether that holds a current value; item 623, R-B-15; `None` when nothing says why, and while the row is `open`,
+/// whose first line says it); `None` otherwise.
+pub fn reason(
+    row: &support::Row,
+    open: bool,
+    shows_a_value: impl FnOnce() -> bool,
+) -> Option<row::Reason<'_>> {
     let title = row.component.title();
     let line = |kept: fn(support::LineKind) -> bool| {
         row.lines
             .iter()
             .find(|l| kept(l.kind))
-            .map(|l| l.text.as_str())
+            .map(|l| Cow::Borrowed(l.text.as_str()))
     };
     match row.state {
         State::Partial | State::NotSupported => {
@@ -327,8 +333,8 @@ pub fn reason(row: &support::Row, open: bool) -> Option<row::Reason<'_>> {
             limit: false,
             name: limitation_name(title),
         }),
-        State::NotChecked if !open => row.why_not_checked.as_deref().map(|text| row::Reason {
-            text,
+        State::NotChecked if !open => row.why_not_checked.as_ref().map(|why| row::Reason {
+            text: Cow::Owned(why.text(shows_a_value())),
             limit: false,
             name: why_name(title),
         }),
@@ -585,7 +591,11 @@ fn list(
                     device: (&device, device_name(d.section)),
                     values: values.as_deref(),
                     chip,
-                    reason: d.srow.and_then(|r| reason(r, open)),
+                    reason: d.srow.and_then(|r| {
+                        reason(r, open, || {
+                            values::shows_a_value(model, d.section.title, &d.series)
+                        })
+                    }),
                 },
                 open,
             );
@@ -811,6 +821,12 @@ fn live_values(
 /// since, whose rows were dashes).
 fn shown(model: &Model, s: &SeriesInfo) -> bool {
     !model.is_unconnected(s) && !model.not_collected(s)
+}
+
+/// Whether a row shows a current value of `s`: a series that has a row ([`shown`]) with a recent value. The one test of
+/// a row's key values, of its "Partly read now" and of the lines of a Degraded source (`support::degraded_values`).
+pub(crate) fn current(model: &Model, s: &SeriesInfo) -> bool {
+    shown(model, s) && model.recent_value(s.id).is_some_and(f64::is_finite)
 }
 
 /// `a` against `b` with their runs of digits compared as numbers, so that "Board temp2" comes before "Board temp10";

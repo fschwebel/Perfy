@@ -185,10 +185,33 @@ pub struct Row {
     /// The sources its rule asked, in the order asked, each once: what Components lists under "What Perfy reads"
     /// (DEC-212). Not part of the hardware report.
     pub sources: Vec<String>,
-    /// Why a Not checked component cannot be judged now, in one short line for its closed row on Components (item 623,
-    /// R-B-15): "Not read now: the Perfy agent is not running in this session.". Made with the line of [`Row::lines`]
-    /// that says it in full; `None` in every other state, and when no line says why.
-    pub why_not_checked: Option<String>,
+    /// Why a Not checked component cannot be judged now, for the one-line reason of its closed row on Components (item
+    /// 623, R-B-15). Made with the line of [`Row::lines`] that says it in full; `None` in every other state, and when no
+    /// line says why.
+    pub why_not_checked: Option<WhyNotChecked>,
+}
+
+/// Why a component is Not checked ([`Row::why_not_checked`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WhyNotChecked {
+    /// The cause of a passing state ("the Perfy agent is not running in this session."), which the row gives after
+    /// what it shows: a source's state does not say whether its values, or another source's, are read.
+    Passing(String),
+    /// A sentence of its own: the wait for the first status or the inventory, a source an older service does not
+    /// report.
+    Said(String),
+}
+
+impl WhyNotChecked {
+    /// The line of a row that shows a current value (`shows_a_value`: "Partly read now: ...") or none ("Not read now:
+    /// ...").
+    pub fn text(&self, shows_a_value: bool) -> String {
+        match self {
+            WhyNotChecked::Passing(why) if shows_a_value => format!("Partly read now: {why}"),
+            WhyNotChecked::Passing(why) => format!("Not read now: {why}"),
+            WhyNotChecked::Said(text) => text.clone(),
+        }
+    }
 }
 
 /// The card: one row per [`Component::ALL`].
@@ -328,6 +351,29 @@ pub fn connected_nets(model: &crate::ui::model::Model) -> Option<BTreeSet<String
     })
 }
 
+/// The (metric, source) pairs with a current value of the sources that the status says are Degraded
+/// ([`Input::degraded_values`]), by the test of the rows' values (`components::current`). Empty, without a look at the
+/// series, while no source is Degraded; so that the assessment is kept as [`connected_nets`] says.
+pub fn degraded_values(model: &crate::ui::model::Model) -> BTreeSet<(String, String)> {
+    let degraded: Vec<&str> = model
+        .status
+        .iter()
+        .flat_map(|s| &s.sources)
+        .filter(|e| matches!(e.status, SourceStatus::Degraded { .. }))
+        .map(|e| e.source.as_str())
+        .collect();
+    if degraded.is_empty() {
+        return BTreeSet::new();
+    }
+    model
+        .series
+        .values()
+        .filter(|s| degraded.contains(&s.desc.key.source.as_str()))
+        .filter(|s| crate::ui::pages::components::current(model, s))
+        .map(|s| (s.metric().to_owned(), s.desc.key.source.as_str().to_owned()))
+        .collect()
+}
+
 /// What the assessment reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Input {
@@ -343,6 +389,10 @@ pub struct Input {
     /// The network adapters (`net/{guid}`) with a current reading: connected now (the service reads an adapter only
     /// while it is up, LD-09); `None` while the window has no live data.
     pub connected_nets: Option<BTreeSet<String>>,
+    /// The (metric, source) pairs with a current value of the Degraded sources ([`degraded_values`]): such a source
+    /// keeps its series in the catalogue and may give none of them a value, which tells "partly read now" from "not read
+    /// now" in its line. `None` for a report, made without live data: "partly read now".
+    pub degraded_values: Option<BTreeSet<(String, String)>>,
     /// The status says that no agent runs in the console session (`StatusReply::no_agent_in_session`): an agent
     /// source it does not list is not read now for that reason (`source_names::unlisted`).
     pub no_agent_in_session: bool,
@@ -371,6 +421,7 @@ impl Input {
             series: series.into_iter().collect(),
             facts: inventory.map(crate::ui::facts::from_snapshot),
             connected_nets: None,
+            degraded_values: None,
             no_agent_in_session: status.is_some_and(|s| s.no_agent_in_session),
             agent_session: crate::ui::agent_session::AgentSession::default(),
         }
@@ -387,6 +438,7 @@ impl Input {
             model.inventory.as_ref().and_then(Option::as_ref),
         );
         input.connected_nets = connected_nets(model);
+        input.degraded_values = Some(degraded_values(model));
         input.agent_session = model.agent_session;
         input
     }
@@ -421,6 +473,13 @@ impl Input {
     fn has(&self, source: &str, wants: &dyn Fn(&str) -> bool) -> bool {
         self.series.iter().any(|(m, s)| s == source && wants(m))
     }
+
+    /// Whether the Degraded `source` gives a current value of the series `wants` accepts; true without live data.
+    fn gives(&self, source: &str, wants: &dyn Fn(&str) -> bool) -> bool {
+        self.degraded_values
+            .as_ref()
+            .is_none_or(|v| v.iter().any(|(m, s)| s == source && wants(m)))
+    }
 }
 
 /// What one source gives for a rule.
@@ -428,11 +487,12 @@ impl Input {
 enum Got {
     /// Ok, with the rule's series.
     Delivers,
-    /// Degraded, with the rule's series: the reason, and the GPU sample state the agent's GPU source reports with it
-    /// (item 309, `source_names::GpuSample`).
+    /// Degraded, with the rule's series: the reason, the GPU sample state the agent's GPU source reports with it
+    /// (item 309, `source_names::GpuSample`), and whether one of the series has a current value ([`Input::gives`]).
     Degraded {
         reason: ReasonCode,
         sample: Option<source_names::GpuSample>,
+        gives: bool,
     },
     /// Ok without the rule's series.
     Silent,
@@ -708,12 +768,14 @@ fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
         (SourceStatus::Ok, Some(source_names::GpuSample::Undated)) if has => Got::Degraded {
             reason: ReasonCode::NotSupported,
             sample,
+            gives: true,
         },
         (SourceStatus::Ok, _) if has => Got::Delivers,
         (SourceStatus::Ok, _) => Got::Silent,
         (SourceStatus::Degraded { reason, .. }, _) if has => Got::Degraded {
             reason: *reason,
             sample,
+            gives: input.gives(source, wants),
         },
         (
             SourceStatus::Degraded { reason, .. }
@@ -766,9 +828,6 @@ struct Builder<'a> {
     delivered: bool,
     absent: bool,
     not_supported: bool,
-    /// Whether a source of the rule gives readings now, so that another's passing state leaves the component read in
-    /// part.
-    read: bool,
     /// The first passing state's cause and the first source an older service does not report, for
     /// [`Row::why_not_checked`].
     passing: Option<String>,
@@ -802,19 +861,9 @@ impl<'a> Builder<'a> {
             delivered: false,
             absent: false,
             not_supported: false,
-            read: false,
             passing: None,
             unlisted: None,
         }
-    }
-
-    /// Whether the inventory lists several AMD GPUs, of which one may repeat its sample while the others are read.
-    fn several_amd_gpus(&self) -> bool {
-        gpu_list(self.input)
-            .iter()
-            .filter(|g| g.vendor == Some(AMD))
-            .count()
-            > 1
     }
 
     /// Notes the cause of a passing line for [`Row::why_not_checked`], the first one kept.
@@ -837,15 +886,7 @@ impl<'a> Builder<'a> {
         if !self.sources.iter().any(|s| s == source) {
             self.sources.push(source.to_owned());
         }
-        let got = got(self.input, source, wants);
-        self.read |= match &got {
-            Got::Delivers => true,
-            Got::Degraded { sample, .. } => {
-                *sample != Some(source_names::GpuSample::Frozen) || self.several_amd_gpus()
-            }
-            _ => false,
-        };
-        got
+        got(self.input, source, wants)
     }
 
     /// The line of `got` for `item` of `source` (none while it delivers).
@@ -858,19 +899,24 @@ impl<'a> Builder<'a> {
             // timestamp the driver does not keep leaves every value read, which is no limitation.
             Got::Degraded {
                 sample: Some(state),
+                gives,
                 ..
             } => {
                 self.delivered = true;
                 // Review M2: the GPU rule lists the discrete GPUs only, and the agent names a GPU by its place in
                 // ADLX's list; with several AMD GPUs, the frozen one may be another than the one this line names.
-                let several = self.several_amd_gpus();
+                let several = gpu_list(self.input)
+                    .iter()
+                    .filter(|g| g.vendor == Some(AMD))
+                    .count()
+                    > 1;
                 let gpu = several.then_some(crate::ui::model::ONE_GPU);
                 let why = source_names::gpu_sample_sentence(*state, gpu);
                 if *state == source_names::GpuSample::Frozen {
                     self.note_passing(source, &why);
                 }
                 let (kind, text) = match state {
-                    source_names::GpuSample::Frozen if several => {
+                    source_names::GpuSample::Frozen if several && *gives => {
                         (LineKind::NotNow, format!("{what}: partly read now. {why}"))
                     }
                     source_names::GpuSample::Frozen => {
@@ -885,8 +931,11 @@ impl<'a> Builder<'a> {
             Got::Degraded {
                 reason,
                 sample: None,
+                gives,
             } => {
                 self.delivered = true;
+                // By the values, not the state: a Degraded source may give none (a bus held by another program).
+                let read = if *gives { "partly read" } else { "not read" };
                 let why = source_names::source_reason_sentence_in(
                     self.input.agent_session,
                     source,
@@ -897,13 +946,13 @@ impl<'a> Builder<'a> {
                     self.line(
                         item.key,
                         LineKind::NotNow,
-                        format!("{what}: partly read now. {why}"),
+                        format!("{what}: {read} now. {why}"),
                     );
                 } else {
                     self.line(
                         item.key,
                         LineKind::Missing,
-                        format!("{what}: partly read. {why}"),
+                        format!("{what}: {read}. {why}"),
                     );
                 }
             }
@@ -968,21 +1017,16 @@ impl<'a> Builder<'a> {
 
     /// Why the component is Not checked ([`Row::why_not_checked`]): the first passing state, else the wait for the
     /// first status or the inventory (its line as it is), else a source an older service does not report.
-    fn why_not_checked(&self) -> Option<String> {
+    fn why_not_checked(&self) -> Option<WhyNotChecked> {
         if let Some(why) = &self.passing {
-            let head = if self.read {
-                "Partly read now"
-            } else {
-                "Not read now"
-            };
-            return Some(format!("{head}: {why}"));
+            return Some(WhyNotChecked::Passing(why.clone()));
         }
         if let Some(line) = self.lines.iter().find(|l| l.kind == LineKind::NotNow) {
-            return Some(line.text.clone());
+            return Some(WhyNotChecked::Said(line.text.clone()));
         }
         self.unlisted
             .as_ref()
-            .map(|why| format!("Not known: {why}"))
+            .map(|why| WhyNotChecked::Said(format!("Not known: {why}")))
     }
 
     fn finish(self) -> Row {
@@ -1738,10 +1782,6 @@ pub const KRAKEN_SILENT: &str =
     "The cooler has sent no status report yet; Perfy does not ask the cooler for one.";
 
 fn cooler(b: &mut Builder<'_>) {
-    // The Cooling row also shows the board's fans, which the board's rule judges: while they are read, a missing cooler
-    // leaves the row read in part (`Row::why_not_checked`). A Degraded source may give no fan speed, although the
-    // catalogue keeps the series.
-    b.read = got(b.input, "pawnio", &|m| m == "board.fan.speed") == Got::Delivers;
     let g = b.need(
         "kraken",
         &|m| m.starts_with("cooler."),
@@ -2164,6 +2204,7 @@ mod tests {
             series: series(&THIS_MACHINE_SERIES),
             facts: Some(facts(&THIS_MACHINE_FACTS)),
             connected_nets: None,
+            degraded_values: None,
             no_agent_in_session: false,
             agent_session: AgentSession::Console,
         }
@@ -2224,6 +2265,7 @@ mod tests {
                 ("disk.0.model", "Samsung SSD 990 PRO 2TB"),
             ])),
             connected_nets: None,
+            degraded_values: None,
             no_agent_in_session: false,
             agent_session: AgentSession::Console,
         }
@@ -2286,6 +2328,7 @@ mod tests {
                 ("disk.0.model", "WD_BLACK SN850X 1000GB"),
             ])),
             connected_nets: None,
+            degraded_values: None,
             no_agent_in_session: false,
             agent_session: AgentSession::Console,
         }
@@ -3121,12 +3164,16 @@ mod tests {
         assert_eq!(s.notice(), None);
     }
 
-    fn why(s: &Support, c: Component) -> Option<&str> {
-        row(s, c).why_not_checked.as_deref()
+    /// The one-line reason of `c` beside a row that shows a current value or not.
+    fn why(s: &Support, c: Component, shows_a_value: bool) -> Option<String> {
+        row(s, c)
+            .why_not_checked
+            .as_ref()
+            .map(|w| w.text(shows_a_value))
     }
 
-    /// Item 623 (R-B-15): the short reason of a Not checked component says whether a part of it is read (the GPU's load
-    /// by Windows' counters) and why the rest is not, in the words of the open row's line.
+    /// Item 623 (R-B-15): the short reason of a Not checked component says whether a part of it is read, by the values
+    /// its row shows, and why the rest is not, in the words of the open row's line.
     #[test]
     fn a_not_checked_component_says_why_in_one_short_line() {
         let mut input = this_machine();
@@ -3138,11 +3185,13 @@ mod tests {
         let s = assess(&input);
         assert_eq!(
             [
-                why(&s, Component::Gpu),
-                why(&s, Component::Cooler),
-                why(&s, Component::Board),
-                why(&s, Component::Network),
-            ],
+                why(&s, Component::Gpu, true),
+                why(&s, Component::Cooler, false),
+                why(&s, Component::Board, false),
+                why(&s, Component::Network, true),
+            ]
+            .each_ref()
+            .map(Option::as_deref),
             [
                 Some("Partly read now: the Perfy agent is not running in this session."),
                 Some("Not read now: the Perfy agent is not running in this session."),
@@ -3206,22 +3255,11 @@ mod tests {
         assert_eq!(wrong, Vec::<String>::new());
     }
 
-    /// Item 623 (R-B-15): without the agent, a Cooling row that shows the board's fans is read in part, not "not read";
-    /// a Degraded PawnIO, which may give no fan speed, does not count (review).
+    /// Review of item 623: the line of a Degraded source says "partly read now" only while one of its values is current;
+    /// a report, made without live data, keeps those words.
     #[test]
-    fn a_cooling_row_with_the_boards_fans_is_read_in_part_without_the_agent() {
+    fn the_line_of_a_degraded_source_follows_its_values() {
         let mut input = this_machine();
-        input
-            .series
-            .insert(("board.fan.speed".to_owned(), "pawnio".to_owned()));
-        input.statuses.as_mut().expect("statuses").insert(
-            "kraken".to_owned(),
-            unavailable(ReasonCode::NoAgentInSession),
-        );
-        assert_eq!(
-            why(&assess(&input), Component::Cooler),
-            Some("Partly read now: the Perfy agent is not running in this session.")
-        );
         input.statuses.as_mut().expect("statuses").insert(
             "pawnio".to_owned(),
             SourceStatus::Degraded {
@@ -3229,9 +3267,29 @@ mod tests {
                 detail: String::new(),
             },
         );
+        let mut head = |values: Option<&[&str]>| {
+            input.degraded_values = values.map(|v| {
+                v.iter()
+                    .map(|m| ((*m).to_owned(), "pawnio".to_owned()))
+                    .collect()
+            });
+            let text = text_of(&assess(&input), "board.chip");
+            text.split(". ").next().map(str::to_owned)
+        };
+        let of = |read: &str| Some(format!("Temperatures, voltages and fans: {read} now"));
         assert_eq!(
-            why(&assess(&input), Component::Cooler),
-            Some("Not read now: the Perfy agent is not running in this session.")
+            [
+                head(Some(&["board.temp"])),
+                head(Some(&[])),
+                head(Some(&["cpu.tctl"])),
+                head(None)
+            ],
+            [
+                of("partly read"),
+                of("not read"),
+                of("not read"),
+                of("partly read")
+            ]
         );
     }
 
@@ -3249,10 +3307,12 @@ mod tests {
             .remove("presentmon");
         assert_eq!(
             [
-                why(&assess(&Input::default()), Component::Network),
-                why(&assess(&no_facts), Component::Cpu),
-                why(&assess(&older), Component::Frames),
-            ],
+                why(&assess(&Input::default()), Component::Network, false),
+                why(&assess(&no_facts), Component::Cpu, true),
+                why(&assess(&older), Component::Frames, false),
+            ]
+            .each_ref()
+            .map(Option::as_deref),
             [
                 Some(NO_STATUS),
                 Some(NO_INVENTORY),
@@ -3293,12 +3353,12 @@ mod tests {
                             r.state == State::NotChecked,
                             "{what}"
                         );
-                        let Some(why) = &r.why_not_checked else {
+                        let Some(why) = r.why_not_checked.as_ref().map(|w| w.text(false)) else {
                             continue;
                         };
                         seen += 1;
                         let (head, cause) = why.split_once(": ").expect("a head");
-                        assert!(matches!(head, "Not read now" | "Partly read now"), "{what}");
+                        assert_eq!(head, "Not read now", "{what}");
                         assert!(cause.ends_with('.') && !cause.contains(". "), "{what}");
                         let reading = source_names::reading(source);
                         assert!(

@@ -829,17 +829,19 @@ struct KeptFacts {
     cpu_facts: Kept<(u64, u64), crate::ui::cpu_view::CpuFacts>,
     /// [`Model::device_names`]: the inventory, and the catalogue for the adapters' order (item 302).
     device_names: Kept<(u64, u64), std::sync::Arc<crate::ui::device_names::DeviceNames>>,
-    /// [`Model::support`]: the status, the catalogue, the inventory and the adapters connected now.
+    /// [`Model::support`]: the status, the catalogue, the inventory, the adapters connected now and the current values
+    /// of the Degraded sources.
     support: Kept<SupportKey, std::sync::Arc<crate::ui::support::Support>>,
 }
 
-/// The revisions of the status, the catalogue and the inventory, the adapters connected now, and the session of the
-/// window (the words of "no agent", item 565).
+/// The revisions of the status, the catalogue and the inventory, the adapters connected now, the current values of the
+/// Degraded sources, and the session of the window (the words of "no agent", item 565).
 type SupportKey = (
     u64,
     u64,
     u64,
     Option<std::collections::BTreeSet<String>>,
+    std::collections::BTreeSet<(String, String)>,
     crate::ui::agent_session::AgentSession,
 );
 
@@ -1448,8 +1450,8 @@ impl Model {
     }
 
     /// How well Perfy supports each component of this PC (`support::assess` of [`support::Input::from_model`]), for
-    /// Now's line and the card of Sensors & coverage. Kept until the status, the catalogue, the inventory or the
-    /// set of connected adapters changes (P-F06: assessed at every pass of Now).
+    /// Now's line and the card of Sensors & coverage. Kept until the status, the catalogue, the inventory, the set of
+    /// connected adapters or that of a Degraded source's current values changes (P-F06: assessed at every pass of Now).
     ///
     /// [`support::Input::from_model`]: crate::ui::support::Input::from_model
     pub fn support(&self) -> std::sync::Arc<crate::ui::support::Support> {
@@ -1459,6 +1461,7 @@ impl Model {
             self.series.revision(),
             self.inventory.revision(),
             support::connected_nets(self),
+            support::degraded_values(self),
             self.agent_session,
         );
         self.kept.support.get(key, || {
@@ -3621,6 +3624,20 @@ mod tests {
         m.set_now(at(1060));
         assert_eq!(connected_nets(&m).map(|n| n.len()), Some(0));
         assert_eq!(*m.support(), fresh(&m), "no connected adapter");
+        // Review of item 623: a Degraded source gives a value, then none for a minute.
+        m.apply(status(
+            "pdh-cpu",
+            perfy_model::status::SourceStatus::Degraded {
+                reason: perfy_model::status::ReasonCode::Transient,
+                detail: String::new(),
+            },
+        ));
+        m.apply(frame_of(1060, &[1]));
+        let given = m.support();
+        assert_eq!(*given, fresh(&m), "a value of a Degraded source");
+        m.set_now(at(1120));
+        assert_eq!(*m.support(), fresh(&m), "no value of a Degraded source");
+        assert_ne!(*m.support(), *given, "its value changes the assessment");
         // Another catalogue.
         let other = model_with(&[("cpu.busy", "cpu/pkg0", "pdh-cpu")], &[]);
         *m.series = (*other.series).clone();

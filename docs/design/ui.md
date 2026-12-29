@@ -1897,10 +1897,14 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   Each line is cut with an ellipsis to the row's width, so that a value gaining a digit never moves a row (BC-600).
 - **Why a row is Not checked** (item 623, R-B-15, 2026-12-29; `support::Row::why_not_checked`): one short line, made
   with the line of What Perfy reads that says it in full, so the two never differ: "Not read now: the Perfy agent is
-  not running in this session.", or "Partly read now: ..." when another source of what the row shows is read (the
-  GPU's load by Windows' counters, the board's fans under Cooling while PawnIO is Ok). It is the first sentence of the
-  first passing state's cause, with Perfy's reading as its subject where the sentence says "It"
-  (`source_names::reading`: "Not read now: Perfy's reading of the network adapters stopped responding; Perfy retries
+  not running in this session.", or "Partly read now: ..." while the row shows a current value, closed or open (the
+  GPU's load by Windows' counters, the board's fans under Cooling): by the test of its key values
+  (`components::current`), not by the state of a source, since a Degraded source may give every value or none, and an Ok
+  one may have stopped (`values::shows_a_value`). The open row's line of a Degraded source follows its values the same
+  way ("...: partly read now." or "...: not read now.", `support::degraded_values`); the hardware report, made without
+  live data, says "partly read now". The reason is the first sentence of the first passing state's cause, with Perfy's
+  reading as its subject where the sentence says "It" (`source_names::reading`: "Not read now: Perfy's reading of the network
+  adapters stopped responding; Perfy retries
   it."), never the device, its driver or a part of Windows, which did not fail (review of item 623: "Network adapters
   failed unexpectedly"; `support::tests` `no_closed_rows_reason_says_that_a_device_or_its_driver_failed`); before the
   first status "Not
@@ -1908,10 +1912,11 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   inventory.", for a source that an older service does not have "Not known: this version of the service does not report
   ..."; no line when nothing known says why. Opened, the row leaves it to What Perfy reads. Before, the closed row gave
   no reason. Tests: `support::tests` `a_not_checked_component_says_why_in_one_short_line`,
-  `a_cooling_row_with_the_boards_fans_is_read_in_part_without_the_agent`,
+  `the_line_of_a_degraded_source_follows_its_values`,
   `a_not_checked_component_says_what_it_waits_for_or_what_is_not_reported`,
   `every_cause_of_a_not_checked_component_gives_one_sentence_of_its_open_row`; `ui_support`
   `a_not_checked_row_says_why_until_it_is_open_in_both_themes`,
+  `a_not_checked_row_is_partly_read_only_beside_a_current_value_in_both_themes`,
   `a_not_checked_row_in_another_session_names_that_sessions_cause_in_both_themes`,
   `a_closed_row_waits_for_the_services_status_in_both_themes`.
 - **Chips** (`components::chip`, named `<support name> support`, value the state word): Partial and Not supported in
@@ -2398,7 +2403,8 @@ ADLX sample is frozen) gives its state; no part of its own leaves it Ok; a detai
 whose reason is not known, keeps the merged status. Two AMD states are said in their own words, not by their
 reason codes: a frozen ADLX sample (`Hung`; its values withheld until they change, nothing restarted) is Degraded
 on `adlx` with a passing line, "...: not read now. The driver repeats the same GPU sample; Perfy waits for new
-values." ("partly read now ... of one GPU" when the inventory lists several AMD GPUs), and a timestamp the driver
+values." ("... of one GPU" when the inventory lists several AMD GPUs, "partly read now" while ADLX still gives a value
+of another, item 623), and a timestamp the driver
 does not keep (`NotSupported`; the values still sent) is Ok with a note, "...: read. The driver gives no sample
 time; Perfy shows the GPU's values without checking their age.", no limitation. A refused vendor beside a running
 one is Unavailable with its own reason. A vendor switched off has a part of its own without a detail ("nvml:

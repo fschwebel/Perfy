@@ -3778,8 +3778,9 @@ mod tests {
         }
         let h = twin_of("components", "gpu-frozen", &data);
         assert_eq!(value_named(&h, "GPU: adlx status"), "Degraded");
+        // The scene stops every value of ADLX: the line follows the values (item 623).
         assert!(
-            !texts_with(&h, &format!("partly read now. {REPEATS}")).is_empty(),
+            !texts_with(&h, &format!("VRAM: not read now. {REPEATS}")).is_empty(),
             "the support line"
         );
         let h = twin_of("now", "gpu-undated", &data);

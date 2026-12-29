@@ -66,14 +66,18 @@ fn highest(model: &Model, pick: impl Fn(&SeriesInfo) -> bool) -> Option<(&Series
     model
         .series
         .values()
-        .filter(|s| pick(s) && super::shown(model, s) && !s.is_unnamed_board_input())
-        .filter_map(|s| {
-            model
-                .recent_value(s.id)
-                .filter(|v| v.is_finite())
-                .map(|v| (s, v))
-        })
+        .filter(|s| pick(s) && super::current(model, s) && !s.is_unnamed_board_input())
+        .filter_map(|s| model.recent_value(s.id).map(|v| (s, v)))
         .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// Whether the row `title` shows a current value, in its key values or, once open, among its live values (`series`):
+/// what tells "Partly read now" from "Not read now" in the reason of a Not checked row (review of item 623: a source's
+/// state said "not read" beside a value, and "partly read" beside dashes). The Battery lists no live values; its charge
+/// is its key value.
+pub fn shows_a_value(model: &Model, title: &str, series: &[&SeriesInfo]) -> bool {
+    series.iter().any(|s| super::current(model, s))
+        || (title == "Battery" && highest(model, |s| s.metric() == "battery.charge").is_some())
 }
 
 /// "Highest 52.0 °C" of the series `pick` accepts; `None` without one.
