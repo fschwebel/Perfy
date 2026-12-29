@@ -9233,6 +9233,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "\.inventory\(|\.event\(|\.episode\(|\.session\(|send_processes\(|try_event\("
   crates/perfy-collector/src crates/perfy-collect/src`; sort callers into producer threads (back-pressure by design,
   AGENTS.md section 15 counts their stall as the writer's) and bounded threads. `Annotate` and `Mark` use `try_event`.
+  Include the relabel worker's writer calls (`Committer` in relabel_worker.rs): since the read turns (item 572), an
+  Explain or an Advice evaluation waits for its turn.
 - **Prevention**: a bounded thread queues with a `try_` send (`try_event`, `try_inventory_families`) and drops the
   write on a full queue; the drop does not change what the thread answers.
 - **Regression test**: `perfy-store` `writer_thread::tests`
@@ -9257,6 +9259,33 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     - producer threads, back-pressure by design: the runtime sink (supervisor: frames, process rows, lifecycle
       events, the Hold's flush, which the session waits for at most `HOLD_WAIT`), the inventory thread (store and
       `FactsTap`), the online classifier (episodes, sessions, frames) and the relabel worker (its stop is bounded).
+  - item 626's review (80abb895), 2026-12-29, findings 626-correctness-1 and 626-robustness-1 (Low), fixed:
+    `relabel_worker::WorkerHost::open_rows` called `FrameSender::flush` (a blocking `send`, then at most 30 s for the
+    answer) on every plan with the relabel's read turn held. While the writer stalled, an Explain or a pool Advice
+    reached its 5 s deadline, the Advice worker's evaluation read beside the relabel after its 10 s wait, and a full
+    queue held the turn with no time limit. Now `flush_within` (`try_flush`, asked again every 100 ms, at most 30 s in
+    all, at once on a stop while it waits for room) inside `Pacer::without_turn`. Regression tests:
+    `relabel_worker::tests::a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn` and
+    `the_flush_for_the_live_rows_is_bounded_on_a_full_queue`. Since the read turns (item 572), the relabel worker is a
+    thread that others wait on, not only a producer thread as the search of 2026-11-09 counted it.
+    `Committer::disk_full` (`FrameSender::status`, up to 10 s for the answer) and `Committer::register` (up to 30 s)
+    still queued with a blocking send under the turn, which TM-93 listed as bounded waits (N3R-F20): bounded by item
+    626's fourth review (68e50d60, the next instance).
+  - item 626's fourth review (68e50d60), 2026-12-29, from the security review of the fixes of items 626, 607 and 613
+    (turn-1, Low), fixed: the relabel worker's full-disk check (`FrameSender::status`, before every block with the read
+    turn held) and its series registration inside a replay step (`register_series` through `FrameSender::ask`, under the
+    turn) made a blocking send before their time-outs started. Now `FrameSender::try_status` and `try_register_series`
+    through `relabel_worker::ask_within` (`flush_within` made generic: asked again every 100 ms on a full queue, at most
+    10 s and 30 s in all, at once on a stop while it waits for room); the check runs without the turn, and a
+    registration stays under it (the replay's views are open). Regression tests: perfy-collector
+    `relabel_worker::tests::a_writer_slow_to_answer_the_full_disk_check_does_not_hold_the_read_turn` and, from item
+    626's fifth review (9f25982b),
+    `the_full_disk_check_and_a_registration_end_on_a_stop_while_the_writers_queue_is_full` (`Committer for FrameSender`
+    on a full writer queue); perfy-store `writer_thread::tests::every_try_request_on_a_full_queue_answers_queue_full`,
+    extended to both new requests. Search of the same date (lines at 68e50d60): no other writer request under the turn.
+    `Committer::relabel` and `keep` run with the turn released; analytics.rs line 1770 and runtime.rs line 319 are
+    producer threads (back-pressure by design); the `store.status` calls in host.rs go through the store thread handle,
+    already bounded.
 
 ### BC-2204 A request slot shared by every caller, which each new request replaces
 
@@ -15146,7 +15175,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-18 (item 322, second review L3): the relabel ended an unlabelled run at its 76 s silence and Explain
     read 120 s past its look-ahead, so a run of 76 to 120 s was a crash's tail for one and a drop for the other;
     `label_feed::RUN_END_SECONDS` (76 s) ends such a run for both (fixed; test
-    `label_feed::tests::an_unlabelled_run_longer_than_the_run_end_is_a_crash_tail`, failed before).
+    `label_feed::tests::an_unlabelled_run_longer_than_the_run_end_is_stepped_as_a_tail`, failed before; named
+    `..._is_a_crash_tail` until 32c5018f: since item 626's review such a run inside a run of ticks is stepped as a tail
+    but is no crash's tail).
   - 2026-11-18 (item 322, second review M1): a short LV-03 stall has no stored label value; the replays step it
     because the worker's empty label frame leaves its tick stored (checked: the relabel and Explain already gave
     the online labels across a 3 s stall, `relabel::tests::a_short_stall_is_relabelled_as_the_online_classifier_labelled_it`
@@ -23877,14 +23908,27 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   re-derived and inserted, or derived from inputs the rewrite changes. Look in particular for a filter on the insert
   side (ownership, start inside a run, the tail cap) that has no matching filter on the delete side. Use
   `rg -n "DELETE FROM" crates/perfy-store/src` and `rg -n "owns\(" crates/perfy-collector/src`.
+  Check also a stored row that runs on past the re-derived range: deleted on an overlap alone, its seconds after the
+  last re-derived row of its key are lost when the next range is never re-derived.
+  Compare a row's end with the end of the range's last second (the last tick plus the label period, 1 s), never with the
+  last tick + 1 µs (`after_last`, `past`): a stored row ends one period after its last second, so a row whose last
+  second is the last tick has no second past the range.
 - **Prevention**: `relabel::delete_replaced_rows` (older rows by run; current rows only where a re-derived row of the
-  same key overlaps them), plus `relabel::Restarts` (BC-3721).
+  same key overlaps them; a current row with a second past the block's last tick, an end after that tick plus the label
+  period of 1 s, only where a re-derived row of its key also ends at or after its end, `KeySpans::reaches`, item 607's
+  later part and its correction; a current row that starts past the block only where a re-derived row of its key
+  contains it, item 626), plus `relabel::Restarts` (BC-3721).
 - **Regression test**: default tier.
   - perfy-collector `relabel::tests::a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows`, its first
     two cases (the 04:00 block's chunk moved, with the same version and with an upgrade at the restart). Both lost the
     restart's rows before the fix.
   - perfy-store `relabel::tests::a_current_row_that_no_row_of_the_rewrite_replaces_stays`: 6 rows deleted instead of 2
     before the fix.
+  - perfy-store `relabel::tests::a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays` (delete-1): 8
+    rows deleted and the run-on episode and session gone before the fix, 6 deleted and both kept after it. Item 607's
+    correction (rowdelete-1) adds a row that ends at the block's last tick + 1 s, replaced, and one that ends 1 µs after
+    the end of that second, kept: 6 rows deleted and the keys [1, 5, 6] kept with the old bound, 8 rows and [1, 6] with
+    the fix.
 - **Instances**:
   - item 607 (7b6a4c2b), 2026-12-23: `delete_rows_of_runs` from 70c8d158 (fixed). Checked and left alone: the numeric
     rollups (by series and day, written again only from rows that all decode), the label rollups (upsert), compaction
@@ -23894,6 +23938,24 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     older live row that the replay continued from a second it does not own was deleted with nothing in its place (a
     store aged by a later upgrade, a stop of the same build at a block boundary). Fixed at the source by the restart
     rule (BC-3721): older rows must still be deleted when the new rules write no row of their key.
+  - item 607's later part (8263dd12), 2026-12-28, from the security review of items 627, 626, 629 and 613 as integrated
+    (delete-1, Low), fixed: the current-version side of `relabel::delete_replaced_rows`. A live row that starts in a run
+    and runs on past the block and past the replayed rows of its key was deleted on the overlap alone. The replay's
+    later row of that key starts past the block and is not inserted, and the next block is current, so its later seconds
+    were in no row (a VRAM episode of 23:30 to 00:40 against a replayed 23:30 to 23:58: 42 minutes lost). It is now
+    kept, and its overlap is stored twice. Checked and left alone: older-version rows in a run that end past the block.
+    The live classifier ends them at the upgrade's restart, the seconds they cover past the block are older-version
+    seconds (the next block is pending too, so the new classifier decides them), and the replay's row runs through its
+    tail.
+  - item 607's correction (4757315f), 2026-12-29, from the security review of the fixes of items 626, 607 and 613
+    (rowdelete-1, Low; a regression of 8263dd12), fixed: `relabel::delete_replaced_rows_in_batches` compared the end of
+    a current row that starts in a run with `past`, the block's last tick + 1 µs, so a live row whose last second was
+    the block's last tick (a row open at the stop that ends the block's data, ending at that tick + 1 s) counted as
+    running on past the block and was kept beside a shorter replayed row of its key, its overlap stored twice. The bound
+    is now the end of the block's last second (the last tick, `past` less 1 µs, plus `relabel::LABEL_PERIOD_US`, 1 s,
+    which perfy-collector's `the_store_pins_the_collectors_label_group` ties to the label group's period). Checked and
+    left alone: the collector's restart rule already compares with `last + SECOND_US` (`Restarts::shown`), and the other
+    comparisons with `after_last` and `past` in perfy-store relabel.rs compare ticks or block ends, not row ends.
 
 ### BC-3721 A replay that rebuilds live-derived rows misses a live event that the stored rows show only indirectly
 
@@ -23910,22 +23972,63 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   (`rg -n "fn stop\(|\.finish\(" crates/perfy-collector/src`), list the live events that end or reset state
   (`Online::end_input`, `Online::rebind`, `Online::restart`, a new inventory, a configuration reload). Check how the
   replay sees each one. An event it sees through one signal only is an instance wherever that signal can be absent.
-- **Prevention**: `relabel::Restarts` reads a stop from the stored rows (two rows of one key split within its merge gap
-  across a gap of the stepped seconds), and `Replay::step` ends the rows there. The rows are read once per plan
-  (`relabel::row_spans`, end index, at most `ROW_SPANS_MAX` per table).
+- **Prevention**: `relabel::Restarts` reads a stop from the stored rows: two rows of one key split within its merge gap
+  across a gap of the stepped seconds (split episodes alone show an engine restart, BC-3730), or a gap right after a
+  crash's tail (`label_feed`). A crash's tail is read only where it ended its run of ticks or the data
+  (`label_feed::Fed::crash`); a tail cut by its length inside a run of ticks is a queue drop (item 626's review). A row
+  across the gap, stored or held open by the online classifier (BC-3850), overrules the splits: an episode across it
+  means no restart, a session across it means no stop.
+  `Replay::step` ends the rows there. The rows are read once per plan (`relabel::row_spans`, end index, at most
+  `ROW_SPANS_MAX` per table). For the restarts the rows do not show, perfy-store `relabel::delete_replaced_rows`
+  replaces a current-version row past the block that a rewritten row of its key contains (item 626).
 - **Regression test**: default tier.
   - perfy-collector `relabel::tests::a_relabel_after_a_restart_at_the_block_boundary_keeps_the_live_rows` (6 cases, 4
     failed before) and `the_stored_rows_show_a_stop_where_one_key_is_split_within_its_merge_gap`.
-  - perfy-store `relabel::tests::the_row_spans_*` (3 tests).
+  - Item 626: `a_relabel_after_a_crash_at_the_block_boundary_stores_no_row_twice` (since item 626's review it asserts
+    the added rows' exact ends), `a_short_switch_of_workload_after_a_gap_is_not_a_stop`,
+    `a_relabel_after_an_engine_restart_without_a_gap_past_the_block_stores_no_row_twice`,
+    `a_relabel_past_the_row_bound_stores_no_row_twice` and
+    `a_row_across_a_gap_shows_that_the_classifier_went_on_and_a_crash_tail_a_stop`.
+  - Item 626's review: `a_long_drop_inside_a_run_of_ticks_is_not_a_stop`,
+    `label_feed::tests::only_a_tail_that_ends_its_run_of_ticks_may_be_a_crash`, and
+    `a_missing_label_block_does_not_widen_the_row_delete`, which now covers current-version rows past a gone block.
+  - perfy-store `relabel::tests::the_row_spans_*` (3 tests) and
+    `a_current_row_past_the_block_that_a_rewritten_row_contains_is_replaced`.
 - **Instances**:
   - item 607 (d2cbf427), 2026-12-23, fixed: `Replay::step`'s restart rule only fired on a version change.
-  - Left, documented in analytics.md section 11.3:
-    - a crash restart (no row ends at the stop);
-    - `Online::rebind` and `Online::restart` (no gap);
-    - a stop after which no row of the same key began within the merge gap;
-    - rows past the bound.
+  - item 627 (34fd80e5), 2026-12-28, fixed: `Restarts::between` read every split as a collector stop, so an engine
+    restart at a gap of dropped seconds ended the replay's session (live session cut at the gap next to a current
+    block), and two gaps within one merge gap of a stop both read as stops. Regression tests:
+    `an_engine_restart_at_a_gap_of_dropped_seconds_keeps_the_live_session`,
+    `a_relabel_after_a_restart_and_a_drop_within_the_merge_gap_keeps_the_live_rows`,
+    `the_stored_rows_tell_an_engine_restart_from_a_stop_and_show_each_at_one_gap`.
+  - item 626 (6aa53f4d), 2026-12-28, fixed:
+    - a crash restart: the replay now reads it from the crash's tail;
+    - a short switch of workload after a gap was read as a stop: an episode across the gap now overrules it;
+    - `Worker::restart` and `Worker::rebind` without a gap past the block, and rows past the bound: the contained delete
+      removes the doubled row.
+  - item 626's review (245956b2), 2026-12-28, fixed: the crash-tail rule fired after a RUN_END cut inside a run of ticks
+    (cold classifier after a long online drop, BC-3730); documented: the added crash episodes end at the crash's last
+    stored second, the session at its last labelled one; TM-93, analytics.md and the store comment corrected to the
+    past-block delete scope.
+  - item 627's review (aa2b2573), 2026-12-28, documented: the label cost of an engine restart the rows do not show (warm
+    replay classifier where the online one restarted cold: up to 300 s, VRAM baselines for the process's run), also at a
+    gap with no episode open; TM-93's 'nothing stored twice' qualified.
+  - Left, documented in analytics.md section 11.3 with their cost:
+    - an online row past the block that ends after the replay's row: stored twice up to that end (next step
+      next step 668);
+    - a stop that no row shows: rows joined across the stop, and labels of a warm classifier;
+    - a drop at the end of a run before a gap of the ticks, or a switch of workload with no episode across the gap: read
+      as a stop, labels of a cold classifier;
+    - a row ended before an earlier gap within the merge gap of a stop: a row cut;
+    - a long drop's 2 look-ahead seconds: episodes open there 2 s longer than online.
   - Checked and left: Explain's recompute (recompute.rs) labels seconds and writes no rows; a gap already resets its
-    per-second state.
+    per-second state. BC-3720 checked for item 626's delete: every row it deletes lies inside a row that the same
+    transaction inserts.
+  - item 626 (4afbbfcb), 2026-12-28, from the security review of items 627, 626, 629 and 613 as integrated (restarts-1,
+    Low), fixed: the crash-tail rule read a stop wherever no stored row was across the gap, but the online classifier
+    stores a row only when it ends, so a row it held open across the gap was cut there; a row held open now counts as
+    across (BC-3850).
 
 ### BC-3723 A store statement run once per item of an unbounded list, each searching a range of a table kept forever
 
@@ -23943,14 +24046,21 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `.execute(|.query(|.query_row(|.query_map(`. For each statement in a loop, check that the list is bounded (series,
   groups, a fixed list) or that the statement is a primary-key lookup. A range search per item of an unbounded list is
   an instance. In memory, look for `.iter().any(` over a list tested for each element of another list.
+  In memory, look also for a `partition_point` followed by `.take_while(..).any(..)` or a loop over the range it finds,
+  run once per step or per query: the binary search bounds only where the scan starts.
 - **Prevention**: search the table once over the union range, test the items in memory with binary searches over
   sorted, joined ranges, then act by id. Or bound the list and refuse a longer one. State the cost in the function's
   comment as rows read per call.
-- **Regression test**: default tier, perfy-store `relabel::tests`:
-  - `a_rewrite_of_many_runs_reads_each_row_once` (720 runs: 6,004 reads, against about 1.3e7 computed for the per-run
-    delete);
-  - `the_single_search_deletes_the_rows_of_the_per_run_delete` (a 300-case differential test against the old SQL);
-  - `the_runs_are_searched_in_any_order_and_overlap`.
+- **Regression test**: default tier.
+  - perfy-store `relabel::tests`:
+    - `a_rewrite_of_many_runs_reads_each_row_once` (720 runs: 6,004 reads, against about 1.3e7 computed for the per-run
+      delete);
+    - `the_single_search_deletes_the_rows_of_the_per_run_delete` (a 300-case differential test against the old SQL);
+    - `the_runs_are_searched_in_any_order_and_overlap`.
+  - perfy-collector `relabel::tests` (item 629):
+    - `a_plan_over_dense_ticks_beside_many_rows_reads_a_bounded_number_of_values_per_gap` (901 gaps: 92 values read per
+      gap, against 100,000 with the per-gap scan);
+    - `the_restart_rule_answers_each_gap_as_the_scan_did` (3,000 seeded cases of 32 gaps against the old scan).
 - **Instances**:
   - item 614 (cd27f0d7), 2026-12-23, fixed: `relabel::delete_replaced_rows`, and `relabel::apply`'s check that each
     rewrite row starts in a run (every run tested for each row).
@@ -23961,7 +24071,8 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - `migrate`, `proc_jobs`, `retention`, `writer`, `catalogue` and `proc_catalogue` loop over id or primary-key
       lookups;
     - `relabel::row_spans` (d2cbf427) runs one search per table per plan.
-  - Checked and left in perfy-collector: `Replay::owns` and `Restarts::between` use binary searches.
+  - Checked and left in perfy-collector: `Replay::owns` uses binary searches. `Restarts::between`, listed here before
+    item 629, used one only to find where its scan of each gap began.
   - item 628 (cbfb8348, then bb905dcf after its review), 2026-12-28: the single search of
     `relabel::delete_replaced_rows` is kept and now reads the end index in batches of 4,096 rows, each index entry at
     most once (BC-3746); `the_single_search_deletes_the_rows_of_the_per_run_delete` runs it in random batches of 1, 2,
@@ -23971,6 +24082,126 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     batch of item 628's `relabel::delete_replaced_rows` into a full scan and sort, (rows / 4,096) scans in one
     transaction on the writer thread (12.8 s at 10^6 rows against 0.84 s for item 614's single search under the same
     statistic); `db::schema_objects` skips every `sqlite_%` object, so the open accepts such a file.
+  - item 629 (d247c7f7), 2026-12-28, fixed: perfy-collector `relabel::Restarts::between` scanned every stored start in
+    [next, last + 1 s + merge gap] at each gap of the stepped seconds. That is up to 131,072 rows per gap, and a gap at
+    every step on dense sub-second ticks: about 100 s of CPU per plan (estimated by the review). Each gap now takes two
+    binary searches and a maximum-tree query over arrays built once per plan.
+
+### BC-3730 A signal inferred from stored rows attributed to the wrong live event or to several gaps
+
+- **Class**: a replay infers a live event from an indirect signal (two rows of one key split within the merge gap, or a
+  crash's tail) and applies the strongest event that could cause it (a collector stop, which also ends the session and
+  the classifier state). A weaker event gives the same signal: an engine restart that ends only the episodes, or a queue
+  drop inside a run of ticks that the feed cut by its length. An ambiguous position does too (any gap between the two
+  rows). The replay then ends state the live process kept, or ends it once per candidate gap.
+- **Seen in**: the security review of items 607 and 614 (relabel-1, Low), 2026-12-23: perfy-collector
+  `relabel::Restarts::between` and `Replay::step` (d2cbf427). Item 626's review (626-correctness-1, 626-robustness-2,
+  Minor), 2026-12-28: `Replay::after_tail` (6aa53f4d).
+- **Search**: for each inference from stored rows or from the feed (`rg -n "fn between|Restarts|fn
+  stop\(|after_tail|look_ahead" crates/perfy-collector/src`), list every live event that produces the same signal and
+  what each one ends (episodes, session, engine state). Check that the replay applies only what every such event has in
+  common, and that one signal fires at one position only.
+- **Prevention**: classify the signal by the table that shows it (sessions mean a stop, episodes alone mean an engine
+  restart), and attribute it to the first gap after the earlier row's end. Read a crash only from a tail that ended its
+  run of ticks (`label_feed::Fed::crash`), never from one cut by its length.
+- **Regression test**: default tier, perfy-collector:
+  - `relabel::tests::an_engine_restart_at_a_gap_of_dropped_seconds_keeps_the_live_session` (session cut before the fix);
+  - `a_relabel_after_a_restart_and_a_drop_within_the_merge_gap_keeps_the_live_rows` (5 of 6 cases failed without the end
+    bound);
+  - `the_stored_rows_tell_an_engine_restart_from_a_stop_and_show_each_at_one_gap`;
+  - `a_long_drop_inside_a_run_of_ticks_is_not_a_stop` (all 800 labels after the drop differed before the fix);
+  - `label_feed::tests::only_a_tail_that_ends_its_run_of_ticks_may_be_a_crash`.
+- **Instances**:
+  - item 627 (34fd80e5), 2026-12-28, fixed: `relabel::Restarts::between` and `Replay::step` (`Restart::Engine`,
+    `Replay::gap_after`).
+  - item 626's review (245956b2), 2026-12-28, fixed: a tail cut by `RUN_END_SECONDS` inside a run of ticks read as a
+    crash, so a cold classifier started after a long online drop.
+  - Left, documented in analytics.md section 11.3:
+    - an engine restart without a gap (rows merged, nothing lost; labels of a warm classifier);
+    - a row that ended before an earlier gap within its merge gap of a stop (stop applied at both gaps);
+    - the 2 look-ahead seconds of a long drop's tail (episodes 2 s longer, the 2 seconds before the drop settled with
+      more samples).
+  - item 626 (4afbbfcb), 2026-12-28, from the security review of items 627, 626, 629 and 613 as integrated (restarts-1,
+    Low), fixed: a drop of a run's last seconds before a stall of the ticks still read as a crash's tail, and so as a
+    stop, while the online classifier held a session open across the gap (VM, MEDIA, AI or BUILD, which do not pause the
+    relabel); a row held open now counts as across (BC-3850).
+
+### BC-3736 A memory bound stated for the elements a structure holds, while the structure takes more
+
+- **Class**: a document, comment or assertion states a bound in bytes as elements x element size (rows x row size,
+  samples x largest sample), but the code holds those elements in structures that take more for the whole operation.
+  Examples: a derived index kept beside them (hash maps of vectors per key, copies sorted another way), vectors grown by
+  doubling, a buffer reserved at a previous length, Arc reference counts, the slots of per-container vectors. The stated
+  figure is then below what the process holds, by a few per cent up to several times.
+- **Seen in**:
+  - The security review of items 607 and 614 (relabel-4, Info), 2026-12-23. `relabel::Restarts` held the sorted starts
+    (24 B per row), the latest ends (8 B per row) and a `HashMap<u64, Vec<i64>>` of ends per key: about 10 MiB at
+    ROW_SPANS_MAX for the whole replay. analytics.md section 11.3 and TM-93 stated "2 MiB per table", which was the size
+    of `row_spans`' result.
+  - The review of item 613 (613-correctness-1, 613-robustness-1, 613-tests-1, Low), 2026-12-28. The label-column bound
+    (25,228,800 bytes for 4 h, 1,837,105,152 at the tick cap) counted 12 bytes a sample. A `PackedColumn` also holds its
+    open interval's buffer, reserved at the previous interval's length and doubling (up to 24,554 bytes), 16 bytes of
+    Arc counts per frozen interval, and the slots of its frozen and bases vectors. 146 worst-case columns of 14,400
+    samples hold 26,999,488 bytes, 7 % above the stated maximum.
+- **Search**: `rg -n "MiB|bytes a row|bytes a sample|at most [0-9 ]+ bytes|_MAX\b" docs/design
+  docs/security/threat-model.md crates --glob '*.rs' --glob '*.md'`. For each bound stated in bytes, find the structures
+  that hold the elements and for how long. Check `HashMap<_, Vec<_>>`, `collect()` into a new layout, `sort` of a copy,
+  `Vec::with_capacity(previous.len())`, `Arc::from`, and push loops without a reserve. Compare with the structure's
+  capacity, not its length.
+- **Prevention**: state the bytes the kept structure takes (capacity x element size, per-container headers and per-key
+  containers included), as a const fn beside the figure with a compile-time assertion. Prefer flat sorted arrays of
+  exact capacity. Add a test that measures the structure's heap bytes (heap_bytes / held_bytes) at the bound and at its
+  worst-case fill pattern, against the stated figure.
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::the_restart_rule_holds_32_bytes_and_two_bits_a_row` (named `the_restart_rule_holds_32_bytes_a_row`
+  until item 613) and `relabel::tests::a_label_column_holds_at_most_its_stated_bytes_at_every_length`.
+- **Instances**:
+  - item 629 (d247c7f7), 2026-12-28, fixed: `relabel::Restarts`.
+  - item 613's review (09f2faff), 2026-12-28, fixed: the `relabel::LABEL_COLUMNS` bound, now
+    `relabel::label_columns_bytes_max` (28,945,376 bytes for 4 h, 1,848,567,904 at the cap).
+  - Checked and left: the label block's 19 bytes a tick behind relabel.rs's 39,108,660-byte figure are vectors of exact
+    capacity (for64 decode_rle and decode_for64 reserve n; versions and states collected from slices; vec![_; n]).
+  - item 613 (03ada859), 2026-12-29: the restart rule's rows restated with the presence bits of BC-3857, 32 bytes and
+    two bits a row, 2,113,536 bytes per table at `ROW_SPANS_MAX`; the asserted column bound is now 155,182,816 bytes for
+    a day block, the most a plan replays since the tick cap (BC-3856).
+
+### BC-3739 Per-tick state allocated for every entry of an uncapped stored list, where only a bounded subset is written
+
+- **Class**: a computation creates one container per entry of a list the store controls (catalogue series, entities)
+  before it knows which entries it will write, and grows each one per tick or sample. The memory is entries x ticks. A
+  crafted catalogue sets the number of entries, while the computation writes only a bounded subset. A stated memory
+  bound that leaves those containers out is the same class.
+- **Seen in**: the security review of the read-turn fixes (finding relabel-1, Low), 2026-12-23. perfy-collector
+  `relabel::plan_block_with` gave every label series of the catalogue a `PackedColumn` (`Replay::columns`), and
+  `record_label` pushed a sample into each per relabelled second. With 100,000 label series, a 4 h block's plan held at
+  least 1.44 GB. Item 604's 39,108,660-byte figure and TM-93 left the columns out; TM-93 called them per-slice state.
+- **Search**: `rg -n "\.series\s*\.iter\(\)\s*\.map\(" crates --glob '!*tests*'` and `rg -n
+  "PackedColumn::new\(\)|PackedColumn::unset" crates --glob '!*tests*'`. For each map or column set built from a
+  catalogue list, check that it is created when first written, or that its size is capped. Check also that the cap's
+  count is tied to the code that writes (a test deriving it from the writer's own binding, not a hand-written copy).
+- **Prevention**: create per-entry state at the first write (`entry().or_insert_with(|| PackedColumn::unset(count))`),
+  and treat an entry with no state as unset when it is consumed. State the bound as written entries x the per-entry
+  structure's bytes (BC-3736), with a compile-time assertion, and derive the entry count in a test from the code that
+  binds the entries.
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::the_label_columns_of_a_plan_are_those_of_the_series_it_writes`,
+  `a_plan_with_a_column_per_written_series_equals_the_plan_with_a_column_per_catalogue_series`,
+  `the_label_series_a_replay_can_write_are_the_stated_column_bound` (since item 613's review it takes the binding from
+  `record::bind` and checks every stored resource kind is in it).
+- **Instances**:
+  - item 613 (5e303bc8), 2026-12-28, fixed: `relabel::plan_block_with` / `Replay::columns`.
+  - item 613's review (09f2faff), 2026-12-28, fixed: the column-count test now uses the engine's binding.
+  - Checked and left: perfy-store `open_block` push creates a column when a series is first written (the right shape).
+  - Checked and left: the catalogue reads of advice_cmd, compare_cmd, timeline, query, recompute and workload_cmd hold
+    one entry per series and nothing per tick.
+  - item 613 (03ada859), 2026-12-29, from the security review of items 627, 626, 629 and 613 as integrated (columns-2,
+    confirmed Low, predating item 613), fixed: the rewrite held one new chunk per catalogued label series whose chunk
+    changed until the writer applied it, uncapped (about 110 MB for 10,000 crafted series, estimated); the plan now
+    counts the chunks' bytes with their slots and refuses one past `relabel::REWRITE_CHUNKS_HELD` (32 MiB). The review
+    of 03ada859 (32c5018f) made `relabel::tests::a_plan_whose_new_label_chunks_exceed_their_bound_keeps_its_labels`
+    count the chunks' bytes, not only the slots: 37,800 bytes for 100 crafted series, 0 with the bytes left out of the
+    count. Left: each catalogued label series' catalogue entry, id and batch slot (about 250-300 bytes, estimated; next
+    step 674).
 
 ### BC-3745 A stored text read whole before its length is checked
 
@@ -24356,9 +24587,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     - `service.rs` and `main.rs` list PresentMon with a reason in every case (#181).
     - The agent sources of a console host without `--pipe`: no window can connect to it.
     - `Unlisted::NoAgent` is said only with the status's `no_agent_in_session` flag.
-  - Open (next step 640), from item 619's review: `perfy report` and `perfy report --hardware` choose
-    their session with `ui::local::agent_session_now()`, never `AgentSession::ConsoleHost`, so against a console host of
-    another source their support rows still read a missing broker entry as not installed.
+  - item 647's review (e683f242), 2026-12-29, fixed (next step 640): `perfy report --hardware` and `perfy report` take
+    their session through `ui::app::for_endpoint`, `AgentSession::ConsoleHost` on a console host's pipe, so against a
+    console host of another source the hardware report's support rows read a missing broker entry as the window does.
 
 ### BC-3787 A reason code worded with one producer's meaning while another state sends the same code
 
@@ -24489,9 +24720,9 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     Settings' History intro, the Frame timing sentence.
   - Checked and left: generic "the service" texts (waiting for the service's status, older-service sentences), where the
     console host stands in for the service's collector.
-  - Open (next step 640), from item 619's review: the CLI reports run against a console host's pipe
-    take the session from `ui::local::agent_session_now()`, so their no-agent line gives the installed agent's words,
-    not the console host's command.
+  - item 647's review (e683f242), 2026-12-29, fixed (next step 640): the CLI reports take their session through
+    `ui::app::for_endpoint`, so on a console host's pipe their no-agent line gives the console host's command (perfy
+    `report` `os_a_replayed_week_gives_the_report_golden_through_the_pipe`, golden report-replayed-week.md).
 
 ### BC-3794 An accessible name that differs from what the screen shows, or names nothing
 
@@ -24828,6 +25059,232 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     run under the pointer (`context::hover_text`), and on its Workload lane the session in its click line, not the
     merged segment.
 
+### BC-3850 Reading "no stored row" as "no row" while the online classifier still holds rows open
+
+- **Class**: a rule infers what the online classifier did from the stored episodes and sessions, and treats a missing
+  stored row as a missing row. The online classifier writes a row only when it ends, so the rows it holds open are not
+  stored yet. A store write still waiting in the writer's queue is missing in the same way.
+- **Seen in**: the security review of items 627, 626, 629 and 613 as integrated on int/batch26 (restarts-1, Low),
+  2026-12-28: perfy-collector `relabel::Restarts::shown` (item 626, 6aa53f4d). A gap right after a crash's tail read as
+  a stop unless a stored row was across it. A session open from a block whose `label.version` chunk had been moved,
+  through two seconds the online queue dropped and a stall of the ticks past the block, was cut at the gap, and the plan
+  completed instead of returning NotReady. The live row was later deleted by the rewrite or stored beside the cut row.
+  On the service this happens under a session that does not pause the relabel (VM, MEDIA, AI or BUILD).
+- **Search**: readers of stored rows that decide something from a row's absence: `rg -n
+  "row_spans|labels::sessions\(|labels::episodes\(|longest_sessions" crates --glob '!*_tests.rs'`. For each one, ask
+  whether a row the online classifier still holds open (`LiveLoad::open_rows`) or a row still queued to the writer would
+  change the answer.
+- **Prevention**: count the rows the online classifier holds open (`relabel_worker::LiveLoad::note_open_starts` and
+  `open_rows`), only those that start after the stored data the process started with (BC-3861). Read that note, then
+  flush the writer, then open the read view, so every live row is seen either as stored or as open. The flush runs
+  without the relabel's read turn and with a bounded wait for room in the queue (BC-2203).
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait`,
+  `relabel::tests::a_row_held_open_since_the_last_second_before_the_gap_is_across_it`,
+  `relabel::tests::the_online_classifier_notes_the_rows_it_holds_open_until_it_stores_them`,
+  `relabel_worker::tests::the_worker_reads_the_rows_held_open_before_it_flushes_the_writer`,
+  `relabel_worker::tests::a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient`.
+- **Instances**:
+  - item 626 (4afbbfcb), 2026-12-28, fixed: `relabel::Restarts::shown` (crash tail), through `Host::open_rows`. Its
+    review (80abb895, 2026-12-29) added the worker-level test of the note-then-flush order, from `Worker::spawn` on; the
+    host's wiring is not tested (next step 673).
+  - Checked and left: the Timeline and Sessions replies (`sessions_wire`, `labels::sessions` and `labels::episodes`
+    through StoreView) only show stored rows and infer nothing from a missing row.
+  - Documented residual, left: the 24 h tail cap (analytics.md section 11.3, "a row the live classifier still runs is
+    stored again by it when it ends"). It belongs to the same class; the open rows could now detect it (next step
+    next step 672).
+  - item 626's fourth and fifth reviews (85771d03, 9f25982b), 2026-12-29, applies: a row the online classifier holds
+    open counts only when it starts after the analysed group's last stored tick when the process started
+    (`relabel_worker::stored_floor`, BC-3861), the floor applied to every open episode start before the earliest is
+    taken (`LiveLoad::note_open_starts`, BC-3862). With the wall clock behind the stored records at the start, a row
+    held open from before them had hidden every stop and engine restart of the stored runs.
+
+### BC-3856 A worst-case memory figure stated at a store-controlled cap, neither capped nor compared with DEC-81
+
+- **Class**: a document, comment or compile-time assertion states the memory a computation holds at a count that the
+  store controls (a tick cap, a number of series), but nothing caps the count at what an honest store holds, and the
+  figure is not compared with the process budget (DEC-81, 100 MB). A damaged or crafted store then takes the process
+  past the budget while the figure reads as a bound. A comparison that adds up holdings that never coexist, or leaves
+  out some that do, is the same class.
+- **Seen in**: the security review of items 627, 626, 629 and 613 as integrated (columns-1, Medium, confirmed Low),
+  2026-12-28: perfy-collector `relabel::label_columns_bytes_max` asserted 1,848,567,904 bytes at the 2^20 tick cap of a
+  stored blob (item 613's review, 09f2faff), 18.5 times DEC-81 and 159 MB even at one byte a sample. TM-93 and
+  analytics.md section 14 stated it without a cap or a comparison with DEC-81.
+- **Search**: `rg -n 'MAX_CHUNK_SAMPLES|tick cap|at the caps' crates/perfy-collector/src docs/security/threat-model.md`.
+  For each figure, check that the code caps the count at what an honest store holds, and that the documents compare the
+  figure with DEC-81 for the holdings that coexist (one phase at a time, not a sum of everything).
+- **Prevention**: cap the count at the honest maximum and refuse anything above it as a kept block; state the budget per
+  phase of coexisting holdings.
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::a_label_block_with_more_ticks_than_a_day_keeps_its_labels` (86,401 ticks refused, 86,400 planned as a
+  rewrite).
+- **Instances**:
+  - item 613 (03ada859), 2026-12-29, fixed: `relabel::plan_block_with` refuses a block of more than
+    `relabel::LABEL_BLOCK_TICKS` (86,400) ticks before its replay, as one that cannot be relabelled; the assertion
+    states 155,182,816 bytes for that day block, and TM-93 and analytics.md section 14 compare the figures with DEC-81.
+  - the review of 03ada859 (32c5018f), 2026-12-29, fixed: the first DEC-81 comparison summed holdings that never coexist
+    and left out the kept blocks and the block state; now about 268 MB during the replay and 248 MB after it (computed).
+  - Left: a block over the cap is decoded (up to 39,108,660 bytes of block state) before it is refused, held only until
+    then.
+
+### BC-3857 A sentinel value inside the domain of the values it stands beside
+
+- **Class**: a "none" is written as a value of the type that a real value can also take (`i64::MIN` for no start, or for
+  no lower bound), so a comparison cannot tell them apart: a real start at the sentinel reads as none, or a window that
+  excludes its opening drops a row that ends at the sentinel. An identity element of a max, or an inclusive lower bound,
+  is not this class.
+- **Seen in**: the security review of items 627, 626, 629 and 613 as integrated (restarts-1, Info), 2026-12-28:
+  perfy-collector `relabel::RowIndex::latest_start` (item 629, d247c7f7) used `i64::MIN` for "no start of the key within
+  the merge gap", so a gap whose next second is `i64::MIN`, which only the differential test's generator makes, found a
+  split at every row of its window (PERFY_TEST_SEED=3972056332599807392 PERFY_TEST_CASE=214599). The review of 03ada859
+  (613-correctness-1, Info), 2026-12-29: `Restarts::shown`'s `after` used `i64::MIN` for "no gap yet" in a window that
+  excludes its opening (item 627, 34fd80e5).
+- **Search**: `rg -n 'map_or\(i64::MIN|unwrap_or\(i64::MIN|vec!\[i64::MIN|= i64::MIN;' crates`. Separate an identity
+  element used in a max, or an inclusive lower bound (correct), from a "none" that a comparison can match or an
+  exclusive lower bound (wrong).
+- **Prevention**: an explicit absent value (an Option, or a presence bit).
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::a_row_without_a_later_start_of_its_key_is_told_from_one_at_the_earliest_time` and
+  `relabel::tests::a_row_that_ends_at_the_earliest_time_is_in_the_window_of_the_first_gap`.
+- **Instances**:
+  - item 613 (03ada859), 2026-12-29, fixed: the `RowIndex` leaves, now with a presence bit per tree node (32 bytes and
+    two bits a row).
+  - the review of 03ada859 (32c5018f), 2026-12-29, fixed: the window opening of `Restarts::shown` and of the reference
+    scan `restart_by_scan` (`RowIndex::split` takes `after: Option<i64>`).
+  - Checked and left (lines at 32c5018f):
+    - `analytics::NO_FLUSH`: in-process wall-clock times.
+    - Max identities: timeline.rs `done`, perfy-store relabel.rs `KeySpans`, event.rs `latest`, advice_reads.rs line
+      948.
+    - Inclusive lower bounds: jobs.rs lines 268 and 619, proc_jobs.rs line 48, query.rs line 605, label_rollup.rs lines
+      1550 and 1904, label_rollup_reference.rs line 221.
+    - Exclusive retention cutoffs where `i64::MIN` means "delete nothing", which is correct: jobs.rs lines 559 and 574.
+    - migrate.rs line 548: a saved `i64::MIN` is read back as "no position", so at worst one rescan from the start,
+      which rewrites nothing twice.
+    - schedule.rs line 86: a clock before 1970 that cannot be represented.
+    - perfy `ui/power.rs` line 486: bounds of a live ring's wall-clock ticks.
+    - Test files.
+
+### BC-3861 Live state of this process taken as lying on the stored timeline when the clock is behind the stored data
+
+- **Class**: a value that the current process derives from wall-clock ticks (the online classifier's open rows, its
+  labels) is combined with stored data as if it lay after that data. When the process starts with the clock behind the
+  last stored tick (a reset CMOS clock before Windows Time corrects it, a date set back), the assembler's monotonic rule
+  starts again in the new process. The writer refuses those ticks (sealed, or not after the open block's last tick), but
+  the online path has already used them, so the derived value starts before the stored data.
+- **Seen in**: item 626's fourth review, the security review of the fixes of items 626, 607 and 613 (openrows-1, Low),
+  2026-12-29: `relabel_worker::LiveLoad::open_rows` (4afbbfcb) returned open-row starts with no lower bound, and
+  `Restarts::across` counted such a row across every gap after its start. Every plan then answered `Restart::None` and
+  joined rows across crashes and restarts while the row stayed open.
+- **Search**: `rg -n "note_open|open_rows|online\.frame|LiveRing|record_episode|record_session"
+  crates/perfy-collector/src crates/perfy-store/src`. For each, check whether the value from the online path can begin
+  before the writer's refusal bound (`sealed_until`, the open block's last tick).
+- **Prevention**: read the analysed group's last stored tick when the process starts (`relabel_worker::stored_floor`),
+  and drop any live start at or before it before combining it with stored rows, and before reducing the starts to one
+  (BC-3862).
+- **Regression test**: default tier, perfy-collector
+  `relabel_worker::tests::an_open_row_that_starts_at_or_before_the_stored_data_does_not_count`,
+  `a_row_held_open_from_before_the_stored_data_does_not_keep_the_block_pending` and
+  `the_floor_is_the_open_blocks_last_tick_or_the_latest_time_when_the_seal_mark_cannot_be_read` (the open block's last
+  tick after a crash, and a sealed-until mark that cannot be read).
+- **Instances**:
+  - item 626's fourth review (85771d03), 2026-12-29, fixed: `LiveLoad::open_rows`, with the floor that host.rs reads
+    from the writer before its thread starts (`LiveLoad::with_floor`).
+  - item 626's fifth review (9f25982b), 2026-12-29, fixed: the floor is now applied to every open episode start before
+    the earliest is taken (`LiveLoad::note_open_starts`, BC-3862).
+  - Open (read in the code, not run; next step 676): the writer stores the online classifier's episodes
+    and sessions when they end with only `valid()` checked (`Writer::record_episode` and `record_session`, writer.rs).
+    In the same clock-behind case it stores rows over seconds whose ticks it refused, overlapping the stored rows of
+    those times. analytics.md section 11.3 lists this as open under BC-3861.
+  - Checked and left: the live ring and the window's live view get the refused frames too, but that is display only and
+    nothing is stored from it.
+
+### BC-3862 A filter applied after a reduction to one value drops the valid members with the excluded one
+
+- **Class**: a set of values is reduced to one (min, max, first) and a validity filter is then applied to that one
+  value. When it fails the filter, the members that would have passed are lost with it.
+- **Seen in**: item 626's fifth review (626-robustness-1, found by two lenses), 2026-12-29. The analytics thread noted
+  `open_starts().min()` and `LiveLoad::open_rows` applied the stored floor to that minimum (85771d03). An episode held
+  open from before the floor hid every episode opened after it.
+- **Search**: `rg -U "\.(min|max|next|first|last)\(\)\s*\.filter\(" crates` and reductions passed to a later filter in
+  another function, such as a note read back and then filtered.
+- **Prevention**: filter first, then reduce (`iter().filter(valid).min()`), or pass the whole set to the side that
+  filters.
+- **Regression test**: default tier, perfy-collector
+  `relabel_worker::tests::an_episode_held_from_before_the_stored_data_does_not_hide_one_opened_after_it`.
+- **Instances**:
+  - item 626's fifth review (9f25982b), 2026-12-29, fixed: `LiveLoad::note_open_starts`, called by the analytics
+    thread's `Worker::note_open`.
+  - Checked and left (lines at 9f25982b): rules.rs:4483, slots.rs:56, workload_render.rs:294, workload_cmd.rs:3082,
+    netpath.rs:74 and axis.rs:340 filter a value tied to its position on purpose; retention_tests.rs and
+    rmsdk_repair_tests.rs are tests.
+
+### BC-3864 A state recorded for several causes is explained to the reader with one of them
+
+- **Class**: a store record (here the "kept" record of a relabel block) is written by several failure paths (no stored
+  tick, input that does not decode, a label block too large to replay, a rewrite past its size cap, a panicked plan),
+  and the text read back from the record (Advice's Inputs line, doctor) names a single cause. The reader is told
+  something false for the other causes. It is BC-132's form (one message for several causes) where the record does not
+  keep the cause.
+- **Seen in**: item 613 (refused-1 of the security review of the fixes of items 626, 607 and 613, Info, 2026-12-29): the
+  line said "their measurements are gone or unreadable" for blocks kept because of item 613's own size refusals, whose
+  measurements may be intact. It was first narrowed from "gone" to "gone or unreadable" in item 513 (513-correctness-3),
+  and still named one cause.
+- **Search**: each text built from a stored state or a count that several paths write: `relabel::inputs_text`, the
+  doctor Store section, Explain's "labelled by an older version" note. Compare the causes each path records with what
+  the text says.
+- **Prevention**: when the record does not keep the cause, the text names no cause and makes no promise about a log
+  unless the log keeps the cause as long as the text is shown (BC-3866), or the cause is stored and counted apart.
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::the_inputs_line_names_no_cause_for_the_seconds_it_keeps` and
+  `relabel_worker::tests::a_block_refused_for_its_size_is_kept_and_the_inputs_line_does_not_blame_the_measurements`
+  (nextest group live-f10d).
+- **Instances**:
+  - item 613 (22d982f2), 2026-12-29, fixed: `relabel::inputs_text` (the line and its comment), analytics.md section
+    11.3. Checked: no other text in crates says the measurements are gone; the audit files under docs/security/audits
+    quote the old wording as history and are left.
+  - item 613's review (ac65f28a), 2026-12-29: the clause is now "(Perfy could not redo them)", with no pointer to the
+    service log (BC-3866).
+
+### BC-3865 A documented memory bound called complete that leaves holdings out of its sums
+
+- **Class**: a worst-case sum ("each bounded and none growing with the store") is stated for a pass, but each phase
+  leaves out holdings that a damaged or tampered store can make larger than the whole sum (here per-row copies of a name
+  and the rows of a replay kept until its end). Of the family of BC-3736 (a figure that counted the samples alone) and
+  BC-3856, whose Class counts a comparison that leaves out coexisting holdings.
+- **Seen in**: item 613 (phases-1 of the security review of the fixes of items 626, 607 and 613, Low, 2026-12-29):
+  analytics.md section 14 and TM-93 gave 268 MB and 248 MB and left out the process rows of a slice (4.9 GB per block
+  with the image copies) and the replay's episodes and sessions (about 7.5 GB for 52 resources).
+- **Search**: each doc sentence that says "bounded", "none growing" or gives a sum of holdings (analytics.md section 14,
+  TM-93, the figures asserted in relabel.rs); for each phase, list what the code holds (vectors extended in a loop, a
+  clone per row, results filtered only after the loop) and compare it with the sum.
+- **Prevention**: a sum is stated as "of what the plan sizes by a cap of its own", and every other holding is named with
+  its figure or bounded in code; a per-row copy of a stored string uses a shared reference.
+- **Regression test**: none (documents). The bound is open (next step 677).
+- **Instances**:
+  - item 613 (22d982f2), 2026-12-29, stated in analytics.md section 14 and TM-93.
+  - Open (next step 677): share `ProcRowIn::image` per instance and keep the replay's episodes and
+    sessions at their emission only when they start at a relabelled second, with a cap on their top lists, then restate
+    the sums.
+
+### BC-3866 On-screen text that promises a record the code does not keep for as long as the text is shown
+
+- **Class**: a line shown over a long window (here 30 days) sends the reader to a record (the service log) that is
+  written once, is rate-limited, and is deleted sooner (14 daily files), or it names no place or actor for that record.
+- **Seen in**: item 613's review (613-correctness-1, 613-tests-1, 613-tests-2), 2026-12-29. The kept-seconds clause said
+  "the service log names why" (22d982f2).
+- **Search**: `rg -n "log names|see the (service )?log|in the log" crates/*/src`. For each, compare how long the text is
+  shown with when and how often the log line is written, the rate limit (20 per key per minute) and the log's retention
+  (MAX_FILES = 14). Also check that the text names the folder and who can open it (health.rs wording, W-13).
+- **Prevention**: point only to a record kept at least as long as the text is shown, with its full path and actor, or
+  store the cause with the state the text reads.
+- **Regression test**: default tier, perfy-collector
+  `relabel::tests::the_inputs_line_names_no_cause_for_the_seconds_it_keeps`.
+- **Instances**:
+  - item 613's review (ac65f28a), 2026-12-29, fixed: `relabel::inputs_text`.
+  - Open, older code (next step 678): the skipped-blocks clause in the same function, "(their relabel
+    kept failing; the service log names them)", gives no place or actor, and its skip warnings share the "relabel"
+    rate-limit key.
+
 ### BC-3875 A bound stated as a product with a factor the store sets without a cap
 
 - **Class**: a document or BOUND comment states a memory bound as "each read's bound times the series read" (or per
@@ -25043,3 +25500,79 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     reading of the agent's merged GPU detail (`source_names::vendor_parts`).
   - Checked and left: `Hung` and `Panicked`, which perfy-agent sends too (and perfy-broker `Hung` and `CrashLoop`), and
     the codes nothing produces, kept as received.
+
+### BC-3900 A status sent before the producer published its list, read as a complete list
+
+- **Class**: a server answers status requests as soon as its endpoint opens, with a placeholder (state Starting, empty
+  list) until its runtime publishes. A consumer reads a missing entry in that placeholder as a fact about the source:
+  "not installed", "not reported by this service", "0 of 0 sources Ok", "none reported" or "0 sources listed, all ok".
+  The text is false for the whole time before the first publication. A consumer that does not know which kind of
+  producer it talks to errs the other way: a console host started with `--source none` lists no source for good, and
+  a reader that takes its empty list for the placeholder says "not known yet" for good.
+- **Seen in**: the security review of item 619's service changes, 2026-12-28 (finding brokersrc-2, Low; it predates
+  item 619). perfy-collector `ipc::IpcServer::start_readers` starts with `HostView {state: Starting, providers: []}`,
+  and `host.rs` sets Running with the providers at its first publication. perfy `ui/support.rs` `got` and
+  `ui/pages/now/cards.rs` `absence_reason` passed the empty list to `source_names::unlisted`: after an upgrade, a
+  repair, a restart or a crash, Components said "Perfy's hardware sensors service is not installed ..." and Now said
+  "Hardware sensors service not installed" for up to one refresh, and `perfy report --hardware` copied those rows.
+  Review of item 647 (74eff604), 2026-12-29: About's Sources card said "0 of 0 sources Ok" and `perfy report`'s
+  appendix "Sources: none reported" for the same reply. Both reports took their session from `agent_session_now()`
+  alone (never `ConsoleHost`), so on a console host started with `--source none` a report said "not known yet" for good.
+- **Search**: `rg -n "unlisted\(|statuses.get\(|source_status\(|status.is_none\(\)|status.is_some\(\)"
+  crates/perfy/src` and `rg -n "sources.is_empty\(\)|sources.len\(\)|model.status" crates/perfy/src`. For each place
+  that words or acts on a missing entry or an empty list, check that a status for which `source_names::status_pending`
+  is true is treated as no status. `rg -n "agent_session_now\(\)" crates/perfy/src/cli`: each command on an endpoint
+  takes its session through `ui::app::for_endpoint`.
+- **Prevention**: `source_names::status_pending(state, listed, session)` is the one rule: only an empty list is
+  pending, in the Starting state, or in any state outside a console host's window. `support::Input::known_statuses`
+  gives the Components assessment and the report rows no statuses while it holds. Now's `absence_reason`, About's
+  `sources()` (`sensors::WAITING_FOR_STATUS`), `hwreport::status_pending` (`STATUS_PENDING`) and `report.rs`'s appendix
+  (`SOURCES_PENDING`) ask the same function. The CLI reports take their session from the endpoint as the window does
+  (`ui::app::for_endpoint`).
+- **Regression test**: default tier. perfy `ui_support`
+  `a_status_sent_while_the_service_starts_is_not_known_yet_on_every_row_in_both_themes` and
+  `a_starting_status_that_lists_sources_is_read_entry_by_entry_in_both_themes`; `ui_now`
+  `a_status_sent_while_the_service_starts_waits_for_the_service_in_both_themes`; `ui_sensors`
+  `a_status_sent_while_the_service_starts_waits_for_the_service_on_about_in_both_themes`; `hwreport`
+  `a_report_of_a_starting_service_says_its_status_is_not_known_yet` and `os_the_hardware_report_comes_through_the_pipe`
+  (a report on a `--source none` console host is not pending); `report`
+  `a_report_of_a_starting_service_says_its_sources_are_not_known_yet`;
+  `ui::source_names::tests::a_status_before_the_sources_are_published_is_pending`.
+- **Instances**:
+  - item 647 (74eff604), 2026-12-29, fixed: Components rows (`support::got`, `assess_one`), Now's lines
+    (`cards::absence_reason`), and the hardware report's summary and Sources cells.
+  - item 647's review (e683f242), 2026-12-29, fixed: About's Sources card (`sensors::sources`), `perfy report`'s
+    appendix (`report.rs`), and the session of both CLI reports (`hwreport::main`, `report::main` through
+    `ui::app::for_endpoint`). The rule now also reads a Starting status that lists sources entry by entry everywhere,
+    so Components no longer differs from Now, About and the report tables.
+  - Checked and left: `model::not_collected` (`None => self.status.is_some()`) would hide the rows of unlisted sources
+    if a Starting status lasted more than `tone::FIRST_READING_US` (10 s) after the connection. Showing them instead
+    would give "no reading for N s" warnings, so the fix is a choice between two texts.
+  - Checked and left: `tone::absence_tone` (weak for a missing entry) is correct for a pending status.
+  - Checked and left: the Start Perfy agent buttons of Now and About say "Starting: waiting for the service to list the
+    agent" while a start is pending.
+  - Checked and left: `components/reads.rs` `sources` shows nothing for unlisted sources, which is correct for a
+    pending status.
+  - Open (next step 681), from the security review of item 647 (finding status-2, Info;
+    it predates item 647): perfy `ui/model.rs` `Model::not_collected` reads a missing entry of a pending
+    status as not collected.
+
+### BC-3901 A registration placeholder published as a source's state before its first sample
+
+- **Class**: a source that already knows at construction that it cannot run (its factory failed, or a query failed) is
+  registered with the default status Ok. The runtime publishes that placeholder until the first sample replaces it, so
+  readers see the source as Ok for a moment.
+- **Seen in**: the security review of item 619's service changes, 2026-12-28 (finding brokersrc-3, Info).
+  perfy-collect `register.rs` set `SourceStatus::Ok` for every described provider, including `provider::Unstarted`,
+  whose `sample()` returns Unavailable on its first call. The first published statuses listed the broker's sources as
+  Ok before the service reached the broker.
+- **Search**: `rg -n "Unstarted::new|SourceStatus::Ok" crates/perfy-collect/src crates/perfy-collector/src`. For each
+  provider that knows its failure before sampling, check that `Provider::known_status` returns it.
+- **Prevention**: `Provider::known_status` (default `None`). `register()` gives a provider that returns `Some` that
+  status and does not schedule it.
+- **Regression test**: default tier, perfy-collect
+  `register::tests::an_unstarted_provider_starts_with_its_known_status_and_is_not_scheduled`.
+- **Instances**:
+  - item 647 (74eff604), 2026-12-29, fixed: `provider::Unstarted`, which covers the broker's unstarted sources, a
+    console host without `--broker-pipe`, and the factory failures of perfy-collector `runtime.rs`, `main.rs` and
+    `service.rs`.
