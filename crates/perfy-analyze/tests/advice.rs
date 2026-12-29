@@ -14,9 +14,10 @@ use perfy_analyze::advice::cause::EpisodeStats;
 use perfy_analyze::advice::date::Date;
 use perfy_analyze::advice::health::{DriveHealth, HealthReading};
 use perfy_analyze::advice::inputs::{
-    AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay, DriveWrites,
-    EpisodeDays, IgpuUse, LatestFill, LinkKind, LogDay, MemorySummary, NetworkSummary, NotRead,
-    PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog, WorkloadUse,
+    AC_WINDOW_ENTITY, AcPower, CommitDetail, CounterSpan, DiskProtocol, DiskSummary, DriveDay,
+    DriveWrites, EpisodeDays, IgpuUse, LatestFill, LinkKind, LogDay, MemorySummary, NetworkSummary,
+    NotRead, POWER_STATE_ENTITY, PowerLimitSummary, SocVoltageSummary, SystemEvent, SystemLog,
+    WorkloadUse,
 };
 use perfy_analyze::advice::power_settings::{PowerReading, PowerState};
 use perfy_analyze::advice::system_volume::DriveFree;
@@ -1564,9 +1565,12 @@ fn random_new_checks(rng: &mut Rng) -> (Vec<DriveHealth>, Option<PowerState>, Ve
 }
 
 /// Item 530 (BC-977): series of the day-0 inputs whose readings could not be read, of any series a rule looks for and
-/// of the drive models of the random drives, an empty entity, an absurd duration and a cause with markup included.
+/// of the drive models of the random drives, an empty entity, the entities of D13's and D18's `power.ac` reads, an
+/// absurd duration and a cause with markup included.
 fn random_not_read(rng: &mut Rng) -> Vec<NotRead> {
-    // Review 530: with the series that D12, D13, D14 and D18 read from it since.
+    // Review 530: with the series that D12, D13, D14 and D18 read from it since. Item 645 (BC-3881): D13 and D18 take
+    // a `power.ac` entry only with the entity of their own read (`AC_WINDOW_ENTITY`, `POWER_STATE_ENTITY`), so both
+    // are among the entities drawn.
     const METRICS: [&str; 20] = [
         "mem.commit",
         "mem.commit.limit",
@@ -1600,7 +1604,9 @@ fn random_not_read(rng: &mut Rng) -> Vec<NotRead> {
                     "WDC WD60EZAZ-00SF3B0".to_owned(),
                     "mem".to_owned(),
                     String::new(),
-                ][usize::try_from(rng.below(4)).unwrap_or(0)]
+                    AC_WINDOW_ENTITY.to_owned(),
+                    POWER_STATE_ENTITY.to_owned(),
+                ][usize::try_from(rng.below(6)).unwrap_or(0)]
                 .clone(),
                 seconds: SECONDS[usize::try_from(rng.below(4)).unwrap_or(0)],
                 cause: format!(
