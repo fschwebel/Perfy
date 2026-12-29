@@ -6487,6 +6487,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `perfy-wire` `MAX_*` list the collector truncates. Not instances: the Timeline's runs, episodes and sessions
   (time range, send a `*_left_out` count), `compare_cmd::MAX_UNITS` (equal-weight samples), Advice items (ranked
   first), `MAX_GAPS` (refuses).
+  For each list cut by `perfy_wire::advice::capped_keeping` (`advice_wire::inputs_lines`, `timeline_wire::kept_notes`),
+  check which unmarked lines come last: the cap leaves them out first, whatever their importance (item 559's review).
+  For each optional Inputs line, which the reply's cap cuts first, check whether an item's conclusion rests on its
+  caveat and whether that item states it among its first 15 evidence lines (BC-3818).
 - **Prevention**: a capped list states its ranking; when entries differ in importance, the cap keeps the most
   important first and fills the rest by recency (`perfy_model::change`).
 - **Regression test**: `perfy-collector`
@@ -6504,11 +6508,34 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     temperatures, the NVMe thermal-management time), before the D16 to D19 line, so two blocks that did not decode
     pushed the reply's last lines ("platform facts", and D16 to D19 with the blocks they could not read) past
     `MAX_INPUTS` (16). Fixed: one "samples not read, left out:" line for all of them; test
-    `advice_points_tests::the_inputs_lines_of_samples_not_read_leave_the_replys_last_line_in_place`. Open (next step
-    559): since item 597's review (7ff83d6c) the reply keeps in place its last line (D16 to D19) and the lines the
-    window reads back (`advice_wire::inputs_lines`, BC-3526) and leaves the others out from the last one back, the
-    platform facts line first among the paragraph's; whether to keep this cut or raise `MAX_INPUTS` (a wire change) is
-    left to decide.
+    `advice_points_tests::the_inputs_lines_of_samples_not_read_leave_the_replys_last_line_in_place`.
+  - item 559 (fe4b89b1), 2026-12-28: since item 597's review (7ff83d6c) the reply kept in place its last line (D16 to
+    D19) and the lines the window reads back (`advice_wire::inputs_lines`, BC-3526) and left the others out from the
+    last one back, the platform facts line first among the paragraph's. Fixed with no wire change (`MAX_INPUTS` stays
+    16): the line's text is one constant, `advice_cmd::PLATFORM_FACTS_LINE`, which `inputs_lines` also keeps in place.
+    Test: `ipc::advice_wire::tests::a_full_inputs_paragraph_keeps_its_platform_facts_and_only_optional_lines_are_cut`
+    (fails with the mark removed). Class search: the other cap through `perfy_wire::advice::capped_keeping`, the
+    Timeline reply's notes (`timeline_wire::kept_notes`), holds no fixed line other than the notes read back.
+  - item 559's review (d41aa4e3), 2026-12-28: fe4b89b1 kept the platform facts line, but `advice_cmd::evaluate_bounded`
+    wrote its optional lines early in the paragraph (the two stress-tool lines, D4's workload-labels line and the
+    stress-tool bound line after the memory line, the line of samples not read before the line of labels over the last
+    30 days, the workload notes after it). Since `capped_keeping` keeps the first unmarked lines, the cap cut the
+    cool-start clock, peak VRAM, parked flags, Windows game list and System log lines and kept the optional ones
+    (559-tests-1). Fixed: the optional lines are written just before the platform facts line, so the cut takes first the
+    events notes that are not read back, then the optional lines. Test:
+    `advice_points_tests::the_advice_reply_cuts_only_the_optional_inputs_lines` (fails without the fix). Open (next step
+    next step 653): the notes read back, which `advice_wire::reply` appends after the paragraph, keep their place
+    too, so the replayed week's 15 lines plus two such notes still lose the paragraph's last two required lines (the
+    rest of finding notes-1 of the security review of the advice track, 2026-12-23).
+  - item 611 (722a5477, then 201b6257 after its review), 2026-12-29, from finding inputs-1 of the security review of
+    items 611 and 559 (2026-12-28): with item 559's order the cap cut first the only lines that named H1-01's days left
+    out and D4's labels days left out, so a reply over the cap showed X.memory's typical daily peak, or its "No RAM
+    purchase" note, without its caveat. Fixed: X.memory and D4 state their caveats among their first evidence lines, the
+    peak minutes and seconds whose process rows did not read included (BC-3818); AI.vram and GAME.vram still name theirs
+    only in optional lines (next step 654).
+  - item 559 (5454eb7e), 2026-12-29, from finding inputs-2 of that review: past 14 kept lines `capped_keeping` fell back
+    to the plain cap, which kept the paragraph's first 15 lines and cut the lines kept last on purpose; it now keeps by
+    rank, then by position (BC-3822).
 
 ### BC-821 A string literal whose line continuation was lost, leaving a run of spaces in the text
 
@@ -7320,7 +7347,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `query::tests::a_query_names_its_parts_on_the_day_boundaries_it_read_by`, perfy-collector
     `advice_points_tests::h1_01_reads_a_moved_chunk_of_the_day_that_holds_a_rollup_mark_off_midnight_from_the_rollup`.
     The review fix (610-tests-1) makes H1-01's statements (advisor.md sections 12.2b and 12.5a, the doc comments of
-    `memory_need` and `query_known`) name the series whose moved block withholds the need (BC-3494).
+    `memory_need` and `query_known`) name the series whose moved block withheld the need (BC-3494); since item 611 such
+    a block leaves out only its UTC day.
 
 ### BC-978 A change ranked by its key alone, without its old value
 
@@ -13548,6 +13576,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `two_digits` (positive values, clamped), `recording::history_size` (sizes of 1 MB or more, a float exponent);
     widenings by a constant in screen points (`gaps::paint`, `b.max(a + 1.0)`, cut to the plot's rectangle: a gap
     far off the plot, where the point is lost, draws nothing).
+  - item 525 (0940cfc9), 2026-12-29, checked: a flat line on an axis that does not start at zero now reaches one least
+    step either side (`axis::least_reach`, BC-3844); at 1e30 the step is lost in rounding, `least_reach` gives no reach,
+    and this class's fixed bounds still apply (`bounds_of_no_height_at_their_magnitude_get_one` asserts it).
 
 ### BC-2963 A coalesced or dropped request leaves its owner pending
 
@@ -22134,7 +22165,20 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `an_undecodable_process_block_leaves_the_game_list_unread`),
   `a_read_error_of_the_labels_wins_over_their_days_left_out`, and perfy-analyze
   `rules::tests::d4_counts_the_high_seconds_whose_labels_were_left_out_in_the_label_shares`; the first four and the last
-  fail without their fix.
+  fail without their fix. Item 611: perfy-collector
+  `advice_points_tests::h1_01_sizes_the_need_from_the_other_days_and_names_the_day_of_a_moved_commit_chunk` (fails
+  without its fix), `h1_01_sizes_no_need_when_every_day_is_left_out`,
+  `h1_01_leaves_out_the_day_of_a_moved_commit_chunk`,
+  `h1_01_leaves_out_the_day_of_a_moved_total_chunk_of_a_day_with_commit_minutes`,
+  `h1_01_leaves_out_the_day_of_a_moved_available_chunk_of_a_day_with_commit_minutes`,
+  `h1_01_leaves_out_the_day_of_a_moved_ticks_row_of_the_memory_group` (which replace
+  `h1_01_withholds_the_need_for_a_moved_*`), `h1_01_leaves_out_the_day_whose_memory_rollup_does_not_decode` (which
+  replaces `h1_01_sizes_no_ram_need_from_a_day_whose_memory_rollup_does_not_decode`) and
+  perfy-analyze `words::tests::the_days_left_out_are_named_up_to_three` (722a5477); review fixes (c110286a):
+  `workload_cmd::tests::a_full_day_left_out_of_the_memory_need_still_leaves_out_the_short_days` and
+  `advice_points_tests::h1_01_does_not_blame_the_day_left_out_for_a_need_not_checked_for_a_stress_tool` (each fails
+  without its fix), `advice_points_tests::h1_01_names_the_two_days_left_out_of_a_need_sized_from_the_other_day` and
+  `workload_cmd::tests::the_part_of_a_need_sized_without_five_days_names_three_and_counts_the_others`.
 - **Instances**:
   - review of item 529 (6c4403ce), 2026-12-22: the GAME seconds (`workload_cmd::GameFold::read_day`,
     `headroom_and_game_seconds`), fixed: the day of such a block, in place or quarantined, is left out and named. This
@@ -22160,19 +22204,30 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the cause; `stress_hours` still fails its own 4 h unit).
   - Checked and left (each is one unit already): `stress_hours` (4 h block), the cross scan (per hour), the cool-start
     clock (per run), D6 and D16 (per disk), `nvme_temp_peaks` and `nvme_throttle` (per episode), the iGPU use (per
-    second). Checked and left, not one unit (item 610, 7f2211d8 and e0168d8a): H1-01's `memory_need`. One span not read
-    on any day of its 30 days gives no peaks for the whole window (`(None, ..)`). So one moved block of a series it
-    reads (a `mem.commit` block, or a `mem.total` or `mem.available` block of a day with `mem.commit` minutes) that
-    reads as not read withholds the RAM need while it lies in the window; its quarantine row stays until the history
-    retention deletes it. A moved block of another `mem.*` series (`mem.commit.limit`, `mem.pagefile.usage`) is not read
-    and withholds nothing. Leaving out only the days with a span could understate the need from the other days' peaks;
-    that choice is open (advisor.md sections 12.2b and 12.5a; next step 611).
+    second).
+  - item 611 (207055de, then c110286a after its review), 2026-12-28: H1-01's `workload_cmd::memory_need`. From item 557,
+    and as item 610 (7f2211d8, e0168d8a) stated, one span not read on any day of its 30 gave no peaks for the whole
+    window (`(None, ..)`), so one moved block of a series it reads (a `mem.commit` block, or a `mem.total` or
+    `mem.available` block of a day with `mem.commit` minutes) that read as not read withheld the RAM need while its
+    quarantine row lay in the window (until the history retention deletes it). Fixed: the UTC day of such a span is left
+    out (`MinutesRead::days_left_out`), the other days give the peaks, and the line of samples not read names the days
+    (at most three dates, then "and N more"; BC-820); with every day that holds memory data left out there is no need.
+    The need may be understated when the peak fell on a day left out; the Inputs line and advisor.md section 12.2b say
+    so. A moved block of another `mem.*` series still leaves out nothing. Review fixes (c110286a): a day left out counts
+    for the 60-minute day-length rule when its minutes read plus its minutes not read reach 60, so the short days are
+    still dropped and no need is sized from them alone (611-correctness-1); the line names the days as the cause of a
+    need not sized only when they are the cause (`MinutesRead::left_out_need`, 611-correctness-2).
   - item 617 (82dd7ff7), 2026-12-28, tests and documents, behaviour unchanged: H1-01's RAM need is also withheld by a
     moved ticks row of the memory group, which every read of a series of the group lists (`quarantine::raw_blocks_of`),
     where its block reads as not read (from raw data, or where its day's rollup holds no sample over it); a ticks row of
     a day rolled up while it decoded, a ticks row of another group and a `mem.total` chunk of a day without `mem.commit`
     minutes withhold nothing. `advice_points_tests::h1_01_withholds_the_need_for_a_moved_*` and
-    `h1_01_sizes_the_need_with_a_moved_*` pin each case (next step 611 holds the decision).
+    `h1_01_sizes_the_need_with_a_moved_*` pin each case. Item 611 then made each row that withheld the need leave out
+    only its UTC day (those tests are now `h1_01_leaves_out_the_day_of_a_moved_*`).
+  - item 611 (722a5477, then 201b6257 after its review), 2026-12-29: the days that H1-01 leaves out of its memory peaks
+    and D4 out of its workload labels are also stated in X.memory's and D4's own evidence, among their first lines,
+    since the reply's cap cuts first the Inputs lines that name them (BC-3818); `rules::D4_LABELS_MISSING` now reads
+    "(not read)", no longer "(not read, named in the inputs)".
 
 ### BC-3496 A read that holds every row of its range before it decodes them
 
@@ -22561,6 +22616,10 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     cut with `perfy_wire::advice::capped`, which left out the events notes first.
   - Checked and left (item 597's review): the Sessions notes hold at most 4 of their 8; Compare's not-checked lines have
     no reader that parses them.
+  - item 559 (5454eb7e), 2026-12-29, fixed, from finding inputs-2 of the security review of items 611 and 559
+    (2026-12-28): a stored text with line breaks made Inputs lines of its own, which could copy a note read back
+    (BC-3821); `is_merged_runs_note` found its words anywhere in a line, so a line quoting them was kept as read back
+    (BC-3823); past 14 kept lines `capped_keeping` cut the lines read back (BC-3822).
 
 ### BC-3527 A note the window reads is cut at the line cap
 
@@ -24379,6 +24438,106 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the live line's two nodes, the developer pipe box, the settings-file node, the CCD clock cell.
   - item 623's review (3c95cef1), 2026-12-28: tests added for the legend and picker scroll bars, whose names
     `widgets::name_scroll_bars` finds through egui 0.37's bar ids.
+  - item 623 (af6d88c9), 2026-12-28, fixed: the accessible names of the Components rows' nodes and Now's Hardware
+    support notice named the components "Board sensors" and "Cooler" under the rows "BIOS and board" and "Cooling"; both
+    now take `Component::title`, the row's title (BC-3838).
+
+### BC-3818 A caveat that changes an item's conclusion written only in a line the reply's cap cuts first
+
+- **Class**: an evaluation writes a caveat that weakens an item's conclusion (a peak sized without some days or minutes,
+  a share without some labels) only in an optional Inputs line. Since item 559 the reply's cap of 16 Inputs lines cuts
+  those lines first, so a reply over the cap shows the conclusion without its caveat. A caveat repeated in the item but
+  placed late in its evidence list is cut the same way by the wire's cap of 16 evidence lines, which keeps the first 15
+  of a longer list.
+- **Seen in**: security review of items 611 and 559 (finding inputs-1), 2026-12-28, for H1-01's days left out (only in
+  `not_read_parts`) and D4's labels days left out (only in `labels_line`). Review of 722a5477, 2026-12-29: X.memory's
+  repeated line came after the peak line, 16th of 17 (611-correctness-1); the minutes of H1-01's peak walk and the
+  seconds of D4's whose process rows did not read were named only in optional lines (611-robustness-1).
+- **Search**: each optional line that `advice_cmd` writes just before `PLATFORM_FACTS_LINE` (`notes_lines`,
+  `not_read_parts`, `labels_line`, the stress-tool lines). For each one, check whether an item's conclusion depends on
+  it, whether that item states it in its own evidence, missing inputs or notes, and whether that line sits within the
+  first 15 entries of the item's longest evidence list.
+- **Prevention**: the item states the caveat in its own lists, among its first lines
+  (`workload_rules::memory_need_caveats` right after X.memory's first shortage line; D4's labels line at index 2 and its
+  unread-peak line right after its peak line). The fields are `WorkloadTelemetry::memory_need_days_left_out`,
+  `memory_need_minutes_unread`, `CommitDetail::labels_days_left_out` and `MemorySummary::peak_seconds_unreadable`. The
+  Inputs line still names the caveat, and ipc.md section 6.3 lists the caveats the items repeat.
+- **Regression test**: default tier, perfy-collector
+  `workload_cmd::tests::x_memory_states_the_day_left_out_of_a_sized_peak_when_the_reply_cuts_its_inputs_line`,
+  `x_memory_states_the_day_left_out_of_a_peak_not_known_when_the_reply_cuts_its_inputs_line`,
+  `x_memory_keeps_the_caveats_of_its_peak_when_the_wire_cuts_its_evidence`,
+  `x_memory_states_the_peak_minutes_whose_process_rows_did_not_read`,
+  `advice_points_tests::d4_states_the_day_its_labels_left_out_when_the_reply_cuts_its_inputs_line`,
+  `d4_states_the_peak_seconds_whose_process_rows_did_not_read`.
+- **Instances**:
+  - item 611 (722a5477), 2026-12-29, fixed: X.memory's days left out of the daily peaks; D4's labels days left out.
+  - item 611 (201b6257), 2026-12-29, fixed: X.memory's caveats moved ahead of the per-workload lines (review
+    611-correctness-1); the minutes of H1-01's peak walk whose process rows did not read, in X.memory, and the seconds
+    of D4's peak walk, in D4 (review 611-robustness-1); `D4_LABELS_MISSING` no longer says "named in the inputs" (review
+    611-tests-2).
+  - Open (next step 654): AI.vram (`ReadNotes::ai_not_read`, `ai_offload_not_read`) and GAME.vram
+    (`game_vram.not_read`, `game_vram.error`) session peaks, recorded in ipc.md section 6.3 and advisor.md (review
+    611-tests-1). Not checked item by item: "dedicated GPU memory during the AI sessions: N s"; the NVMe temperatures
+    and thermal-management time (X.nvme); the GAME seconds days left out (item 529); the monitors of the games'
+    displays; D4's labels read error text (its missing input says "(not read)").
+
+### BC-3821 Stored text written unescaped into a paragraph that is later split into lines
+
+- **Class**: a reply builds a paragraph with "\n" line ends, embeds stored text or read errors (a quarantine reason, a
+  series' name, an SQLite message that can quote the schema) without escaping, and then splits it with `str::lines` into
+  wire lines. A line break in the stored text makes lines of its own, which can copy a line that the cap keeps in place
+  or that a client reads back.
+- **Seen in**: finding inputs-2 of the security review of items 559 and 611 (predating them), 2026-12-28.
+  `advice_reads::spans` `cause_of`, then `UnreadSeconds::suffix`, `workload_cmd::not_read_parts` and the `({e})` read
+  errors of `advice_cmd` and `workload_cmd`, then `ipc::advice_wire::inputs_lines`.
+- **Search**: `rg -n '\.lines\(\)' crates/perfy-collector/src` for wire-bound splits, then every `({e})`, `({why})` and
+  `({cause})`, and every stored String written into the split text.
+- **Prevention**: escape stored text and errors where they enter such a paragraph (`advice_reads::said`,
+  `perfy_model::sanitize::text`), with a span's cause escaped where it is made. Escaping is idempotent, so escaping
+  again where the text is written is harmless.
+- **Regression test**: default tier, perfy-collector
+  `advice_points_tests::a_stored_reason_with_line_breaks_makes_no_inputs_line` and
+  `workload_cmd::tests::read_errors_with_line_breaks_stay_in_their_inputs_line`.
+- **Instances**:
+  - item 559 (5454eb7e), 2026-12-29, fixed: `advice_reads::spans` causes, `UnreadSeconds::add`, and the Inputs error
+    texts in `advice_cmd` and `workload_cmd`.
+  - Checked and left: `timeline::render_explain` escapes each line after splitting its text, and the span causes it
+    writes are escaped where they are made; the events notes are passed as separate lines and their reasons are fixed
+    DecodeError texts.
+
+### BC-3822 A keep-in-place cap that reverts to the plain cap when the marked lines overflow
+
+- **Class**: a capped list keeps marked lines in place, but when the marked lines exceed the room it falls back to
+  keeping the first N lines. The lines that were marked because they come last (a line kept last on purpose, notes a
+  client reads back) are then the first ones cut.
+- **Seen in**: finding inputs-2 of the security review of items 559 and 611, 2026-12-28.
+  `perfy_wire::advice::capped_keeping` (item 597) called `capped()` once 15 or more lines were kept.
+- **Search**: `rg -n 'capped_keeping|fn capped' crates`; for any cap with a keep set, check the path taken when the keep
+  set is larger than the room.
+- **Prevention**: rank the lines (`perfy_wire::advice::Keep`) and keep by rank then position on every path; state the
+  overflow bound in the document of the reply (ipc.md section 6.3).
+- **Regression test**: default tier, perfy-wire `advice::tests::too_many_marked_lines_keep_the_higher_rank`;
+  perfy-collector
+  `ipc::advice_wire::tests::more_kept_inputs_lines_than_the_room_keep_the_last_line_and_the_lines_read_back`.
+- **Instances**:
+  - item 559 (5454eb7e), 2026-12-29, fixed: `capped_keeping`, with both callers (`advice_wire::inputs_lines`,
+    `timeline_wire::kept_notes`) moved to ranks.
+
+### BC-3823 A read-back line recognised by words found anywhere in the line
+
+- **Class**: a predicate that tells a client which line to read back matches with `contains`. Any line quoting those
+  words, such as one that holds stored text, is taken as that note and kept or read back.
+- **Seen in**: finding inputs-2 of the security review of items 559 and 611, 2026-12-28.
+  `perfy_wire::timeline::is_merged_runs_note`, used by `is_read_back` and by `perfy export`.
+- **Search**: `rg -n 'contains\(' crates/perfy-wire/src` in the read-back predicates (`is_read_back`, `*_in_note`,
+  `*_in_line`).
+- **Prevention**: anchor the match at the start of the line, on the note's fixed structure (number, words, number,
+  words), as `count_before` and `relabel_share_in_line` do.
+- **Regression test**: default tier, perfy-wire `timeline::tests::a_line_quoting_the_merged_runs_words_is_not_the_note`.
+- **Instances**:
+  - item 559 (5454eb7e), 2026-12-29, fixed: `is_merged_runs_note`.
+  - Checked and left: `refused_events_in_note`, `capped_events_in_note` and `relabel_share_in_line` already match from
+    the line start.
 
 ### BC-3828 A hint that replaces the reason of a missing value, so the only step shown does not bring the value
 
@@ -24414,3 +24573,178 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     input ("No estimate for 5 min of it: ...") and the assumed supply with its `CHOOSE_LINK` side by side; Now's
     Frames tile (`strip.rs`), which keeps its Reason line.
   - Not checked: the cards' `NEEDS_AGENT` in `ui/pages/now/cards.rs` and `summary.rs`.
+
+### BC-3835 A remedy whose route one kind of account cannot complete, or whose promise its prerequisites do not keep
+
+- **Class**: an on-screen remedy or user document names a route (a Windows page, a dialog, a command) that works for
+  one kind of account and is disabled or refused for another (standard account or administrator). Or it names the
+  route without its steps or what follows. Or it promises a result that depends on a prerequisite the route does not
+  check: a setup box shown for either of two prerequisites, while the line needs one of them. Some readers then reach
+  a dead end or wait for readings that will never come.
+- **Seen in**: live text audit of 2026-12-23 (R-B-05, item 619): Components' "Modify for Perfy in Settings > Apps adds
+  it." The setup's maintenance page disables Change components for a standard account (DEC-194 item 10). The review of
+  item 619 then found the replacement texts promising the readings once the box was ticked. That box shows when PawnIO
+  or the SDK is found (PERFY_SENSORS_FOUND), and the setup sets PAWNIO_DIR only when PawnIO is present.
+- **Search**: `rg -n "Settings > Apps|Modify for Perfy|as administrator|Settings, Installation|go to Settings"` in
+  crates/perfy/src, installer/perfy.wxs, the setup texts of perfy-broker msi_lint, README.md and docs/install.md. For
+  each hit, check which accounts the route works for (the `AdminUser` conditions, `PerfyRefuseStandardUserChange`) and
+  that the place it names still holds the control. For each "will appear" or "adds this" promise, check the setup
+  conditions that gate it (PERFY_SENSORS_FOUND, SetPerfyPawnioDefault, SetPerfyRmsdkDefault).
+- **Prevention**: name a route every reader has: About, Installation, Change components, which asks Windows for an
+  administrator's approval. Give its steps and what follows. A route kept for one kind of account says so. Ask for the
+  line's own prerequisite first, and promise the readings or the line's reason (`support::READINGS_FOLLOW`).
+- **Regression test**: default tier.
+  - perfy `ui::support::tests::a_service_not_installed_sends_the_reader_to_change_components_on_about`
+  - `a_service_not_running_sends_the_reader_to_repair_from_about`
+  - `frame_timing_not_installed_sends_the_reader_to_change_components_on_about`
+  - `a_service_not_installed_asks_for_each_lines_own_prerequisite_first`
+  - `a_service_not_running_promises_the_readings_or_the_reason`
+  - `perfy::ui_support` `the_lines_of_a_part_not_installed_send_the_reader_to_change_components_on_about` and
+    `without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes`
+- **Instances**:
+  - item 619 (dee14573), 2026-12-28, fixed: the five texts in ui/support.rs.
+  - item 619's review (d46481dd), 2026-12-28, fixed: BROKER_MISSING and BROKER_MISSING_FOR_RMSDK now ask for PawnIO or
+    the SDK first. BROKER_FOR_* and both not-installed texts end with READINGS_FOLLOW. README.md's Modify and Uninstall
+    lines, and docs/install.md section 4 (Settings > Apps, Modify) and section 6 ("Settings, Installation"), now give
+    About, Installation, Change components.
+  - Checked and left: `source_names::REPAIR_PERFY`. Repair through Settings > Apps works for a standard account with no
+    administrator (DEC-194 item 10 exempts repair), and About's route would need one.
+  - Open (next step 650), installer code: PerfyRefuseStandardUserChange and
+    PerfyRefuseStandardUserUpgradeChange (perfy.wxs lines 321-322) and the maintenance page's IntroUser text (line
+    511) say "go to Settings and click Change components", which is stale because the button moved to About; the
+    first page's AMD SDK note (line 429; msi_lint rules.rs line 5350) gives Modify for Perfy in Settings > Apps; the
+    message of PerfyRefuseUnreconfiguredChange (line 323) names only that route.
+  - Open (next step 651): PAWNIO_MISSING's "installing PawnIO adds this", which is false when the
+    service was installed before PawnIO, since the box then has to be unticked and ticked again (docs/install.md
+    section 4).
+
+### BC-3838 One thing under several names across pages
+
+- **Class**: a component, source, measure, share or counted unit appears under one name on one page and another
+  elsewhere: in the visible text, an accessible name or a report. Or two pages derive one list under two rules. The
+  reader cannot tell it is the same thing, and a line that sends them to another page names something they will not
+  find there.
+- **Seen in**: the live text audit of 2026-12-23 (A-10, R-B-06, A-17, R-B-21, R-B-09, R-B-18).
+  - Now's notice said "Board sensors partial" and the Components nodes said "Cooler support", under the rows "BIOS and
+    board" and "Cooling".
+  - The Ryzen Master SDK appeared under three names, with two lists of what it reads.
+  - About used "Memory" beside "working set".
+  - The review of item 623: Compare counted "units" and showed "Unit length" under the row captioned "Sessions:". Its
+    runs-mode line asked for sessions on a disabled row. Now and Components left Tctl out of the SDK's list under two
+    different rules (freshness against PawnIO's status).
+- **Search**: `rg -n "fn title\(self\)" crates/perfy/src/ui`, then compare each match with the titles in
+  `pages::components::SECTIONS`. Also `rg -n "Monitoring SDK|\"Cooler\"|\"Board sensors\"|of the machine|\"unit|units\b"
+  crates/perfy/src/ui`. For each source, compare `source_names::component` and the support.rs constants with the name
+  and feeds in `SOURCES`. For each list shown on two pages, check that both use one predicate.
+- **Prevention**: derive each name and each rule from one place:
+  - `Component::title` equals the section title.
+  - The source's display name comes from `SOURCES`, and the list of what it reads from `source_names::rmsdk_reads`.
+  - The Tctl rule is `support::tctl_elsewhere` (`Support::tctl_elsewhere`).
+  - Compare's counts come from `units(n, runs)`.
+  - A test ties the places together.
+- **Regression test**: default tier.
+  - `components::tests::each_component_is_named_by_its_row_title`
+  - `ui_support` `each_component_the_now_line_names_is_a_components_row_title_in_both_themes`
+  - `source_names::tests::the_rmsdk_list_is_the_catalogues_and_its_sentences_use_its_display_name`
+  - `ui_now` `the_rmsdk_line_leaves_out_the_tctl_pawnio_gives_in_both_themes` and
+    `the_rmsdk_line_follows_components_rule_while_pawnio_tctl_is_stale_in_both_themes`
+  - `ui_compare` `the_runs_mode_asks_for_the_label_before_a_request_in_both_themes` and
+    `a_result_of_the_runs_mode_counts_runs_in_both_themes`
+- **Instances**:
+  - item 623 (af6d88c9), 2026-12-28, fixed: `Component::title`, `source_names::component("rmsdk")`, `RMSDK_MISSING`,
+    `BROKER_*_FOR_RMSDK`, `RMSDK_READS` and Now's `EXPECTED` rmsdk list, the cost card's "Memory" column, and
+    `health::collector_cpu_text`.
+  - item 623's review (6390421d), 2026-12-28, fixed: Compare's runs-mode line (`BEFORE_REQUEST_RUNS`), `units()`
+    (sessions or runs), "Unit length" changed to "Session length" or "Run length", and Now's Tctl predicate (now
+    `Support::tctl_elsewhere`).
+  - Checked and left:
+    - `ui::off`'s "Board sensors are off" names the PawnIO source, not the component.
+    - `RMSDK_AMD_CLIENT`'s "AMD's Ryzen Master notes" names another product.
+    - `model::Domain::title` ("Board and fans", "Cooler") names the Now cards and Measurements sections, a separate
+      grouping; renaming them needs its own decision (next step 652).
+
+### BC-3841 A lane fill with no legend entry of its own, while another entry shows the same swatch
+
+- **Class**: a lane draws a fill that has no legend entry of its own, while another legend entry shows the same swatch.
+  The reader then takes one state for the other.
+- **Seen in**: item 594, 2026-12-23, in the gallery's not-read scenes read by eye (fixed 2026-12-28). The Not recorded
+  gap's diagonal hatch is the Capped swatch, and it had no entry on Bottlenecks or in Measurements' lanes legend.
+- **Search**: for each fill a lane draws (`Fill::Hatched`, `Fill::Solid` of a state colour), check that the legend
+  lists it, and that no two entries share a swatch without naming the lane they are drawn in.
+- **Prevention**: one fill function used by both the lane and the legend entries (`gap_fill_in`). An entry whose
+  accessible text names its lane ("hatched, in the Not recorded lane", "hatched, in the Limited by lane"). ui.md
+  describes how each page draws short not-read spans by the code that draws them: Measurements by `context::by_column`
+  (point-wide columns), Bottlenecks one segment per span, per second.
+- **Regression test**: default tier, perfy `ui_timeline` `the_legend_names_the_colours_of_the_lanes_in_both_themes`,
+  `without_a_filter_the_uncovered_time_is_still_not_recorded_in_both_themes`,
+  `a_workload_filter_draws_its_other_time_as_filtered_out_in_both_themes`; `ui_history_lanes`
+  `the_legend_names_the_hatch_of_the_not_recorded_lane_in_both_themes`.
+- **Instances**:
+  - item 594 (f640a7d0, ui.md wording corrected in d04a29ad), 2026-12-28, fixed: the Not recorded hatch on Bottlenecks
+    and in Measurements' lanes legend.
+  - Checked: Not read has an entry on Bottlenecks and in-lane text on both pages; Filtered out has its own entry.
+
+### BC-3844 A flat line's automatic bounds left to egui_plot's widening by the time span
+
+- **Class**: a rule that gives automatic value bounds a tight reach (item 314's two marks of the unit's least step) is
+  skipped or misapplied for a line of no height. egui_plot widens such a range to the time span, so the line is drawn
+  far from its value on marks that name no reading: a flat 1.200 V over 15 minutes was drawn between about -449 and
+  451 V, with marks at -250, 0 and 250 V. A variant: the test for whether a value is on the step's grid uses a
+  tolerance finer than the precision of the f32 the value is stored in. A stored 1.2 V (1.2000000477) then counts as
+  off the grid, and its flat line sits on the plot's bottom or top edge instead of in the middle.
+- **Seen in**: 2026-12-20, item 314 (noted). Fixed in item 525, 2026-12-29. The f32 tolerance was found by its review
+  the same day.
+- **Search**: every automatic-bounds path of an egui_plot plot (`rg -n "include_y|set_auto_bounds|Plot::new"
+  crates/perfy/src`), and every condition that tests the shown bounds (`chart::shown_bounds`) before reaching values
+  (`least_marks(...) < 2`). Can the drawn values be flat, and does the shown range then come from egui_plot's widening
+  rather than from the data? Also, every grid or equality tolerance applied to values read from f32 storage
+  (`rg -n "1e-9|1e-12" crates/perfy/src/ui`): it must be at least an f32 epsilon of the magnitude. Checked 2026-12-28:
+  the per-core plot in cpu.rs has fixed bounds (0 to 100). Checked 2026-12-29: the other 1e-9 tolerances in axis.rs
+  act on egui_plot marks or the test-only `honest` check, and temperature bounds use multiples of 5, which f32 holds
+  exactly.
+- **Prevention**: `chart::value_bounds` asks `axis::least_reach` for a flat line on an axis that does not start at
+  zero. `least_reach` gives a value on a multiple one step either side, and counts a value as on a multiple within
+  `f64::from(f32::EPSILON)` of its magnitude. A magnitude where a step is lost in rounding (1e30) keeps BC-2962's
+  fixed bounds.
+- **Regression test**: default tier, perfy `ui::pages::history::chart::tests`
+  `a_flat_line_reaches_a_step_either_side_of_its_value`, `a_flat_voltage_is_marked_at_its_own_value`,
+  `a_stored_flat_voltage_is_drawn_in_the_middle_of_the_plot`; `ui::pages::history::axis::tests`
+  `the_reach_is_the_multiples_around_the_values_and_a_step_either_side_of_one_multiple`.
+- **Instances**:
+  - item 525 (0940cfc9), 2026-12-29, fixed: the flat line on a one-unit chart.
+  - item 525's review (a3e119f6), 2026-12-29, fixed: the grid tolerance finer than f32 precision, which put stored 1.2,
+    1.3 and 0.9 V on a plot edge.
+
+### BC-3847 A step applied by only one caller of a shared lane builder, so two pages draw the same answer differently
+
+- **Class**: two pages draw lanes from one builder (`timeline::build_lanes`, reached through `timeline::context_lanes`),
+  and one caller adds its own step after it (a merge, a filter, a relabel). The other page leaves that step out, so the
+  same answer reads differently on the two pages. The difference is not stated anywhere and no test covers it. A
+  related case: a step that changes what a segment covers (a merge) without the hover of every view of that lane (per
+  second and per strip) giving the new extent.
+- **Seen in**: item 313, 2026-12-29. Measurements' lanes item (`history/context.rs` `build`) merged touching segments
+  of one fill and text after `context_lanes`. Bottlenecks drew every run, so ten minutes of Compiling with six limiter
+  changes could read "Compiling" up to six times on Bottlenecks and once on Measurements. After the merge, a strip of a
+  merged Workload segment still hovered only its own 5 min span (found in review the same day).
+- **Search**: `rg -n "context_lanes|build_lanes" crates/perfy/src`. For each caller, list what it does to the lanes
+  after the builder returns them, and check that the other page does the same or that the difference is deliberate and
+  written in ui.md. For each merged lane, check that the hover of each strip size names the merged segment's span
+  (`lanes::segment_at`).
+- **Prevention**: a step that changes what a lane says belongs in the shared builder, or in a helper in `ui/lanes.rs`
+  that both pages call (`lanes::merge_touching`). A step for one page only (Measurements' `by_column`, which depends on
+  resolution, and its ranks) is stated as such in ui.md. The hover of a merged segment gives its span per second
+  (`timeline::stretch_lines`) and per strip (`timeline::bin_stretch_line`).
+- **Regression test**: default tier, perfy `ui::pages::timeline::tests`
+  `touching_runs_of_one_workload_are_one_workload_segment`, `touching_bins_of_one_workload_are_one_workload_segment`,
+  `the_workload_hover_of_a_bin_gives_its_stretch`; `ui_timeline`
+  `touching_runs_of_one_workload_hover_as_one_stretch_in_both_themes`,
+  `touching_bins_of_one_workload_hover_their_stretch_in_both_themes`.
+- **Instances**:
+  - item 313 (6995fea4), 2026-12-29, fixed: the Workload lane on Bottlenecks.
+  - item 313's review (a1d53266), 2026-12-29, fixed: the strip hover of a merged Workload segment.
+  - Checked and left, deliberate: the Limited by lane keeps one segment per run on Bottlenecks but is merged on
+    Measurements (decided 2026-12-28); Measurements' `by_column` and ranks depend on resolution.
+  - Checked and left, already merged when built: the Not recorded lane, the tag lanes and the AI phase lane.
+  - Left, item 313 changed Bottlenecks only: Measurements' lanes item merges its three lanes, and its hover names the
+    run under the pointer (`context::hover_text`), and on its Workload lane the session in its click line, not the
+    merged segment.
