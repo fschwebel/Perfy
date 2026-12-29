@@ -232,9 +232,17 @@ fn device_io_control(
 /// request; a command already at the device returns when the device or the stack's own time-out ends it. True
 /// when a request was marked for cancellation; false when the thread waits in no I/O (or has ended), which is
 /// not an error. The caller owns the thread and uses it for device queries only: any I/O it is in is given up.
+///
+/// **The call itself can block**, for as long as the I/O it is to give up: make it from a thread that may be lost,
+/// never from one that others depend on. Measured on 2026-12-29 with a synchronous read of a named pipe that
+/// nobody writes to: with requests made as the read starts, 18 of 8,341 runs had a request that did not return;
+/// the read did not return either, and closing the pipe's other end released both. Of 3,532 runs whose first
+/// request came 20 or 200 ms after the read's thread was started, none blocked. Not seen, nor excluded, on a disk.
 pub fn cancel_synchronous_io<T>(thread: &std::thread::JoinHandle<T>) -> bool {
     // SAFETY: the handle is the live thread handle owned by `thread` (it has every access to the thread, as
-    // `CreateThread` returned it); the call only marks that thread's pending synchronous I/O as cancelled.
+    // `CreateThread` returned it), borrowed for the whole call, however long it blocks; a handle names one thread
+    // object, never a later thread that reuses its ID. The call only marks that thread's pending synchronous I/O
+    // as cancelled.
     unsafe { CancelSynchronousIo(thread.as_raw_handle()) != 0 }
 }
 
@@ -321,8 +329,14 @@ mod tests {
         thread.join().unwrap();
     }
 
-    #[test]
-    fn os_a_synchronous_read_that_waits_is_given_up() {
+    /// What a synchronous read of a pipe nobody writes to returned once it was asked to be given up, and whether
+    /// a request was marked; `None` when it was still out after `wait`. The requests are made on a thread of
+    /// their own, because one can block together with the read (BC-3950); the server end closes as this returns,
+    /// which ends both.
+    fn a_waiting_read_given_up(
+        attempt: u32,
+        wait: std::time::Duration,
+    ) -> Option<(std::io::Result<usize>, bool)> {
         use crate::pipe::{Pipe, ServerOptions};
         use std::hash::{BuildHasher, Hasher};
         use std::io::Read;
@@ -330,7 +344,7 @@ mod tests {
         // whose server never writes: it waits until it is cancelled.
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u32(std::process::id());
-        let name = format!("perfy-test-cancel-{:016x}", hasher.finish());
+        let name = format!("perfy-test-cancel-{attempt}-{:016x}", hasher.finish());
         let options = ServerOptions {
             first_instance: true,
             max_instances: 1,
@@ -339,21 +353,30 @@ mod tests {
         };
         let _server = Pipe::create_server(&name, None, &options).unwrap();
         let mut client = std::fs::File::open(format!(r"\\.\pipe\{name}")).unwrap();
-        let thread = std::thread::spawn(move || client.read(&mut [0u8; 1]));
-        // The thread may not be in its read yet (a request made before the read cancels nothing of it): ask
-        // until the read has returned.
-        let start = std::time::Instant::now();
-        let mut marked = false;
-        while !thread.is_finished() {
-            marked |= cancel_synchronous_io(&thread);
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(20),
-                "the read was not given up (a request was marked: {marked})"
-            );
-            std::thread::yield_now();
-        }
+        let (tx, given_up) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let thread = std::thread::spawn(move || client.read(&mut [0u8; 1]));
+            // The thread may not be in its read yet (a request made before the read cancels nothing of it): ask
+            // until the read has returned.
+            let mut marked = false;
+            while !thread.is_finished() {
+                marked |= cancel_synchronous_io(&thread);
+                std::thread::yield_now();
+            }
+            let _ = tx.send((thread.join().unwrap(), marked));
+        });
+        given_up.recv_timeout(wait).ok()
+    }
+
+    /// A request made as the read starts can block with it ([`cancel_synchronous_io`]): another read is tried
+    /// then, and the test fails when none of ten is given up.
+    #[test]
+    fn os_a_synchronous_read_that_waits_is_given_up() {
+        let (read, marked) = (0..10)
+            .find_map(|n| a_waiting_read_given_up(n, std::time::Duration::from_secs(2)))
+            .expect("none of ten reads was given up");
         assert!(marked, "a request was marked for cancellation");
-        let error = thread.join().unwrap().unwrap_err();
+        let error = read.unwrap_err();
         assert_eq!(error.raw_os_error(), Some(ABORTED), "{error}");
     }
 

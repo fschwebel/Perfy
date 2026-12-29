@@ -26,8 +26,11 @@
 //!   to be given up (`CancelSynchronousIo`) and, when it does not return, left to its thread: the disk's series
 //!   are source errors, the other disks are read, and no other read of that disk is started until it returns,
 //!   also when the disk leaves the enumeration and comes back meanwhile (its slot is kept aside with the read
-//!   until it returns), so a drive that does not answer holds one thread and never the lane. At most
-//!   [`MAX_OUTSTANDING`] reads are out at once. The periods are unchanged.
+//!   until it returns). The request itself can block (measured on a named pipe, not on a disk:
+//!   `perfy_win::device::cancel_synchronous_io`), so it is made on a thread of its own, one at a time per read.
+//!   A drive that does not answer its health read therefore holds at most two threads, the read's and the
+//!   request's, and not the lane. At most [`MAX_OUTSTANDING`] reads are out at once. The periods are unchanged.
+//!   The enumeration and the seek-penalty query of an arriving ATA disk run on the lane without a deadline.
 
 #![deny(
     clippy::indexing_slicing,
@@ -57,10 +60,14 @@ pub const ATA_SOURCE: &str = "ata";
 /// so that every disk the inventory lists can have its health series.
 const MAX_DISKS: u32 = super::disk::MAX_DISK_NUMBER;
 
-/// Reads of one provider that may be out at once, each a thread blocked in the storage stack: one per disk number
-/// probed. One read per disk at most is out (also for a disk that left the enumeration), so this is reached only
-/// by that many distinct disks that stopped answering; no read is started then until one returns.
-const MAX_OUTSTANDING: usize = MAX_DISKS as usize;
+/// Threads one read that is out may hold: its own and the one of the request to give it up.
+const THREADS_PER_READ: usize = 2;
+
+/// Reads of one provider that may be out at once, so that they and the requests to give them up hold at most one
+/// thread per disk number probed (64), all together. One read per disk at most is out (also for a disk that left
+/// the enumeration), so this is reached only by that many distinct disks that stopped answering; no read is
+/// started then until one returns.
+const MAX_OUTSTANDING: usize = MAX_DISKS as usize / THREADS_PER_READ;
 
 /// The error of a disk whose read did not end in time or was not started.
 const LATE: perfy_win::Error = perfy_win::Error::Timeout {
@@ -375,22 +382,51 @@ struct Slot {
     pending: Option<Pending>,
 }
 
+/// Asks Windows to give up the I/O the thread waits in; may block for as long as that I/O.
+type GiveUp = Arc<dyn Fn(&JoinHandle<()>) + Send + Sync>;
+
 /// A health query that is still out, on a thread of its own.
 struct Pending {
     result: Receiver<Result<Reading, perfy_win::Error>>,
-    thread: JoinHandle<()>,
+    /// The thread of the query, which makes this one query and ends: a request that comes late finds the same
+    /// thread without I/O, or ended. Shared with the thread of the request, so that the handle stays open for as
+    /// long as the request runs, also when the provider is dropped meanwhile.
+    thread: Arc<JoinHandle<()>>,
+    /// The thread of the last request to give the query up.
+    request: Option<JoinHandle<()>>,
 }
 
 impl Pending {
-    /// Whether the query has returned (its data is then old and dropped). While it is out, Windows is asked
-    /// again to give it up: a request made before the command reached the device stack cancels nothing.
-    fn returned(&self) -> bool {
+    /// Whether the last request has returned (or none was made).
+    fn request_returned(&self) -> bool {
+        self.request.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    /// Asks for the query to be given up, on a thread of its own because the request can block; nothing while
+    /// the request before it is still out. A thread that cannot be started is a request not made: the next
+    /// tick asks again.
+    fn ask(&mut self, give_up: &GiveUp) {
+        if !self.request_returned() {
+            return;
+        }
+        let (thread, give_up) = (Arc::clone(&self.thread), Arc::clone(give_up));
+        self.request = std::thread::Builder::new()
+            .name("perfy-disk-cancel".to_owned())
+            .spawn(move || give_up(&thread))
+            .ok();
+    }
+
+    /// Whether the query has returned (its data is then old and dropped), and the request to give it up too: a
+    /// disk with either out gets no new read, so that it never holds more than [`THREADS_PER_READ`] threads.
+    /// While the query is out, Windows is asked again to give it up: a request made before the command reached
+    /// the device stack cancels nothing. Never waits for either.
+    fn returned(&mut self, give_up: &GiveUp) -> bool {
         match self.result.try_recv() {
             Err(TryRecvError::Empty) => {
-                perfy_win::device::cancel_synchronous_io(&self.thread);
+                self.ask(give_up);
                 false
             }
-            Ok(_) | Err(TryRecvError::Disconnected) => true,
+            Ok(_) | Err(TryRecvError::Disconnected) => self.request_returned(),
         }
     }
 }
@@ -404,6 +440,8 @@ struct Access {
     read: Arc<dyn Fn(Protocol, u32) -> Result<Reading, perfy_win::Error> + Send + Sync>,
     /// Whether the disk with this number has no seek penalty.
     solid_state: Arc<dyn Fn(u32) -> Option<bool> + Send + Sync>,
+    /// The request to give up the read a thread is in; called on a thread of its own ([`Pending::ask`]).
+    give_up: GiveUp,
     /// How long one read may take before the provider goes on without it.
     deadline: Duration,
     /// How long all the reads of one tick may take together.
@@ -431,6 +469,9 @@ impl Access {
             enumerate: Arc::new(enumerate),
             read: Arc::new(read),
             solid_state: Arc::new(solid_state),
+            give_up: Arc::new(|thread| {
+                perfy_win::device::cancel_synchronous_io(thread);
+            }),
             deadline: match protocol {
                 Protocol::Nvme => Duration::from_secs(5),
                 Protocol::Ata => Duration::from_secs(20),
@@ -462,9 +503,9 @@ impl Access {
     }
 
     /// One health read of disk `number` on a thread of its own, waited for until `deadline`. A read that is
-    /// still out then is asked to be given up (`CancelSynchronousIo`) and gets [`CANCEL_GRACE`] to return;
-    /// after that it is left to the thread ([`Timed::Late`]), which ends when the storage stack returns. A
-    /// read that panics, or a thread that cannot be started, is an error of this disk.
+    /// still out then is asked to be given up ([`Pending::ask`]) and gets [`CANCEL_GRACE`] to return, whether
+    /// or not the request does; after that it is left to the thread ([`Timed::Late`]), which ends when the
+    /// storage stack returns. A read that panics, or a thread that cannot be started, is an error of this disk.
     fn timed_read(&self, protocol: Protocol, number: u32, deadline: Duration) -> Timed {
         const FAILED: perfy_win::Error = perfy_win::Error::Malformed {
             api: "disk health query",
@@ -484,15 +525,19 @@ impl Access {
             Ok(reading) => Timed::Done(reading),
             Err(RecvTimeoutError::Disconnected) => Timed::Done(Err(FAILED)),
             Err(RecvTimeoutError::Timeout) => {
-                perfy_win::device::cancel_synchronous_io(&thread);
-                match result.recv_timeout(CANCEL_GRACE) {
+                let mut pending = Pending {
+                    result,
+                    thread: Arc::new(thread),
+                    request: None,
+                };
+                pending.ask(&self.give_up);
+                match pending.result.recv_timeout(CANCEL_GRACE) {
                     // What a read that was given up returns is not a reading of this tick.
-                    Ok(_) | Err(RecvTimeoutError::Disconnected) => {
-                        Timed::Done(Err(perfy_win::Error::Timeout {
-                            api: "disk health query",
-                        }))
+                    Ok(_) | Err(RecvTimeoutError::Disconnected) if pending.request_returned() => {
+                        Timed::Done(Err(LATE))
                     }
-                    Err(RecvTimeoutError::Timeout) => Timed::Late(Pending { result, thread }),
+                    // The read or its request is still out.
+                    _ => Timed::Late(pending),
                 }
             }
         }
@@ -502,7 +547,7 @@ impl Access {
 /// What [`Access::timed_read`] gave.
 enum Timed {
     Done(Result<Reading, perfy_win::Error>),
-    /// The read did not return: it is still out on its thread.
+    /// The read, or the request to give it up, did not return: it is still out on its thread.
     Late(Pending),
 }
 
@@ -749,8 +794,9 @@ impl DiskHealth {
                 continue;
             }
             if let Some(i) = departed.iter().position(|d| d.entity == f.entity) {
-                let back = departed.swap_remove(i);
-                if back.pending.as_ref().is_some_and(|p| !p.returned()) {
+                let mut back = departed.swap_remove(i);
+                let give_up = &self.access.give_up;
+                if back.pending.as_mut().is_some_and(|p| !p.returned(give_up)) {
                     // The counters of before it left are not continued (as for a disk that arrives).
                     disks.push(Slot { prev: None, ..back });
                     continue;
@@ -840,12 +886,16 @@ impl Provider for DiskHealth {
         let mut base = 0;
         // Queries of an earlier tick that have returned are forgotten (their data is old).
         for slot in &mut self.disks {
-            if slot.pending.as_ref().is_some_and(Pending::returned) {
+            let give_up = &access.give_up;
+            if slot.pending.as_mut().is_some_and(|p| p.returned(give_up)) {
                 slot.pending = None;
             }
         }
-        self.departed
-            .retain(|d| d.pending.as_ref().is_some_and(|p| !p.returned()));
+        self.departed.retain_mut(|d| {
+            d.pending
+                .as_mut()
+                .is_some_and(|p| !p.returned(&access.give_up))
+        });
         let mut outstanding = self
             .disks
             .iter()
@@ -857,7 +907,7 @@ impl Provider for DiskHealth {
                 continue;
             };
             // A query of an earlier tick that is still out: no other is started for this disk, so a drive that
-            // does not answer holds one thread, never one more per tick.
+            // does not answer holds its two threads at most, never one more per tick.
             let still_out = slot.pending.is_some();
             let number = found
                 .iter()

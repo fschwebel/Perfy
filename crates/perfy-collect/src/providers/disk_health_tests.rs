@@ -566,6 +566,8 @@ impl Script {
                 }),
                 read: Arc::new(read),
                 solid_state: Arc::new(|_| Some(true)),
+                // The scripted reads wait in no I/O: there is nothing to give up.
+                give_up: Arc::new(|_| {}),
                 deadline,
                 budget,
             },
@@ -706,6 +708,135 @@ fn the_reads_of_a_disk_go_on_once_its_query_has_returned() {
         script.started(0),
         2,
         "the query that was out, then one new read"
+    );
+}
+
+/// Requests to give up a read that do not return until the gate opens (on its drop too); they are counted.
+struct StuckRequests {
+    made: Arc<std::sync::atomic::AtomicUsize>,
+    gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl StuckRequests {
+    /// Makes the requests of `script` block.
+    fn of(script: &mut Script) -> StuckRequests {
+        let stuck = StuckRequests {
+            made: Arc::default(),
+            gate: Arc::default(),
+        };
+        let (made, gate) = (Arc::clone(&stuck.made), Arc::clone(&stuck.gate));
+        script.access.give_up = Arc::new(move |_| {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let open = gate.0.lock().unwrap();
+            drop(gate.1.wait_while(open, |open| !*open).unwrap());
+        });
+        stuck
+    }
+
+    fn made(&self) -> usize {
+        self.made.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        *self.gate.0.lock().unwrap() = true;
+        self.gate.1.notify_all();
+    }
+}
+
+impl Drop for StuckRequests {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Fault battery, "hang" (BC-3950): a request to give up a read that never returns does not hold the lane; the
+/// other disk is read on every tick. The ticks run on a thread of their own, so that a held lane is a failure.
+#[test]
+fn a_cancel_request_that_never_returns_leaves_the_other_disk_read() {
+    let mut script = Script::new(&[Disk::Hangs, Disk::Answers], SHORT, LONG);
+    let _stuck = StuckRequests::of(&mut script);
+    let access = script.access.clone();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut provider = DiskHealth::with_access(Protocol::Nvme, access).unwrap();
+        let ticks = [tick(&mut provider), tick(&mut provider)];
+        let _ = tx.send(ticks.map(|disks| disks[1][0]));
+    });
+    let temperature = (Some(316.0 - 273.0), SampleFlags::NONE);
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(20)),
+        Ok([temperature; 2]),
+        "the other disk's temperature on two ticks (a time-out: the lane is held)"
+    );
+}
+
+#[test]
+fn no_other_cancel_request_is_made_while_one_is_out() {
+    let mut script = Script::new(&[Disk::Hangs, Disk::Answers], SHORT, LONG);
+    let stuck = StuckRequests::of(&mut script);
+    let mut provider = script.provider();
+    for _ in 0..3 {
+        tick(&mut provider);
+    }
+    assert_eq!(stuck.made(), 1);
+}
+
+/// A disk whose read returned while the request to give it up did not is not read again until the request
+/// returns: otherwise each read could leave one more request behind.
+#[test]
+fn a_disk_is_read_again_only_once_its_cancel_request_has_returned() {
+    let mut script = Script::new(&[Disk::Hangs, Disk::Answers], SHORT, LONG);
+    let stuck = StuckRequests::of(&mut script);
+    let mut provider = script.provider();
+    script.release();
+    let start = Instant::now();
+    while !provider.disks[0]
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.thread.is_finished())
+    {
+        assert!(start.elapsed() < Duration::from_secs(20), "the read ends");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    tick(&mut provider);
+    let while_out = script.started(0);
+    stuck.release();
+    while all_source_errors(&tick(&mut provider)[0]) {
+        assert!(start.elapsed() < Duration::from_secs(20), "never read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!((while_out, script.started(0)), (1, 2));
+}
+
+/// The bound of the threads: with [`MAX_OUTSTANDING`] reads out no other is started, with one fewer it is, and
+/// that many reads with a request each hold one thread per disk number probed.
+#[test]
+fn no_read_is_started_beyond_the_bound_of_the_reads_that_are_out() {
+    let started_with = |out: usize| {
+        let script = Script::new(&[Disk::Answers], LONG, LONG);
+        let mut provider = described(&script, 1);
+        let mut senders = Vec::new();
+        for i in 0..out {
+            let (tx, result) = mpsc::sync_channel(1);
+            senders.push(tx);
+            let mut gone = slot(&format!("Example gone {i}"), Vec::new());
+            gone.pending = Some(Pending {
+                result,
+                thread: Arc::new(std::thread::spawn(|| {})),
+                request: None,
+            });
+            provider.departed.push(gone);
+        }
+        tick(&mut provider);
+        script.started(0)
+    };
+    assert_eq!(
+        (
+            started_with(MAX_OUTSTANDING - 1),
+            started_with(MAX_OUTSTANDING),
+            MAX_OUTSTANDING * THREADS_PER_READ
+        ),
+        (1, 0, 64)
     );
 }
 
