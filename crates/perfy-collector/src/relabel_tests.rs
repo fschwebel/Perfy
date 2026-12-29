@@ -885,7 +885,7 @@ fn seconds_without_measurements_keep_their_labels() {
         line(&db).expect("a line while older seconds remain"),
         format!(
             "  labels: {pct} % of the labelled seconds of the last 30 days follow the current rules (version {NOW}); \
-             {kept} s keep the labels of an older version (their measurements are gone or unreadable)\n"
+             {kept} s keep the labels of an older version (Perfy could not redo them; the service log names why)\n"
         )
     );
     let advice = crate::advice_cmd::evaluate(&StoreView::open(&db).expect("view"), at(DAY_S))
@@ -1285,7 +1285,7 @@ fn the_label_columns_of_a_plan_are_those_of_the_series_it_writes() {
 
 /// Rewrites the label block at `start` of the store at `db` as one of `n` ticks 100 ms apart from its start, as a
 /// damaged or tampered store holds it: its ticks row, and each label series' chunk as `n` copies of its first sample.
-fn widen_label_block(db: &Path, start: Timestamp, n: usize) {
+pub(crate) fn widen_label_block(db: &Path, start: Timestamp, n: usize) {
     let conn = open(db, Access::ReadWrite).expect("open");
     let ticks: Vec<Timestamp> = (0..n)
         .map(|i| Timestamp::from_micros(start.micros() + i64::try_from(i).expect("tick") * 100_000))
@@ -2131,6 +2131,27 @@ fn the_inputs_line_takes_counts_at_the_limit() {
     let line = inputs_text(&counts, 30, NOW, 0).unwrap_or_default();
     assert!(
         line.starts_with("  labels: 33 % of the labelled seconds"),
+        "{line}"
+    );
+}
+
+/// Item 613 (BC-3864; refused-1 of the security review of 2026-12-28): a block is kept for several causes (no stored
+/// tick, input that does not decode, a label block too large to replay or to rewrite, a plan that panicked), so the
+/// Inputs line's clause for the kept seconds names none of them: it says that Perfy could not redo the labels and where
+/// the cause is, without saying that the measurements are gone or unreadable.
+#[test]
+fn the_inputs_line_names_no_cause_for_the_seconds_it_keeps() {
+    let counts = perfy_store::relabel::VersionCounts {
+        current: 3,
+        older: 0,
+        kept: 4,
+    };
+    let line = inputs_text(&counts, 30, NOW, 0).unwrap_or_default();
+    assert_eq!(
+        line.split_once("; ").map(|(_, clause)| clause),
+        Some(
+            "4 s keep the labels of an older version (Perfy could not redo them; the service log names why)\n"
+        ),
         "{line}"
     );
 }
@@ -4361,7 +4382,7 @@ fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
             pending_starts(&db),
             row_spans(&db),
             line.is_some_and(|l| l.ends_with(
-                "; 1397 s keep the labels of an older version (their measurements are gone or unreadable)\n"
+                "; 1397 s keep the labels of an older version (Perfy could not redo them; the service log names why)\n"
             )),
         ),
         (

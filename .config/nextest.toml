@@ -130,6 +130,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel::tests::the_kept_blocks_and_the_facts_past_the_replay_are_dropped_before_the_patching)
     | test(=relabel::tests::the_label_columns_of_a_plan_are_those_of_the_series_it_writes)
     | test(=relabel::tests::the_seconds_of_the_previous_version_are_relabelled_to_this_one)
+    | test(=relabel_worker::tests::a_block_refused_for_its_size_is_kept_and_the_inputs_line_does_not_blame_the_measurements)
     | test(=relabel_worker::tests::a_block_replayed_without_an_inventory_snapshot_is_logged_and_counted)
     | test(=relabel_worker::tests::a_block_that_keeps_meeting_transient_errors_is_skipped_and_the_pass_ends)
     | test(=relabel_worker::tests::a_block_whose_ticks_row_exceeds_its_cap_is_skipped_at_once_and_the_pass_ends)

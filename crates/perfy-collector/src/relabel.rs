@@ -1473,11 +1473,13 @@ pub(crate) fn inputs_text(
              service log names them)"
         ));
     }
-    // Kept: no stored tick, or stored input that does not decode (a process block, item 513; the samples of a series,
-    // item 528), whose other measurements the Measurements page still shows.
+    // Kept (item 613, BC-3864): the block's labels could not be redone, whatever the cause: no stored tick, stored input
+    // that does not decode (a process block, item 513; the samples of a series, item 528), a label block too large to
+    // replay or to rewrite (item 613), or a classifier that panicked. The measurements may be intact (the Measurements
+    // page still shows them), so the line names no cause: the service log does (`failed`).
     if counts.kept > 0 {
         line.push_str(&format!(
-            "; {} s keep the labels of an older version (their measurements are gone or unreadable)",
+            "; {} s keep the labels of an older version (Perfy could not redo them; the service log names why)",
             counts.kept
         ));
     }

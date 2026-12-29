@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::analytics::tests::T0;
-use crate::relabel::tests::{age, copy, f10d_live, f10d_open_live, live, pending_starts};
+use crate::relabel::tests::{
+    age, copy, f10d_live, f10d_open_live, live, pending_starts, widen_label_block,
+};
 use perfy_analyze::label::Tags;
 use perfy_model::time::{Clock, ManualClock};
 use perfy_store::writer::Writer;
@@ -1365,6 +1367,44 @@ fn blocks_whose_label_chunks_exceed_their_cap_are_kept_and_the_pass_ends() {
         ),
         (true, 2, 0, 0, Vec::new()),
         "{status:?}"
+    );
+}
+
+/// Item 613 (BC-3864; refused-1 of the security review of 2026-12-28): the 04:00 block's label block holds more ticks
+/// than a day of the 1 s grid (refused as one that cannot be relabelled, with its measurements intact). The block is
+/// recorded as kept, and Advice's Inputs line says that Perfy could not redo its labels and that the service log names
+/// why; before, it said that the measurements were "gone or unreadable", which is false for a refusal by size.
+#[test]
+fn a_block_refused_for_its_size_is_kept_and_the_inputs_line_does_not_blame_the_measurements() {
+    let start = Timestamp::from_secs(T0 + 4 * 3600);
+    let mut rig = Rig::damaged("relabel-refused-size", |db| {
+        widen_label_block(db, start, crate::relabel::LABEL_BLOCK_TICKS + 1);
+    });
+    let mut worker = rig.worker(Arc::new(rig.sender()));
+    let ended = rig.wait_for_the_end();
+    let status = worker.status();
+    worker.stop();
+    rig.shutdown();
+    let view = perfy_store::view::StoreView::open(&rig.db).expect("view");
+    let line = crate::relabel::inputs_line(
+        &view,
+        Timestamp::from_secs(0),
+        Timestamp::from_secs(T0 + 3 * 86_400),
+        30,
+    )
+    .unwrap_or_default();
+    assert_eq!(
+        (
+            ended,
+            status.totals.failed,
+            line.contains(
+                " s keep the labels of an older version (Perfy could not redo them; the service log names why)"
+            ),
+            line.contains("gone") || line.contains("unreadable"),
+        ),
+        (true, 1, true, false),
+        "{status:?}
+{line}"
     );
 }
 

@@ -1706,7 +1706,7 @@ mod tests {
             Some(70)
         );
         let kept = format!(
-            "{}; 1800 s keep the labels of an older version (their measurements are gone or unreadable)",
+            "{}; 1800 s keep the labels of an older version (Perfy could not redo them; the service log names why)",
             perfy_wire::advice::relabel_share_line(98.0, 30, 6, false)
         );
         let kept = kept.as_str();

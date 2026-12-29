@@ -1340,9 +1340,12 @@ before it runs as a service (AGENTS.md §6).
   (measured: §14). The console host's status line shows a running or paused pass.
 - **Progress.** Advice's Inputs paragraph gets a line while seconds of an older version remain in its window:
   "labels: 62 % of the labelled seconds of the last 30 days follow the current rules (version 6); Perfy relabels
-  the others from the stored measurements, newest first" and, for seconds whose measurements are gone or do not
-  decode (their process block, item 513; a block of their samples, item 528), "N s keep the labels of an older
-  version (their measurements are gone or unreadable)" (`relabel::inputs_line`). It is computed from the
+  the others from the stored measurements, newest first" and, for seconds whose labels the relabel could not redo,
+  "N s keep the labels of an older version (Perfy could not redo them; the service log names why)"
+  (`relabel::inputs_line`). The cause is not named, since the seconds are kept for several: measurements that are gone
+  or do not decode (their process block, item 513; a block of their samples, item 528), a label block too large to
+  replay or to rewrite (item 613), a plan that panicked; the measurements of the last two may be intact (item 613,
+  BC-3864: the line said "their measurements are gone or unreadable"). It is computed from the
   stored `label.version` (`StoreView::version_counts`: data, not the worker's state, the open block included), so
   the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it also says
   "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
@@ -1818,14 +1821,35 @@ Verification:
   every sample at its widest at this build's resolutions: 2 bytes for a score, a role or the confidence, 3 for the
   reference clock, 7 for the tag bitset) and exceed it only with most samples at 8 bytes or more, such as values
   clamped at alternate ends of the quantum range, which needs label series whose stored scale is tampered with. The
-  worst cases of a damaged or tampered store, each bounded and none growing with the store, are held in two phases.
+  worst cases of a damaged or tampered store of what the plan itself holds (the holdings it sizes by a cap of its
+  own; two others are stated after the sums) are held in two phases.
   During the replay: the columns' 155 182 816 bytes, the facts' 54.2 MB, the kept blocks' 32 MiB, the block state's
   20 827 316 bytes (1 641 600 of per-tick state for 86 400 ticks, the ticks row and the `label.version` chunk at
   their size caps) and the restart rule's rows, 4 227 072 bytes: about 268 MB, 2.7 times DEC-81, if they all reach
   their caps at once. After the replay, the facts and the kept blocks freed: the columns, the block state, the rows,
   the old chunks' 25 608 248 bytes, the rewrite's 32 MiB and the rewrite's copy of the ticks row (8 478 744 bytes at
   its cap): about 248 MB, 2.5 times DEC-81 (the `label.version` chunk counted in both the block state and the old
-  chunks). The measured private bytes of honest stores are in the next item.
+  chunks). Two holdings are in neither sum, and a damaged or tampered store can make each larger than the whole sum
+  (the security review of 2026-12-28, phases-1; item 613, BC-3865): they are stated here, not bounded. (1) The
+  process rows of a slice: the read decodes every overlapping process block of the analysed group in full (at most
+  `MAX_BLOCK_ROWS`, 2^22 rows, about 470 MiB per block, TM-91 T4-F06, accepted), and `recompute::analysed_seconds`
+  then builds for each row a `ProcRowIn` of about 152 bytes (the sum of its fields) that owns a copy of its
+  instance's image name, up to the writer's cap of 1 024 bytes: 2^22 rows of 1 176 bytes, 4 932 501 504 bytes
+  (about 4.9 GB) beside the decode, for each overlapping block, computed from the caps and not measured; the
+  slices of an honest store hold a few MiB (above). (2) The replay's episodes and sessions: every one it emits over
+  its range (the warm-up of 1 h, the block of at most 24 h and the tail of at most 24 h: 176 400 s) is kept in
+  `Replay::episodes` and `Replay::ended` until the plan returns, and `owns` filters them only after the replay. An
+  episode lasts 10 s at least and merges across 15 s, so a resource has at most one per 26 s, 6 784 over the range;
+  each keeps the images that take at least 5 % of its resource, at most 20 names of at most 1 024 bytes, about
+  21 KB: 143 MB for each resource with process shares, and about 7.5 GB for the 52 of them that the security review
+  counted (CPU_ALL, MEM_BW, MEM, COMMIT and 16 GPUs, 16 VRAM and 16 disks), if the classifier marks each of them on
+  in each busy period. The episodes that start at a relabelled second are copied into the rewrite's rows, held until
+  the writer applies it: at most 3 323 per resource over the block's 86 400 s, about 3.6 GB for the 52. The sessions
+  add a holding of the same kind, not counted. These figures are computed from the constants, not measured. Not
+  bounded in item 613: sharing each instance's image in `ProcRowIn` (a type of `perfy-analyze`, used by its mapper
+  and tests) and keeping at their emission only the replay's rows that start at a relabelled second, with a cap on
+  their top lists (it needs the proof that a row's first second is settled before the row ends), are open as a
+  follow-up. The measured private bytes of honest stores are in the next item.
 - RELABEL private bytes with Advice evaluations, before and after item 563 (2026-12-22): release console hosts of the
   commit before the item and of the item, side by side, each on its own copy of the 7-day store of
   `slow_relabel_measure_store` (604 464 s, 7 day blocks; the reference machine's series) with `--pipe` and the idle
