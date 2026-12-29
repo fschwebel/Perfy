@@ -1408,6 +1408,15 @@ fn the_unwritten_mark_code_alone_makes_a_stop_not_recorded() {
         absent_reason(&st(State::Unavailable, by_config, 0)),
         ReasonCode::Transient
     );
+    // Item 648 (BC-3896): BrokerNotRunning is the collector's own (its link, its query of the service manager), so
+    // a status of any state that carries it is Transient.
+    for state in [State::Disabled, State::Unavailable, State::Starting] {
+        assert_eq!(
+            absent_reason(&st(state, Some(ReasonCode::BrokerNotRunning), 0)),
+            ReasonCode::Transient,
+            "{state:?}"
+        );
+    }
     // L-1 (security review of #120): StopNotRecorded is derived here only. Sent by the broker itself, or by a
     // helper whose status the broker republishes, it is Transient, with or without the code.
     let not_recorded = Some(ReasonCode::StopNotRecorded);
@@ -1506,6 +1515,57 @@ fn both_providers_forward_a_stop_whose_mark_is_not_written() {
         ReasonCode::UnexpectedSideEffect,
         "UnexpectedSideEffect: ",
     );
+    go.send(()).unwrap();
+    drop(pawnio);
+    drop(client);
+    broker.join().unwrap();
+}
+
+/// Item 648 (BC-3896): a helper whose vendor code sends `Unavailable{BrokerNotRunning}` with the detail of the
+/// collector's own failed query of the service manager (item 619) cannot make a provider answer with that reason:
+/// it reaches the answer of both providers as `Transient`, with the detail it carried.
+#[test]
+fn a_relayed_not_running_reason_with_the_not_queried_detail_is_transient() {
+    let detail = format!(
+        "{}: Win32 error 1722",
+        perfy_model::source_names::BROKER_NOT_QUERIED
+    );
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let relayed = detail.clone();
+    let (name, broker) = fake_broker(move |p| {
+        let status = |detail: &str| {
+            Body::Status(Status::new(
+                State::Unavailable,
+                Some(ReasonCode::BrokerNotRunning),
+                0,
+                detail,
+            ))
+        };
+        write(p, &ack(0));
+        write(p, &rec(1, Source::Pawnio, 0, status(&relayed)));
+        write(p, &rec(2, Source::Rmsdk, 0, status(&relayed)));
+        let _ = wait.recv();
+    });
+    let mut client = BrokerClient::start(Target::Console(name), spawn_thread).unwrap();
+    let mut pawnio = client.pawnio();
+    // The wire caps a status's detail: the start of the received text is what the answer carries. The answers
+    // before the status arrives have other details.
+    let prefix = perfy_model::source_names::BROKER_NOT_QUERIED;
+    let poll = |p: &mut dyn Provider| {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let r = p.sample(&ctx(), &mut FrameWriter::new());
+            if let Err(ProviderError::Absent { reason, detail }) = &r
+                && detail.starts_with(prefix)
+            {
+                return *reason;
+            }
+            assert!(Instant::now() < end, "{r:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    assert_eq!(poll(&mut pawnio), ReasonCode::Transient);
+    assert_eq!(poll(&mut client), ReasonCode::Transient);
     go.send(()).unwrap();
     drop(pawnio);
     drop(client);

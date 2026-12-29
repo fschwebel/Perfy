@@ -2433,7 +2433,7 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   | `UnsafeDirectoryAcl` | a folder or file fails the owner, DACL or reparse checks |
   | `DriverNotRunning` | the Ryzen Master SDK driver is not running (DD1) |
   | `UnexpectedSideEffect` | vendor code created or changed a service |
-  | `BrokerNotRunning` | broker absent or stopped |
+  | `BrokerNotRunning` | broker absent or stopped; only the collector derives it (its own link, its own query of the service manager), so the same code received from a peer reads as `Transient` (item 648) |
   | `DisabledByConfig` | switched off in the configuration |
   | `BuiltWithoutFeature` | binary built without the feature (for example `rmsdk`) |
   | `OsBuildNotAllowed` | Windows build not on the allow-list for undocumented layouts |

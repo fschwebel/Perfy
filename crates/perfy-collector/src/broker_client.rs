@@ -738,7 +738,8 @@ fn is_contended(st: &Status) -> bool {
 /// stop is not recorded instead of showing the command that deletes the mark. Any other code of the stop, 0 or one
 /// this build does not name, is the recorded stop (`UnexpectedSideEffect`); the code is never used as a number.
 /// A `StopNotRecorded` the broker sends itself (or republishes from a helper) is `Transient`
-/// ([`ReasonCode::received`], L-1): only this mapping makes it. `DisabledByConfig` counts only with `Disabled`, the
+/// ([`ReasonCode::received`], L-1): only this mapping makes it. So is a `BrokerNotRunning` (item 648): the
+/// collector derives it from its own link and its own query of the service manager, never from a status. `DisabledByConfig` counts only with `Disabled`, the
 /// state the broker publishes it with (item 499, review R499-6); on `Unavailable` it is a helper's, and `Transient`.
 pub fn absent_reason(st: &Status) -> ReasonCode {
     match (st.state, st.reason) {

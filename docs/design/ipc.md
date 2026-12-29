@@ -1121,7 +1121,11 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   supervisor publishes `Disabled`: a helper's `Unavailable` or `Disabled` is republished as `Unavailable`, so a
   helper cannot produce the pair. `StopNotRecorded` is a reason only the collector derives: received from the
   broker, a helper or an agent (`agent_gpu`, `agent_cooler`) it becomes `Transient` (`ReasonCode::received`,
-  review of #120 L-1).
+  review of #120 L-1). So are `RecordingStopped` (#88) and `BrokerNotRunning` (item 648): the collector derives the
+  second from its own link to the broker and, with a detail starting with `source_names::BROKER_NOT_QUERIED`, from
+  its own failed query of the service manager (item 619). Vendor code in a SYSTEM helper (TM-92) that sends
+  `Unavailable{BrokerNotRunning}` therefore cannot make the window say that the service could not query Windows, or
+  that the broker service is not running beside a running broker (`absent_reason`; BC-3896).
 - Idle without a collector (RS-3, DEC-185): the broker's supervisors count the admitted connections (those past the
   `Hello` checks; the count only, no byte read from the client). One minute without one stops the helpers and
   publishes `Unavailable{Transient}` with the detail "idle: no collector for 60 s", the first status a collector

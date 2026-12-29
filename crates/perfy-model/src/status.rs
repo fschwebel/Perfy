@@ -88,12 +88,16 @@ impl ReasonCode {
     }
 
     /// The reason as the collector takes it from a peer (the broker, a helper through it, an agent): a reason only
-    /// the collector derives, `StopNotRecorded` (from the broker's code, DEC-173) or `RecordingStopped` (#88),
-    /// becomes `Transient`, so no peer can make the window say a safety stop is not recorded or that recording is
-    /// stopped (security review of #120, L-1). Every other reason is kept.
+    /// the collector derives, `StopNotRecorded` (from the broker's code, DEC-173), `RecordingStopped` (#88) or
+    /// `BrokerNotRunning` (the collector's own link to the broker, and its own failed query of the service manager,
+    /// item 619), becomes `Transient`, so no peer can make the window say a safety stop is not recorded, that
+    /// recording is stopped, or that the service could not query Windows (security review of #120, L-1; item 648).
+    /// Every other reason is kept.
     pub const fn received(self) -> ReasonCode {
         match self {
-            ReasonCode::StopNotRecorded | ReasonCode::RecordingStopped => ReasonCode::Transient,
+            ReasonCode::StopNotRecorded
+            | ReasonCode::RecordingStopped
+            | ReasonCode::BrokerNotRunning => ReasonCode::Transient,
             other => other,
         }
     }
@@ -221,15 +225,17 @@ mod tests {
         perfy_testkit::golden::assert_text(&golden, &table);
     }
 
-    /// L-1 (security review of #120): only the collector derives `StopNotRecorded` and `RecordingStopped` (#88);
-    /// from a peer they are `Transient`, and every other reason is kept as received.
+    /// L-1 (security review of #120, item 648): only the collector derives `StopNotRecorded`, `RecordingStopped`
+    /// (#88) and `BrokerNotRunning`; from a peer they are `Transient`, and every other reason is kept as received.
     #[test]
     fn a_received_reason_never_is_one_only_the_collector_derives() {
         for &r in ReasonCode::all() {
             let got = r.received();
             if matches!(
                 r,
-                ReasonCode::StopNotRecorded | ReasonCode::RecordingStopped
+                ReasonCode::StopNotRecorded
+                    | ReasonCode::RecordingStopped
+                    | ReasonCode::BrokerNotRunning
             ) {
                 assert_eq!(got, ReasonCode::Transient);
             } else {
