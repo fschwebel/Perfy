@@ -993,11 +993,6 @@ pub fn shown_code(code: &str) -> String {
     }
 }
 
-/// Whether a share rounds to 0.0 % at one decimal and is left out of a share list (LUI-30).
-pub fn negligible_share(share: f32) -> bool {
-    share.is_nan() || f64::from(share) * 100.0 < 0.05
-}
-
 /// The Compare metric of the name the collector sends (`wall time`), if this build knows it.
 pub fn compare_metric(name: &str) -> Option<Metric> {
     Metric::ALL.into_iter().find(|m| m.name() == name)
@@ -1469,8 +1464,6 @@ mod tests {
             ("something else".to_owned(), None)
         );
         assert!(!is_pci_id("1002:755"));
-        assert!(negligible_share(0.0004) && negligible_share(f32::NAN));
-        assert!(!negligible_share(0.0005));
         assert!(!is_pci_id("10g2:7550"));
     }
 

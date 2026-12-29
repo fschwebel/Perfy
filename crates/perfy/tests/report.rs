@@ -171,6 +171,51 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
 }
 
+/// Item 623 (A-08): the report rounds its shares as the Advice page does: three thirds add up to 100 %, a share that
+/// rounds to zero reads "under 0.1 %", a share of zero is left out, and a list of zeros has no line.
+#[test]
+fn the_report_rounds_its_shares_as_the_window_does() {
+    let mut advice = docs::advice();
+    let game = advice
+        .workloads
+        .iter_mut()
+        .find(|w| w.workload == 2)
+        .expect("the Game block");
+    let share = |name: &str, share: f32| perfy_wire::advice::Share {
+        name: Line(name.to_owned()),
+        share,
+    };
+    let third = 1.0 / 3.0;
+    game.states = vec![
+        share("LIMITED", third),
+        share("CAPPED", third),
+        share("UNCONSTRAINED", third),
+    ];
+    game.limiters = vec![
+        share("CPU_ALL", 0.3329),
+        share("CPU_1T", 0.0004),
+        share("MEM", 0.0),
+    ];
+    let text = report(&advice, None);
+    let shares: Vec<&str> = text.lines().filter(|l| l.contains("- Time by")).collect();
+    assert_eq!(
+        shares[..2],
+        [
+            "- Time by state: Limited 33.4 %, Capped 33.3 %, Not limited 33.3 %",
+            "- Time by limiting part: CPU \\(all cores\\) 33.3 %, CPU \\(single thread\\) under 0.1 %",
+        ],
+        "{shares:?}"
+    );
+    let game = advice
+        .workloads
+        .iter_mut()
+        .find(|w| w.workload == 2)
+        .expect("the Game block");
+    game.states.iter_mut().for_each(|s| s.share = 0.0);
+    let zeros = report(&advice, None);
+    assert!(!zeros.contains("- Time by state:"), "{zeros}");
+}
+
 /// The advice report of a status that says no agent runs, for a command in `session` (item 576).
 fn report_without_agent(session: perfy::ui::agent_session::AgentSession) -> String {
     use perfy_model::identity::SourceName;

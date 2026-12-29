@@ -20,6 +20,7 @@ use perfy_analyze::label::{State, Tag, Tags};
 use perfy_analyze::mapper::{disk_model, gpu_device};
 use perfy_analyze::record::{self, Role, StoredLabel};
 use perfy_analyze::score::{ResourceId, ResourceKind};
+use perfy_analyze::shares::{Digits, listed};
 use perfy_analyze::workload::Workload;
 use perfy_collect::groups::LABEL_GROUP;
 use perfy_model::identity::EntityKey;
@@ -1282,6 +1283,23 @@ pub(crate) fn rows_cap_note(what: &str, older: u64) -> String {
     )
 }
 
+/// "cl.exe 27 %, link.exe under 1 %": the first three images of an episode or a session with their shares, by the
+/// window's rounding rule (item 623, A-08); "-" without one.
+fn top_images(top: &[(String, f64)]) -> String {
+    let parts: Vec<f64> = top.iter().map(|(_, share)| *share).collect();
+    let images: Vec<String> = top
+        .iter()
+        .zip(listed(&parts, 1.0, Digits::Whole))
+        .take(3)
+        .map(|((image, _), share)| format!("{} {share}", sanitize::text(image, sanitize::MAX_NAME)))
+        .collect();
+    if images.is_empty() {
+        "-".to_owned()
+    } else {
+        images.join(", ")
+    }
+}
+
 fn episodes_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<String, String> {
     let read = view.episodes(from, to).map_err(ctx("episodes"))?;
     let mut t = Table::new(&[
@@ -1300,18 +1318,6 @@ fn episodes_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
             (Some(k), Ok(entity)) => resource_label(k, &entity),
             _ => "?".to_owned(),
         };
-        let top: Vec<String> = e
-            .top
-            .iter()
-            .take(3)
-            .map(|(i, s)| {
-                format!(
-                    "{} {:.0} %",
-                    sanitize::text(i, sanitize::MAX_NAME),
-                    s * 100.0
-                )
-            })
-            .collect();
         t.row(vec![
             format::utc(e.start),
             format::utc(e.end),
@@ -1321,11 +1327,7 @@ fn episodes_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
             percent(Some(e.confidence)),
             workload_name(e.workload.and_then(Workload::from_code)).to_owned(),
             tags_text(Tags::from_bits(e.tags)),
-            if top.is_empty() {
-                "-".to_owned()
-            } else {
-                top.join(", ")
-            },
+            top_images(&e.top),
         ]);
     }
     let mut out = format!("episodes ({}):\n", read.rows.len());
@@ -1364,30 +1366,19 @@ fn sessions_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
     for s in read.rows.iter().take(MAX_LISTED) {
         let mut limiters = s.limiters.clone();
         limiters.sort_by_key(|l| std::cmp::Reverse(l.2));
+        // Item 623 (A-08): the window's rounding rule.
+        let parts: Vec<f64> = limiters.iter().map(|l| f64::from(l.2)).collect();
         let limiters: Vec<String> = limiters
             .iter()
+            .zip(listed(&parts, f64::from(s.seconds), Digits::Whole))
+            .filter(|(_, share)| !share.is_zero())
             .take(3)
-            .map(|(k, e, n)| {
+            .map(|((k, e, _), share)| {
                 let name = match (kind_of(*k), EntityKey::parse(e)) {
                     (Some(k), Ok(e)) => resource_label(k, &e),
                     _ => "?".to_owned(),
                 };
-                format!(
-                    "{name} {:.0} %",
-                    100.0 * f64::from(*n) / f64::from(s.seconds.max(1))
-                )
-            })
-            .collect();
-        let top: Vec<String> = s
-            .top
-            .iter()
-            .take(3)
-            .map(|(i, v)| {
-                format!(
-                    "{} {:.0} %",
-                    sanitize::text(i, sanitize::MAX_NAME),
-                    v * 100.0
-                )
+                format!("{name} {share}")
             })
             .collect();
         let fps = match (s.fps_p50, s.fps_p1) {
@@ -1408,11 +1399,7 @@ fn sessions_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
             } else {
                 limiters.join(", ")
             },
-            if top.is_empty() {
-                "-".to_owned()
-            } else {
-                top.join(", ")
-            },
+            top_images(&s.top),
             fps,
         ]);
     }

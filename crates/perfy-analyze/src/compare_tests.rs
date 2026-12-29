@@ -138,6 +138,44 @@ fn limiter_shares_are_over_the_units_labelled_seconds() {
     );
 }
 
+/// Item 623 (A-08): the text's shares follow the one rounding rule: a side whose limiters cover its seconds adds up to
+/// 100 % (three thirds read 33.3 % three times), a small share reads "under 0.1 %", one without a second "0.0 %".
+#[test]
+fn the_text_gives_the_limiter_shares_by_the_one_rounding_rule() {
+    let unit = |limiters: &[(&str, u64)]| Unit {
+        limiters: limiters
+            .iter()
+            .map(|(n, s)| ((*n).to_owned(), *s))
+            .collect(),
+        seconds: 30_000,
+        ..unit(0, 1.0, "CPU_ALL", 1.0)
+    };
+    let a = side(
+        "A",
+        vec![unit(&[
+            ("CPU_ALL", 10_000),
+            ("CPU_1T", 10_000),
+            ("GPU", 10_000),
+        ])],
+    );
+    let b = side("B", vec![unit(&[("CPU_ALL", 29_990), ("CPU_1T", 10)])]);
+    let text = compare(&a, &b, "x").render();
+    let shares: Vec<&str> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("Limiter shares"))
+        .skip(1)
+        .take(3)
+        .collect();
+    assert_eq!(
+        shares,
+        [
+            "  CPU_ALL: A 33.4 % | B 100.0 %",
+            "  CPU_1T: A 33.3 % | B under 0.1 %",
+            "  GPU: A 33.3 % | B 0.0 %",
+        ]
+    );
+}
+
 #[test]
 fn an_empty_side_is_not_comparable_and_rendering_escapes_names() {
     let a = walls("A\u{202e}", &[1.0, 2.0]);

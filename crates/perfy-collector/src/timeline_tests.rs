@@ -136,6 +136,47 @@ fn the_timeline_text_names_the_rows_past_the_stores_read_cap() {
     );
 }
 
+/// Item 623 (A-08): the limiters of a session follow the window's rounding rule: 62.5 and 37.25 % of its seconds and
+/// 2 s of 800 read 63, 37 and "under 1 %", and one without a second is not named; so do its top images.
+#[test]
+fn the_timeline_text_gives_a_sessions_limiters_by_the_one_rounding_rule() {
+    use perfy_store::labels::{SessionRow, insert_session};
+    let dir = perfy_testkit::TestDir::new("timeline-text-shares");
+    let conn = perfy_store::db::open(&dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+        .expect("open");
+    let limiter = |kind: ResourceKind, entity: &str, s: u32| (kind as u8, entity.to_owned(), s);
+    let row = SessionRow {
+        workload: Workload::Build.code(),
+        start: at(0),
+        end: at(800),
+        seconds: 800,
+        version: 1,
+        states: vec![(2, 800)],
+        limiters: vec![
+            limiter(ResourceKind::Commit, "mem", 0),
+            limiter(ResourceKind::Mem, "mem", 2),
+            limiter(ResourceKind::Cpu1T, "cpu/pkg0", 298),
+            limiter(ResourceKind::CpuAll, "cpu/pkg0", 500),
+        ],
+        peaks: Vec::new(),
+        means: Vec::new(),
+        top: vec![("cl.exe".to_owned(), 0.75), ("link.exe".to_owned(), 0.002)],
+        fps_p50: None,
+        fps_p1: None,
+        game: None,
+        fps_capped: None,
+    };
+    insert_session(&conn, &row).expect("session");
+    let view = StoreView::open(&dir.join("perfy.db")).expect("view");
+    let text = render_timeline(&view, 20, at(1200), None).expect("timeline");
+    assert!(
+        text.contains(
+            " 800  CPU_ALL 63 %, CPU_1T 37 %, MEM under 1 %  cl.exe 75 %, link.exe under 1 % "
+        ),
+        "{text}"
+    );
+}
+
 /// Item 597: a store of [`many_label_rows`] whose newest session's summary is not a summary (only a damaged or
 /// crafted file holds one).
 pub(crate) fn one_session_not_decoding(name: &str) -> perfy_testkit::TestDir {

@@ -1152,8 +1152,8 @@ fn device_inventory() -> perfy_wire::ui::InventorySnapshot {
     }
 }
 
-/// LUI-07, LUI-30: a limiter share names its GPU and disk from the inventory (the code stays in the hover text),
-/// and a share that rounds to 0.0 % is left out.
+/// LUI-07: a limiter share names its GPU and disk from the inventory (the code stays in the hover text). Item 623
+/// (A-08): a share of zero is left out, one that rounds to zero reads "under 0.1 %".
 #[test]
 fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
     for look in [DARK, LIGHT] {
@@ -1170,7 +1170,8 @@ fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
         game.limiters = vec![
             share("GPU 1002:7550", 0.3),
             share("DISK WDC WD80EAZZ-00BKLB0", 0.001),
-            share("DISK WD_BLACK SN850X 4000GB", 0.0004),
+            share("CPU_1T", 0.0004),
+            share("DISK WD_BLACK SN850X 4000GB", 0.0),
         ];
         let source = trace_source()
             .with_advice(advice)
@@ -1183,9 +1184,10 @@ fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
         assert_eq!(
             value_of(&h, "Gaming limiters"),
             format!(
-                "Time by limiting part: GPU AMD Radeon RX 9070 {}\u{a0}%, Disk WDC WD80EAZZ-00BKLB0 (HDD) {}\u{a0}%",
+                "Time by limiting part: GPU AMD Radeon RX 9070 {}\u{a0}%, Disk WDC WD80EAZZ-00BKLB0 (HDD) {tenth}\u{a0}%, \
+                 CPU (single thread) under\u{a0}{tenth}\u{a0}%",
                 p.number(30.0, 1),
-                p.number(0.1, 1)
+                tenth = p.number(0.1, 1)
             )
         );
     }

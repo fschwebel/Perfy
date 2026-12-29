@@ -39,7 +39,7 @@ use super::range::ViewChange;
 use super::{Chart, HistoryState, views};
 use crate::ui::app::App;
 use crate::ui::device_names::DeviceNames;
-use crate::ui::format::{FormatProfile, with_unit};
+use crate::ui::format::FormatProfile;
 use crate::ui::kept::Kept;
 use crate::ui::lanes::{self, Fill, Lane};
 use crate::ui::model::Model;
@@ -47,6 +47,7 @@ use crate::ui::pages::timeline;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText, Role, WidgetInfo};
 use perfy_analyze::label::State;
+use perfy_analyze::shares::{Digits, Shown, alone, listed};
 use perfy_model::time::Timestamp;
 use perfy_wire::timeline::{SessionLine, TimelineReply};
 use std::sync::Arc;
@@ -431,52 +432,18 @@ fn columns_kept(app: &mut App, built: &Arc<Built>, width: i64) -> Arc<Vec<Lane>>
     lanes
 }
 
-/// Whole percentages of `weights` that add up to 100 when any weight is positive (the largest remainders get the
-/// points the rounding down left, BC-135); all 0 otherwise. A weight that is not finite or below zero counts as 0.
-pub fn percents(weights: &[f64]) -> Vec<u32> {
-    let clean: Vec<f64> = weights
-        .iter()
-        .map(|w| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })
-        .collect();
-    let total: f64 = clean.iter().sum();
-    if !(total.is_finite() && total > 0.0) {
-        return vec![0; clean.len()];
-    }
-    let exact: Vec<f64> = clean.iter().map(|w| w / total * 100.0).collect();
-    let mut out: Vec<u32> = exact
-        .iter()
-        .map(|e| e.floor().clamp(0.0, 100.0) as u32)
-        .collect();
-    let given: u32 = out.iter().sum();
-    let mut order: Vec<usize> = (0..exact.len()).collect();
-    order.sort_by(|a, b| {
-        let fa = exact.get(*a).map_or(0.0, |e| e - e.floor());
-        let fb = exact.get(*b).map_or(0.0, |e| e - e.floor());
-        fb.total_cmp(&fa).then(a.cmp(b))
-    });
-    for i in order
-        .into_iter()
-        .take(100u32.saturating_sub(given) as usize)
-    {
-        if let Some(p) = out.get_mut(i) {
-            *p = p.saturating_add(1);
-        }
-    }
-    out
-}
-
 /// One row of the legend: its name, the fill of its swatch and its share in whole percent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShareRow {
     pub name: String,
     pub fill: Fill,
-    pub percent: u32,
+    pub share: Shown,
 }
 
 /// The shares of the limiters and states over `range` from the runs of `reply` (each counted for its labelled
 /// seconds, in proportion to its part inside `range`; idle seconds left out), the largest first: every share while
 /// there are at most [`MAX_SHARES`], else the largest ones and "Other" for the rest (BC-135), in whole percentages that
-/// add up to 100; and the seconds counted.
+/// add up to 100, "under 1 %" for a share that rounds to zero ([`listed`]); and the seconds counted.
 fn shares(
     reply: &TimelineReply,
     built: &Built,
@@ -528,12 +495,8 @@ fn shares(
     let weights: Vec<f64> = rows.iter().map(|(_, _, s)| *s).collect();
     let rows = rows
         .into_iter()
-        .zip(percents(&weights))
-        .map(|((name, fill, _), percent)| ShareRow {
-            name,
-            fill,
-            percent,
-        })
+        .zip(listed(&weights, total, Digits::Whole))
+        .map(|((name, fill, _), share)| ShareRow { name, fill, share })
         .collect();
     (rows, total)
 }
@@ -1070,7 +1033,8 @@ fn legend(
         format!("Limited by: no second with work in {over}")
     };
     widgets::named_value_truncated(ui, &node("shares"), &head, false);
-    let cell = widgets::live::texts_width(ui, [with_unit("100", "%").as_str()]);
+    let widest = [1.0, 1e-9].map(|share| p.share(alone(share, Digits::Whole)));
+    let cell = widgets::live::texts_width(ui, widest.iter().map(String::as_str));
     egui::Grid::new("history-lanes-legend")
         .num_columns(3)
         .spacing([8.0, 2.0])
@@ -1078,7 +1042,7 @@ fn legend(
             for row in rows {
                 swatch(ui, row.fill, &row.name);
                 ui.label(&row.name);
-                let value = with_unit(&p.number(f64::from(row.percent), 0), "%");
+                let value = p.share(row.share);
                 widgets::live::cell(ui, cell, |ui| {
                     widgets::named_value(ui, &share_node(&row.name), &value, false)
                 });

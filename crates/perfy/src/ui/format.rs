@@ -102,6 +102,12 @@ impl FormatProfile {
         }
     }
 
+    /// A share of a list (0 to 100 %) rounded by the one rule of the share lists ([`perfy_analyze::shares`]): "62 %",
+    /// "62.4 %", "under 1 %".
+    pub fn share(&self, share: perfy_analyze::shares::Shown) -> String {
+        share.text(|percent, decimals| with_unit(&self.number(percent, decimals), "%"))
+    }
+
     /// `v` with `decimals` decimals, grouped, with this profile's separators and [`MINUS`] before a negative value.
     /// Non-finite values give "–".
     pub fn number(&self, v: f64, decimals: usize) -> String {

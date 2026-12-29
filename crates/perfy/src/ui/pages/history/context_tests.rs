@@ -56,41 +56,6 @@ fn grey() -> Fill {
     Fill::Solid(egui::Color32::GRAY)
 }
 
-/// BC-135: the whole percentages add up to 100 whatever the weights (some of them absurd), and to 0 without a
-/// positive weight.
-#[test]
-fn the_percentages_add_up_to_100() {
-    assert_eq!(percents(&[1.0, 1.0, 1.0]), [34, 33, 33]);
-    assert_eq!(percents(&[60.0, 30.0, 10.0]), [60, 30, 10]);
-    assert_eq!(percents(&[]), Vec::<u32>::new());
-    assert_eq!(percents(&[0.0, -3.0, f64::NAN]), [0, 0, 0]);
-    assert_eq!(percents(&[f64::INFINITY, 1.0]), [0, 100]);
-    perfy_testkit::check("lanes-percents", 2000, |rng, _| {
-        let n = 1 + rng.below(12) as usize;
-        let weights: Vec<f64> = (0..n)
-            .map(|_| {
-                if rng.chance(0.1) {
-                    0.0
-                } else {
-                    rng.unit_f64() * 10f64.powi(rng.below(9) as i32)
-                }
-            })
-            .collect();
-        let p = percents(&weights);
-        let sum: u32 = p.iter().sum();
-        let positive = weights.iter().any(|w| *w > 0.0);
-        if p.len() != n || sum != if positive { 100 } else { 0 } {
-            let list = |v: Vec<String>| v.join(", ");
-            return Err(format!(
-                "[{}] gave [{}]",
-                list(weights.iter().map(f64::to_string).collect()),
-                list(p.iter().map(u32::to_string).collect())
-            ));
-        }
-        Ok(())
-    });
-}
-
 /// SD8, BC-135: the legend lists every share while there are at most six, the largest first, idle seconds left out,
 /// each limiter by its resource's name; past six, the five largest and "Other (n)" for the rest; the shares add up to
 /// 100 in both cases.
@@ -106,7 +71,10 @@ fn the_legend_lists_every_share_or_an_other_share() {
     let devices = Arc::new(DeviceNames::default());
     let built = build(&Answered::from(few.clone()), &devices, &visuals());
     let (rows, total) = shares(&few, &built, (at(0), at(700)), grey());
-    let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
+    let names: Vec<(&str, u32)> = rows
+        .iter()
+        .map(|r| (r.name.as_str(), r.share.points()))
+        .collect();
     assert_eq!(
         names,
         [
@@ -131,10 +99,10 @@ fn the_legend_lists_every_share_or_an_other_share() {
     assert_eq!(rows.len(), MAX_SHARES);
     let last = rows.last().expect("rows");
     assert_eq!(
-        (last.name.as_str(), last.percent, last.fill),
+        (last.name.as_str(), last.share.points(), last.fill),
         ("Other (3)", 12, grey())
     );
-    assert_eq!(rows.iter().map(|r| r.percent).sum::<u32>(), 100);
+    assert_eq!(rows.iter().map(|r| r.share.points()).sum::<u32>(), 100);
 }
 
 /// SD8: the shares count the runs inside the range shown, a run across its edge for its part inside it.
@@ -148,7 +116,10 @@ fn the_shares_count_the_range_shown() {
     let built = build(&Answered::from(reply.clone()), &Arc::default(), &visuals());
     let (rows, total) = shares(&reply, &built, (at(50), at(200)), grey());
     assert_eq!(total, 150.0);
-    let names: Vec<(&str, u32)> = rows.iter().map(|r| (r.name.as_str(), r.percent)).collect();
+    let names: Vec<(&str, u32)> = rows
+        .iter()
+        .map(|r| (r.name.as_str(), r.share.points()))
+        .collect();
     assert_eq!(names, [("GPU", 67), ("CPU (all cores)", 33)]);
     let (none, total) = shares(&reply, &built, (at(500), at(600)), grey());
     assert!(none.is_empty() && total == 0.0);

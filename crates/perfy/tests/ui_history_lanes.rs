@@ -557,6 +557,49 @@ fn the_legend_lists_the_shares_beside_or_under_the_lanes_in_both_themes() {
     }
 }
 
+/// Item 623 (A-08): Measurements and Bottlenecks round the shares of one range by one rule: each limiter reads the same
+/// on both, they add up to 100 %, and one of 2 s in 411 is listed as "under 1 %" on both (Measurements wrote "0 %",
+/// Bottlenecks left it out). In both themes.
+#[test]
+fn both_pages_give_the_same_shares_in_both_themes() {
+    use LabelState::{Limited, Unconstrained};
+    let range = reply_of(
+        vec![
+            run(411, 54, Unconstrained, None, Some(GAMING)),
+            run(54, 2, Limited, Some("CPU_1T"), Some(GAMING)),
+            run(2, 0, Limited, Some("DISK"), Some(GAMING)),
+        ],
+        Vec::new(),
+    );
+    for look in [DARK, LIGHT] {
+        let mut h = page(range.clone(), look);
+        let measurements: Vec<String> = shares(&h)
+            .into_iter()
+            .map(|(name, share)| {
+                if name == "Not limited" {
+                    format!("{name} \u{b7} {share}")
+                } else {
+                    format!("Limited by {name} \u{b7} {share}")
+                }
+            })
+            .collect();
+        open(&mut h, "Bottlenecks");
+        h.run();
+        let bottlenecks: Vec<String> = (1..=3)
+            .map(|k| value_of(&h, &format!("Visible period row 1.{k}")))
+            .collect();
+        assert_eq!(measurements, bottlenecks);
+        assert_eq!(
+            bottlenecks,
+            [
+                "Not limited \u{b7} 87\u{a0}%".to_owned(),
+                format!("Limited by {} \u{b7} 13\u{a0}%", resource("CPU_1T")),
+                format!("Limited by {} \u{b7} under\u{a0}1\u{a0}%", resource("DISK")),
+            ]
+        );
+    }
+}
+
 /// Item 594: the Not recorded lane's hatch is the Capped share's, so the legend of the lanes item gives it an entry of
 /// its own under the shares and the idle row, whatever the shares and whether the range holds a gap. In both themes.
 #[test]
@@ -579,7 +622,7 @@ fn the_legend_names_the_hatch_of_the_not_recorded_lane_in_both_themes() {
 }
 
 /// BC-600: the lanes item keeps its shape when its shares change: the share cells are of one width, so 5 % becoming
-/// 25 % moves no row, swatch or name, and the lanes keep their place. In both themes.
+/// 25 %, or "under 1 %" (item 623, A-08), moves no row, swatch or name, and the lanes keep their place. In both themes.
 #[test]
 fn the_lanes_keep_their_shape_when_the_shares_change_in_both_themes() {
     use LabelState::Limited;
@@ -608,6 +651,18 @@ fn the_lanes_keep_their_shape_when_the_shares_change_in_both_themes() {
     for look in [DARK, LIGHT] {
         let before = page(reply(80, 15), look);
         let after = page(reply(40, 35), look);
+        let small = page(
+            reply_of(
+                vec![
+                    run(900, 300, Limited, Some("CPU_ALL"), Some(GAMING)),
+                    run(300, 1, Limited, Some("GPU"), Some(GAMING)),
+                    run(1, 0, Limited, Some("MEM"), Some(GAMING)),
+                ],
+                Vec::new(),
+            ),
+            look,
+        );
+        assert_eq!(shares(&small)[2].1, "under\u{a0}1\u{a0}%");
         assert_eq!(
             shares(&before)
                 .iter()
@@ -622,9 +677,16 @@ fn the_lanes_keep_their_shape_when_the_shares_change_in_both_themes() {
                 .collect::<Vec<_>>(),
             [40, 35, 25]
         );
-        let (a, b) = (lanes_shape(&before), lanes_shape(&after));
+        let a = lanes_shape(&before);
         assert!(a.len() >= 8, "{a:?}");
-        let moved = common::shape::differences(&a, &b);
+        let moved = common::shape::differences(&a, &lanes_shape(&after));
+        assert!(moved.is_empty(), "{moved:?}");
+        // The small share's range is longer, which its first line says; everything else keeps its place.
+        let rows = |shape: Vec<common::shape::Shape>| -> Vec<common::shape::Shape> {
+            let head = lanes_node("shares");
+            shape.into_iter().filter(|s| s.label != head).collect()
+        };
+        let moved = common::shape::differences(&rows(a), &rows(lanes_shape(&small)));
         assert!(moved.is_empty(), "{moved:?}");
     }
 }

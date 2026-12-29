@@ -25,6 +25,7 @@ pub mod pipeline;
 pub mod record;
 pub mod score;
 pub mod session;
+pub mod shares;
 pub mod signals;
 pub mod synth;
 pub mod tags;

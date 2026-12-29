@@ -21,15 +21,17 @@ use crate::ui::glossary;
 use crate::ui::model::Connection;
 use crate::ui::pages::advice;
 use crate::ui::pages::timeline::{
-    self, SESSION_TOP, WORKLOAD_FILTER, episode_text, resource_text, workload_text,
+    self, SESSION_TOP, WORKLOAD_FILTER, episode_text, limiter_shares, resource_text, shares_text,
+    workload_text,
 };
 use crate::ui::power::{self, Grid};
 use crate::ui::source::{Command, ErrorKind, SourceError, older_service};
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
+use perfy_analyze::shares::{Digits, alone, listed};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
-use perfy_wire::advice::{EventLine, Share};
+use perfy_wire::advice::EventLine;
 use perfy_wire::sessions::{SessionSummary, SessionsReply, SessionsRequest};
 use perfy_wire::timeline::{LabelState, TimelinePer, TimelineReply, TimelineRequest};
 
@@ -42,8 +44,6 @@ pub const WHAT: &str = "The Sessions & events page";
 pub const SINCE: u32 = 4;
 /// Longest shown string of the collector, bytes.
 const MAX_SHOWN: usize = 600;
-/// Most share entries written per line.
-const MAX_SHARES: usize = 3;
 const FIELD_SEP: &str = " \u{b7} ";
 
 fn safe(text: &str) -> String {
@@ -62,16 +62,6 @@ pub fn peak_word(score: f32) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-/// A whole percentage of a share (0-1) in the profile's number style; a share that is not finite reads as 0 %.
-fn percent(p: &FormatProfile, share: f64) -> String {
-    let v = if share.is_finite() {
-        (share * 100.0).clamp(-1e9, 1e9)
-    } else {
-        0.0
-    };
-    with_unit(&p.number(v, 0), "%")
 }
 
 /// The range presets.
@@ -505,15 +495,6 @@ pub fn state_word(s: LabelState) -> &'static str {
     }
 }
 
-/// The share of `part` seconds in `whole`, 0 when `whole` is 0.
-fn share(part: u32, whole: u32) -> f64 {
-    if whole == 0 {
-        0.0
-    } else {
-        f64::from(part) / f64::from(whole)
-    }
-}
-
 /// A time of the page, always with its date (a range covers days).
 fn when(p: &FormatProfile, t: Timestamp) -> String {
     p.date_time(t)
@@ -548,27 +529,6 @@ fn length_of(p: &FormatProfile, s: &SessionSummary) -> String {
     text
 }
 
-/// "GPU 62 %, CPU (one thread) 20 %": the limiters by their share of the session's seconds.
-fn limiters_text(
-    s: &SessionSummary,
-    p: &FormatProfile,
-    devices: &DeviceNames,
-    max: usize,
-) -> String {
-    s.limiters
-        .iter()
-        .take(max)
-        .map(|l| {
-            format!(
-                "{} {}",
-                resource_text(l.name.as_str(), devices).0,
-                percent(p, share(l.seconds, s.seconds))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// The one-line heading of a session: "Gaming · 12 Oct 18:02:00–19:40:59 · 1 h 38 min · Limited by: GPU 62 % of the
 /// time" (item 458 (e): the share is of the session's time).
 pub fn session_heading(s: &SessionSummary, p: &FormatProfile, devices: &DeviceNames) -> String {
@@ -577,27 +537,10 @@ pub fn session_heading(s: &SessionSummary, p: &FormatProfile, devices: &DeviceNa
         span_of(p, s),
         length_of(p, s),
     ];
-    let limiters = limiters_text(s, p, devices, 1);
-    if !limiters.is_empty() {
-        parts.push(format!("Limited by: {limiters} of the time"));
+    if let Some(limiter) = limiter_shares(&s.limiters, s.seconds, p, devices).first() {
+        parts.push(format!("Limited by: {limiter} of the time"));
     }
     parts.join(FIELD_SEP)
-}
-
-/// "game.exe 54 %, launcher.exe 3 %".
-fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
-    shares
-        .iter()
-        .take(MAX_SHARES)
-        .map(|s| {
-            format!(
-                "{} {}",
-                timeline::image_name(&safe(&s.name.0)),
-                percent(p, f64::from(s.share))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// A frame rate: "144 fps"; a value that is not finite reads "not measured".
@@ -619,23 +562,23 @@ pub fn summary_lines(
         "time",
         format!("Time: {} ({})", span_of(p, s), length_of(p, s)),
     )];
-    if !s.states.is_empty() {
-        let states: Vec<String> = s
-            .states
-            .iter()
-            .map(|st| {
-                format!(
-                    "{} {}",
-                    state_word(st.state),
-                    percent(p, share(st.seconds, s.seconds))
-                )
-            })
-            .collect();
+    let seconds: Vec<f64> = s.states.iter().map(|st| f64::from(st.seconds)).collect();
+    let states: Vec<String> = s
+        .states
+        .iter()
+        .zip(listed(&seconds, f64::from(s.seconds), Digits::Whole))
+        .filter(|(_, share)| !share.is_zero())
+        .map(|(st, share)| format!("{} {}", state_word(st.state), p.share(share)))
+        .collect();
+    if !states.is_empty() {
         lines.push(("states", format!("States: {}", states.join(", "))));
     }
-    let limiters = limiters_text(s, p, devices, s.limiters.len());
+    let limiters = limiter_shares(&s.limiters, s.seconds, p, devices);
     if !limiters.is_empty() {
-        lines.push(("limiters", format!("Limited by: {limiters} of the time")));
+        lines.push((
+            "limiters",
+            format!("Limited by: {} of the time", limiters.join(", ")),
+        ));
     }
     // H2-10: the classifier's pressure score is not a load or a share of time ("CPU 100 %" next to "Limited by: GPU
     // 62 %" read as a contradiction); the line names the resources that came close to their limit, in words.
@@ -707,7 +650,9 @@ pub fn render_split(
             .filter(|r| r.tags.iter().any(|t| t.as_str() == tag))
             .map(|r| u64::from(r.seconds))
             .sum();
-        (seconds > 0).then(|| format!("{word} {}", percent(p, seconds as f64 / total as f64)))
+        // The kinds of a hybrid render overlap: each share is rounded alone.
+        let share = alone(seconds as f64 / total as f64, Digits::Whole);
+        (!share.is_zero()).then(|| format!("{word} {}", p.share(share)))
     })
     .collect();
     (!parts.is_empty()).then(|| format!("Rendered on: {}", parts.join(", ")))

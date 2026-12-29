@@ -52,6 +52,7 @@ use crate::ui::widgets;
 use crate::ui::widgets::range_bar::Step;
 use eframe::egui::{self, Color32, RichText};
 use perfy_analyze::label::{LabelReason, State};
+use perfy_analyze::shares::{Digits, listed};
 use perfy_model::identity::SeriesId;
 use perfy_model::retention::Choice;
 use perfy_model::sanitize;
@@ -59,7 +60,8 @@ use perfy_model::time::Timestamp;
 use perfy_wire::advice::Share;
 use perfy_wire::settings::SettingsReply;
 use perfy_wire::timeline::{
-    EpisodeLine, ExplainReply, LabelState, SessionLine, TimelinePer, TimelineReply, TimelineRun,
+    EpisodeLine, ExplainReply, LabelState, NameSeconds, SessionLine, TimelinePer, TimelineReply,
+    TimelineRun,
 };
 use perfy_wire::ui::SeriesData;
 use std::collections::BTreeMap;
@@ -626,16 +628,18 @@ fn strip_at(strips: &[Strip], t: i64) -> Option<&Strip> {
 const FIELD_SEP: &str = " \u{b7} ";
 
 /// The breakdown of a strip, one field per line (DEC-128): "Limited by: GPU 62 %, CPU (1 thread) 25 %",
-/// "Not limited: 13 %", "Capped: n %", "Idle: n %" (shares under half a percent left out).
+/// "Not limited: 13 %", "Capped: n %", "Idle: under 1 %", rounded together so that they add up to 100 % (item 623,
+/// A-08, [`listed`]).
 pub fn strip_lines(strip: &Strip, p: &FormatProfile, devices: &DeviceNames) -> Vec<String> {
-    let total = strip.recorded();
+    let seconds: Vec<f64> = strip.parts.iter().map(|(_, s)| *s).collect();
     let (mut limited, mut others) = (Vec::new(), Vec::new());
-    for (part, s) in &strip.parts {
-        let pct = 100.0 * s / total.max(f64::MIN_POSITIVE);
-        if pct < 0.5 {
-            continue;
-        }
-        let share = percent(p, pct);
+    for ((part, _), share) in strip
+        .parts
+        .iter()
+        .zip(listed(&seconds, strip.recorded(), Digits::Whole))
+        .filter(|(_, share)| !share.is_zero())
+    {
+        let share = p.share(share);
         match part {
             Part::Resource(code) => {
                 limited.push(format!("{} {share}", resource_text(code, devices).0));
@@ -653,17 +657,16 @@ pub fn strip_lines(strip: &Strip, p: &FormatProfile, devices: &DeviceNames) -> V
     lines
 }
 
-/// The workload breakdown of a strip, one line (DEC-128): "Workload: Gaming 80 %, No workload 20 %" (shares under
-/// half a percent left out).
+/// The workload breakdown of a strip, one line (DEC-128): "Workload: Gaming 80 %, No workload 20 %", rounded together
+/// so that they add up to 100 % (item 623, A-08, [`listed`]).
 pub fn workload_lines(strip: &Strip, p: &FormatProfile) -> Vec<String> {
-    let total = strip.recorded();
+    let seconds: Vec<f64> = strip.workloads.iter().map(|(_, s)| *s).collect();
     let shares: Vec<String> = strip
         .workloads
         .iter()
-        .filter_map(|(w, s)| {
-            let pct = 100.0 * s / total.max(f64::MIN_POSITIVE);
-            (pct >= 0.5).then(|| format!("{} {}", workload_text(*w), percent(p, pct)))
-        })
+        .zip(listed(&seconds, strip.recorded(), Digits::Whole))
+        .filter(|(_, share)| !share.is_zero())
+        .map(|((w, _), share)| format!("{} {}", workload_text(*w), p.share(share)))
         .collect();
     if shares.is_empty() {
         Vec::new()
@@ -1327,20 +1330,48 @@ fn limited_by(limiters: &[String], all: usize) -> String {
     text
 }
 
-/// "cl.exe 27 %, link.exe 3 %".
-fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
+/// "cl.exe 27 %, link.exe under 1 %": the first programs of `shares`, each with its share of the whole resource (the
+/// rule of [`listed`]).
+pub(crate) fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
+    let parts: Vec<f64> = shares.iter().map(|s| f64::from(s.share)).collect();
     shares
         .iter()
+        .zip(listed(&parts, 1.0, Digits::Whole))
         .take(MAX_SHARES)
-        .map(|s| {
-            format!(
-                "{} {}",
-                image_name(&safe(&s.name.0)),
-                percent(p, f64::from(s.share) * 100.0)
-            )
-        })
+        .map(|(s, share)| format!("{} {}", image_name(&safe(&s.name.0)), p.share(share)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// "GPU 62 %", "CPU (single thread) under 1 %": the limiters of a session with their shares of its `seconds` (the rule
+/// of [`listed`]: they add up to 100 % when they limited every second of it, and to less otherwise), a limiter without
+/// a second left out.
+pub(crate) fn limiter_shares(
+    limiters: &[NameSeconds],
+    seconds: u32,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+) -> Vec<String> {
+    let parts: Vec<f64> = limiters.iter().map(|l| f64::from(l.seconds)).collect();
+    limiters
+        .iter()
+        .zip(listed(&parts, f64::from(seconds), Digits::Whole))
+        .filter(|(_, share)| !share.is_zero())
+        .map(|(l, share)| {
+            format!(
+                "{} {}",
+                resource_text(l.name.as_str(), devices).0,
+                p.share(share)
+            )
+        })
+        .collect()
+}
+
+/// [`limited_by`] of a session: its first [`MAX_SHARES`] limiters and the count of the others; `None` without one.
+fn session_limited_by(s: &SessionLine, p: &FormatProfile, devices: &DeviceNames) -> Option<String> {
+    let limiters = limiter_shares(&s.limiters, s.seconds, p, devices);
+    let shown = limiters.get(..MAX_SHARES).unwrap_or(&limiters);
+    (!shown.is_empty()).then(|| limited_by(shown, limiters.len()))
 }
 
 /// The full names of the shown shares that [`image_name`] shortened, for the hover text; `None` when none was.
@@ -1523,27 +1554,8 @@ pub fn session_text(
         ));
     }
     let mut parts = vec![workload, span_text(p, s.start, end, dated), length];
-    let limiters: Vec<String> = s
-        .limiters
-        .iter()
-        .take(MAX_SHARES)
-        .map(|l| {
-            let share = if s.seconds > 0 {
-                f64::from(l.seconds) / f64::from(s.seconds) * 100.0
-            } else {
-                0.0
-            };
-            format!(
-                "{} {}",
-                resource_text(l.name.as_str(), devices).0,
-                percent(p, share)
-            )
-        })
-        .collect();
-    if !limiters.is_empty() {
-        // Item 458 (e): the shares are of the session's time; item 470: the others are counted, not dropped.
-        parts.push(limited_by(&limiters, s.limiters.len()));
-    }
+    // Item 458 (e): the shares are of the session's time; item 470: the others are counted, not dropped.
+    parts.extend(session_limited_by(s, p, devices));
     if !s.top.is_empty() {
         parts.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
     }
@@ -1616,7 +1628,8 @@ pub struct PeriodWorkload {
 
 /// The visible period as a block (DEC-128): a heading "Visible period (1 h 00 min)", a sub-heading per workload by
 /// time, a row per limiter or state by share, and the closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)".
-/// A share that rounds to 0 % is left out (LUI-39).
+/// The workloads' shares add up to 100 %, and so do the shares of each workload's rows; a share above zero that rounds
+/// to zero reads "under 1 %" (item 623, A-08, [`listed`]; LUI-39 left it out).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeriodBlock {
     pub heading: String,
@@ -1711,21 +1724,22 @@ pub fn period_block(reply: &Answered, p: &FormatProfile, devices: &DeviceNames) 
         }
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.1));
-    let pct = |part: u64, whole: u64| percent(p, part as f64 / whole as f64 * 100.0);
-    // Whether a share shows as a whole percentage above 0.
-    let shown = |part: u64, whole: u64| part as f64 / whole as f64 * 100.0 >= 0.5;
+    let parts: Vec<f64> = groups.iter().map(|g| g.1 as f64).collect();
     let workloads = groups
         .iter_mut()
-        .filter(|(_, seconds, _)| shown(*seconds, total))
-        .map(|(w, seconds, keys)| {
+        .zip(listed(&parts, total as f64, Digits::Whole))
+        .filter(|(_, share)| !share.is_zero())
+        .map(|((w, seconds, keys), share)| {
             keys.sort_by_key(|k| std::cmp::Reverse(k.1));
-            // Item 470 (review 447, A2-02): one row per share above 0 %, as ui.md says (it kept 3 and dropped the
+            let parts: Vec<f64> = keys.iter().map(|k| k.1 as f64).collect();
+            // Item 470 (review 447, A2-02): one row per share above zero, as ui.md says (it kept 3 and dropped the
             // others without a count).
             let rows = keys
                 .iter()
-                .filter(|(_, s)| shown(*s, *seconds))
-                .map(|((text, resource), s)| PeriodRow {
-                    text: format!("{text}{FIELD_SEP}{}", pct(*s, *seconds)),
+                .zip(listed(&parts, *seconds as f64, Digits::Whole))
+                .filter(|(_, share)| !share.is_zero())
+                .map(|(((text, resource), s), share)| PeriodRow {
+                    text: format!("{text}{FIELD_SEP}{}", p.share(share)),
                     share: *s as f64 / *seconds as f64,
                     resource: resource.clone(),
                 })
@@ -1735,7 +1749,7 @@ pub fn period_block(reply: &Answered, p: &FormatProfile, devices: &DeviceNames) 
                     "{}{FIELD_SEP}{} ({})",
                     workload_text(*w),
                     p.duration(*seconds as f64),
-                    pct(*seconds, total)
+                    p.share(share)
                 ),
                 rows,
             }
@@ -2700,14 +2714,16 @@ fn hover_text(
             let name = lanes.get(lane).map_or("Not recorded", |l| l.name.as_str());
             // Item 531: the seconds whose stored labels were not read are counted apart.
             let read = not_read_share(reply, s);
-            let mut lines = vec![format!(
-                "{name}: {}",
-                percent(p, 100.0 * (s.unrecorded_share() - read).max(0.0))
-            )];
-            if read > 0.0 {
-                lines.push(format!("{NOT_READ_LANE}: {}", percent(p, 100.0 * read)));
-            }
-            lines
+            // The rounding noise of a difference of whole seconds is no share: a second is over 1e-4 of a strip.
+            let gap = Some(s.unrecorded_share() - read).filter(|g| *g > 1e-6);
+            [name, NOT_READ_LANE]
+                .into_iter()
+                .zip(listed(&[gap.unwrap_or(0.0), read], 1.0, Digits::Whole))
+                .enumerate()
+                // The lane's own share is given even when it is zero.
+                .filter(|(i, (_, share))| *i == 0 || !share.is_zero())
+                .map(|(_, (name, share))| format!("{name}: {}", p.share(share)))
+                .collect()
         } else {
             Vec::new()
         }
@@ -3808,26 +3824,7 @@ pub fn session_row(
         ));
     }
     let mut hover = Vec::new();
-    let limiters: Vec<String> = s
-        .limiters
-        .iter()
-        .take(MAX_SHARES)
-        .map(|l| {
-            let share = if s.seconds > 0 {
-                f64::from(l.seconds) / f64::from(s.seconds) * 100.0
-            } else {
-                0.0
-            };
-            format!(
-                "{} {}",
-                resource_text(l.name.as_str(), devices).0,
-                percent(p, share)
-            )
-        })
-        .collect();
-    if !limiters.is_empty() {
-        hover.push(limited_by(&limiters, s.limiters.len()));
-    }
+    hover.extend(session_limited_by(s, p, devices));
     if !top_shown && !s.top.is_empty() {
         hover.push(format!("Top {SESSION_TOP}: {}", shares_text(&s.top, p)));
     }
@@ -5366,18 +5363,109 @@ mod tests {
                 "0 episodes \u{b7} Not recorded: 1 gap (1\u{a0}min\u{a0}00\u{a0}s)",
             ]
         );
-        // LUI-39: a share that rounds to 0 % is left out (1 s of 300).
-        let mut long = run(0, 299, LabelState::Limited, Some("CPU_ALL"));
-        long.workload = Some(2);
-        let mut short = run(299, 300, LabelState::Unconstrained, None);
-        short.workload = Some(2);
-        let block = period_block(
-            &reply(vec![long, short]).into(),
-            &p,
-            &DeviceNames::default(),
-        );
-        assert_eq!(block.workloads[0].rows.len(), 1, "{block:?}");
         assert_eq!(gap_count(&reply(Vec::new())), 1);
+    }
+
+    /// Item 623 (A-08): the shares of the live text audit. The workloads (411, 218 and 61 of 690 s) read 60 + 32 + 9 =
+    /// 101 %, and the 2 s limited by a drive had no row; each list adds up to 100 % and the drive reads "under 1 %".
+    #[test]
+    fn the_shares_of_the_period_add_up_to_100_and_a_small_one_has_its_row() {
+        let p = FormatProfile::user_custom();
+        let of = |workload, mut r: TimelineRun| {
+            r.workload = workload;
+            r
+        };
+        let r = reply(vec![
+            of(Some(7), run(0, 357, LabelState::Unconstrained, None)),
+            of(Some(7), run(357, 409, LabelState::Limited, Some("CPU_1T"))),
+            of(Some(7), run(409, 411, LabelState::Limited, Some("DISK"))),
+            of(Some(3), run(411, 629, LabelState::Limited, Some("CPU_ALL"))),
+            of(None, run(629, 690, LabelState::Idle, None)),
+        ]);
+        let block = period_block(&r.into(), &p, &DeviceNames::default());
+        let lines = period_lines(&block);
+        assert_eq!(
+            lines[1..lines.len() - 1],
+            [
+                "General use \u{b7} 6\u{a0}min\u{a0}51\u{a0}s (59\u{a0}%)",
+                "Not limited \u{b7} 87\u{a0}%",
+                "Limited by CPU (single thread) \u{b7} 13\u{a0}%",
+                "Limited by Disk \u{b7} under\u{a0}1\u{a0}%",
+                "Compiling \u{b7} 3\u{a0}min\u{a0}38\u{a0}s (32\u{a0}%)",
+                "Limited by CPU (all cores) \u{b7} 100\u{a0}%",
+                "No workload \u{b7} 1\u{a0}min\u{a0}01\u{a0}s (9\u{a0}%)",
+                "Not limited (idle) \u{b7} 100\u{a0}%",
+            ]
+        );
+    }
+
+    /// Item 623 (A-08): a run without a labelled second is no share: neither its workload nor its limiter has a line.
+    #[test]
+    fn a_run_without_a_second_has_no_share_in_the_period() {
+        let mut empty = run(60, 120, LabelState::Limited, Some("GPU"));
+        empty.seconds = 0;
+        empty.workload = Some(2);
+        let r = reply(vec![
+            run(0, 60, LabelState::Limited, Some("CPU_ALL")),
+            empty,
+        ]);
+        let block = period_block(&r.into(), &FormatProfile::en_us(), &DeviceNames::default());
+        assert_eq!(block.workloads.len(), 1, "{block:?}");
+    }
+
+    /// Item 623 (A-08): the shares of a strip's hover add up to 100 %, a small one included ("under 1 %"): 1 s of 300
+    /// had no entry.
+    #[test]
+    fn the_breakdown_of_a_strip_names_a_share_under_1_percent() {
+        let mut other = run(299, 300, LabelState::Limited, Some("DISK"));
+        other.workload = Some(7);
+        let r = reply(vec![
+            run(0, 299, LabelState::Limited, Some("CPU_ALL")),
+            other,
+        ]);
+        let s = strips(&r, 300, &crate::ui::tz::TimeZone::utc());
+        let p = FormatProfile::en_us();
+        assert_eq!(
+            (
+                strip_lines(&s[0], &p, &DeviceNames::default()),
+                workload_lines(&s[0], &p)
+            ),
+            (
+                vec!["Limited by: CPU (all cores) 100\u{a0}%, Disk under\u{a0}1\u{a0}%".to_owned()],
+                vec!["Workload: Compiling 100\u{a0}%, General use under\u{a0}1\u{a0}%".to_owned()]
+            )
+        );
+    }
+
+    /// Item 623 (A-08): the shares of a session's line are of its seconds: limiters that cover them all add up to
+    /// 100 % (62.5 and 37.5 rounded one by one read 63 + 38), a small one reads "under 1 %", one without a second is
+    /// neither named nor counted, and limiters of a part of the session are not brought to 100 %.
+    #[test]
+    fn the_shares_of_a_session_follow_the_one_rounding_rule() {
+        let devices = DeviceNames::default();
+        let p = FormatProfile::en_us();
+        let shares = |limiters: &[(&str, u32)]| {
+            let limiters: Vec<NameSeconds> = limiters
+                .iter()
+                .map(|(n, seconds)| NameSeconds {
+                    name: Name::cut(n).expect("a name"),
+                    seconds: *seconds,
+                })
+                .collect();
+            limiter_shares(&limiters, 800, &p, &devices).join(", ")
+        };
+        assert_eq!(
+            [
+                shares(&[("GPU", 500), ("CPU_ALL", 300)]),
+                shares(&[("GPU", 798), ("CPU_ALL", 2), ("DISK", 0)]),
+                shares(&[("GPU", 240)]),
+            ],
+            [
+                "GPU 63\u{a0}%, CPU (all cores) 37\u{a0}%",
+                "GPU 100\u{a0}%, CPU (all cores) under\u{a0}1\u{a0}%",
+                "GPU 30\u{a0}%",
+            ]
+        );
     }
 
     /// Item 470 (review 447, A2-02): every share above 0 % of a workload has its row; the block kept three and

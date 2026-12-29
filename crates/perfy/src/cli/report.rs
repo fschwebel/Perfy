@@ -25,6 +25,7 @@ use super::{endpoint, request, usage};
 use crate::ui::pages::advice::decline::{self, Declines};
 use crate::ui::pages::advice::groups::{self, Entry, Group};
 use perfy_analyze::advice::date::{Date, utc_text};
+use perfy_analyze::shares::{Digits, listed};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{AdviceReply, EventKind, ItemState, Line, WorkloadBlock};
@@ -205,23 +206,28 @@ impl Writer<'_> {
         }
         // LV-08: states and devices named as the window names them ("Limited", "GPU AMD Radeon RX 9070", not
         // "LIMITED" and "GPU 1002:7550"), through `glossary::share_name_with`.
-        let shares = |v: &[perfy_wire::advice::Share], me: &Self| -> Vec<String> {
+        // Item 623 (A-08): the page's rounding rule (`perfy_analyze::shares`), a share of zero left out as there.
+        let shares = |v: &[perfy_wire::advice::Share], me: &Self| -> String {
+            let parts: Vec<f64> = v.iter().map(|s| f64::from(s.share)).collect();
             v.iter()
-                .map(|s| {
+                .zip(listed(&parts, 1.0, Digits::Tenth))
+                .filter(|(_, share)| !share.is_zero())
+                .map(|(s, share)| {
                     let (name, _) =
                         crate::ui::glossary::share_name_with(s.name.as_str(), &me.devices);
-                    format!("{} {:.1} %", me.md(&name), f64::from(s.share) * 100.0)
+                    format!("{} {share}", me.md(&name))
                 })
-                .collect()
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         // T5-26 (item 387): the page's labels, which say what the shares are of and define the frame rates.
-        if !w.states.is_empty() {
-            let s = shares(&w.states, self).join(", ");
-            self.line(&format!("- Time by state: {s}"));
+        let states = shares(&w.states, self);
+        if !states.is_empty() {
+            self.line(&format!("- Time by state: {states}"));
         }
-        if !w.limiters.is_empty() {
-            let s = shares(&w.limiters, self).join(", ");
-            self.line(&format!("- Time by limiting part: {s}"));
+        let limiters = shares(&w.limiters, self);
+        if !limiters.is_empty() {
+            self.line(&format!("- Time by limiting part: {limiters}"));
         }
         if let (Some(a), Some(b)) = (w.fps_p50, w.fps_p1) {
             self.line(&format!(

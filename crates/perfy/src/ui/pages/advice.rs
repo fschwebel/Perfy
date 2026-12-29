@@ -32,6 +32,7 @@ use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
 use groups::{Entry, Group, Section};
+use perfy_analyze::shares::{Digits, listed};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{
@@ -1139,24 +1140,22 @@ fn lines(
     }
 }
 
-/// "Limited 40.6 %, Capped 40.0 %", with the codes for the hover text; a device named from the inventory (LUI-07),
-/// and shares that round to 0.0 % left out of the shown text (LUI-30).
+/// "Limited 40.6 %, Capped 40.0 %", with the codes for the hover text; a device named from the inventory (LUI-07). A
+/// share above zero that rounds to zero reads "under 0.1 %" (item 623, A-08, the rule of [`listed`]; LUI-30 left it
+/// out).
 fn shares(app: &App, list: &[perfy_wire::advice::Share]) -> (String, String) {
     let p = &app.profile;
     let devices = app.model.device_names();
     let mut shown = Vec::with_capacity(list.len());
     let mut codes = Vec::with_capacity(list.len());
-    for s in list {
+    let parts: Vec<f64> = list.iter().map(|s| f64::from(s.share)).collect();
+    for (s, share) in list.iter().zip(listed(&parts, 1.0, Digits::Tenth)) {
         let raw = safe(s.name.as_str());
         let (name, code) = glossary::share_name_with(&raw, &devices);
         codes.push(code.unwrap_or(raw));
-        if glossary::negligible_share(s.share) {
-            continue;
+        if !share.is_zero() {
+            shown.push(format!("{name} {}", p.share(share)));
         }
-        shown.push(format!(
-            "{name} {}",
-            with_unit(&p.number(f64::from(s.share) * 100.0, 1), "%")
-        ));
     }
     (shown.join(", "), codes.join(", "))
 }

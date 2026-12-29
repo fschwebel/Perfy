@@ -20,6 +20,7 @@ use crate::ui::tz::{TimeZone, civil_from_days, days_from_civil};
 use crate::ui::widgets;
 use crate::ui::widgets::option_row::option_row;
 use eframe::egui::{self, RichText};
+use perfy_analyze::shares::{Digits, listed};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{
@@ -1264,27 +1265,25 @@ fn rows(app: &App, r: &CompareReply, comparable: bool) -> Vec<Row> {
         ];
         rows.push(Row { firm: true, cells });
     }
-    // A device named from the inventory (LUI-07); a pair that rounds to 0.0 % on both sides is left out of the
-    // shown text (LUI-30), its code stays in the hover text.
+    // A device named from the inventory (LUI-07). LE-18: each side lists its own limiters only: one without a second
+    // on this side is left out (its code stays in the hover text), one that rounds to zero reads "under 0.1 %" (item
+    // 623, A-08, the rule of `perfy_analyze::shares`; LUI-30 left it out).
     let devices = app.model.device_names();
-    let shown: Vec<&perfy_wire::advice::LimiterPair> = r
-        .limiters
-        .iter()
-        .filter(|l| !(glossary::negligible_share(l.a) && glossary::negligible_share(l.b)))
-        .collect();
-    if !shown.is_empty() {
-        // LE-18: each side lists its own limiters only; a share that rounds to 0.0 % on this side is left out
-        // ("GPU ... 0.0 %, CPU (single thread) 25.2 %, Disk D: ... 0.0 %").
-        let list = |of: fn(&perfy_wire::advice::LimiterPair) -> f32| {
-            let named: Vec<String> = shown
-                .iter()
-                .filter(|l| !glossary::negligible_share(of(l)))
-                .map(|l| {
-                    let (name, _) = glossary::share_name_with(&s(l.name.as_str()), &devices);
-                    let share = p.number(f64::from(of(l)) * 100.0, 1);
-                    format!("{name} {}", crate::ui::format::with_unit(&share, "%"))
-                })
-                .collect();
+    let list = |of: fn(&perfy_wire::advice::LimiterPair) -> f32| -> Vec<String> {
+        let parts: Vec<f64> = r.limiters.iter().map(|l| f64::from(of(l))).collect();
+        r.limiters
+            .iter()
+            .zip(listed(&parts, 1.0, Digits::Tenth))
+            .filter(|(_, share)| !share.is_zero())
+            .map(|(l, share)| {
+                let (name, _) = glossary::share_name_with(&s(l.name.as_str()), &devices);
+                format!("{name} {}", p.share(share))
+            })
+            .collect()
+    };
+    let (on_a, on_b) = (list(|l| l.a), list(|l| l.b));
+    if !(on_a.is_empty() && on_b.is_empty()) {
+        let joined = |named: Vec<String>| {
             if named.is_empty() {
                 "none".to_owned()
             } else {
@@ -1312,8 +1311,8 @@ fn rows(app: &App, r: &CompareReply, comparable: bool) -> Vec<Row> {
                         codes.join(", ")
                     ),
                 },
-                value("Limiter shares A", list(|l| l.a)),
-                value("Limiter shares B", list(|l| l.b)),
+                value("Limiter shares A", joined(on_a)),
+                value("Limiter shares B", joined(on_b)),
                 Cell::Empty,
                 Cell::Empty,
             ],

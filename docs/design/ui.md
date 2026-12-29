@@ -391,6 +391,39 @@ rows stand in two tables side by side only when two tables of their columns' wid
 and a gap fit the card (LE-07), and a hashed image name still wider than its column is cut once, measured, keeping its
 extension (LE-13), so the cell never adds a second ellipsis.
 
+Shares (item 623, A-08, 2026-12-29; `perfy_analyze::shares`): the lists of what limited a time, of its states and
+workloads and of its top programs are rounded by one rule on every page, in `perfy report` and in the command line's
+texts. Before, Bottlenecks rounded each share alone and left out one that rounds to zero, Measurements used largest
+remainders and wrote "0 %": one range read 60 + 32 + 9 = 101 % on one page, and a drive that limited 2 s of 411 had a
+"0 %" row on the other only (BC-2302, BC-321, BC-135).
+
+- Largest remainders: each share is rounded down, then the points that leaves go to the shares with the largest
+  remainders. A list that covers its whole (the workloads of the visible period, the rows of one workload, the legend
+  of Measurements' lanes item, the shares of a strip, a session's states) adds up to 100 %, and each figure is less
+  than one point from its share.
+- A share above zero that gets no point reads "under 1 %" and has its row like the others; it counts as 0 in the sum,
+  so the other rows add up to 100 % without it ("100 %" beside "under 1 %" is a list of 99.5 % and 0.5 % or less).
+  With many tiny shares, some of them take the points left ("1 %") and the others read "under 1 %"; the sum stays 100.
+  Only a share of exactly zero is left out.
+- A list of a part of its whole (the limiters of a session, a side of Compare, a workload on Advice, the top programs)
+  is not brought to 100: the time not listed takes part in the rounding, so the listed shares never add up to more
+  than 100, and add up to 100 when the list covers everything.
+- Compare, Advice's "Time by state" and "Time by limiting part" and the same lines of `perfy report` keep one decimal
+  and apply the rule in tenths ("under 0.1 %"), as two periods or sessions are compared there.
+- Not under this rule: shares that overlap ("Rendered on: ..."), each rounded alone with the same "under 1 %"; a load,
+  a confidence or a value against its limit, which are no part of a list; the sentences of an Advice item, which have
+  their own form (`words::pct`, [advisor.md](advisor.md) §12.7: one decimal under 10 %, "over 99 %"); and the program
+  shares of the Explain trace, which is the classifier's own text, the same in the window and in the command line, and
+  of the collector's `query top`, a table of raw figures that gives the rest on its last line. Now and the hardware
+  report list no such share.
+
+Tests: `perfy_analyze::shares::tests`; `timeline::tests`
+`the_shares_of_the_period_add_up_to_100_and_a_small_one_has_its_row`,
+`the_breakdown_of_a_strip_names_a_share_under_1_percent`, `the_shares_of_a_session_follow_the_one_rounding_rule`;
+`ui_timeline` `the_shares_of_the_visible_period_add_up_to_100_in_both_themes`; `ui_history_lanes`
+`both_pages_give_the_same_shares_in_both_themes`; `ui_compare`, `ui_advice` and `report` (their share tests);
+`perfy_analyze::compare::tests::the_text_gives_the_limiter_shares_by_the_one_rounding_rule`.
+
 Keys: Ctrl+1 to Ctrl+9 select the pages by a digit fixed per page (`Page::digit`), not by side-bar position, so that
 a page added or removed moves no other page's key: Now 1, Measurements 2, Bottlenecks 3, Sessions & events 4,
 Compare 5, Components 6, Advice 7, About 8 (the key of Sensors & coverage, which About replaced, DEC-212), Know your
@@ -958,8 +991,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     past 31 days; node "Measurements Bottlenecks lanes: shares"), then one row per limiter or state, the largest
     first: its swatch in the lane's colour (node "Legend: Memory"), its name and its whole percentage in a cell of
     fixed width (node "Measurements Bottlenecks lanes share: Memory"). Every share is listed while there are at most
-    six, else the five largest and "Other (n)"; the percentages add up to 100, the largest remainders taking the
-    points the rounding down left (BC-135, `context::percents`); each run counts for its part inside the range shown,
+    six, else the five largest and "Other (n)"; the percentages add up to 100, a share that rounds to zero reading
+    "under 1 %" (the rule "Shares" of §3; BC-135); each run counts for its part inside the range shown,
     idle seconds are left out, a row "Not limited (idle), not counted" shows their swatch, and a row "Not recorded, not
     counted" shows the hatch of the Not recorded lane (node "Legend: Not recorded"; item 594: that hatch is the one of
     the Capped share, so the lane has its own entry). Without a counted
@@ -1670,8 +1703,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (their seconds were labelled, and the closing line counts them as "Not read"), and "<time> of <workload>" under a
   workload filter, whose other seconds are labelled but filtered out; one sub-heading per workload by time ("Gaming · 1 h 00 min (62 %)"), under it one row per limiter or state by
   share ("Limited by GPU · 93 %", "Not limited", "Not limited (idle)", "Capped by vsync") with a small bar, and the
-  closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)". A share that rounds to 0 % is left out; every
-  other share has its row (item 470: three were kept and the others dropped without a count). A session's line
+  closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)". Every share above zero has its row, rounded by the
+  rule "Shares" of §3: the workloads add up to 100 %, so do the rows of each, and a share that rounds to zero reads
+  "under 1 %" (item 623, A-08; LUI-39 left it out; item 470: three rows were kept and the others dropped without a
+  count). A session's line
   and hover text name its three largest limiters and count the others ("Limited by: GPU 62 %, CPU 13 %, Disk 2 %
   of the time, and 2 more"). Test: `ui_timeline`
   `the_visible_period_is_a_block_of_headings_rows_and_a_gap_line_in_both_themes`.
@@ -1748,7 +1783,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   "No workload" last), shaded by its share; a bin led by "No workload" stays the lane's background; the hover reads
   "Workload: Gaming 80 %, No workload 20 %". The Not recorded lane (Filtered out under a workload filter) marks a bin
   when more than half of its seconds are not recorded (the bin's length less the seconds its runs record; touching
-  bins are one span), and its hover reads "Not recorded: 80 %" (also "0 %" on a recorded bin). A click on a bin of
+  bins are one span), and its hover reads "Not recorded: 80 %" ("0 %" on a bin recorded whole, "under 1 %" for a gap
+  that rounds to zero). The shares of each hover follow the rule "Shares" of §3. A click on a bin of
   any of these lanes selects the bin's first second for Explain. The Details lanes (resources, tags, Events) and the
   AI phase lane keep the runs of the answer. Tests: `timeline` `every_lane_is_aggregated_into_bins`,
   `the_bins_give_the_shares_of_the_workloads_and_of_the_unrecorded_seconds`, `per_second_keeps_the_exact_runs_on_every_lane`;
@@ -1815,8 +1851,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   ticked (DEC-134 P2 A; offered only when there is one, not kept between sessions); the chosen change stays
   listed.
 - A change reads with its share of A ("−26 s (−8.6 %)"), except a temperature change, whose zero is arbitrary
-  ("−19.3 °C", LE-18). Each side's limiter shares list only that side's limiters: a share that rounds to 0.0 % on
-  one side is left out of that side, and a side without any reads "none".
+  ("−19.3 °C", LE-18). Each side's limiter shares list only that side's limiters: one without a second on one side is
+  left out of that side, one that rounds to zero reads "under 0.1 %" (the rule "Shares" of §3), and a side without any
+  reads "none".
 
 ### 3.6 Components (D15, DEC-134 P6 B, DEC-212)
 

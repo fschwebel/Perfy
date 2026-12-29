@@ -1,0 +1,311 @@
+//! The one rounding rule of every list of shares: what limited a period, a session, a workload or a compared unit, the
+//! workloads of a period, the top programs (docs/design/ui.md section 3, "Shares"; item 623, A-08).
+//!
+//! - Largest remainders ([`listed`]): each share is rounded down, then the points that leaves go to the shares with the
+//!   largest remainders, so a list that covers its whole adds up to 100 % and each figure is less than one point from
+//!   the share it shows (BC-135).
+//! - A list that covers a part of its whole is not brought to 100: the rest takes part in the rounding as a share that
+//!   is not listed, so the listed ones never add up to more than 100.
+//! - A share above zero that gets no point reads "under 1 %" ([`Digits::Whole`]) or "under 0.1 %" ([`Digits::Tenth`]),
+//!   never "0 %". It counts as 0 in the sum: the other shares add up to 100 without it, however many there are.
+
+use std::fmt;
+
+/// The last digit a list of shares shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Digits {
+    /// Whole percentages: 62 %.
+    Whole,
+    /// One decimal: 62.4 %.
+    Tenth,
+}
+
+impl Digits {
+    /// The points of a whole: 100 % in units of the last digit.
+    const fn points(self) -> u32 {
+        match self {
+            Digits::Whole => 100,
+            Digits::Tenth => 1000,
+        }
+    }
+
+    /// The decimals of a percentage.
+    pub const fn decimals(self) -> usize {
+        match self {
+            Digits::Whole => 0,
+            Digits::Tenth => 1,
+        }
+    }
+}
+
+/// A share as a list shows it, rounded by [`listed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shown {
+    points: u32,
+    digits: Digits,
+    above_zero: bool,
+}
+
+impl Shown {
+    /// Whether there is nothing to list: a share of zero, not a small one.
+    pub const fn is_zero(self) -> bool {
+        !self.above_zero
+    }
+
+    /// The points of the last digit this share takes in the sum of its list; 0 for an "under 1 %".
+    pub const fn points(self) -> u32 {
+        self.points
+    }
+
+    /// The share in words, its percentage written by `percent` with the given decimals: "62 %", "under 1 %".
+    pub fn text(self, percent: impl Fn(f64, usize) -> String) -> String {
+        let of = |points: u32| {
+            percent(
+                f64::from(points) * 100.0 / f64::from(self.digits.points()),
+                self.digits.decimals(),
+            )
+        };
+        if self.above_zero && self.points == 0 {
+            // A no-break space: the words of one figure stay on one line.
+            format!("under\u{a0}{}", of(1))
+        } else {
+            of(self.points)
+        }
+    }
+}
+
+/// The plain form of the command-line texts: "62 %", "under 1 %", with a decimal point and ordinary spaces.
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.text(|v, decimals| format!("{v:.decimals$} %"));
+        f.pad(&text.replace('\u{a0}', " "))
+    }
+}
+
+/// `parts` as a list of shares of `whole` shows them, by the rule of this module. A `whole` below the sum of the parts
+/// (0 for "the parts are the whole") or not finite stands for their sum. A part that is not finite or not above zero
+/// is zero.
+pub fn listed(parts: &[f64], whole: f64, digits: Digits) -> Vec<Shown> {
+    let clean = |w: f64| if w.is_finite() && w > 0.0 { w } else { 0.0 };
+    // Divided by the largest value first: the sum of absurdly large parts stays finite.
+    let scale = parts
+        .iter()
+        .chain([&whole])
+        .map(|w| clean(*w))
+        .fold(0.0, f64::max);
+    let clean: Vec<f64> = parts
+        .iter()
+        .map(|w| if scale > 0.0 { clean(*w) / scale } else { 0.0 })
+        .collect();
+    let above_zero = |i: usize| parts.get(i).is_some_and(|w| w.is_finite() && *w > 0.0);
+    let sum: f64 = clean.iter().sum();
+    let rest = if whole.is_finite() && scale > 0.0 {
+        (whole / scale - sum).max(0.0)
+    } else {
+        0.0
+    };
+    let total = sum + rest;
+    if total <= 0.0 {
+        return (0..clean.len())
+            .map(|i| Shown {
+                points: 0,
+                digits,
+                above_zero: above_zero(i),
+            })
+            .collect();
+    }
+    let full = digits.points();
+    // The rest comes last: on equal remainders the listed shares take the points first.
+    let exact: Vec<f64> = clean
+        .iter()
+        .chain([&rest])
+        .map(|w| w / total * f64::from(full))
+        .collect();
+    let mut points: Vec<u32> = exact
+        .iter()
+        .map(|e| e.floor().clamp(0.0, f64::from(full)) as u32)
+        .collect();
+    let given = points.iter().fold(0u32, |a, p| a.saturating_add(*p));
+    let remainder = |i: usize| exact.get(i).map_or(0.0, |e| e - e.floor());
+    let mut order: Vec<usize> = (0..exact.len()).collect();
+    order.sort_by(|a, b| {
+        remainder(*b)
+            .total_cmp(&remainder(*a))
+            .then_with(|| a.cmp(b))
+    });
+    for i in order.into_iter().take(full.saturating_sub(given) as usize) {
+        if let Some(p) = points.get_mut(i) {
+            *p = p.saturating_add(1);
+        }
+    }
+    points
+        .into_iter()
+        .take(clean.len())
+        .enumerate()
+        .map(|(i, points)| Shown {
+            points,
+            digits,
+            above_zero: above_zero(i),
+        })
+        .collect()
+}
+
+/// One share (0 to 1) that no list holds, or one of a list whose shares overlap: rounded to the nearest, by the same
+/// rule.
+pub fn alone(share: f64, digits: Digits) -> Shown {
+    listed(&[share], 1.0, digits)
+        .first()
+        .copied()
+        .unwrap_or(Shown {
+            points: 0,
+            digits,
+            above_zero: false,
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn whole(parts: &[f64], of: f64) -> Vec<String> {
+        listed(parts, of, Digits::Whole)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// The shares of the live text audit (A-08): 411, 218 and 61 of 690 s read 60 + 32 + 9 = 101 % rounded one by one.
+    #[test]
+    fn a_list_that_covers_its_whole_adds_up_to_100() {
+        assert_eq!(whole(&[411.0, 218.0, 61.0], 690.0), ["59 %", "32 %", "9 %"]);
+        assert_eq!(whole(&[1.0, 1.0, 1.0], 0.0), ["34 %", "33 %", "33 %"]);
+        assert_eq!(whole(&[60.0, 30.0, 10.0], 0.0), ["60 %", "30 %", "10 %"]);
+    }
+
+    #[test]
+    fn a_share_above_zero_without_a_point_reads_under_1() {
+        assert_eq!(whole(&[409.0, 2.0], 411.0), ["100 %", "under 1 %"]);
+        assert_eq!(whole(&[409.0, 0.0], 409.0), ["100 %", "0 %"]);
+        assert!(listed(&[409.0, 0.0], 0.0, Digits::Whole)[1].is_zero());
+        assert!(!listed(&[409.0, 2.0], 0.0, Digits::Whole)[1].is_zero());
+    }
+
+    /// A list of a part of its whole is not brought to 100, and does not pass it: 62.5 and 37.4 rounded one by one read
+    /// 63 + 37, and 0.6 with 99.4 not listed reads 1 %.
+    #[test]
+    fn a_list_of_a_part_of_its_whole_is_not_brought_to_100() {
+        assert_eq!(whole(&[30.0], 100.0), ["30 %"]);
+        assert_eq!(whole(&[62.6, 37.3], 100.0), ["63 %", "37 %"]);
+        assert_eq!(whole(&[33.5, 33.5, 32.6], 100.0), ["34 %", "33 %", "33 %"]);
+        assert_eq!(whole(&[0.6], 100.0), ["1 %"]);
+        assert_eq!(whole(&[0.4], 100.0), ["under 1 %"]);
+    }
+
+    #[test]
+    fn a_list_with_one_decimal_adds_up_to_100_in_tenths() {
+        let text = |parts: &[f64]| -> Vec<String> {
+            listed(parts, 1.0, Digits::Tenth)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            text(&[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]),
+            ["33.4 %", "33.3 %", "33.3 %"]
+        );
+        // The shares of an Advice reply travel as f32.
+        assert_eq!(
+            text(&[f64::from(0.406_f32), f64::from(0.4_f32)]),
+            ["40.6 %", "40.0 %"]
+        );
+        assert_eq!(
+            text(&[f64::from(0.3_f32), f64::from(0.001_f32), 0.0004]),
+            ["30.0 %", "0.1 %", "under 0.1 %"]
+        );
+    }
+
+    /// Many tiny shares: the sum stays 100, each figure less than a point from its share, and the large share keeps its
+    /// value instead of taking the points of the small ones.
+    #[test]
+    fn many_tiny_shares_do_not_push_the_sum_past_100() {
+        let mut parts = vec![60.0];
+        parts.extend(std::iter::repeat_n(0.4, 100));
+        let shown = listed(&parts, 0.0, Digits::Whole);
+        assert_eq!(shown.iter().map(|s| s.points()).sum::<u32>(), 100);
+        assert_eq!(shown[0].to_string(), "60 %");
+        assert_eq!(shown.last().map(ToString::to_string).unwrap(), "under 1 %");
+    }
+
+    #[test]
+    fn absurd_values_give_a_list() {
+        assert_eq!(whole(&[], 0.0), Vec::<String>::new());
+        assert_eq!(whole(&[0.0, -3.0, f64::NAN], 0.0), ["0 %", "0 %", "0 %"]);
+        assert_eq!(whole(&[f64::INFINITY, 1.0], 1.0), ["0 %", "100 %"]);
+        assert_eq!(whole(&[f64::MAX, f64::MAX], 0.0), ["50 %", "50 %"]);
+        assert_eq!(whole(&[1.0], f64::NAN), ["100 %"]);
+        assert_eq!(whole(&[1.0], f64::INFINITY), ["100 %"]);
+        assert_eq!(whole(&[1.0], -5.0), ["100 %"]);
+        assert_eq!(whole(&[f64::MIN_POSITIVE], 0.0), ["100 %"]);
+        assert_eq!(whole(&[3.0, 1.0], 2.0), ["75 %", "25 %"]);
+        assert_eq!(alone(f64::NAN, Digits::Whole).to_string(), "0 %");
+        assert_eq!(alone(7.0, Digits::Whole).to_string(), "100 %");
+    }
+
+    /// Whatever the parts and the whole: the points add up to the whole's when the parts cover it, never pass it, each
+    /// is less than one point from its share, a larger part never shows less than a smaller one, and only a part of
+    /// zero is zero.
+    #[test]
+    fn the_rule_holds_whatever_the_parts() {
+        perfy_testkit::check("shares-listed", 3000, |rng, _| {
+            let n = 1 + rng.below(40) as usize;
+            let parts: Vec<f64> = (0..n)
+                .map(|_| {
+                    if rng.chance(0.1) {
+                        0.0
+                    } else {
+                        rng.unit_f64() * 10f64.powi(rng.below(9) as i32)
+                    }
+                })
+                .collect();
+            let sum: f64 = parts.iter().sum();
+            let covers = rng.chance(0.5);
+            let of = if covers {
+                0.0
+            } else {
+                sum * (1.0 + rng.unit_f64())
+            };
+            let digits = if rng.chance(0.5) {
+                Digits::Whole
+            } else {
+                Digits::Tenth
+            };
+            let shown = listed(&parts, of, digits);
+            let full = digits.points();
+            let given: u32 = shown.iter().map(|s| s.points()).sum();
+            let fail = |what: &str| Err(format!("{what}: {parts:?} of {of} gave {shown:?}"));
+            if shown.len() != n || given > full {
+                return fail("the sum");
+            }
+            if covers && sum > 0.0 && given != full {
+                return fail("a list that covers the whole");
+            }
+            for (part, s) in parts.iter().zip(&shown) {
+                let exact = part / sum.max(of).max(f64::MIN_POSITIVE) * f64::from(full);
+                if (f64::from(s.points()) - exact).abs() >= 1.0 + 1e-9 {
+                    return fail("a point or more away");
+                }
+                if s.is_zero() != (*part <= 0.0) {
+                    return fail("zero");
+                }
+            }
+            for (a, x) in parts.iter().zip(&shown) {
+                for (b, y) in parts.iter().zip(&shown) {
+                    if a > b && x.points() < y.points() {
+                        return fail("the order");
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+}

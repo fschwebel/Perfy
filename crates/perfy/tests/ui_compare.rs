@@ -778,11 +778,11 @@ fn the_compare_choices_persist_per_user() {
     }
 }
 
-/// LUI-07, LUI-30: the limiter shares name their GPU from the inventory, and a pair that rounds to 0.0 % on both
-/// sides is left out; before, the row read "GPU 40.0 %, Disk ... 0.0 %". LE-18: a limiter at 0.0 % on one side only
-/// is left out of that side's list ("GPU ... 0.0 %, CPU (single thread) 25.2 %").
+/// LUI-07: the limiter shares name their GPU from the inventory. LE-18: a limiter without a second on one side is left
+/// out of that side's list ("GPU ... 0.0 %, CPU (single thread) 25.2 %"). Item 623 (A-08): one that rounds to zero reads
+/// "under 0.1 %".
 #[test]
-fn limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes() {
+fn limiter_shares_name_their_gpu_and_leave_out_zero_shares_in_both_themes() {
     for look in [DARK, LIGHT] {
         let pair = |name: &str, a: f32, b: f32| perfy_wire::advice::LimiterPair {
             name: perfy_wire::advice::Line(name.to_owned()),
@@ -792,8 +792,8 @@ fn limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes() {
         let mut comparison = docs::comparison();
         comparison.limiters = vec![
             pair("GPU 1002:7550", 0.4, 0.5),
-            pair("DISK WDC WD80EAZZ-00BKLB0", 0.0002, 0.0001),
             pair("CPU_1T", 0.0, 0.25),
+            pair("DISK WDC WD80EAZZ-00BKLB0", 0.0002, 0.0),
         ];
         let inventory = perfy_wire::ui::InventorySnapshot {
             taken_at: perfy_model::time::Timestamp::from_secs(docs::AT - 3600),
@@ -817,9 +817,13 @@ fn limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes() {
         h.run();
         compare(&mut h);
         let p = profile(look);
-        assert_eq!(
-            value_of(&h, "Limiter shares A"),
-            format!("GPU AMD Radeon RX 9070 {}\u{a0}%", p.number(40.0, 1))
+        let a = value_of(&h, "Limiter shares A");
+        assert!(
+            a.starts_with(&format!(
+                "GPU AMD Radeon RX 9070 {}\u{a0}%, Disk WDC WD80EAZZ-00BKLB0",
+                p.number(40.0, 1)
+            )) && a.ends_with(&format!(" under\u{a0}{}\u{a0}%", p.number(0.1, 1))),
+            "{a}"
         );
         let b = value_of(&h, "Limiter shares B");
         assert!(

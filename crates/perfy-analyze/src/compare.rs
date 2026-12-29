@@ -15,6 +15,7 @@
 //!
 //! Pure and deterministic; the collector builds the sides from the store.
 
+use crate::shares::{Digits, listed};
 use crate::workload::Workload;
 use perfy_model::time::Timestamp;
 use std::fmt::Write as _;
@@ -553,15 +554,18 @@ impl Comparison {
         }
         if !self.limiters.is_empty() {
             out.push_str("Limiter shares of the units' labelled seconds:\n");
-            for (n, x, y) in &self.limiters {
+            let side = |of: fn(&(String, f64, f64)) -> f64| {
+                let parts: Vec<f64> = self.limiters.iter().map(of).collect();
+                listed(&parts, 1.0, Digits::Tenth)
+            };
+            let (on_a, on_b) = (side(|l| l.1), side(|l| l.2));
+            for ((n, _, _), (x, y)) in self.limiters.iter().zip(on_a.iter().zip(&on_b)) {
                 let _ = writeln!(
                     out,
-                    "  {}: {} {:.1} % | {} {:.1} %",
+                    "  {}: {} {x} | {} {y}",
                     s(n),
                     s(&self.a.name),
-                    x * 100.0,
                     s(&self.b.name),
-                    y * 100.0
                 );
             }
         }

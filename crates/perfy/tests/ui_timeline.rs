@@ -813,6 +813,62 @@ fn the_timeline_shows_the_range_the_period_and_no_lists_in_both_themes() {
     }
 }
 
+/// Item 623 (A-08): on the page, the workloads of the visible period add up to 100 % and so do the rows of each
+/// workload (60 + 32 + 9 = 101 % before), and a limiter of 2 s in 411 has its row, "under 1 %", inside the page at the
+/// usual and the narrowest width. In both themes.
+#[test]
+fn the_shares_of_the_visible_period_add_up_to_100_in_both_themes() {
+    let limited = LabelState::Limited;
+    let mut reply = with_episodes(
+        vec![
+            run(0, 357, LabelState::Unconstrained, None, Some(7), 0.9, None),
+            run(357, 409, limited, Some("CPU_1T"), Some(7), 0.9, None),
+            run(409, 411, limited, Some("DISK"), Some(7), 0.9, None),
+            run(411, 629, limited, Some("CPU_ALL"), Some(3), 0.9, None),
+            run(629, 690, LabelState::Idle, None, None, 0.9, None),
+        ],
+        TimelinePer::Second,
+    );
+    reply.to = t(690);
+    reply.episodes.clear();
+    reply.sessions.clear();
+    for look in [DARK, LIGHT] {
+        for width in [1280.0, perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let (source, _) = Labelled::new(reply.clone());
+            let mut h = timeline_harness(source, look);
+            h.set_size(egui::vec2(width, 4000.0));
+            h.run_steps(3);
+            let texts: Vec<String> = [
+                "workload 1",
+                "row 1.1",
+                "row 1.2",
+                "row 1.3",
+                "workload 2",
+                "workload 3",
+            ]
+            .iter()
+            .map(|n| {
+                let name = format!("Visible period {n}");
+                assert!(drawn_whole(&h, &name), "{name} at {width}");
+                value_of(&h, &name).replace('\u{a0}', " ")
+            })
+            .collect();
+            assert_eq!(
+                texts,
+                [
+                    "General use \u{b7} 6 min 51 s (59 %)",
+                    "Not limited \u{b7} 87 %",
+                    "Limited by CPU (single thread) \u{b7} 13 %",
+                    "Limited by Disk \u{b7} under 1 %",
+                    "Compiling \u{b7} 3 min 38 s (32 %)",
+                    "No workload \u{b7} 1 min 01 s (9 %)",
+                ],
+                "{width}"
+            );
+        }
+    }
+}
+
 /// DEC-119: once the service is lost, the lanes keep their last answer (a dated range, drawn dimmed) and a note
 /// under the range line says that the service is not running.
 #[test]
