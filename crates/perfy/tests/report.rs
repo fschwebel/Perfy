@@ -171,8 +171,9 @@ fn the_report_names_states_devices_and_sources_as_the_window_does() {
     assert_eq!(text.matches("  - pdh: ok").count(), 1, "{text}");
 }
 
-/// Item 623 (A-08): the report rounds its shares as the Advice page does: three thirds add up to 100 %, a share that
-/// rounds to zero reads "under 0.1 %", a share of zero is left out, and a list of zeros has no line.
+/// Item 623 (A-08): the report rounds its shares as the Advice page does: the states add up to 100 %, Limited is the sum
+/// of its limiters (rounded each on its own, the lists read 62.4 and 62.5), a share that rounds to zero reads "under
+/// 0.1 %", a share of zero is left out, and a list of zeros has no line.
 #[test]
 fn the_report_rounds_its_shares_as_the_window_does() {
     let mut advice = docs::advice();
@@ -185,15 +186,14 @@ fn the_report_rounds_its_shares_as_the_window_does() {
         name: Line(name.to_owned()),
         share,
     };
-    let third = 1.0 / 3.0;
     game.states = vec![
-        share("LIMITED", third),
-        share("CAPPED", third),
-        share("UNCONSTRAINED", third),
+        share("LIMITED", 0.62464),
+        share("CAPPED", 0.18768),
+        share("UNCONSTRAINED", 0.18768),
     ];
     game.limiters = vec![
-        share("CPU_ALL", 0.3329),
-        share("CPU_1T", 0.0004),
+        share("CPU_ALL", 0.6246),
+        share("CPU_1T", 0.00004),
         share("MEM", 0.0),
     ];
     let text = report(&advice, None);
@@ -201,8 +201,8 @@ fn the_report_rounds_its_shares_as_the_window_does() {
     assert_eq!(
         shares[..2],
         [
-            "- Time by state: Limited 33.4 %, Capped 33.3 %, Not limited 33.3 %",
-            "- Time by limiting part: CPU \\(all cores\\) 33.3 %, CPU \\(single thread\\) under 0.1 %",
+            "- Time by state: Limited 62.5 %, Capped 18.8 %, Not limited 18.7 %",
+            "- Time by limiting part: CPU \\(all cores\\) 62.5 %, CPU \\(single thread\\) under 0.1 %",
         ],
         "{shares:?}"
     );
@@ -211,7 +211,10 @@ fn the_report_rounds_its_shares_as_the_window_does() {
         .iter_mut()
         .find(|w| w.workload == 2)
         .expect("the Game block");
-    game.states.iter_mut().for_each(|s| s.share = 0.0);
+    game.states
+        .iter_mut()
+        .chain(&mut game.limiters)
+        .for_each(|s| s.share = 0.0);
     let zeros = report(&advice, None);
     assert!(!zeros.contains("- Time by state:"), "{zeros}");
 }

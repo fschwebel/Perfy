@@ -402,14 +402,21 @@ remainders and wrote "0 %": one range read 60 + 32 + 9 = 101 % on one page, and 
   of Measurements' lanes item, the shares of a strip, a session's states) adds up to 100 %, and each figure is less
   than one point from its share.
 - A share above zero that gets no point reads "under 1 %" and has its row like the others; it counts as 0 in the sum,
-  so the other rows add up to 100 % without it ("100 %" beside "under 1 %" is a list of 99.5 % and 0.5 % or less).
+  so the other rows add up to 100 % without it (in a list of two, "100 %" beside "under 1 %" is 99.5 % or more and
+  0.5 % or less).
   With many tiny shares, some of them take the points left ("1 %") and the others read "under 1 %"; the sum stays 100.
   Only a share of exactly zero is left out.
 - A list of a part of its whole (the limiters of a session, a side of Compare, a workload on Advice, the top programs)
   is not brought to 100: the time not listed takes part in the rounding, so the listed shares never add up to more
   than 100, and add up to 100 when the list covers everything.
-- Compare, Advice's "Time by state" and "Time by limiting part" and the same lines of `perfy report` keep one decimal
-  and apply the rule in tenths ("under 0.1 %"), as two periods or sessions are compared there.
+- States beside the limiters of the same time (an opened session, a workload on Advice, in `perfy report` and in the
+  collector's `query advice`) are rounded with them (`shares::split`, review of item 623), so that Limited is the sum
+  of its limiters; rounded each on its own, the two lines read "Limited 62 %" and "Limited by: GPU 63 %". The limiters
+  keep the figure they have without the states, which a session's heading and Bottlenecks' line of the session show;
+  the points they leave go to the other states by largest remainders. A state's figure can then be two points from its
+  share.
+- Compare, Advice's "Time by state" and "Time by limiting part", the same lines of `perfy report` and of `query advice`
+  keep one decimal and apply the rule in tenths ("under 0.1 %"), as two periods or sessions are compared there.
 - Not under this rule: shares that overlap ("Rendered on: ..."), each rounded alone with the same "under 1 %"; a load,
   a confidence or a value against its limit, which are no part of a list; the sentences of an Advice item, which have
   their own form (`words::pct`, [advisor.md](advisor.md) §12.7: one decimal under 10 %, "over 99 %"); and the program
@@ -420,6 +427,8 @@ remainders and wrote "0 %": one range read 60 + 32 + 9 = 101 % on one page, and 
 Tests: `perfy_analyze::shares::tests`; `timeline::tests`
 `the_shares_of_the_period_add_up_to_100_and_a_small_one_has_its_row`,
 `the_breakdown_of_a_strip_names_a_share_under_1_percent`, `the_shares_of_a_session_follow_the_one_rounding_rule`;
+`ui_sessions` `an_opened_sessions_states_and_limiters_agree_in_both_themes`; `ui_advice`
+`limited_is_the_sum_of_its_limiters_in_both_themes`;
 `ui_timeline` `the_shares_of_the_visible_period_add_up_to_100_in_both_themes`; `ui_history_lanes`
 `both_pages_give_the_same_shares_in_both_themes`; `ui_compare`, `ui_advice` and `report` (their share tests);
 `perfy_analyze::compare::tests::the_text_gives_the_limiter_shares_by_the_one_rounding_rule`.

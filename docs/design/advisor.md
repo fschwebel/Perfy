@@ -3681,7 +3681,8 @@ Every item text a user reads (title, summary, data period, steps, purchase, ceil
   rounds to 100 % without being all of the time; "an unknown share" for one that is not finite); durations round to
   whole minutes, the hour form chosen after rounding (T5-19, T5-20, BC-3120). A span of one day names the day once,
   "on 2026-11-22", not "from 2026-11-22 to 2026-11-22" (`date::days_text`, the System log's span in D4 and D15, which a
-  new installation of Windows or a cleared log makes one day; item 623, R-B-24).
+  new installation of Windows or a cleared log makes one day; item 623, R-B-24), and its events carry no date of their
+  own.
 - (b) Why it limits the user, in one clause after a colon: "the game waited for its main thread while the other
   cores had time to spare".
 - (c) What to expect from the fix as a range or a bound in user terms, never a formula: "at most about 82 % more

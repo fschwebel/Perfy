@@ -36,6 +36,7 @@ use super::{Advice, Check, Cost, Evidence, RuleId, State as Day0State};
 use crate::label::{ConfidenceClass, State, Tag, Tags};
 use crate::score::ResourceKind;
 pub use crate::session::CappedFps;
+use crate::shares::{Digits, split};
 use crate::workload::Workload;
 use perfy_model::inventory::Snapshot;
 use perfy_model::sanitize;
@@ -1022,10 +1023,6 @@ pub fn amdahl(x: f64, k: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     let d = (1.0 - x) + x / k.max(1e-9);
     if d > 0.0 { 1.0 / d } else { f64::INFINITY }
-}
-
-fn pct(x: f64) -> String {
-    format!("{:.1} %", x * 100.0)
 }
 
 fn hours(seconds: u64) -> String {
@@ -7477,20 +7474,34 @@ impl WorkloadAdvice {
                 }
                 None => out.push_str("  No workload-specific rules in v1; the time counts in the cross-workload rules.\n"),
             }
-            if !sec.states.is_empty() {
-                let st: Vec<String> = sec
-                    .states
-                    .iter()
-                    .map(|(s, x)| format!("{} {}", s.name(), pct(*x)))
-                    .collect();
+            // Item 623 (A-08): the shares of the window's Advice page and of `perfy report`.
+            let shares = split(
+                &sec.states.iter().map(|s| s.1).collect::<Vec<_>>(),
+                sec.states.iter().position(|s| s.0 == State::Limited),
+                &sec.limiters.iter().map(|l| l.1).collect::<Vec<_>>(),
+                1.0,
+                Digits::Tenth,
+            );
+            let st: Vec<String> = sec
+                .states
+                .iter()
+                .zip(shares.states)
+                .filter(|(_, share)| !share.is_zero())
+                .map(|((s, _), share)| format!("{} {share}", s.name()))
+                .collect();
+            if !st.is_empty() {
                 let _ = writeln!(out, "  States: {}", st.join(", "));
             }
-            if !sec.limiters.is_empty() {
-                let li: Vec<String> = sec
-                    .limiters
-                    .iter()
-                    .map(|(r, x)| format!("{} {}", sanitize::text(&resource_text(r), 128), pct(*x)))
-                    .collect();
+            let li: Vec<String> = sec
+                .limiters
+                .iter()
+                .zip(shares.limiters)
+                .filter(|(_, share)| !share.is_zero())
+                .map(|((r, _), share)| {
+                    format!("{} {share}", sanitize::text(&resource_text(r), 128))
+                })
+                .collect();
+            if !li.is_empty() {
                 let _ = writeln!(out, "  Limiters (dominant share): {}", li.join(", "));
             }
             if let Some((p50, p1)) = sec.fps {

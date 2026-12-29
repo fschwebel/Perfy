@@ -137,7 +137,8 @@ fn the_timeline_text_names_the_rows_past_the_stores_read_cap() {
 }
 
 /// Item 623 (A-08): the limiters of a session follow the window's rounding rule: 62.5 and 37.25 % of its seconds and
-/// 2 s of 800 read 63, 37 and "under 1 %", and one without a second is not named; so do its top images.
+/// 2 s of 800 read 63, 37 and "under 1 %", and one without a second is not named; so do its top images, those the
+/// window receives: the fourth and fifth are part of the rest and take no point from them (review).
 #[test]
 fn the_timeline_text_gives_a_sessions_limiters_by_the_one_rounding_rule() {
     use perfy_store::labels::{SessionRow, insert_session};
@@ -160,7 +161,15 @@ fn the_timeline_text_gives_a_sessions_limiters_by_the_one_rounding_rule() {
         ],
         peaks: Vec::new(),
         means: Vec::new(),
-        top: vec![("cl.exe".to_owned(), 0.75), ("link.exe".to_owned(), 0.002)],
+        top: [
+            ("cl.exe", 0.404),
+            ("link.exe", 0.203),
+            ("rustc.exe", 0.002),
+            ("a.exe", 0.0045),
+            ("b.exe", 0.0045),
+        ]
+        .map(|(image, share)| (image.to_owned(), share))
+        .to_vec(),
         fps_p50: None,
         fps_p1: None,
         game: None,
@@ -171,7 +180,7 @@ fn the_timeline_text_gives_a_sessions_limiters_by_the_one_rounding_rule() {
     let text = render_timeline(&view, 20, at(1200), None).expect("timeline");
     assert!(
         text.contains(
-            " 800  CPU_ALL 63 %, CPU_1T 37 %, MEM under 1 %  cl.exe 75 %, link.exe under 1 % "
+            " 800  CPU_ALL 63 %, CPU_1T 37 %, MEM under 1 %  cl.exe 41 %, link.exe 20 %, rustc.exe under 1 % "
         ),
         "{text}"
     );

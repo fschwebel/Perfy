@@ -1568,6 +1568,38 @@ fn rendering_escapes_strings_from_the_data() {
     assert!(!text.contains('\u{202e}'));
 }
 
+/// Review of item 623 (A-08): the plain text rounds its shares as the Advice page and `perfy report` do: the states add
+/// up to 100 % (three thirds read 33.3 % three times), Limited is the sum of its limiters, a small share reads "under
+/// 0.1 %" and one of zero has no entry.
+#[test]
+fn the_text_rounds_its_shares_as_the_advice_page_does() {
+    let mut advice = run(&gpu_bound_games(3, 0.8), None);
+    let sec = &mut advice.sections[0];
+    sec.states = vec![
+        (State::Limited, 0.6246),
+        (State::Capped, 0.1877),
+        (State::Unconstrained, 0.1877),
+    ];
+    sec.limiters = vec![
+        (ResourceRef::new(ResourceKind::CpuAll, ""), 0.6243),
+        (ResourceRef::new(ResourceKind::Cpu1T, ""), 0.0003),
+        (ResourceRef::new(ResourceKind::Mem, ""), 0.0),
+    ];
+    let text = advice.render();
+    let shares: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("  States:") || l.starts_with("  Limiters"))
+        .take(2)
+        .collect();
+    assert_eq!(
+        shares,
+        [
+            "  States: LIMITED 62.4 %, CAPPED 18.8 %, UNCONSTRAINED 18.8 %",
+            "  Limiters (dominant share): CPU_ALL 62.4 %, CPU_1T under 0.1 %",
+        ]
+    );
+}
+
 #[test]
 fn a_display_of_120_hz_gets_the_frame_cap_fix_and_no_display_purchase() {
     let mut t = gpu_bound_games(3, 0.1);

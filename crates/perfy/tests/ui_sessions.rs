@@ -169,6 +169,72 @@ fn an_opened_session_shows_its_summary_events_and_episodes_in_both_themes() {
     }
 }
 
+/// Review of item 623: the lines of an opened session agree: Limited is the sum of its limiters, the states add up to
+/// 100 %, and the heading and Bottlenecks' line of the session give the limiter the same figure. Rounded each on its own,
+/// 62.5 % read "Limited 62 %" beside "Limited by: GPU 63 %". In both themes.
+#[test]
+fn an_opened_sessions_states_and_limiters_agree_in_both_themes() {
+    use perfy_wire::sessions::StateSeconds;
+    use perfy_wire::timeline::{NameSeconds, SessionLine};
+    let state = |state, seconds| StateSeconds { state, seconds };
+    let session = SessionSummary {
+        seconds: 800,
+        states: vec![
+            state(LabelState::Limited, 500),
+            state(LabelState::Unconstrained, 150),
+            state(LabelState::Capped, 150),
+        ],
+        limiters: vec![NameSeconds {
+            name: name("GPU"),
+            seconds: 500,
+        }],
+        ..build()
+    };
+    let line = SessionLine {
+        start: session.start,
+        end: session.end,
+        workload: session.workload,
+        seconds: session.seconds,
+        limiters: session.limiters.clone(),
+        top: Vec::new(),
+        fps_p50: None,
+        fps_p1: None,
+    };
+    for look in [DARK, LIGHT] {
+        let source = trace_source()
+            .with_sessions(SessionsReply {
+                sessions: vec![session.clone()],
+                ..reply()
+            })
+            .with_timeline(episodes());
+        let mut h = page(source, look);
+        tall(&mut h);
+        let title = heading(&h, "Compiling");
+        h.get_by_label(&title).click();
+        h.run();
+        h.run();
+        let limiter = "Limited by: GPU 63\u{a0}% of the time";
+        assert!(title.ends_with(limiter), "{title}");
+        assert_eq!(
+            [
+                value_of(&h, "Session 1 states"),
+                value_of(&h, "Session 1 limiters")
+            ],
+            [
+                "States: Limited 63\u{a0}%, Not limited 19\u{a0}%, Capped 18\u{a0}%",
+                limiter
+            ]
+        );
+        let on_bottlenecks = perfy::ui::pages::timeline::session_text(
+            &line,
+            &profile(look),
+            false,
+            &perfy::ui::device_names::DeviceNames::default(),
+        );
+        assert!(on_bottlenecks.ends_with(limiter), "{on_bottlenecks}");
+    }
+}
+
 /// DEC-172 (Q5): an opened Rendering session says what it ran on, from the tags of the Timeline runs of its span;
 /// the heading names the workload "Rendering". In both themes.
 #[test]

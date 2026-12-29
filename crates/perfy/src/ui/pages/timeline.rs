@@ -52,7 +52,7 @@ use crate::ui::widgets;
 use crate::ui::widgets::range_bar::Step;
 use eframe::egui::{self, Color32, RichText};
 use perfy_analyze::label::{LabelReason, State};
-use perfy_analyze::shares::{Digits, listed};
+use perfy_analyze::shares::{Digits, Shown, listed};
 use perfy_model::identity::SeriesId;
 use perfy_model::retention::Choice;
 use perfy_model::sanitize;
@@ -1331,47 +1331,52 @@ fn limited_by(limiters: &[String], all: usize) -> String {
 }
 
 /// "cl.exe 27 %, link.exe under 1 %": the first programs of `shares`, each with its share of the whole resource (the
-/// rule of [`listed`]).
+/// rule of [`listed`] over the programs named, the others being part of the rest).
 pub(crate) fn shares_text(shares: &[Share], p: &FormatProfile) -> String {
-    let parts: Vec<f64> = shares.iter().map(|s| f64::from(s.share)).collect();
-    shares
+    let named = shares.get(..MAX_SHARES).unwrap_or(shares);
+    let parts: Vec<f64> = named.iter().map(|s| f64::from(s.share)).collect();
+    named
         .iter()
         .zip(listed(&parts, 1.0, Digits::Whole))
-        .take(MAX_SHARES)
         .map(|(s, share)| format!("{} {}", image_name(&safe(&s.name.0)), p.share(share)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// "GPU 62 %", "CPU (single thread) under 1 %": the limiters of a session with their shares of its `seconds` (the rule
-/// of [`listed`]: they add up to 100 % when they limited every second of it, and to less otherwise), a limiter without
-/// a second left out.
-pub(crate) fn limiter_shares(
-    limiters: &[NameSeconds],
-    seconds: u32,
-    p: &FormatProfile,
-    devices: &DeviceNames,
-) -> Vec<String> {
+/// The limiters of a session with their shares of its `seconds` (the rule of [`listed`]: they add up to 100 % when they
+/// limited every second of it, and to less otherwise), a limiter without a second left out.
+pub(crate) fn limiter_shares(limiters: &[NameSeconds], seconds: u32) -> Vec<(&NameSeconds, Shown)> {
     let parts: Vec<f64> = limiters.iter().map(|l| f64::from(l.seconds)).collect();
     limiters
         .iter()
         .zip(listed(&parts, f64::from(seconds), Digits::Whole))
         .filter(|(_, share)| !share.is_zero())
-        .map(|(l, share)| {
-            format!(
-                "{} {}",
-                resource_text(l.name.as_str(), devices).0,
-                p.share(share)
-            )
-        })
         .collect()
+}
+
+/// "GPU 62 %", "CPU (single thread) under 1 %".
+pub(crate) fn limiter_text(
+    limiter: &NameSeconds,
+    share: Shown,
+    p: &FormatProfile,
+    devices: &DeviceNames,
+) -> String {
+    format!(
+        "{} {}",
+        resource_text(limiter.name.as_str(), devices).0,
+        p.share(share)
+    )
 }
 
 /// [`limited_by`] of a session: its first [`MAX_SHARES`] limiters and the count of the others; `None` without one.
 fn session_limited_by(s: &SessionLine, p: &FormatProfile, devices: &DeviceNames) -> Option<String> {
-    let limiters = limiter_shares(&s.limiters, s.seconds, p, devices);
-    let shown = limiters.get(..MAX_SHARES).unwrap_or(&limiters);
-    (!shown.is_empty()).then(|| limited_by(shown, limiters.len()))
+    let limiters = limiter_shares(&s.limiters, s.seconds);
+    let shown: Vec<String> = limiters
+        .iter()
+        .take(MAX_SHARES)
+        .map(|(l, share)| limiter_text(l, *share, p, devices))
+        .collect();
+    (!shown.is_empty()).then(|| limited_by(&shown, limiters.len()))
 }
 
 /// The full names of the shown shares that [`image_name`] shortened, for the hover text; `None` when none was.
@@ -5524,7 +5529,11 @@ mod tests {
                     seconds: *seconds,
                 })
                 .collect();
-            limiter_shares(&limiters, 800, &p, &devices).join(", ")
+            limiter_shares(&limiters, 800)
+                .into_iter()
+                .map(|(l, share)| limiter_text(l, share, &p, &devices))
+                .collect::<Vec<_>>()
+                .join(", ")
         };
         assert_eq!(
             [

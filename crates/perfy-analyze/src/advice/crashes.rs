@@ -50,9 +50,11 @@ fn counted(kind: SystemEvent, t: &Tally) -> String {
     )
 }
 
-/// "2 stop errors (the last on 2026-11-20)", "1 stop error (on 2026-11-20)".
-fn counted_with_date(kind: SystemEvent, t: &Tally) -> String {
-    let when = t.last.map(Date::of).map_or_else(String::new, |d| {
+/// "2 stop errors (the last on 2026-11-20)", "1 stop error (on 2026-11-20)"; without the date in a log of `one_day`,
+/// which the sentence names (review of item 623: "1 stop error (on 2026-11-22) on 2026-11-22").
+fn counted_with_date(kind: SystemEvent, t: &Tally, one_day: bool) -> String {
+    let last = t.last.filter(|_| !one_day).map(Date::of);
+    let when = last.map_or_else(String::new, |d| {
         if t.count == 1 && t.exact {
             format!(" (on {d})")
         } else {
@@ -141,7 +143,7 @@ pub fn d15(log: Option<&SystemLog>, unread: Option<&NotRead>, now: Timestamp) ->
     let resets = found(SystemEvent::GraphicsDriverReset);
     let listed: Vec<String> = tallies
         .iter()
-        .map(|(k, t)| counted_with_date(*k, t))
+        .map(|(k, t)| counted_with_date(*k, t, super::date::one_day(from, to)))
         .collect();
     let why = if stops.is_some() || fatal.is_some() || restarts.is_some() {
         "Windows stopped or restarted without closing the programs, which loses their unsaved work"

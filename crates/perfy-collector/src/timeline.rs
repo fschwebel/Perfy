@@ -29,6 +29,7 @@ use perfy_model::time::Timestamp;
 use perfy_store::label_rollup::{Combo, LabelRollup};
 use perfy_store::rollup::Level;
 use perfy_store::view::StoreView;
+use perfy_wire::timeline::{MAX_SESSION_LIMITERS, MAX_TOP};
 use std::collections::BTreeMap;
 
 /// Up to this many minutes, a timeline is printed per second by default.
@@ -1283,14 +1284,14 @@ pub(crate) fn rows_cap_note(what: &str, older: u64) -> String {
     )
 }
 
-/// "cl.exe 27 %, link.exe under 1 %": the first three images of an episode or a session with their shares, by the
-/// window's rounding rule (item 623, A-08); "-" without one.
+/// "cl.exe 27 %, link.exe under 1 %": the first images of an episode or a session, those the window receives, with
+/// their shares by its rounding rule (item 623, A-08): the others are part of the rest; "-" without one.
 fn top_images(top: &[(String, f64)]) -> String {
-    let parts: Vec<f64> = top.iter().map(|(_, share)| *share).collect();
-    let images: Vec<String> = top
+    let named = top.get(..MAX_TOP).unwrap_or(top);
+    let parts: Vec<f64> = named.iter().map(|(_, share)| *share).collect();
+    let images: Vec<String> = named
         .iter()
         .zip(listed(&parts, 1.0, Digits::Whole))
-        .take(3)
         .map(|((image, _), share)| format!("{} {share}", sanitize::text(image, sanitize::MAX_NAME)))
         .collect();
     if images.is_empty() {
@@ -1366,7 +1367,8 @@ fn sessions_text(view: &StoreView, from: Timestamp, to: Timestamp) -> Result<Str
     for s in read.rows.iter().take(MAX_LISTED) {
         let mut limiters = s.limiters.clone();
         limiters.sort_by_key(|l| std::cmp::Reverse(l.2));
-        // Item 623 (A-08): the window's rounding rule.
+        // Item 623 (A-08): the window's rounding rule, over the limiters the window receives.
+        limiters.truncate(MAX_SESSION_LIMITERS);
         let parts: Vec<f64> = limiters.iter().map(|l| f64::from(l.2)).collect();
         let limiters: Vec<String> = limiters
             .iter()

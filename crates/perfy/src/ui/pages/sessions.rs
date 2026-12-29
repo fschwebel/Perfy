@@ -21,14 +21,14 @@ use crate::ui::glossary;
 use crate::ui::model::Connection;
 use crate::ui::pages::advice;
 use crate::ui::pages::timeline::{
-    self, SESSION_TOP, WORKLOAD_FILTER, episode_text, limiter_shares, resource_text, shares_text,
-    workload_text,
+    self, SESSION_TOP, WORKLOAD_FILTER, episode_text, limiter_shares, limiter_text, resource_text,
+    shares_text, workload_text,
 };
 use crate::ui::power::{self, Grid};
 use crate::ui::source::{Command, ErrorKind, SourceError, older_service};
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
-use perfy_analyze::shares::{Digits, alone, listed};
+use perfy_analyze::shares::{Digits, alone, split};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::EventLine;
@@ -537,8 +537,11 @@ pub fn session_heading(s: &SessionSummary, p: &FormatProfile, devices: &DeviceNa
         span_of(p, s),
         length_of(p, s),
     ];
-    if let Some(limiter) = limiter_shares(&s.limiters, s.seconds, p, devices).first() {
-        parts.push(format!("Limited by: {limiter} of the time"));
+    if let Some((limiter, share)) = limiter_shares(&s.limiters, s.seconds).first() {
+        parts.push(format!(
+            "Limited by: {} of the time",
+            limiter_text(limiter, *share, p, devices)
+        ));
     }
     parts.join(FIELD_SEP)
 }
@@ -562,18 +565,39 @@ pub fn summary_lines(
         "time",
         format!("Time: {} ({})", span_of(p, s), length_of(p, s)),
     )];
-    let seconds: Vec<f64> = s.states.iter().map(|st| f64::from(st.seconds)).collect();
+    // Review of item 623: rounded together, so that Limited is the sum of its limiters on the next line.
+    let shares = split(
+        &s.states
+            .iter()
+            .map(|st| f64::from(st.seconds))
+            .collect::<Vec<_>>(),
+        s.states
+            .iter()
+            .position(|st| st.state == LabelState::Limited),
+        &s.limiters
+            .iter()
+            .map(|l| f64::from(l.seconds))
+            .collect::<Vec<_>>(),
+        f64::from(s.seconds),
+        Digits::Whole,
+    );
     let states: Vec<String> = s
         .states
         .iter()
-        .zip(listed(&seconds, f64::from(s.seconds), Digits::Whole))
+        .zip(shares.states)
         .filter(|(_, share)| !share.is_zero())
         .map(|(st, share)| format!("{} {}", state_word(st.state), p.share(share)))
         .collect();
     if !states.is_empty() {
         lines.push(("states", format!("States: {}", states.join(", "))));
     }
-    let limiters = limiter_shares(&s.limiters, s.seconds, p, devices);
+    let limiters: Vec<String> = s
+        .limiters
+        .iter()
+        .zip(shares.limiters)
+        .filter(|(_, share)| !share.is_zero())
+        .map(|(l, share)| limiter_text(l, share, p, devices))
+        .collect();
     if !limiters.is_empty() {
         lines.push((
             "limiters",

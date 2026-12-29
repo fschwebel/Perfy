@@ -8,6 +8,8 @@
 //!   is not listed, so the listed ones never add up to more than 100.
 //! - A share above zero that gets no point reads "under 1 %" ([`Digits::Whole`]) or "under 0.1 %" ([`Digits::Tenth`]),
 //!   never "0 %". It counts as 0 in the sum: the other shares add up to 100 without it, however many there are.
+//! - The states of a time and the limiters of its state Limited, shown as two lists, are rounded together ([`split`]),
+//!   so that Limited is the sum of its limiters.
 
 use std::fmt;
 
@@ -104,41 +106,9 @@ pub fn listed(parts: &[f64], whole: f64, digits: Digits) -> Vec<Shown> {
     } else {
         0.0
     };
-    let total = sum + rest;
-    if total <= 0.0 {
-        return (0..clean.len())
-            .map(|i| Shown {
-                points: 0,
-                digits,
-                above_zero: above_zero(i),
-            })
-            .collect();
-    }
-    let full = digits.points();
     // The rest comes last: on equal remainders the listed shares take the points first.
-    let exact: Vec<f64> = clean
-        .iter()
-        .chain([&rest])
-        .map(|w| w / total * f64::from(full))
-        .collect();
-    let mut points: Vec<u32> = exact
-        .iter()
-        .map(|e| e.floor().clamp(0.0, f64::from(full)) as u32)
-        .collect();
-    let given = points.iter().fold(0u32, |a, p| a.saturating_add(*p));
-    let remainder = |i: usize| exact.get(i).map_or(0.0, |e| e - e.floor());
-    let mut order: Vec<usize> = (0..exact.len()).collect();
-    order.sort_by(|a, b| {
-        remainder(*b)
-            .total_cmp(&remainder(*a))
-            .then_with(|| a.cmp(b))
-    });
-    for i in order.into_iter().take(full.saturating_sub(given) as usize) {
-        if let Some(p) = points.get_mut(i) {
-            *p = p.saturating_add(1);
-        }
-    }
-    points
+    let weights: Vec<f64> = clean.iter().copied().chain([rest]).collect();
+    apportion(&weights, digits.points())
         .into_iter()
         .take(clean.len())
         .enumerate()
@@ -148,6 +118,123 @@ pub fn listed(parts: &[f64], whole: f64, digits: Digits) -> Vec<Shown> {
             above_zero: above_zero(i),
         })
         .collect()
+}
+
+/// `points` handed out to `weights` (none negative, their sum finite) by largest remainders: each takes its part
+/// rounded down, then those with the largest remainders one more, the first on equal ones. All 0 without a weight.
+fn apportion(weights: &[f64], points: u32) -> Vec<u32> {
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return vec![0; weights.len()];
+    }
+    let exact: Vec<f64> = weights
+        .iter()
+        .map(|w| w / total * f64::from(points))
+        .collect();
+    let mut out: Vec<u32> = exact
+        .iter()
+        .map(|e| e.floor().clamp(0.0, f64::from(points)) as u32)
+        .collect();
+    let given = out.iter().fold(0u32, |a, p| a.saturating_add(*p));
+    let remainder = |i: usize| exact.get(i).map_or(0.0, |e| e - e.floor());
+    let mut order: Vec<usize> = (0..exact.len()).collect();
+    order.sort_by(|a, b| {
+        remainder(*b)
+            .total_cmp(&remainder(*a))
+            .then_with(|| a.cmp(b))
+    });
+    for i in order
+        .into_iter()
+        .take(points.saturating_sub(given) as usize)
+    {
+        if let Some(p) = out.get_mut(i) {
+            *p = p.saturating_add(1);
+        }
+    }
+    out
+}
+
+/// The states of a time and the limiters of its state Limited, as two lists show them ([`split`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Split {
+    pub states: Vec<Shown>,
+    pub limiters: Vec<Shown>,
+}
+
+/// The shares of `whole` of the `states` of a time and of its `limiters`, rounded together so that the state at
+/// `limited`, Limited, is the sum of its limiters: "Limited 62 %" beside "Limited by: GPU 62 %", where each list
+/// rounded on its own could read 62 and 63.
+///
+/// The limiters are rounded as [`listed`] rounds them wherever they stand without the states (a session's line on
+/// Bottlenecks and its heading on Sessions & events), so a limiter has one figure on every page. The points they leave
+/// go to the other states by largest remainders, with the limited time that no listed limiter covers, which counts for
+/// Limited. States that cover the whole add up to 100 %; a state's figure can be two points from its share.
+///
+/// Without a Limited state the lists are rounded each on its own.
+pub fn split(
+    states: &[f64],
+    limited: Option<usize>,
+    limiters: &[f64],
+    whole: f64,
+    digits: Digits,
+) -> Split {
+    let Some(limited) = limited.filter(|l| *l < states.len()) else {
+        return Split {
+            states: listed(states, whole, digits),
+            limiters: listed(limiters, whole, digits),
+        };
+    };
+    let clean = |w: f64| if w.is_finite() && w > 0.0 { w } else { 0.0 };
+    let scale = states
+        .iter()
+        .chain(limiters)
+        .chain([&whole])
+        .map(|w| clean(*w))
+        .fold(f64::MIN_POSITIVE, f64::max);
+    let named: f64 = limiters.iter().map(|w| clean(*w) / scale).sum();
+    let weights: Vec<f64> = states
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let w = clean(*w) / scale;
+            if i == limited {
+                (w - named).max(0.0)
+            } else {
+                w
+            }
+        })
+        .collect();
+    let covered = named + weights.iter().sum::<f64>();
+    let total = (clean(whole) / scale).max(covered);
+    let limiters = listed(
+        &limiters
+            .iter()
+            .map(|w| clean(*w) / scale)
+            .collect::<Vec<_>>(),
+        total,
+        digits,
+    );
+    let by_limiter = limiters
+        .iter()
+        .fold(0u32, |a, s| a.saturating_add(s.points));
+    let rest = (total - covered).max(0.0);
+    let parts: Vec<f64> = weights.iter().copied().chain([rest]).collect();
+    let left = digits.points().saturating_sub(by_limiter);
+    let states = states
+        .iter()
+        .zip(apportion(&parts, left))
+        .enumerate()
+        .map(|(i, (w, points))| Shown {
+            points: if i == limited {
+                points.saturating_add(by_limiter)
+            } else {
+                points
+            },
+            digits,
+            above_zero: clean(*w) > 0.0 || (i == limited && named > 0.0),
+        })
+        .collect();
+    Split { states, limiters }
 }
 
 /// One share (0 to 1) that no list holds, or one of a list whose shares overlap: rounded to the nearest, by the same
@@ -234,6 +321,127 @@ mod tests {
         assert_eq!(shown.iter().map(|s| s.points()).sum::<u32>(), 100);
         assert_eq!(shown[0].to_string(), "60 %");
         assert_eq!(shown.last().map(ToString::to_string).unwrap(), "under 1 %");
+    }
+
+    fn texts(shares: &[Shown]) -> Vec<String> {
+        shares.iter().map(ToString::to_string).collect()
+    }
+
+    /// Item 623, review: a session of 800 s, 500 limited by the GPU, 150 not limited and 150 capped. Rounded each on its
+    /// own, the states read Limited 62 % and the limiters GPU 63 %.
+    #[test]
+    fn limited_is_the_sum_of_its_limiters() {
+        let own = listed(&[500.0, 150.0, 150.0], 800.0, Digits::Whole);
+        assert_eq!(texts(&own), ["62 %", "19 %", "19 %"]);
+        let s = split(
+            &[500.0, 150.0, 150.0],
+            Some(0),
+            &[500.0],
+            800.0,
+            Digits::Whole,
+        );
+        assert_eq!(texts(&s.states), ["63 %", "19 %", "18 %"]);
+        assert_eq!(texts(&s.limiters), ["63 %"]);
+    }
+
+    /// Limited time that no listed limiter covers (the service sends the first ones) counts for Limited, and a time
+    /// without a state (its seconds without a label) for none.
+    #[test]
+    fn limited_time_without_a_listed_limiter_counts_for_limited() {
+        let s = split(
+            &[100.0, 500.0],
+            Some(1),
+            &[300.0, 100.0],
+            1000.0,
+            Digits::Whole,
+        );
+        assert_eq!(texts(&s.states), ["10 %", "50 %"]);
+        assert_eq!(texts(&s.limiters), ["30 %", "10 %"]);
+    }
+
+    #[test]
+    fn absurd_states_and_limiters_give_two_lists() {
+        let tenth = Digits::Tenth;
+        let s = split(&[], Some(0), &[1.0], 1.0, tenth);
+        assert_eq!(
+            (s.states.len(), texts(&s.limiters)),
+            (0, vec!["100.0 %".to_owned()])
+        );
+        let s = split(
+            &[f64::NAN, f64::MAX],
+            Some(0),
+            &[f64::MAX, -1.0],
+            f64::INFINITY,
+            tenth,
+        );
+        assert_eq!(texts(&s.states), ["50.0 %", "50.0 %"]);
+        assert_eq!(texts(&s.limiters), ["50.0 %", "0.0 %"]);
+        let s = split(&[0.0, 0.0], Some(1), &[0.0], 0.0, tenth);
+        assert!(s.states.iter().chain(&s.limiters).all(|x| x.is_zero()));
+        // More seconds limited by a resource than limited.
+        let s = split(&[1.0, 3.0], Some(0), &[3.0], 4.0, Digits::Whole);
+        assert_eq!(texts(&s.states), ["50 %", "50 %"]);
+    }
+
+    /// Whatever the states and the limiters: the limiters have the figures they have without the states, Limited is
+    /// their sum (and the time no listed limiter covers), the states of a covered time add up to 100 %, each less than
+    /// two points from its share.
+    #[test]
+    fn states_and_limiters_agree_whatever_they_are() {
+        perfy_testkit::check("shares-split", 3000, |rng, _| {
+            let digits = if rng.chance(0.5) {
+                Digits::Whole
+            } else {
+                Digits::Tenth
+            };
+            let mut draw = |n: usize| -> Vec<f64> {
+                (0..n)
+                    .map(|_| {
+                        if rng.chance(0.1) {
+                            0.0
+                        } else {
+                            rng.below(5000) as f64
+                        }
+                    })
+                    .collect()
+            };
+            let limiters = draw(8);
+            let mut states = draw(4);
+            let extra = draw(2);
+            let named: f64 = limiters.iter().sum();
+            let unnamed = if extra[0] > 2500.0 { extra[0] } else { 0.0 };
+            states[1] = named + unnamed;
+            let unlabelled = if extra[1] > 2500.0 { extra[1] } else { 0.0 };
+            let whole = states.iter().sum::<f64>() + unlabelled;
+            let s = split(&states, Some(1), &limiters, whole, digits);
+            let fail =
+                |what: &str| Err(format!("{what}: {states:?} {limiters:?} of {whole}: {s:?}"));
+            if s.limiters != listed(&limiters, whole, digits) {
+                return fail("the limiters without the states");
+            }
+            let by_limiter: u32 = s.limiters.iter().map(|x| x.points()).sum();
+            if s.states[1].points() < by_limiter
+                || (unnamed == 0.0 && s.states[1].points() != by_limiter)
+            {
+                return fail("the sum of the limiters");
+            }
+            let sum: u32 = s.states.iter().map(|x| x.points()).sum();
+            if sum > digits.points() || (unlabelled == 0.0 && whole > 0.0 && sum != digits.points())
+            {
+                return fail("the sum of the states");
+            }
+            for (i, (w, x)) in states.iter().zip(&s.states).enumerate() {
+                let exact = w / whole.max(1.0) * f64::from(digits.points());
+                let limit = if i == 1 { 3.0 } else { 2.0 };
+                if (f64::from(x.points()) - exact).abs() >= limit {
+                    return fail("too far from its share");
+                }
+                if x.is_zero() != (*w <= 0.0) {
+                    return fail("zero");
+                }
+            }
+            Ok(())
+        });
     }
 
     #[test]

@@ -2524,17 +2524,24 @@ struct D4LowMemory {
 
 impl D4LowMemory {
     /// "Windows logged a low virtual memory warning 3 times from 2026-10-23 to 2026-11-22, the last on 2026-11-20",
-    /// "Windows logged no low virtual memory warning from ... to ...".
+    /// "Windows logged no low virtual memory warning from ... to ..."; a log of one day names it once: "... 3 times on
+    /// 2026-11-22".
     fn clause(&self) -> String {
         let span = super::date::days_text(self.from, self.to);
         match (self.tally.count, self.tally.last) {
             (0, _) | (_, None) => format!("Windows logged no {LOW_MEMORY_WORDS} {span}"),
-            (n, Some(last)) => format!(
-                "Windows logged a {LOW_MEMORY_WORDS} {}{} {span}, the last on {}",
-                if self.tally.exact { "" } else { "at least " },
-                times(n),
-                super::date::Date::of(last)
-            ),
+            (n, Some(last)) => {
+                let logged = format!(
+                    "Windows logged a {LOW_MEMORY_WORDS} {}{} {span}",
+                    if self.tally.exact { "" } else { "at least " },
+                    times(n)
+                );
+                if super::date::one_day(self.from, self.to) {
+                    logged
+                } else {
+                    format!("{logged}, the last on {}", super::date::Date::of(last))
+                }
+            }
         }
     }
 }

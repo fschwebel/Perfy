@@ -148,11 +148,16 @@ fn days_in_month(year: i32, month: u8) -> u8 {
 /// in one day (item 623, R-B-24: a System log younger than a day read "from 2026-11-22 to 2026-11-22").
 pub fn days_text(from: Timestamp, to: Timestamp) -> String {
     let (first, last) = (Date::of(from), Date::of(to));
-    if first == last {
+    if one_day(from, to) {
         format!("on {last}")
     } else {
         format!("from {first} to {last}")
     }
+}
+
+/// Whether `from` and `to` lie in one day: what happened between them needs no date beside [`days_text`]'s.
+pub fn one_day(from: Timestamp, to: Timestamp) -> bool {
+    Date::of(from) == Date::of(to)
 }
 
 /// A timestamp as `YYYY-MM-DDTHH:MM:SSZ`.

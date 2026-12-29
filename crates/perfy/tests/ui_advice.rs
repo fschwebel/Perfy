@@ -1238,6 +1238,46 @@ fn limiter_shares_name_their_device_and_leave_out_zero_shares_in_both_themes() {
     }
 }
 
+/// Review of item 623: "Time by state" and "Time by limiting part" agree: Limited is the sum of its limiters. Rounded
+/// each on its own, 62.46 % read 62.4 % as a state and 62.5 % as a limiter. In both themes.
+#[test]
+fn limited_is_the_sum_of_its_limiters_in_both_themes() {
+    for look in [DARK, LIGHT] {
+        let mut advice = docs::advice();
+        let game = advice
+            .workloads
+            .iter_mut()
+            .find(|w| w.workload == 2)
+            .expect("the Game block");
+        let share = |name: &str, share: f32| perfy_wire::advice::Share {
+            name: Line(name.to_owned()),
+            share,
+        };
+        game.states = vec![
+            share("LIMITED", 0.6246),
+            share("CAPPED", 0.1877),
+            share("UNCONSTRAINED", 0.1877),
+        ];
+        game.limiters = vec![share("CPU_ALL", 0.6246)];
+        let mut h = reply_harness(advice, look);
+        open_details(&mut h);
+        let p = profile(look);
+        let [limited, capped, not] = [62.5, 18.8, 18.7].map(|v| p.number(v, 1));
+        assert_eq!(
+            [
+                value_of(&h, "Gaming states"),
+                value_of(&h, "Gaming limiters")
+            ],
+            [
+                format!(
+                    "Time by state: Limited {limited}\u{a0}%, Capped {capped}\u{a0}%, Not limited {not}\u{a0}%"
+                ),
+                format!("Time by limiting part: CPU (all cores) {limited}\u{a0}%"),
+            ]
+        );
+    }
+}
+
 /// LUI-29 (BC-262): a change event of a key without a dot is named in words, with an arrow and "not recorded" for
 /// the collector's "(absent)"; before, it read "game_mode: on -> (absent)".
 #[test]

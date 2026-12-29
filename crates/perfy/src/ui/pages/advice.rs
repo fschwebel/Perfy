@@ -32,7 +32,7 @@ use crate::ui::source::{Command, SourceError};
 use crate::ui::widgets;
 use eframe::egui::{self, RichText};
 use groups::{Entry, Group, Section};
-use perfy_analyze::shares::{Digits, listed};
+use perfy_analyze::shares::{Digits, Shown, Split, split};
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{
@@ -1139,21 +1139,36 @@ fn lines(
     }
 }
 
-/// "Limited 40.6 %, Capped 40.0 %", with the codes for the hover text; a device named from the inventory (LUI-07). A
-/// share above zero that rounds to zero reads "under 0.1 %" (item 623, A-08, the rule of [`listed`]; LUI-30 left it
-/// out).
-fn shares(app: &App, list: &[perfy_wire::advice::Share]) -> (String, String) {
+/// The shares of the states and of the limiters of `w` as the page and `perfy report` list them, rounded together in
+/// tenths so that Limited is the sum of its limiters ([`split`], item 623).
+pub(crate) fn workload_shares(w: &WorkloadBlock) -> Split {
+    let parts = |list: &[perfy_wire::advice::Share]| -> Vec<f64> {
+        list.iter().map(|s| f64::from(s.share)).collect()
+    };
+    let limited = perfy_analyze::label::State::Limited.name();
+    split(
+        &parts(&w.states),
+        w.states.iter().position(|s| s.name.as_str() == limited),
+        &parts(&w.limiters),
+        1.0,
+        Digits::Tenth,
+    )
+}
+
+/// "Limited 40.6 %, Capped 40.0 %" of `list` with its rounded shares `rounded` ([`workload_shares`]), with the codes for
+/// the hover text; a device named from the inventory (LUI-07). A share above zero that rounds to zero reads "under
+/// 0.1 %" (item 623, A-08; LUI-30 left it out).
+fn shares(app: &App, list: &[perfy_wire::advice::Share], rounded: &[Shown]) -> (String, String) {
     let p = &app.profile;
     let devices = app.model.device_names();
     let mut shown = Vec::with_capacity(list.len());
     let mut codes = Vec::with_capacity(list.len());
-    let parts: Vec<f64> = list.iter().map(|s| f64::from(s.share)).collect();
-    for (s, share) in list.iter().zip(listed(&parts, 1.0, Digits::Tenth)) {
+    for (s, share) in list.iter().zip(rounded) {
         let raw = safe(s.name.as_str());
         let (name, code) = glossary::share_name_with(&raw, &devices);
         codes.push(code.unwrap_or(raw));
         if !share.is_zero() {
-            shown.push(format!("{name} {}", p.share(share)));
+            shown.push(format!("{name} {}", p.share(*share)));
         }
     }
     (shown.join(", "), codes.join(", "))
@@ -1441,7 +1456,8 @@ fn workload_details(ui: &mut egui::Ui, app: &App, w: &WorkloadBlock) {
     }
     let evidence = evidence_text(p, w);
     widgets::named_value(ui, &format!("{name} evidence"), &evidence, false);
-    let (text, codes) = shares(app, &w.states);
+    let rounded = workload_shares(w);
+    let (text, codes) = shares(app, &w.states, &rounded.states);
     if !text.is_empty() {
         widgets::named_value(
             ui,
@@ -1452,7 +1468,7 @@ fn workload_details(ui: &mut egui::Ui, app: &App, w: &WorkloadBlock) {
         )
         .on_hover_text(codes);
     }
-    let (text, codes) = shares(app, &w.limiters);
+    let (text, codes) = shares(app, &w.limiters, &rounded.limiters);
     if !text.is_empty() {
         widgets::named_value(
             ui,

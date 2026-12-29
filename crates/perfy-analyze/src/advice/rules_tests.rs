@@ -2698,6 +2698,18 @@ fn d4_names_the_day_of_a_log_that_began_today_once() {
         "{}",
         item.summary
     );
+    // Review of item 623: with a warning on that day it read "1 time on 2026-10-04, the last on 2026-10-04".
+    let mut warned = with_low_memory(t, &[0]);
+    if let Some(log) = warned.system_log.as_mut() {
+        log.from = Timestamp::from_secs(NOW - 60);
+    }
+    let item = d4(Inv(Some(&s)), &warned);
+    assert!(
+        item.summary
+            .contains("; Windows logged a low virtual memory warning 1 time on 2026-10-04."),
+        "{}",
+        item.summary
+    );
 }
 
 /// G-01 (REL-F10): with the System log read, D4 says what Windows' own low virtual memory warnings show where it said

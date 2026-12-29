@@ -24,8 +24,9 @@ use super::redact::{self, Redactor};
 use super::{endpoint, request, usage};
 use crate::ui::pages::advice::decline::{self, Declines};
 use crate::ui::pages::advice::groups::{self, Entry, Group};
+use crate::ui::pages::advice::workload_shares;
 use perfy_analyze::advice::date::{Date, utc_text};
-use perfy_analyze::shares::{Digits, listed};
+use perfy_analyze::shares::Shown;
 use perfy_model::sanitize;
 use perfy_model::time::Timestamp;
 use perfy_wire::advice::{AdviceReply, EventKind, ItemState, Line, WorkloadBlock};
@@ -206,11 +207,11 @@ impl Writer<'_> {
         }
         // LV-08: states and devices named as the window names them ("Limited", "GPU AMD Radeon RX 9070", not
         // "LIMITED" and "GPU 1002:7550"), through `glossary::share_name_with`.
-        // Item 623 (A-08): the page's rounding rule (`perfy_analyze::shares`), a share of zero left out as there.
-        let shares = |v: &[perfy_wire::advice::Share], me: &Self| -> String {
-            let parts: Vec<f64> = v.iter().map(|s| f64::from(s.share)).collect();
+        // Item 623 (A-08): the page's rounded shares, a share of zero left out as there.
+        let rounded = workload_shares(w);
+        let shares = |v: &[perfy_wire::advice::Share], rounded: &[Shown], me: &Self| -> String {
             v.iter()
-                .zip(listed(&parts, 1.0, Digits::Tenth))
+                .zip(rounded)
                 .filter(|(_, share)| !share.is_zero())
                 .map(|(s, share)| {
                     let (name, _) =
@@ -221,11 +222,11 @@ impl Writer<'_> {
                 .join(", ")
         };
         // T5-26 (item 387): the page's labels, which say what the shares are of and define the frame rates.
-        let states = shares(&w.states, self);
+        let states = shares(&w.states, &rounded.states, self);
         if !states.is_empty() {
             self.line(&format!("- Time by state: {states}"));
         }
-        let limiters = shares(&w.limiters, self);
+        let limiters = shares(&w.limiters, &rounded.limiters, self);
         if !limiters.is_empty() {
             self.line(&format!("- Time by limiting part: {limiters}"));
         }

@@ -221,6 +221,30 @@ fn a_log_that_began_today_names_the_day_once() {
     );
 }
 
+/// Review of item 623: with events in it, a log of one day still names the day once; each event's date stood beside
+/// it ("1 stop error (on 2026-11-22) on 2026-11-22").
+#[test]
+fn the_events_of_a_log_that_began_today_name_the_day_once() {
+    let l = SystemLog {
+        from: at(NOW - 60),
+        ..log(&[
+            (0, SystemEvent::StopError),
+            (0, SystemEvent::UnexpectedRestart),
+            (0, SystemEvent::UnexpectedRestart),
+        ])
+    };
+    let item = d15(Some(&l), None, now());
+    assert!(
+        item.summary.starts_with(
+            "The System log records 1 stop error and 2 unexpected restarts on 2026-11-22: "
+        ),
+        "{}",
+        item.summary
+    );
+    assert_eq!(item.summary.matches("2026-11-22").count(), 1);
+    assert_plain(&item);
+}
+
 /// A day at the store's cap counts as at least its count.
 #[test]
 fn a_day_at_the_cap_reads_as_at_least() {
