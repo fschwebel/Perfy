@@ -1476,10 +1476,13 @@ pub(crate) fn inputs_text(
     // Kept (item 613, BC-3864): the block's labels could not be redone, whatever the cause: no stored tick, stored input
     // that does not decode (a process block, item 513; the samples of a series, item 528), a label block too large to
     // replay or to rewrite (item 613), or a classifier that panicked. The measurements may be intact (the Measurements
-    // page still shows them), so the line names no cause: the service log does (`failed`).
+    // page still shows them), so the line names no cause. Nor does it point to the service log (613-correctness-1,
+    // BC-3866): `relabel_worker::failed` writes the cause once, when the block is recorded as kept, under the logger's
+    // rate limit of 20 records per key and minute, and the log keeps at most 14 daily files, while the line counts the
+    // kept seconds of the last 30 days.
     if counts.kept > 0 {
         line.push_str(&format!(
-            "; {} s keep the labels of an older version (Perfy could not redo them; the service log names why)",
+            "; {} s keep the labels of an older version (Perfy could not redo them)",
             counts.kept
         ));
     }

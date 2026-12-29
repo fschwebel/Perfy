@@ -1348,11 +1348,15 @@ before it runs as a service (AGENTS.md §6).
 - **Progress.** Advice's Inputs paragraph gets a line while seconds of an older version remain in its window:
   "labels: 62 % of the labelled seconds of the last 30 days follow the current rules (version 6); Perfy relabels
   the others from the stored measurements, newest first" and, for seconds whose labels the relabel could not redo,
-  "N s keep the labels of an older version (Perfy could not redo them; the service log names why)"
+  "N s keep the labels of an older version (Perfy could not redo them)"
   (`relabel::inputs_line`). The cause is not named, since the seconds are kept for several: measurements that are gone
   or do not decode (their process block, item 513; a block of their samples, item 528), a label block too large to
   replay or to rewrite (item 613), a plan that panicked; the measurements of the last two may be intact (item 613,
-  BC-3864: the line said "their measurements are gone or unreadable"). It is computed from the
+  BC-3864: the line said "their measurements are gone or unreadable"). Nor does the line point to the service log:
+  the relabel writes the cause there once, as `block <UTC> keeps its labels: <cause>` when it records the block as
+  kept (under the logger's limit of 20 records per key and minute), the log keeps at most 14 daily files, and the
+  line counts the kept seconds of the last 30 days, so for most of that window the log no longer holds the cause
+  (item 613's review, 613-correctness-1, BC-3866: the line said "the service log names why"). It is computed from the
   stored `label.version` (`StoreView::version_counts`: data, not the worker's state, the open block included), so
   the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it also says
   "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept

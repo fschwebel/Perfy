@@ -885,7 +885,7 @@ fn seconds_without_measurements_keep_their_labels() {
         line(&db).expect("a line while older seconds remain"),
         format!(
             "  labels: {pct} % of the labelled seconds of the last 30 days follow the current rules (version {NOW}); \
-             {kept} s keep the labels of an older version (Perfy could not redo them; the service log names why)\n"
+             {kept} s keep the labels of an older version (Perfy could not redo them)\n"
         )
     );
     let advice = crate::advice_cmd::evaluate(&StoreView::open(&db).expect("view"), at(DAY_S))
@@ -2137,8 +2137,9 @@ fn the_inputs_line_takes_counts_at_the_limit() {
 
 /// Item 613 (BC-3864; refused-1 of the security review of 2026-12-28): a block is kept for several causes (no stored
 /// tick, input that does not decode, a label block too large to replay or to rewrite, a plan that panicked), so the
-/// Inputs line's clause for the kept seconds names none of them: it says that Perfy could not redo the labels and where
-/// the cause is, without saying that the measurements are gone or unreadable.
+/// Inputs line's clause for the kept seconds names none of them: it says that Perfy could not redo the labels, without
+/// saying that the measurements are gone or unreadable, and without pointing to the service log, which no longer holds
+/// the cause for most of the line's 30 days (613-correctness-1, BC-3866).
 #[test]
 fn the_inputs_line_names_no_cause_for_the_seconds_it_keeps() {
     let counts = perfy_store::relabel::VersionCounts {
@@ -2149,9 +2150,7 @@ fn the_inputs_line_names_no_cause_for_the_seconds_it_keeps() {
     let line = inputs_text(&counts, 30, NOW, 0).unwrap_or_default();
     assert_eq!(
         line.split_once("; ").map(|(_, clause)| clause),
-        Some(
-            "4 s keep the labels of an older version (Perfy could not redo them; the service log names why)\n"
-        ),
+        Some("4 s keep the labels of an older version (Perfy could not redo them)\n"),
         "{line}"
     );
 }
@@ -4382,7 +4381,7 @@ fn an_undecodable_process_block_keeps_its_labels_and_the_rest_is_relabelled() {
             pending_starts(&db),
             row_spans(&db),
             line.is_some_and(|l| l.ends_with(
-                "; 1397 s keep the labels of an older version (Perfy could not redo them; the service log names why)\n"
+                "; 1397 s keep the labels of an older version (Perfy could not redo them)\n"
             )),
         ),
         (

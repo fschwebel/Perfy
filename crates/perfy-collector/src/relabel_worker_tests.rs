@@ -1499,8 +1499,8 @@ fn blocks_whose_label_chunks_exceed_their_cap_are_kept_and_the_pass_ends() {
 
 /// Item 613 (BC-3864; refused-1 of the security review of 2026-12-28): the 04:00 block's label block holds more ticks
 /// than a day of the 1 s grid (refused as one that cannot be relabelled, with its measurements intact). The block is
-/// recorded as kept, and Advice's Inputs line says that Perfy could not redo its labels and that the service log names
-/// why; before, it said that the measurements were "gone or unreadable", which is false for a refusal by size.
+/// recorded as kept, and Advice's Inputs line says that Perfy could not redo its labels; before, it said that the
+/// measurements were "gone or unreadable", which is false for a refusal by size.
 #[test]
 fn a_block_refused_for_its_size_is_kept_and_the_inputs_line_does_not_blame_the_measurements() {
     let start = Timestamp::from_secs(T0 + 4 * 3600);
@@ -1524,9 +1524,7 @@ fn a_block_refused_for_its_size_is_kept_and_the_inputs_line_does_not_blame_the_m
         (
             ended,
             status.totals.failed,
-            line.contains(
-                " s keep the labels of an older version (Perfy could not redo them; the service log names why)"
-            ),
+            line.contains(" s keep the labels of an older version (Perfy could not redo them)"),
             line.contains("gone") || line.contains("unreadable"),
         ),
         (true, 1, true, false),
