@@ -543,6 +543,18 @@ fn a_corrupt_trace_plays_up_to_the_bad_record_and_reports_it() {
     assert!(replay.feed.error().is_some());
 }
 
+/// Item 601 (BC-87): a lane that finds the queue full waits until the supervisor has delivered a queue's worth of
+/// messages to the sink, so the drive's wait for a tick covers that delivery at 10 ms a message (a commit on a busy
+/// disk every few frames; 1.4 ms was measured with one replay alone).
+#[test]
+fn the_wait_for_a_tick_covers_the_delivery_of_a_full_lane_queue() {
+    let messages = u32::try_from(RuntimeConfig::default().lane_queue).expect("a small queue");
+    assert!(
+        IDLE_WAIT >= Duration::from_millis(10) * messages,
+        "{messages} messages in {IDLE_WAIT:?}"
+    );
+}
+
 #[test]
 fn a_stop_request_ends_the_drive() {
     let replay =

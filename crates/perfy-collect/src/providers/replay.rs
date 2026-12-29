@@ -34,8 +34,11 @@ use std::time::Duration;
 
 /// Most frames waiting for one group's provider (a provider that stopped sampling cannot make the feed grow).
 pub const QUEUE_CAP: usize = 256;
-/// How long [`drive_at_max_speed`] waits for the lanes to finish a tick.
-pub const IDLE_WAIT: Duration = Duration::from_secs(10);
+/// How long [`drive_at_max_speed`] waits for the lanes to finish a tick: a hang guard, not a pace. The supervisor takes
+/// up to a full lane queue (`RuntimeConfig::lane_queue`, 4 096 messages) and delivers it to the sink before it takes
+/// more, so a lane that finds the queue full again waits for that whole delivery within one tick: 9 s with eight replays
+/// side by side on one disk, over 10 s beside other builds (item 601, BC-87). 60 s leaves 14 ms for each message.
+pub const IDLE_WAIT: Duration = Duration::from_secs(60);
 /// How often [`drive_at_max_speed`] checks its stop flag while it waits.
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// Notes about left-out series, at most (then one line with the count).

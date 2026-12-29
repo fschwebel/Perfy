@@ -2661,11 +2661,15 @@ fn d4_and_the_memory_need_keep_their_reads_when_the_cross_scan_could_spend_the_b
 /// first with 2 h (a full day, at least `DAY_MIN_MINUTES` minutes), the second with 5 minutes after a boot: intact, the
 /// short day is left out and the full day gives the one peak. With the full day's `mem.commit` block spoiled, that day
 /// is left out and the short day is still not a day of the peaks, so no need is sized and the line says so; before
-/// the review fix the 5 minutes sized the need.
+/// the review fix the 5 minutes sized the need. The rule counts minutes that hold data, so the 2 h hold a tick every
+/// 30 s: 240 replayed ticks instead of 7 200, which took 10 s (item 601).
 #[test]
 fn a_full_day_left_out_of_the_memory_need_still_leaves_out_the_short_days() {
     let base = fixture_common::base(0);
-    let mut inputs = hold(&base, 10 * 3600, 2 * 3600);
+    let mut inputs: Vec<SecondInput> = hold(&base, 10 * 3600, 2 * 3600)
+        .into_iter()
+        .step_by(30)
+        .collect();
     inputs.extend(hold(&base, DAY + 10 * 3600, 300));
     let dir = TestDir::new("workload-memory-need-short-day");
     let view = replayed(&dir, &inputs);
