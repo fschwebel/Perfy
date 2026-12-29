@@ -200,6 +200,54 @@ fn report_without_agent(session: perfy::ui::agent_session::AgentSession) -> Stri
     })
 }
 
+/// Item 647 review (BC-3900): right after the service starts, its status has the state Starting and no source; the
+/// appendix said "Sources: none reported", as if the service read nothing. It now says that their status is not known
+/// yet and to run the report again; a console host's running host started with `--source none` keeps "none
+/// reported".
+#[test]
+fn a_report_of_a_starting_service_says_its_sources_are_not_known_yet() {
+    use perfy::cli::report::SOURCES_PENDING;
+    use perfy::ui::agent_session::AgentSession;
+    use perfy_wire::ui::{ServiceState, StatusReply};
+    let line = |state, session| {
+        let status = StatusReply {
+            state,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: Vec::new(),
+        };
+        let text = render(&ReportInput {
+            agent_session: session,
+            advice: &docs::advice(),
+            status: Some(&status),
+            inventory: None,
+            generated: Timestamp::from_secs(docs::AT + 60),
+            version: "0.1.0-test",
+            redactor: None,
+            declines: &Declines::new(),
+        });
+        // The appendix's line, after the items' own "Sources" lists.
+        text.lines()
+            .rfind(|l| l.starts_with("- Sources"))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(
+        [
+            line(ServiceState::Starting, AgentSession::Console),
+            line(ServiceState::Running, AgentSession::Other),
+            line(ServiceState::Starting, AgentSession::ConsoleHost),
+            line(ServiceState::Running, AgentSession::ConsoleHost),
+        ],
+        [
+            SOURCES_PENDING,
+            SOURCES_PENDING,
+            SOURCES_PENDING,
+            "- Sources: none reported",
+        ]
+    );
+}
+
 /// Item 576: the console session keeps its line, byte for byte.
 #[test]
 fn the_report_in_the_console_session_keeps_the_no_agent_line() {

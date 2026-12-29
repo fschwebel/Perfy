@@ -196,7 +196,8 @@ pub struct HardwareInput<'a> {
     pub extras: Extras<'a>,
     /// The session this command (or window) runs in, as the agent is concerned (item 576, [`crate::ui::agent_session`]):
     /// worded in the Sources section and in the support lines. `perfy report --hardware` reads it once
-    /// ([`crate::ui::local::agent_session_now`]); tests inject it.
+    /// ([`crate::ui::local::agent_session_now`]), `ConsoleHost` on a console host's pipe as the window takes it
+    /// ([`crate::ui::app::for_endpoint`], item 647 review); tests inject it.
     pub agent_session: crate::ui::agent_session::AgentSession,
 }
 
@@ -442,9 +443,13 @@ fn uptime_text(us: u64) -> String {
 
 /// The summary's sources sentence for a status sent before the service published its sources' statuses
 /// ([`status_pending`], item 647): it lists no source, and the hardware support rows say
-/// [`support::NO_STATUS`].
-pub const STATUS_PENDING: &str =
-    "Not known yet: the service had not sent the status of its sources when this report was made.";
+/// [`support::NO_STATUS`]. A report is a fixed text that nothing updates, so the sentence says how to get a complete
+/// one: the host publishes on the first pass of its loop once its sources are started, and every 500 ms after it
+/// (`perfy-collector` `host.rs` `PUBLISH_EVERY`; the test `os_the_hardware_report_comes_through_the_pipe` waits for
+/// it after a console host starts).
+pub const STATUS_PENDING: &str = "Not known yet: the service had not sent the status of its sources when this \
+     report was made, as happens while it starts. Make the report again in a few seconds (run perfy report \
+     --hardware again, or press Copy the report on Components again): it will then list them.";
 
 /// Whether the report's status was sent before the service published its sources' statuses
 /// (`source_names::status_pending`, item 647, BC-3900): its missing entries say nothing about any source.
@@ -1161,7 +1166,10 @@ pub fn main(args: &super::report::ReportArgs, endpoint: &Endpoint) -> ExitCode {
             files: Some(&files),
             chips: Some(&chips),
         },
-        agent_session: crate::ui::local::agent_session_now(),
+        agent_session: crate::ui::app::for_endpoint(
+            crate::ui::local::agent_session_now(),
+            Some(endpoint),
+        ),
     });
     let code = super::report::emit(&text, args.out.as_deref(), args.redact);
     if code == ExitCode::SUCCESS && args.out.is_some() {

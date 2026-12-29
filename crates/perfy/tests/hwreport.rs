@@ -1007,12 +1007,27 @@ fn os_the_hardware_report_comes_through_the_pipe() {
             .output()
             .expect("perfy starts")
     };
+    // Item 647 review (BC-3900): the console host, started with `--source none`, lists no source once it runs; the
+    // report on its pipe reads that as known, as the window on that pipe does, within a few seconds of the host's
+    // start (the delay that `STATUS_PENDING` gives). It took the console words and stayed "not known yet" for good.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let published = loop {
+        let text = String::from_utf8_lossy(&run(&[]).stdout).into_owned();
+        if !text.contains(perfy::cli::hwreport::STATUS_PENDING) || Instant::now() >= deadline {
+            break text;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     let out = run(&[]);
     let file = dir.0.join("r.md");
     let file_arg = file.to_str().expect("UTF-8 path");
     let written = run(&["--out", file_arg]);
     let again = run(&["--out", file_arg]);
     host.stop();
+    assert!(
+        !published.contains(perfy::cli::hwreport::STATUS_PENDING),
+        "{published}"
+    );
     assert!(
         out.status.success(),
         "{}",

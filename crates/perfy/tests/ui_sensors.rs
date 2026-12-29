@@ -1296,6 +1296,37 @@ fn the_storage_rows_count_sealed_samples_and_say_so_in_both_themes() {
 /// BC-405 (PA-15): the disk and the GPU counters both write under `pdh` and each report a status; the Sources
 /// table listed "GPU and disk counters · pdh" twice. One row per source name, with the worse status, and the
 /// summary counts it once.
+/// Item 647 review (BC-3900): right after the service starts, its status has the state Starting and no source. About's
+/// Sources card read it as "0 of 0 sources Ok" above an empty table; it now waits for the service's status, as before
+/// the first status, for that reply and for a running service's reply that lists no source. In both themes.
+#[test]
+fn a_status_sent_while_the_service_starts_waits_for_the_service_on_about_in_both_themes() {
+    use perfy::ui::pages::sensors::WAITING_FOR_STATUS;
+    for state in [ServiceState::Starting, ServiceState::Running] {
+        let s = StatusReply {
+            state,
+            config_error: false,
+            no_agent_in_session: false,
+            sources: Vec::new(),
+        };
+        for look in [DARK, LIGHT] {
+            let h = sensors(
+                trace_source().with_status(s.clone()),
+                look,
+                FixedLocal::default(),
+            );
+            assert_eq!(
+                (
+                    h.query_by_label(WAITING_FOR_STATUS).is_some(),
+                    h.query_by_label("Sources summary").is_some()
+                ),
+                (true, false),
+                "{state:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_source_name_reported_by_two_providers_is_one_row_in_both_themes() {
     let mut s = status(false);

@@ -246,7 +246,7 @@ v1 (M3a):
 | Request | Fields | Response |
 |---|---|---|
 | `Hello` | `proto_version`, `build_id`, `client_kind` | accepted, or `Error` and disconnect |
-| `Status` | – | per-source `SourceStatus` and `ReasonCode` ([sensors.md](sensors.md) §16), service state including `NoAgentInSession` and `ConfigError` |
+| `Status` | – | per-source `SourceStatus` and `ReasonCode` ([sensors.md](sensors.md) §16), service state including `NoAgentInSession` and `ConfigError`. From the moment the pipe opens until the host's first publication, the reply has the state `Starting` and lists no source (`ipc::IpcServer::start_readers`'s initial `HostView`); from then on it has the state `Running` with every registered source, published on the first pass of the host's loop and every 500 ms after it (`host.rs` `PUBLISH_EVERY`), and `Stopping` once the host stops (item 647; how the window reads the first form: §8) |
 | `Diagnostics` | `quick_check` (bool, M3a.1) | protocol version, uptime, time of the last committed stage, WAL size, `quick_check` result on demand, provider status, self-cost, storage efficiency |
 | `Catalog` | `epoch` | the series catalogue (series id, metric, entity, source, unit, kind, resolution) when the client's epoch is older |
 | `Inventory` | – | the latest inventory snapshot |
@@ -1148,8 +1148,8 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   - a console host started with a `--source` other than `native`: no entry, as for every hardware source.
 
   An unstarted source gets this status at registration, so the first published status already gives it (item 647).
-  Before the host's first publication, the UI pipe's status has the state `Starting` and lists no source (§6): the
-  window then says that the status is not known yet, never that the service is not installed
+  Before the host's first publication, the UI pipe's status has the state `Starting` and lists no source (§6.3, `Status`): the
+  window, the hardware report and `perfy report` then say that the status is not known yet, never that the service is not installed
   (`source_names::status_pending`, item 647). The collector makes no broker connection before it has read its settings file
   (S6-L1) nor while recording is stopped (#88, `broker_client.rs`, `RecordingSwitch`): it drops its connection at a
   stop, so the broker idles its helpers 60 s later, and connects again at once at a start (§6.3).

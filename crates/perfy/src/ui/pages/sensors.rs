@@ -1308,9 +1308,17 @@ fn cell<R>(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui) -> R) 
     .inner
 }
 
+/// The Sources card's line before the service has sent the status of its sources: no status yet, or one sent before
+/// it published them (`source_names::status_pending`, item 647). The window asks again at its next status refresh.
+pub const WAITING_FOR_STATUS: &str = "Waiting for the service's status";
+
 fn sources(ui: &mut egui::Ui, app: &mut App) {
-    let Some(status) = (*app.model.status).clone() else {
-        ui.label("Waiting for the service's status");
+    // Item 647 review (BC-3900): a status sent before the service published its sources' statuses lists no source,
+    // which says nothing about them; it read "0 of 0 sources Ok" above an empty table.
+    let Some(status) = (*app.model.status).clone().filter(|s| {
+        !crate::ui::source_names::status_pending(s.state, s.sources.len(), app.model.agent_session)
+    }) else {
+        ui.label(WAITING_FOR_STATUS);
         return;
     };
     // BC-480 (Y-09): a rejected file is something to fix.

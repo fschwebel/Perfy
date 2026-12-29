@@ -353,26 +353,19 @@ fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes()
 
 /// Item 647 (BC-3900): right after the service starts, its pipe answers before its runtime publishes the status of
 /// its sources, with the state Starting and no source. The CPU and Board rows read that status as the hardware
-/// sensors service not installed, with a remedy that needs an administrator. A status in the Starting state, or one
-/// that lists no source, is now not known yet on every row, as before the first status. In both themes.
+/// sensors service not installed, with a remedy that needs an administrator. A status that lists no source, in the
+/// Starting or the Running state, is now not known yet on every row, as before the first status. In both themes.
 #[test]
 fn a_status_sent_while_the_service_starts_is_not_known_yet_on_every_row_in_both_themes() {
     use perfy::ui::support::NO_STATUS;
     use perfy_wire::ui::ServiceState;
-    let mut listed = this_machine();
-    let mut starting_with_sources = status_with(&mut listed, &[]);
-    starting_with_sources.state = ServiceState::Starting;
     let empty = |state| StatusReply {
         state,
         config_error: false,
         no_agent_in_session: false,
         sources: Vec::new(),
     };
-    for status in [
-        empty(ServiceState::Starting),
-        empty(ServiceState::Running),
-        starting_with_sources,
-    ] {
+    for status in [empty(ServiceState::Starting), empty(ServiceState::Running)] {
         for look in [DARK, LIGHT] {
             let h = on_components(this_machine().with_status(status.clone()), look);
             let rows: Vec<(String, Vec<String>)> = [Component::Cpu, Component::Board]
@@ -388,6 +381,25 @@ fn a_status_sent_while_the_service_starts_is_not_known_yet_on_every_row_in_both_
                 status.sources.len()
             );
         }
+    }
+}
+
+/// Item 647 review: a status in the Starting state that lists sources is read entry by entry, as Now, About and the
+/// reports read it; only the placeholder's empty list is not known yet. In both themes.
+#[test]
+fn a_starting_status_that_lists_sources_is_read_entry_by_entry_in_both_themes() {
+    use perfy::ui::support::NO_STATUS;
+    use perfy_wire::ui::ServiceState;
+    let mut listed = this_machine();
+    let mut status = status_with(&mut listed, &[]);
+    status.state = ServiceState::Starting;
+    for look in [DARK, LIGHT] {
+        let h = on_components(this_machine().with_status(status.clone()), look);
+        let pending: Vec<Component> = Component::ALL
+            .into_iter()
+            .filter(|c| lines(&h, *c).iter().any(|l| l == NO_STATUS))
+            .collect();
+        assert_eq!(pending, Vec::<Component>::new());
     }
 }
 

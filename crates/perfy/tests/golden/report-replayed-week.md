@@ -125,4 +125,4 @@ None in the data window.
   - platform facts: built in, as of 2026-10-03
   - Drive health over the last 30 days: 0 drives with readings; Power settings \(power mode and Energy saver over the last 24 h\): no data; Wired network speed \(link speed of the network adapters other than Wi-Fi over the last 24 h\): 0 adapters; Free space on the Windows drive \(free space of the disks over the last 24 h\): 0 drives
 - Sources: none reported
-- No Perfy agent in this session: the GPU's power, clocks and fan, the cooler, the foreground application, Game Mode and BitLocker are not read.
+- No Perfy agent is connected to this console host: the GPU's power, clocks and fan, the cooler, the foreground application, Game Mode and BitLocker are not read. To start one, run perfy-agent --supervise --pipe followed by the console host's pipe (About, Connection, Pipe) in a terminal, from the folder of this build; the console host will list the agent once it connects.

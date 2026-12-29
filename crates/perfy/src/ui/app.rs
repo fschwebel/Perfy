@@ -2063,8 +2063,10 @@ impl eframe::App for App {
 }
 
 /// The agent session of a window on `endpoint`: [`crate::ui::agent_session::AgentSession::ConsoleHost`] on a
-/// console host's pipe, whose agent is one started with that pipe (item 623, A-05, R-B-12), else `session`.
-fn for_endpoint(
+/// console host's pipe, whose agent is one started with that pipe (item 623, A-05, R-B-12), else `session`. `perfy
+/// report` and `perfy report --hardware` take their session the same way (item 647 review), so that a report on a
+/// console host's pipe reads its status as the window on that pipe does.
+pub fn for_endpoint(
     session: crate::ui::agent_session::AgentSession,
     endpoint: Option<&Endpoint>,
 ) -> crate::ui::agent_session::AgentSession {

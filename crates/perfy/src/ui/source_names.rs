@@ -49,14 +49,16 @@ pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
 /// says nothing about any source, so the window says that the status is not known yet instead of reading each
 /// missing entry as a source not installed or not reported. A service always lists its native sources once it has
 /// published, so a status that lists none is also not known yet, in any state; a console host started with
-/// `--source none` lists none for good, and its window says so by source ([`Unlisted::NotReadByConsoleHost`]).
+/// `--source none` lists none for good once it has published (the state Running), and its window says so by source
+/// ([`Unlisted::NotReadByConsoleHost`]). A status that lists sources is read entry by entry in every state, as Now,
+/// About and the reports' tables read it: only the empty list of the placeholder is pending.
 pub fn status_pending(
     state: perfy_wire::ui::ServiceState,
     listed: usize,
     session: AgentSession,
 ) -> bool {
-    state == perfy_wire::ui::ServiceState::Starting
-        || (listed == 0 && session != AgentSession::ConsoleHost)
+    listed == 0
+        && (state == perfy_wire::ui::ServiceState::Starting || session != AgentSession::ConsoleHost)
 }
 
 /// Why the service's status has no entry for a source the window knows (T4-UI): the cause is said from what is
@@ -1247,9 +1249,9 @@ mod tests {
         }
     }
 
-    /// Item 647 (BC-3900): a status in the Starting state, or one that lists no source, was sent before the service
-    /// published its sources' statuses, in every session; a console host's window keeps an empty list of a running
-    /// host (started with `--source none`) as known, and a status that lists sources in another state is known.
+    /// Item 647 (BC-3900): a status that lists no source was sent before the service published its sources'
+    /// statuses, in every session and state, except on a console host's window once the host runs (started with
+    /// `--source none`); a status that lists sources is known in every state, Starting included (item 647 review).
     #[test]
     fn a_status_before_the_sources_are_published_is_pending() {
         use crate::ui::agent_session::AgentSession;
@@ -1265,7 +1267,7 @@ mod tests {
                 status_pending(Running, 3, AgentSession::Console),
                 status_pending(Stopping, 3, AgentSession::Console),
             ],
-            [true, true, true, true, true, false, false, false]
+            [true, false, true, true, true, false, false, false]
         );
     }
 

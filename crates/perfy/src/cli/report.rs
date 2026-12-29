@@ -34,6 +34,12 @@ use std::process::ExitCode;
 /// Longest escaped string, bytes.
 const MAX_TEXT: usize = 2048;
 
+/// The appendix's sources line for a status sent before the service published its sources' statuses
+/// (`source_names::status_pending`, item 647 review, BC-3900): it lists no source, which says nothing about them, so
+/// the line says so and how to get them, as `hwreport::STATUS_PENDING` does for the hardware report.
+pub const SOURCES_PENDING: &str = "- Sources: not known yet: the service had not sent their status when this \
+     report was made, as happens while it starts. Run perfy report again in a few seconds: it will then list them.";
+
 /// What the report is built from.
 pub struct ReportInput<'a> {
     pub advice: &'a AdviceReply,
@@ -48,7 +54,8 @@ pub struct ReportInput<'a> {
     pub declines: &'a Declines,
     /// The session this command runs in, as the agent is concerned (item 576): the collector counts only the agent of
     /// the active console session, so a command in another session words a missing agent as the window does
-    /// ([`crate::ui::agent_session`]). Read once per command by [`crate::ui::local::agent_session_now`] and injected,
+    /// ([`crate::ui::agent_session`]). Read once per command by [`crate::ui::local::agent_session_now`] (`ConsoleHost`
+    /// on a console host's pipe, [`crate::ui::app::for_endpoint`], item 647 review) and injected,
     /// so that a test never reads this PC's sessions.
     pub agent_session: crate::ui::agent_session::AgentSession,
 }
@@ -485,7 +492,9 @@ pub fn render(input: &ReportInput<'_>) -> String {
     w.line("");
     w.list("Inputs read by the collector", &a.inputs, false);
     if let Some(s) = input.status {
-        if s.sources.is_empty() {
+        if crate::ui::source_names::status_pending(s.state, s.sources.len(), input.agent_session) {
+            w.line(SOURCES_PENDING);
+        } else if s.sources.is_empty() {
             w.line("- Sources: none reported");
         } else {
             w.line("- Sources:");
@@ -660,7 +669,10 @@ pub fn main(args: &[String]) -> ExitCode {
         version: &perfy_model::build::version_text(),
         redactor: redactor.as_ref(),
         declines: &declines,
-        agent_session: crate::ui::local::agent_session_now(),
+        agent_session: crate::ui::app::for_endpoint(
+            crate::ui::local::agent_session_now(),
+            Some(&endpoint),
+        ),
     });
     emit(&text, args.out.as_deref(), args.redact)
 }
