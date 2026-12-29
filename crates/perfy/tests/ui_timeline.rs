@@ -1040,6 +1040,36 @@ fn the_explain_panel_shows_the_summary_the_trace_and_the_top_processes() {
     );
 }
 
+/// Item 623 (A-19): the opened trace has the key of its notation above it, wrapped inside the Explain panel beside the
+/// lanes, under them and at the narrowest width; the closed fold shows no key. In both themes.
+#[test]
+fn the_opened_trace_has_the_key_of_its_notation_above_it_in_both_themes() {
+    const KEY: &str = "Explain trace key";
+    for look in [DARK, LIGHT] {
+        for width in [1280.0, 1067.0, perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let (source, _) = Labelled::new(seconds());
+            let mut h = timeline_harness(source, look);
+            h.set_size(egui::vec2(width, 4000.0));
+            h.run_steps(3);
+            click_lanes(&mut h);
+            assert!(!has_value(&h, KEY), "the trace is collapsed");
+            open_trace(&mut h);
+            assert_eq!(
+                value_of(&h, KEY),
+                "[PAL] PAL thresholds, [MS] Microsoft documentation, [G] Gregg's USE method, [P] Perfy default; S~ \
+                 smoothed score; ramp a..b gives 0 at a and 1 at b"
+            );
+            let key = h.get_by_label(KEY).rect();
+            let first = h.get_by_label("Explain line 1").rect();
+            assert!(
+                key.bottom() <= first.top() && key.right() <= width - 8.0,
+                "{width}: {key:?} above {first:?}"
+            );
+            assert!(drawn_whole(&h, KEY), "{width}: cut");
+        }
+    }
+}
+
 /// BC-264: beside the lanes, the Explain trace scrolls inside the panel, so however many lines it has the events
 /// below start at the same place.
 #[test]
@@ -1514,6 +1544,9 @@ fn the_explain_trace_and_the_page_name_their_scroll_bars_in_both_themes() {
         let (mut source, _) = Labelled::new(seconds());
         source.extra_lines = 60;
         let mut h = timeline_harness(source, look);
+        // Low enough for the page to scroll too, high enough for the trace to be in view.
+        h.set_size(egui::vec2(SIZE[0], 800.0));
+        h.run();
         click_lanes(&mut h);
         open_trace(&mut h);
         let names: Vec<String> = h

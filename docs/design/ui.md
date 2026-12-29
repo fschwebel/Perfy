@@ -1609,7 +1609,14 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     second (tests `a_second_explained_without_some_measurements_shows_the_trace_and_a_note_in_both_themes`,
     `a_second_explained_from_all_its_measurements_has_no_note`). Then the fold "How Perfy decided" (its
     line count and the start of the recompute in the header's hover text): "Explain warm-up" ("Warm-up: up to 5 min
-    00 s of stored data before this second": the trace's first line counts the seconds read), then the classifier's
+    00 s of stored data before this second": the trace's first line counts the seconds read), the key of the trace's
+    notation ("Explain trace key", weak, item 623, A-19, 2026-12-29, `timeline::TRACE_KEY`: "[PAL] PAL thresholds, [MS]
+    Microsoft documentation, [G] Gregg's USE method, [P] Perfy default; S~ smoothed score; ramp a..b gives 0 at a and 1
+    at b"; it wraps between its parts; the four tags are those of [analytics.md](analytics.md) §1, and a test compares
+    them with the tags the trace's code writes; the conditions in brackets of a signal, "[Q >= 1]", and the check boxes
+    of the idle gate, "[x]", are no tags and are left out; tests `timeline::tests`
+    `the_trace_key_names_the_tags_the_code_writes`, `a_trace_holds_what_its_key_explains`; `ui_timeline`
+    `the_opened_trace_has_the_key_of_its_notation_above_it_in_both_themes`), then the classifier's
     trace in local time (beside the lanes it scrolls in the
     height they leave; under them its box takes the page's view height, LE-17; a network adapter is named, "Network
     0 = Wi-Fi", not by its shortened interface GUID; one the window does not name, not in the catalogue or sharing

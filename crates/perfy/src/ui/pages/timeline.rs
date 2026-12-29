@@ -3850,6 +3850,10 @@ pub fn frame_rates_text(s: &SessionLine, p: &FormatProfile) -> Option<String> {
 
 /// The heading of the fold that holds the classifier's trace.
 pub const TRACE_FOLD: &str = "How Perfy decided";
+/// The key of the trace's notation, above it (item 623, A-19): the provenance tags its thresholds carry
+/// (`perfy_analyze::score::Provenance`, analytics.md section 1), then the smoothed score and the ramps (section 2).
+pub const TRACE_KEY: &str = "[PAL] PAL thresholds, [MS] Microsoft documentation, [G] Gregg's USE method, [P] Perfy \
+                             default; S~ smoothed score; ramp a..b gives 0 at a and 1 at b";
 /// The widest label column of the Explain panel's span rows, in points: a longer name wraps in it.
 const ROW_LABEL_MAX: f32 = 150.0;
 /// The space between the label column and the values, in points.
@@ -4111,8 +4115,9 @@ fn explain_panel(ui: &mut egui::Ui, app: &mut App, reply: &Answered, lanes: Opti
     });
 }
 
-/// The fold "How Perfy decided": the warm-up of the recompute, then the classifier's trace in local time; the
-/// header's hover text gives the trace's line count and the start of the recompute.
+/// The fold "How Perfy decided": the warm-up of the recompute, the key of the trace's notation ([`TRACE_KEY`]), then
+/// the classifier's trace in local time; the header's hover text gives the trace's line count and the start of the
+/// recompute.
 fn trace_fold(
     ui: &mut egui::Ui,
     app: &App,
@@ -4135,6 +4140,16 @@ fn trace_fold(
                 &format!("Warm-up: up to {warm_up} of stored data before this second"),
                 false,
             );
+            if !r.lines.is_empty() {
+                // Wrapped as the trace's lines are, so that a tag stays with its words.
+                let key = ui.label(RichText::new(trace_line_text(TRACE_KEY)).weak());
+                key.widget_info(|| {
+                    let mut info =
+                        egui::WidgetInfo::labeled(egui::Role::Unknown, true, "Explain trace key");
+                    info.current_text_value = Some(TRACE_KEY.to_owned());
+                    info
+                });
+            }
             // LE-17 (BC-2856): under the lanes the trace takes the page's view height, whatever part of the view
             // is left where it starts (egui gave it that part, at least 64 points: about 4 of its 58 lines at the
             // bottom of the page); beside them, what the lanes leave in the panel.
@@ -5299,6 +5314,63 @@ mod tests {
                 .any(|l| l.name == "Background thread at full load")
         );
         assert_eq!(tag_name("unknown_tag", &CpuFacts::default()), "unknown tag");
+    }
+
+    /// The provenance tags of `text` ("[PAL]"): capital letters in brackets, not a slice's type (`&[R]`).
+    fn tags_of(text: &str) -> std::collections::BTreeSet<String> {
+        text.match_indices('[')
+            .filter(|(i, _)| !text[..*i].ends_with('&'))
+            .filter_map(|(i, _)| text[i + 1..].split_once(']'))
+            .map(|(tag, _)| tag)
+            .filter(|tag| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_uppercase()))
+            .map(|tag| format!("[{tag}]"))
+            .collect()
+    }
+
+    /// Item 623 (A-19): the key above the Explain trace explains each provenance tag the trace's code writes and no
+    /// other: those in the string literals of the analysis (without the advice, which the trace does not print) and of
+    /// the collector's trace header.
+    #[test]
+    fn the_trace_key_names_the_tags_the_code_writes() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files: Vec<std::path::PathBuf> =
+            std::fs::read_dir(crates.join("perfy-analyze/src"))
+                .expect("the analysis' sources")
+                .map(|f| f.expect("an entry").path())
+                .filter(|f| {
+                    let name = f.to_string_lossy();
+                    name.ends_with(".rs") && !name.ends_with("_tests.rs")
+                })
+                .collect();
+        files.push(crates.join("perfy-collector/src/timeline.rs"));
+        let mut written = std::collections::BTreeSet::new();
+        for f in files {
+            let text = std::fs::read_to_string(&f).expect("a source");
+            for line in crate::source_scan_tests::without_test_items(&text).lines() {
+                if !line.trim_start().starts_with("//") {
+                    written.extend(tags_of(line));
+                }
+            }
+        }
+        assert_eq!(tags_of(TRACE_KEY), written);
+    }
+
+    /// Item 623 (A-19): a stored trace (the collector's golden) holds everything the key explains, so the key names
+    /// nothing a reader cannot meet, and no other provenance tag.
+    #[test]
+    fn a_trace_holds_what_its_key_explains() {
+        let golden = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../perfy-collector/tests/golden/explain-compile.txt");
+        let trace = std::fs::read_to_string(golden).expect("the golden trace");
+        assert_eq!(tags_of(&trace), tags_of(TRACE_KEY));
+        assert!(trace.contains(", S~ ") && trace.contains("; ramp 0.8..0.97 "));
+    }
+
+    /// Item 623 (A-19): "ramp a..b gives 0 at a and 1 at b" is what the scores compute.
+    #[test]
+    fn a_ramp_gives_0_and_1_at_its_ends_as_the_key_says() {
+        use perfy_analyze::score::ramp;
+        assert_eq!((ramp(0.8, 0.8, 0.97), ramp(0.97, 0.8, 0.97)), (0.0, 1.0));
     }
 
     /// LUI-41: the trace's UTC times read in local time.
