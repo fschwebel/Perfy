@@ -11098,7 +11098,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-03 (#120 OFF-EDGE): `broker::supervisor::Run::disable` (fixed in the broker).
   - 2026-11-04 (#120, DEC-173): Sensors & coverage showed the `reg.exe delete` command (fixed: `StopNotRecorded`).
   - 2026-11-04 (#120 security review L-1, I-1): a peer could send `StopNotRecorded` itself (fixed:
-    `ReasonCode::received` turns it into `Transient` in `absent_reason`, `agent_gpu`, `agent_cooler`).
+    `ReasonCode::received` turns it into `Transient` in `absent_reason`, `agent_gpu`, `agent_cooler`). See also
+    BC-3896, the class of every reason only the collector derives (item 648, 2026-12-29).
   - 2026-11-03 (ADM-SR-01, #120 review): the broker loop returned at a stop without a
     last write, and staged steps that restart the broker or delete its mark ignored such a hold (fixed:
     `Get-PerfyUnwrittenHoldProblem`; `MsiUpgrade.Tests.ps1`, `PawnioReenable.Tests.ps1`).
@@ -23191,11 +23192,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   `the_report_in_another_session_says_which_agent_counts` (both fail with the renderers set back to the console words),
   `ui_support::copy_the_report_in_another_session_says_which_agent_counts`,
   `ui::agent_session::tests::the_status_line_of_a_report_is_worded_for_the_session`, and the console-session and
-  failed-query tests listed under BC-3513. Item 579, each failing with the session ignored:
-  `ui::source_names::tests::a_merged_part_without_an_agent_is_worded_for_the_window_s_session`, `report` and `hwreport`
-  `a_merged_gpu_part_without_an_agent_is_worded_for_the_session_in_the_report`, and
-  `ui_sensors::a_merged_gpu_part_without_an_agent_is_worded_for_the_window_s_session` (AccessKit, both sessions and both
-  themes).
+  failed-query tests listed under BC-3513. Item 579's four tests, renamed by item 648 (BC-3896), which reads a merged
+  part's `NoAgentInSession` as a failed read in both sessions:
+  `ui::source_names::tests::an_agents_merged_part_without_an_agent_reads_as_a_failed_read_in_both_sessions`, `report`
+  and `hwreport` `an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_the_report`, and
+  `ui_sensors::an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_both_sessions` (AccessKit, both
+  sessions and both themes).
 - **Instances**:
   - item 576 (f321fc1a), 2026-12-22: both reports' Sources line and sources' status cells, and the hardware report's
     support lines (fixed).
@@ -23206,6 +23208,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     the current agent carries that reason, so only a status from another agent build shows it.
   - Checked and left: `generic_sentence`'s `NoAgentInSession` arm, which `source_reason_sentence_in` never reaches (its
     own arm for that reason comes first).
+  - item 648's review (f42add8f), 2026-12-29: `source_names::vendor_parts` takes a merged part's reason through
+    `ReasonCode::received`, so a part `<vendor>: NoAgentInSession`, which the current agent never writes, reads as a
+    failed read in both sessions (BC-3896); item 579's session wording stays for a source whose own status is
+    `NoAgentInSession`, and the `NoAgentInSession` arm of `part_reason_words` is no longer reached from a merged detail
+    (kept as a fallback).
 
 ### BC-3597 A caught panic reported by its message alone
 
@@ -24127,6 +24134,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Checked and left: the per-second `StoredRead::left_out` for a moved chunk, which reads no stored second of a deleted
     day, so its gap matches every other block of that day. A moved label ticks row keeps its whole block unknown at
     every age, per second and per minute.
+  - Checked and left (item 646, b8207e65 and 075633bc, 2026-12-29): a block whose chunk of every label series failed to
+    decode or was moved before its day's first daily job is counted by no numeric rollup, so once the raw retention
+    deletes its day `block_ticks` gives `BlockTicks::None` and its minutes read as Not recorded instead of Not read; the
+    day's other label rollup rows and the label series' listings of moved blocks could tell it apart in most cases, at
+    one listing per label series for each such block read from the rollups, and only a damaged store makes it (stated at
+    `BlockTicks::None`, in ipc.md §6.3 and in storage.md).
 
 ### BC-3767 A read that gives no point taken as no data while one of its inputs did not decode
 
@@ -24168,26 +24181,41 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   their results. The reads are one per day, series or entity, and the catalogue can hold any number of series, so the
   total has no bound. Once a bound is added, the way it coarsens must not misreport: it must not widen a series to a
   hull that counts read seconds as not read, and it must not coarsen and relabel a series other than the one that filled
-  the holder.
+  the holder. Merging two holders must not apply one holder's coarsening corrections (merged-gap seconds) to extents the
+  other already counts: the merged count must not fall below either holder's exact count, as 0 s reads as a read error.
 - **Seen in**: item 616 (item 609's report), 2026-12-28, perfy-collector `advice_reads::NotReadSeries`. Review
   616-correctness-1 and 616-correctness-2, 2026-12-28: the first bound left out whole the series that brought the next
   extent, as a hull under the cause "more than 4096 stretches". That gave 2,585,205 s for 30,000 s of spans, and a
-  series with two spans got the bound's cause.
+  series with two spans got the bound's cause. Item 644, 2026-12-29: `NotReadSeries::absorb` added the other holder's
+  merged gaps whole. Identical holders of 5,400 spans past the bound gave 16,760 s for 27,000 s of spans after two
+  absorbs, 6,520 s after three and 0 s after four (measured), which D11 and D17 read as a read error (finding spans-2 of
+  the security review of items 625, 608, 592, 616 and 617).
 - **Search**: `rg -n "NotReadSeries::default\(\)|\.add\(&e\.metric" crates/perfy-collector/src --glob '!*tests*'`. For
   each holder or accumulator kept across a loop of reads, check for a stated total bound. For each bound, check what it
   reports past the bound: seconds, cause, and which entry it coarsens.
+  For each merge of two bounded holders, check that the result is floored at the larger exact count and capped at the
+  union.
 - **Prevention**: state a total bound per holder. Past it, coarsen the largest contributor, merge its smallest gaps
-  first, and keep exact counts of what the merges added. Count the holders an evaluation keeps.
+  first, and keep exact counts of what the merges added. Count the holders an evaluation keeps. When merging holders,
+  floor each series at the larger of the two exact counts; a series that holds an extent counts at least 1 s.
 - **Regression test**: default tier, perfy-collector
   `eval_spans_tests::the_spans_an_evaluation_reader_holds_across_its_reads_stop_at_their_bound`,
   `past_the_bound_an_evaluation_reader_counts_the_seconds_of_its_spans`,
   `a_full_holder_makes_room_in_the_series_that_filled_it`,
   `past_the_bound_a_holder_keeps_the_seconds_and_the_windows_of_its_spans`,
-  `a_holder_of_more_series_than_its_bound_keeps_about_one_extent_each` and `absorbed_holders_stay_within_the_bound`.
+  `a_holder_of_more_series_than_its_bound_keeps_about_one_extent_each` and `absorbed_holders_stay_within_the_bound`;
+  item 644: `absorbing_two_identical_holders_past_the_bound_keeps_the_seconds_of_their_spans`,
+  `absorbing_four_identical_holders_past_the_bound_reads_as_no_read_error`,
+  `a_holder_absorbed_into_the_merged_gaps_of_another_keeps_its_seconds` and
+  `a_series_that_holds_an_empty_extent_counts_one_second`.
 - **Instances**:
   - item 616 (a39f03d7, ec74d162), 2026-12-28, fixed: `NotReadSeries`. An evaluation keeps 85 holders: 16 until the
     rules run, one per drive up to 64, one per VRAM session, and in `telemetry_read` one each for H1-01, the AI
     sessions, the NVMe episodes and the NVMe temperature peaks.
+  - item 644 (be615dd5, b07b5841), 2026-12-29, fixed: `NotReadSeries::absorb`, `entries` and `seconds` (one caller,
+    `advice_drive`).
+  - item 638 (848a81a7, b0cd07f8), 2026-12-29, fixed: the time an add past the bound took, as `series_of` and
+    `make_room` scanned every series (BC-3884).
 
 ### BC-3771 Spans of many reads gathered before reaching the bounded holder
 
@@ -24195,20 +24223,36 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   the whole Vec to a bounded holder or reduces it to seconds. The Vec bypasses the holder's bound.
 - **Seen in**: item 616, 2026-12-28: `advice_cmd::memory_with`, `advice_drive::read_drives_with`, `vram_history`. Review
   616-robustness-1: `workload_cmd::memory_need` (3 series over 31 days, about 476,000 spans, computed), `ai_vram_peak`,
-  `nvme_throttle`, `nvme_temp_peaks`.
+  `nvme_throttle`, `nvme_temp_peaks`. Finding spans-1 of the security review of items 625, 608, 592, 616 and 617
+  (2026-12-28, confirmed Medium): `workload_cmd::cool_start_clock`, `ClockSeries::read_kept` and the cross scan's
+  `ClockSeries::read` kept the spans of every CPU series they read, whose number the catalogue sets without a cap.
+  Review 637-robustness-1, 2026-12-29: the cross scan's label read of a block (`timeline::stored_labels`).
 - **Search**: `rg -n "Vec<UnreadSpan>|unread\.extend|\.extend\(read\.unread" crates/perfy-collector/src --glob
   '!*tests*'`.
 - **Prevention**: add each read's spans to a `NotReadSeries` as they are read.
-- **Regression test**: default tier, perfy-collector: the existing VRAM history, drive, `h1_01_*`, AI VRAM and NVMe
-  tests (behaviour unchanged). The bound itself is covered by the BC-3770 tests.
+- **Regression test**: default tier, perfy-collector.
+  - Item 616: the existing VRAM history, drive, `h1_01_*`, AI VRAM and NVMe tests (behaviour unchanged). The bound
+    itself is covered by the BC-3770 tests.
+  - Item 637: `workload_cmd::span_lists_tests`
+    `the_cross_scans_clock_read_stops_at_the_first_series_whose_read_gives_a_span`,
+    `the_cross_scans_label_read_stops_past_its_bound_of_spans`, `under_its_bound_the_label_read_returns_every_span`,
+    `the_cool_start_clock_holds_one_cause_per_run_whatever_the_reads_give`,
+    `the_cool_start_clock_holds_one_cause_per_run_of_its_reads_spans`, `each_run_keeps_the_cause_the_days_list_gave_it`
+    and `the_cool_start_clock_of_many_cpu_series_leaves_out_each_run_a_span_meets`;
+    `compare_cmd::tests::compare_means_hold_their_not_read_spans_within_the_bound`.
 - **Instances**:
   - Fixed: item 616 (a39f03d7): the three readers above; item 616 (ec74d162): `memory_need`, `ai_vram_peak`,
     `nvme_throttle`, `nvme_temp_peaks`.
-  - Open (next step 637): `workload_cmd::cool_start_clock` and `ClockSeries::read_kept` keep one day's spans of their
-    CPU series, with a cause per span, and the cross scan's `ClockSeries::read` those of a 4 h 15 min range; the
-    number of CPU series comes from the catalogue, without a cap (finding spans-1 of the security review of items
-    625, 608, 592, 616 and 617, confirmed Medium). Outside the Advice evaluation: `compare_cmd::mean_of`,
-    `doctor::self_cost`, `timeline::stored_labels`.
+  - item 637 (ece3cff0, b7f8f61c), 2026-12-29, fixed: `ClockSeries::read` stops at the first series whose read gives a
+    span; `cool_start_clock` and `ClockSeries::read_kept` hand each read's spans to a callback, and `RunCauses` keeps
+    one cause per run, at most `COOL_STARTS_MAX`; `compare_cmd::mean_of` and `doctor::self_cost` use a `NotReadSeries`
+    holder; `timeline::stored_labels` (the cross scan's label read of a block, Compare pieces, timeline, Explain) holds
+    at most `LABEL_SPANS_MAX` (16,384) spans plus those of the read in hand, and past that returns an error, which the
+    cross scan takes as the block unreadable.
+  - Checked and left: `advice_drive::day_fills` (a fixed number of queries of one series); `NotReadSeries`'s one extent
+    per series (proportional to the catalogue already in memory).
+  - Open (next step 615): `recompute::stored_references` gathers the `CorruptBlock`s of every `label.clock.reference`
+    series of the layout's package entity (one per catalogue source) over a relabel block.
 
 ### BC-3780 A source's health judged by one kind of output when the source delivers another
 
@@ -24783,3 +24827,219 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - Left, item 313 changed Bottlenecks only: Measurements' lanes item merges its three lanes, and its hover names the
     run under the pointer (`context::hover_text`), and on its Workload lane the session in its click line, not the
     merged segment.
+
+### BC-3875 A bound stated as a product with a factor the store sets without a cap
+
+- **Class**: a document or BOUND comment states a memory bound as "each read's bound times the series read" (or per
+  entity, per package, per day). The second factor comes from the catalogue or another stored table with no cap in code,
+  so the stated bound is not a real bound: a crafted store can make it as large as it likes. This covers a map keyed by
+  such a factor (per package and second) as well as span lists.
+- **Seen in**:
+  - Item 616's documents (TM-91, advisor.md section 12.5a) bounded `cool_start_clock`'s list by "each read's bound times
+    those series". Finding spans-1 of the security review of items 625, 608, 592, 616 and 617 (2026-12-28): 10,000 CPU
+    series with 1,024 moved rows each make about 11.4 GB (computed).
+  - Item 637's own BOUND comment on `timeline::stored_labels` (ece3cff0) gave "a read's bound per label series read".
+    Review 637-robustness-1, 2026-12-29: 10,000 `label.clock.reference` series gave 10,240,000 spans in the cross scan
+    (computed).
+  - `ClockSeries::read_kept` kept each package's reading of each second for every package of the catalogue. Review
+    637-robustness-2: about 153 million entries for 10,000 packages over 4 h 15 min (computed).
+- **Search**: `rg -n "times (the|those) series|per series|per (label )?series read|per package|BOUND:"
+  crates/perfy-collector/src docs/design/advisor.md docs/security/threat-model.md`. For each factor, find the code that
+  caps it: a constant such as `DRIVES_MAX`, `CLOCK_PACKAGES_MAX` or `LABEL_SPANS_MAX`, a LIMIT, or a holder.
+- **Prevention**: a bound names only constants the code sets. A factor taken from stored data is either capped in code
+  (the lowest N entities, or a total that ends the call with an error past it), or the structure keeps one entry per
+  bounded unit (per run, per holder, per second) instead of one per item read.
+- **Regression test**: default tier, perfy-collector
+  `workload_cmd::span_lists_tests::the_cross_scans_label_read_stops_past_its_bound_of_spans`,
+  `the_clock_reads_keep_the_series_of_the_lowest_packages` and
+  `the_cool_start_clock_holds_one_cause_per_run_of_its_reads_spans` (counts of the reads made, the packages kept, and
+  the spans and causes held), with the other BC-3771 tests of item 637.
+- **Instances**:
+  - item 637 (ece3cff0, b7f8f61c), 2026-12-29, fixed: TM-91 and advisor.md section 12.5a; `cool_start_clock`;
+    `ClockSeries::read`; `timeline::stored_labels` (`LABEL_SPANS_MAX`); `ClockSeries::of` and `read_kept`
+    (`CLOCK_PACKAGES_MAX`).
+  - Left, stated as a residual: the label points of a range, one per sample a series read returns, which follows the
+    samples stored and is never a moved row multiplied by the series.
+  - Open (next step 615): `recompute::stored_references`, a read's bound times the `label.clock.reference` series of the
+    layout's package entity, one per catalogue source.
+
+### BC-3881 A reader that takes the first of several entries of one series
+
+- **Class**: a list holds several entries for one metric, one per read of that series, each over its own window. A rule
+  looks an entry up by metric (and optionally entity) and takes the first match. The entry it gets then depends on the
+  order in which the collector appended the reads, so the rule uses the seconds, cause or window of another read.
+- **Seen in**: item 645, found by the security review of items 625, 608, 592, 616 and 617 (finding spans-3, older than
+  those items). `power_state` (D18, the newest readings, at most 24 h) appends its `power.ac` entry before `ac_power`
+  (D13, 7 days). AR-06 added the first entry's seconds to the AC seconds of the 7-day window. With 4 h unread in D18's
+  window and 7 days in D13's, it compared 60 > 30 + 4 instead of 60 > 30 + 40, and could conclude "ran on battery most
+  of the time". The same mistake ran the other way: D18 took D13's entry when its own was absent. Review 645-tests-1:
+  after the fix, the property tests' random unread entries no longer carried either entity, so they stopped reaching
+  both lookups.
+- **Search**: `rg -n "not_read_of\(" crates` and `rg -n "\.not_read\.(extend|push)" crates/perfy-collector/src`. For
+  each metric with more than one reader, check whether two entries can carry the same metric and entity, and whether
+  each reader names its own entry. When a rule starts filtering by entity, check that the random generators of the
+  property tests (`random_not_read` in crates/perfy-analyze/tests/advice.rs) still draw that entity.
+- **Prevention**: give entries of one metric from reads over different windows distinct entities (`POWER_STATE_ENTITY`,
+  `AC_WINDOW_ENTITY`), and have each rule pass the entity of its own read to `Telemetry::not_read_of`. The property
+  tests draw every entity a rule filters on.
+- **Regression test**: default tier.
+  - perfy-analyze
+    `advice::cpu_rules::tests::d13_adds_the_seconds_not_read_of_its_own_window_not_of_the_first_power_ac_entry`
+    and `advice::power_settings::tests::d18_reads_its_own_power_ac_entry_not_d13s_window`.
+  - perfy-collector `advice_points_tests::the_cpu_telemetry_leaves_out_and_names_what_it_could_not_read`, which checks
+    the collector's entity, and `d13_takes_no_power_source_for_battery_from_readings_that_do_not_decode`, end to end.
+  - The properties of perfy-analyze tests/advice.rs reach both lookups through `random_not_read` (bfab63f5).
+- **Instances**:
+  - item 645 (efc6d997), 2026-12-29, fixed: D13's AR-06 and D18's `power.ac` lookups.
+  - item 645 (bfab63f5), 2026-12-29, fixed: the property tests' coverage of both lookups (review 645-tests-1).
+  - Open (next step 661): the other metrics with two readers, such as `cpu.voltage.soc` (perfy-analyze
+    `rules::soc_not_read` and `advice::evaluate_with`) and the memory series (`mem.total`, `mem.available`). Their
+    collectors were not read for a second read of the same series.
+
+### BC-3884 A scan of every series at each add or eviction of a bounded holder
+
+- **Class**: a holder is bounded (item 616), but finding a series (`series_of`) and finding the series to coarsen
+  (`make_room`) each scanned every series. The cost of an add past the bound therefore grew with the number of series,
+  which the catalogue sets without a cap. The bound limits memory, not the time spent keeping it.
+- **Seen in**: item 638 (finding spans-4 of the security review of items 625, 608, 592, 616 and 617, 2026-12-28),
+  perfy-collector `advice_reads::NotReadSeries`. 20,000 crafted series of two extents cost 595,853,646 visits for 40,000
+  extents added, bounded only by the 60 s deadline. Review 638-tests-1: the first fix counted work by hand at call
+  sites, so a scan brought back with its hand count kept would not have raised the count.
+- **Search**: `rg -n "\.(position|find|any)\(\|[a-z]+\| [a-z]+\.metric ==" crates/perfy-collector/src --glob '!*tests*'`
+  for a lookup by metric (and entity) that scans a list. Also `rg -n "iter_mut\(\)\.reduce|max_by_key"
+  crates/perfy-collector/src` for a loop that picks the largest at each add. For each hit, check whether it runs once
+  per add or once per series of a catalogue the store sets. For a work counter, check that it counts where the visits
+  happen (in the accessors), not only at call sites.
+- **Prevention**: look a series up by key (a map), and find the largest through an ordered structure kept in step at
+  each change. Keep the structures behind accessors that count every element visited (`advice_reads::counted`, private
+  fields). Test the cost of many adds with many series with that counter, not with timings.
+- **Regression test**: default tier, perfy-collector:
+  - `eval_spans_tests::the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent` and
+    `the_work_of_halvings_stays_a_few_units_per_extent`, bound 16 units per extent. A scan put back into `series_of`
+    counts 200,365,899 and 18,233,028 units; into `make_room`, 396,199,547 and 9,886,718.
+  - `room_is_made_in_the_first_of_the_series_that_hold_the_most` and
+    `the_lookups_stay_in_step_with_the_series_through_adds_halvings_and_absorbs`.
+- **Instances**:
+  - item 638 (848a81a7), 2026-12-29, fixed: `series_of` and `make_room`.
+  - item 638 (b0cd07f8), 2026-12-29, fixed: counting moved into the accessors (review 638-tests-1).
+  - Open (next step 662): the catalogue lookups by metric and entity in `advice_cmd::find` and
+    `power_state`, `advice_cpu` (`igpu_use`, `power_limits`, `ac_power`), `advice_drive::read_drives_with` and
+    `workload_cmd::find`. Each scans the catalogue once per drive, series or call of a loop, so its cost is the loop's
+    count times the catalogue's size; `read_drives_with` looks `disk.write.bytes` up for every drive the catalogue
+    lists, before its `max_drives` check (read in the code, not measured).
+
+### BC-3890 A read or delete bounded by a unique key that a crafted value of a key column escapes
+
+- **Class**: a reader relies on a UNIQUE key to bound a range read to one row per key, but the bound only holds when a
+  key column has its canonical form (a UTC midnight), which nothing checks. Rows of a damaged or crafted store at
+  non-canonical values (day = D + k µs) all fall in the range. With no filter, each one is decoded and held. With a
+  filter checked in SQL (`day % DAY_US = 0`), each one still costs an index step, so the time grows with the crafted
+  rows. A merge that walks the canonical values never consumes them, and a job that moves its mark from a row's own
+  value skips the canonical rows that follow.
+- **Seen in**: security review of items 625, 608, 592, 616 and 617 (finding timeline-1, confirmed Low), 2026-12-28;
+  review 643-correctness-1 (the time residual of the first fix), 2026-12-29. Cases: `rollup::load` through
+  `timeline::day_buckets`, where 300,000 rows of 18-byte L1 blobs made a per-minute Timeline decode about 115 KB per row
+  until the 5 s timeout. After the filter, about 20 ms per read remained at 3×10^5 rows (the reviewer's measurement,
+  with SQLite 3.50.4 outside the bundled build). Also the `query::query_series_in` day merge.
+- **Search**: `rg -n "day >= \?|day < \?|min\(day\)|block_start >= \?" crates/perfy-store/src --glob '!*tests*'`. For
+  each key that has a canonical form, check that a reader of one key reads it with `= ?` (not a range with a filter),
+  that range reads filter or normalise the key, that merges skip rows off the grid, and that marks are set from the
+  normalised value (`day_start`), not from the row's own value.
+- **Prevention**: read one key by the exact canonical key; in multi-key range reads, filter the canonical form in SQL
+  (`day % DAY_US = 0`) and state the per-row index step in the BOUND. Delete whole normalised units. Set marks from the
+  normalised unit's end.
+- **Regression test**: default tier.
+  - perfy-collector `moved_runs_tests::rollup_rows_off_the_midnight_of_a_label_day_are_not_read`.
+  - perfy-store `rollup::tests::rollup_rows_off_midnight_are_not_read`,
+    `rollup::tests::a_day_read_by_its_key_takes_the_same_steps_whatever_rows_lie_off_its_midnight` (VM steps),
+    `rollup::tests::a_day_read_off_midnight_reads_nothing`,
+    `query::tests::a_rollup_row_off_midnight_leaves_the_later_days_read` and
+    `jobs::tests::the_minute_retention_deletes_whole_days_from_rows_off_midnight`.
+- **Instances**:
+  - item 643 (f2da7cd6), 2026-12-29, fixed: `rollup::load` (this also fixes the `query_series_in` merge); `jobs.rs`
+    minute retention.
+  - item 643's review (e2b9817d), 2026-12-29, fixed: `timeline::day_buckets` now reads by the key (`rollup::load_day`,
+    `StoreView::rollup_day`); `StoreView::rollups` removed.
+  - Checked and left:
+    - `label_rollup::load_in` already reads with `day = ?`.
+    - The retention passes in `retention.rs` normalise with `day_start` and delete day ranges.
+    - `jobs.rs` `DELETE ... WHERE series = ?1 AND day = ?2` and the rmsdk_repair EXISTS use the exact key.
+    - Raw `block_start` ranges have no canonical form by design.
+    - `proc_day` is read by its exact day, and only in a test.
+  - Open: `stats.rs` `min(day) FROM rollup` shows the oldest day off midnight on such a store (cosmetic).
+    `query_series_in` still pays one index step per stored row in its range (stated in `load`'s BOUND).
+
+### BC-3893 A full read used only to test whether it is empty
+
+- **Class**: a caller reads every matching row (or a whole list, with its text columns) and uses the result only for
+  `is_empty()` or `count > 0`. Memory and time grow with the matching rows, which a damaged or tampered table can
+  multiply, while the question needs at most one row. This is related to BC-3712.
+- **Seen in**: security review of items 625, 608, 592, 616 and 617 (finding timeline-2), 2026-12-28. perfy-collector
+  `timeline::ticks_row_moved` called `StoreView::quarantined(Origin::RawTicks, ..)` (`quarantine::rows_in`: no LIMIT,
+  reasons included, an ORDER BY sorter) only to test whether it was empty.
+- **Search**: `rg -n "is_empty\(\)" crates --glob '!*tests*'` near a `let x = view./conn.` binding whose only later use
+  is `.is_empty()`; `rg -n -i "count\(\*\)" crates/perfy-store/src crates/perfy-collector/src --glob '!*tests*'`, then
+  check whether the count is only compared with 0.
+- **Prevention**: ask the question in SQL with `SELECT EXISTS (SELECT 1 ...)` or `LIMIT 1`. Read nothing the caller
+  drops. Take columns that only a damaged file makes large through `typeof` and `octet_length` before comparing them.
+  Pin the caller's memory, not only the store function's.
+- **Regression test**: default tier.
+  - perfy-store `quarantine::tests::the_existence_test_holds_no_row` (own process, 8 MiB SQLite heap limit) and
+    `quarantine::tests::the_existence_test_finds_a_row_of_its_origin_that_starts_in_the_range`.
+  - perfy-collector `moved_runs_tests::the_moved_ticks_rows_of_other_groups_are_not_held_by_a_label_block_read` (private
+    bytes: 0.36 and 0.47 MB, against 34.6 and 37.6 MB with the full read).
+  - perfy-collector `moved_runs_tests::many_moved_ticks_rows_of_other_groups_leave_the_label_block_ticks_known` pins the
+    answers only.
+- **Instances**:
+  - item 646 (b8207e65), 2026-12-29, fixed: `timeline::ticks_row_moved`, now `StoreView::quarantined_any` /
+    `quarantine::starts_in`.
+  - item 646's review (075633bc), 2026-12-29: a collector-level memory test added (before it, no test failed with
+    `ticks_row_moved` back on the full read).
+  - Checked and left: the other `count(*)` statements in perfy-store and perfy-collector shipped code (catalogue epoch,
+    statistics, a per-day cap, test-only); `recompute::undecodable_blocks` uses the rows it reads.
+
+### BC-3896 A peer can produce a reason only the collector derives
+
+- **Class**: the collector derives some reason codes from facts only it knows. A status from the broker, from a broker
+  helper (through the broker) or from an agent is taken over as received, including the reasons inside the agent's
+  merged GPU detail. So a peer can send such a code, and the window shows false text about the service, the recording,
+  the agents or the collector's own parts. A reason code proves nothing about who sent it: every code with a meaning
+  only the collector can know needs a mapping at each boundary where peer statuses enter.
+- **Seen in**: security review of track W's item 619 service changes, 2026-12-28 (finding brokersrc-1), item 648. Item
+  619 gave the pair (`BrokerNotRunning`, a detail starting with `source_names::BROKER_NOT_QUERIED`) the meaning "the
+  service's own failed query of the service manager". Vendor code in a SYSTEM helper could send that reason and detail
+  and make About, Components, Now and both reports tell the reader to restart Windows. The review of the first fix
+  (648-correctness-1, 2026-12-29) found that the hunt had stopped at BrokerNotRunning: `NoAgentInSession` (the
+  collector's own count of the console session's agents) and `PartRestarting` (the collector host's own part, retried
+  under D30) still passed through. A helper could make the window promise a retry within the hour that the broker never
+  makes. A connected agent could make Now's cards and About's Sources table say that no agent runs in the session.
+- **Search**: `rg -n "\.received\(\)|ReasonCode::received|fn received" crates`, then each place a peer status becomes a
+  provider answer or window text (`absent_reason`, `agent_gpu`, `agent_cooler`, `source_names::vendor_parts`). Then, for
+  each reason code, list who produces it (`rg -n "ReasonCode::<Name>" crates --glob '!**/tests/**' --glob
+  '!*_tests.rs'`). A code produced only in perfy-collector (or in perfy-collect and perfy-analyze, which run in the
+  collector) belongs in `received`. Codes that nothing produces (NoUserLoggedOn, NeedsUserSession, ExposedToNonAdmins at
+  2026-12-29) state no fact that only the collector knows and stay as received.
+- **Prevention**: a reason only the collector derives goes through `ReasonCode::received` (to Transient) at every
+  boundary where a peer's status or detail is taken over. A test pins the full set
+  (`a_received_reason_never_is_one_only_the_collector_derives`). A new reason the collector derives is added to the set
+  in the same commit, and ipc.md section 8 lists the set.
+- **Regression test**: default tier.
+  - perfy-model `status::tests::a_received_reason_never_is_one_only_the_collector_derives`.
+  - perfy-collector `broker_client::tests::a_relayed_not_running_reason_with_the_not_queried_detail_is_transient`,
+    `broker_client::tests::a_relayed_part_restarting_reason_is_transient`,
+    `broker_client::tests::the_unwritten_mark_code_alone_makes_a_stop_not_recorded`,
+    `agent_gpu::tests::an_agents_reason_that_only_the_collector_derives_is_transient` and
+    `agent_cooler::tests::an_agents_reason_that_only_the_collector_derives_is_transient`.
+  - perfy `ui::source_names::tests::an_agents_merged_part_without_an_agent_reads_as_a_failed_read_in_both_sessions`,
+    `report` and `hwreport` `an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_the_report`, and
+    `ui_sensors::an_agents_merged_gpu_part_without_an_agent_reads_as_a_failed_read_in_both_sessions` (AccessKit, both
+    sessions and both themes).
+- **Instances**:
+  - 2026-11-04 (#120 security review L-1): `StopNotRecorded` (fixed: `ReasonCode::received` turns it into `Transient`;
+    BC-2862).
+  - 2026-11-08 (#88): `RecordingStopped`, mapped in `received` from its introduction.
+  - item 648 (091d600a), 2026-12-29, fixed: `BrokerNotRunning`.
+  - item 648's review (f42add8f), 2026-12-29, fixed: `NoAgentInSession` and `PartRestarting`, also in the window's
+    reading of the agent's merged GPU detail (`source_names::vendor_parts`).
+  - Checked and left: `Hung` and `Panicked`, which perfy-agent sends too (and perfy-broker `Hung` and `CrashLoop`), and
+    the codes nothing produces, kept as received.
