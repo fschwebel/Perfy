@@ -796,8 +796,9 @@ Resolution = max(sensor LSB, analysis step):
   the rewrites of sealed raw rows besides compaction and the blob migration (the other is the repair below). Per
   sealed block of the `labels` group, one transaction replaces its `label.*` chunks (same keys; the ticks row is
   checked, not rewritten), the episodes and sessions that start at its relabelled seconds (those of an older version,
-  and those of the current version that a replayed row of the same key overlaps, unless the row runs on past the
-  block and past every replayed row of its key, item 607), and that day's label
+  and those of the current version that a replayed row of the same key overlaps, unless the row has a second past
+  the block's last tick (ends after that tick + 1 s) and runs on past every replayed row of its key, item 607), and
+  that day's label
   rollups and the numeric rollups of its rewritten `label.*` series when the daily job already wrote them and every
   row they read decodes (otherwise the stored rollups stay). No schema change: the
   pending blocks are those whose `label.version` chunk has a minimum below the version; `job_state` rows

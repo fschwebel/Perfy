@@ -54,6 +54,10 @@ pub const STATE_METRIC: &str = "label.state";
 /// The sample group of the per-second records (storage.md §4: `labels`, id 10, registered by the collector): the
 /// only group the relabel reads as labels or rewrites (N3R-F07).
 pub const LABEL_GROUP_ID: GroupId = GroupId(10);
+/// The period of [`LABEL_GROUP_ID`] in µs (the collector registers it at 1 s): a stored episode or session ends one
+/// period after its last labelled second, so a row whose last second is a block's last tick ends at that tick + 1 s
+/// ([`delete_replaced_rows`], BC-3720).
+pub const LABEL_PERIOD_US: i64 = 1_000_000;
 /// The prefix of every label metric; a series of the label group without it is never rewritten (N3R-F07).
 pub const LABEL_METRIC_PREFIX: &str = "label.";
 
@@ -756,8 +760,9 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// (`replace_rows_in`) and that its rows replace; returns how many, and how many rows its searches read. A row of a
 /// version below `rewrite.replace_below` is always replaced. A row of that version or a later one is replaced only by a
 /// row of the rewrite of the same key (sessions: the workload; episodes: the resource and the entity) that overlaps it
-/// in time: the same episode or session, derived again; when it ends after `past`, only if a row of the rewrite of its
-/// key also ends at or after its end.
+/// in time: the same episode or session, derived again; when it ends after the end of the block's last second (the
+/// last tick, `past` less 1 µs, plus [`LABEL_PERIOD_US`]: it has a second past the block's last tick), only if a row
+/// of the rewrite of its key also ends at or after its end.
 ///
 /// Item 607 (BC-3700, BC-3720): the seconds of the current version are relabelled when their versions are unknown
 /// (their block's `label.version` chunk moved to quarantine), although the live classifier wrote their rows at the
@@ -775,8 +780,14 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// left its seconds past the rewrite's row in no row: a VRAM episode of 23:30 to 00:40 replaced by a replayed one of
 /// 23:30 to 23:58 (the replay read less VRAM, or its warm classifier ended the run before the cold live one after an
 /// engine restart) lost 42 minutes. The kept row's seconds up to the rewrite's row's end are stored twice, the cost
-/// item 626 accepts past the block. A live row that ends at or before `past` lies in the block, whose seconds the
-/// replay derives again.
+/// item 626 accepts past the block. A live row that ends at or before the end of the block's last second lies in the
+/// block, whose seconds the replay derives again.
+///
+/// Corrected 2026-12-29 (BC-3720): that bound was `past` itself, the block's last tick + 1 µs, but a stored row ends
+/// at its last second + 1 s, so a live row whose last second is the block's last tick (a row open at the stop that
+/// ends the block's data) counted as running on past the block although none of its seconds lies past it, and was
+/// kept beside a shorter replayed row of its key: its overlap stored twice, and its seconds after the replayed row's
+/// end in a row that the relabelled labels contradict.
 ///
 /// Item 614 (BC-3723): each table is searched once per rewrite, over the rows that end after the first run's start
 /// ([`row_search_sql`], the end index), and the runs and the rewrite's rows are tested in memory by binary searches;
@@ -829,6 +840,8 @@ fn delete_replaced_rows_in_batches(
         return Ok(done);
     };
     let below = i64::from(rewrite.replace_below);
+    // The end of the block's last second: a row that ends at or before it has no second past the block (BC-3720).
+    let last_second_end = past.saturating_sub(1).saturating_add(LABEL_PERIOD_US);
     let spans_by_key = |rows: Vec<(Vec<u8>, i64, i64)>| {
         let mut by_key: std::collections::HashMap<Vec<u8>, Vec<(i64, i64)>> =
             std::collections::HashMap::new();
@@ -919,9 +932,11 @@ fn delete_replaced_rows_in_batches(
                                 if past_block {
                                     s.contains(start, end)
                                 } else {
-                                    // A row that runs on past the block and past the rewrite's rows of its key
-                                    // stays: its later seconds are in no row of the rewrite (BC-3720).
-                                    s.overlap(start, end) && (end <= past || s.reaches(end))
+                                    // A row with a second past the block's last tick that runs on past the
+                                    // rewrite's rows of its key stays: its later seconds are in no row of the
+                                    // rewrite (BC-3720).
+                                    s.overlap(start, end)
+                                        && (end <= last_second_end || s.reaches(end))
                                 }
                             })
                     };

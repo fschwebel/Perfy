@@ -2075,10 +2075,17 @@ fn a_short_stall_is_relabelled_as_the_online_classifier_labelled_it() {
     assert_eq!(relabelled, online.iter().map(key).collect::<Vec<_>>());
 }
 
-/// N3R-F07: the store pins the label group to the id the collector registers its label series in.
+/// N3R-F07: the store pins the label group to the id the collector registers its label series in, and (BC-3720) to
+/// its period, by which the rewrite's row delete finds the end of a block's last second.
 #[test]
 fn the_store_pins_the_collectors_label_group() {
-    assert_eq!(perfy_store::relabel::LABEL_GROUP_ID, LABEL_GROUP.id);
+    assert_eq!(
+        (
+            perfy_store::relabel::LABEL_GROUP_ID,
+            perfy_store::relabel::LABEL_PERIOD_US
+        ),
+        (LABEL_GROUP.id, LABEL_GROUP.period_us)
+    );
 }
 
 /// The live store of `inputs` with its last block left open (not sealed), as while the collector runs.

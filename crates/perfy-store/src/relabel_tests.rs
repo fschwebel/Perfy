@@ -1217,10 +1217,11 @@ fn row_ids(conn: &Connection) -> Vec<(&'static str, i64)> {
 /// that start in it, then per row of the rewrite the current rows of its key that start in the run and overlap it;
 /// and since item 626, per row of the rewrite the current rows of its key that start at or after `past` and that it
 /// contains. Since the correction of item 607 of 2026-12-28 (BC-3720), a current row that starts in a run and ends
-/// after `past` is deleted only when the latest end of the rewrite's rows of its key (a scan of them all) is at or
-/// after its end.
+/// after the end of the block's last second (`past` - 1 µs + 1 s since 2026-12-29) is deleted only when the latest end
+/// of the rewrite's rows of its key (a scan of them all) is at or after its end.
 fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
     let below = i64::from(rewrite.replace_below);
+    let last_second_end = past - 1 + LABEL_PERIOD_US;
     let mut deleted = 0;
     let episode_reach = |e: &EpisodeRow| {
         rewrite
@@ -1308,7 +1309,7 @@ fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
                         below,
                         i64::from(e.resource),
                         e.entity,
-                        past,
+                        last_second_end,
                         episode_reach(e),
                     ],
                 )
@@ -1328,7 +1329,7 @@ fn per_run_delete(conn: &Connection, rewrite: &Rewrite, past: i64) -> usize {
                         s.end.micros(),
                         below,
                         i64::from(s.workload),
-                        past,
+                        last_second_end,
                         session_reach(s),
                     ],
                 )
@@ -1760,8 +1761,11 @@ fn a_current_row_past_the_block_that_a_rewritten_row_contains_is_replaced() {
 /// current block, never relabelled) stay when the rewrite's rows of their key end at 23:58: the replay's later row of
 /// that key starts past the block and is not inserted, so deleting the live rows left 23:58 to 00:40 in no row (42
 /// minutes, 40 of them in the next block, whose labels still show the limit). A live row of the same span is replaced
-/// when a rewrite's row of its key reaches its end, and a live row that ends in the block, or at its last tick + 1 µs,
-/// on the overlap alone (item 607's rule).
+/// when a rewrite's row of its key reaches its end, and a live row that ends in the block, at its last tick + 1 µs or
+/// at its last tick + 1 s (the end of its last second: a row open at the stop that ends the block's data, none of its
+/// seconds past the block), on the overlap alone (item 607's rule). Before the correction of 2026-12-29, the row that
+/// ends at the last tick + 1 s was kept beside the shorter rewritten row (its overlap stored twice); one that ends
+/// 1 µs later stays.
 #[test]
 fn a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays() {
     let dir = TestDir::new("relabel-delete-runs-on");
@@ -1798,6 +1802,16 @@ fn a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays() {
             span(at(23, 30), past, 4),
             span(at(23, 30), at(23, 40), 4),
         ),
+        (
+            "ends at the block's last tick + 1 s, the end of its last second",
+            span(at(23, 30), past - 1 + SECOND, 5),
+            span(at(23, 30), at(23, 40), 5),
+        ),
+        (
+            "ends 1 us after the end of the block's last second",
+            span(at(23, 30), past + SECOND, 6),
+            span(at(23, 30), at(23, 40), 6),
+        ),
     ];
     let tx = conn.transaction().expect("tx");
     for (_, (e, s), _) in &cases {
@@ -1826,7 +1840,7 @@ fn a_current_row_that_runs_on_past_the_block_and_the_rewritten_row_stays() {
             kept("episode", "resource"),
             kept("workload_session", "workload")
         ),
-        (6, vec![1], vec![1]),
+        (8, vec![1, 6], vec![1, 6]),
         "(rows deleted, keys of the episodes kept, keys of the sessions kept)"
     );
 }
