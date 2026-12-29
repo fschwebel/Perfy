@@ -473,6 +473,10 @@ impl StoreView {
     /// range that covers both. More events than a gap's own window change no part: a part depends on the events
     /// within the window, on the disk-full episodes that overlap it and on the last recording change at or before
     /// its start.
+    ///
+    /// A raw read of a store that was tampered with can hold a gap per pair of ticks, some 200,000 of them, so the
+    /// job's interrupt is asked at each gap (security review queries-1): no SQL runs in the loop, which SQLite's own
+    /// interrupt would end.
     pub fn gap_parts(&self, gaps: &[Gap], slack: GapSlack) -> Result<Vec<GapPart>, ViewError> {
         let reach = slack.window_us.max(0);
         let (Some(from), Some(to)) = (
@@ -507,11 +511,17 @@ impl StoreView {
                 }
             }
         };
-        let parts = gaps
-            .iter()
-            .flat_map(|g| read.causes.parts(g.from, g.to, slack))
-            .collect();
+        let mut parts = Vec::with_capacity(gaps.len());
+        let mut stopped = Ok(());
+        for g in gaps {
+            stopped = crate::interrupt::check();
+            if stopped.is_err() {
+                break;
+            }
+            parts.extend(read.causes.parts(g.from, g.to, slack));
+        }
         *kept = Some(read);
+        stopped?;
         Ok(parts)
     }
 
@@ -1420,6 +1430,15 @@ mod tests {
             let alone = StoreView::open(&path).expect("view");
             assert_eq!(cause_of(&alone, &[*gap]), [cause]);
         }
+        // Security review queries-1: with the events read already, no SQL runs in the loop over the gaps, and it ends
+        // at the job's interrupt. The view answers the next call from the same events.
+        let stopped = StoreView::open(&path).expect("view");
+        cause_of(&stopped, gaps);
+        let job = crate::interrupt::Interrupt::new();
+        job.interrupt();
+        let ended = crate::interrupt::scope(&job, || stopped.gap_parts(gaps, slack));
+        assert!(ended.is_err_and(|e| e.is_interrupt()));
+        assert_eq!(cause_of(&stopped, gaps), expected);
         // One view, the middle gap first; (gaps asked, reads of the events so far).
         let asks: [(&[usize], u32); 6] = [
             (&[1], 1),

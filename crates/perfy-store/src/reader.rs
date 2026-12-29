@@ -27,6 +27,7 @@ use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
@@ -344,10 +345,12 @@ pub(crate) fn read_samples_with(
     if !in_open_block {
         // Item 260: the series' columns of its last read are taken while this read runs, and the read always
         // ends with `put_columns`, also when it fails.
-        let mut taken = kept
+        // In the order of their blocks, as the read fetches them: the next one is found at the front.
+        let mut taken: VecDeque<KeptColumn> = kept
             .as_deref_mut()
             .map(|k| k.take_columns(series))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into();
         let mut columns: Vec<KeptColumn> = Vec::new();
         let mut touched: Vec<(GroupId, i64)> = Vec::new();
         let sealed = read_sealed(
@@ -380,7 +383,7 @@ fn read_sealed(
     (series, group): (SeriesId, GroupId),
     (from, to): (Timestamp, Timestamp),
     mut kept: Option<&mut DecodedBlocks>,
-    taken: &mut Vec<KeptColumn>,
+    taken: &mut VecDeque<KeptColumn>,
     (columns, touched): (&mut Vec<KeptColumn>, &mut Vec<(GroupId, i64)>),
     read: &mut SampleRead,
 ) -> Result<(), ReadError> {
@@ -455,7 +458,7 @@ fn block_rows(
     r: &rusqlite::Row<'_>,
     (group, from): (GroupId, Timestamp),
     known: Option<&DecodedBlocks>,
-    taken: &mut Vec<KeptColumn>,
+    taken: &mut VecDeque<KeptColumn>,
 ) -> rusqlite::Result<Result<(BlockRows, crate::capped::Held), CorruptRow>> {
     let mut held = crate::capped::Held::default();
     let ticks_id: i64 = r.get(1)?;
@@ -489,8 +492,8 @@ fn block_rows(
                         c.start == start && Arc::ptr_eq(&c.ticks, t) && c.chunk == bytes
                     })
                 });
-                match same {
-                    Some(i) => ChunkRow::Kept(taken.swap_remove(i)),
+                match same.and_then(|i| taken.remove(i)) {
+                    Some(column) => ChunkRow::Kept(column),
                     None => {
                         held.add(bytes.len());
                         ChunkRow::Bytes(id, bytes.to_vec())

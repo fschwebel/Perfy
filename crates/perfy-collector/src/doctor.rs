@@ -544,7 +544,8 @@ pub fn gather(db: &Path, sources: Vec<SourceLine>, now: Timestamp) -> Report {
         // Item 311: each gap in parts, each named by what happened in it, as the window gets them. Item 557 (BC-977):
         // the spans of stored rows that do not decode are named as not read, not as time without data.
         let parts = without_unread(
-            crate::ipc::handlers::gap_parts(&view, &result),
+            // An error is a job's interrupt, and the doctor runs in none.
+            crate::ipc::handlers::gap_parts(&view, &result).unwrap_or_default(),
             &unread,
             result.period_us.saturating_mul(3) / 2,
         );

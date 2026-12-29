@@ -12,8 +12,9 @@
 //! retention pass, a relabel of the block, another view's snapshot). The rows are fetched as before; only
 //! their decode is saved. A block that fails to decode is never kept.
 //!
-//! BOUND: the bytes kept (the blobs, the decoded ticks at 8 bytes each and the samples packed as in the open
-//! block, [`crate::open_column::PackedColumn`]: one or two bytes per sample for a sensor's usual steps) never
+//! BOUND: the bytes kept (the blobs, the decoded ticks at 8 bytes each, the samples packed as in the open
+//! block, [`crate::open_column::PackedColumn`]: one or two bytes per sample for a sensor's usual steps, and what each
+//! entry takes besides, [`TICKS_ENTRY`] and [`COLUMN_ENTRY`]) never
 //! exceed the budget given to [`DecodedBlocks::new`]; a block that does not fit is decoded for its read and not
 //! kept, and its samples are not packed when its chunk bytes and one byte per sample already pass the budget (item
 //! 506). Each series keeps only the blocks of its last read that reached the sealed blocks (one, two across a block
@@ -25,8 +26,53 @@ use crate::open_column::PackedColumn;
 use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::mem::size_of;
 use std::sync::Arc;
+
+/// What a heap allocation takes beside its bytes, about.
+const ALLOCATION: usize = 16;
+
+/// The bytes of a kept ticks entry beside its blob and ticks: the struct behind its `Arc` with the two counts, its
+/// three allocations, and its slot of the map (a table keeps between 1/8 and 9/16 of its slots free). A store that was
+/// tampered with can hold a block per microsecond, each with a tick or none (security review queries-2: the entries of
+/// 16 MiB of such blobs and ticks took about ten times that).
+const TICKS_ENTRY: usize = size_of::<KeptTicks>()
+    + 2 * size_of::<usize>()
+    + 3 * ALLOCATION
+    + 2 * (size_of::<((GroupId, i64), Arc<KeptTicks>)>() + 1);
+
+/// The bytes of a kept column beside its chunk and samples: its place in the list of its series (which grows by
+/// doubling) and its two allocations.
+const COLUMN_ENTRY: usize = 2 * size_of::<KeptColumn>() + 2 * ALLOCATION;
+
+/// The blocks a read touched, looked up once per kept ticks entry when it ends. An ordinary read touches a few, which a
+/// walk of the list finds at once. One of a tampered store can touch as many as the budget holds entries, so that
+/// walking the list for each of them took tens of seconds (security review queries-2): more than [`LISTED`] go into a
+/// set.
+enum Touched<'a> {
+    List(&'a [(GroupId, i64)]),
+    Set(HashSet<(GroupId, i64)>),
+}
+
+const LISTED: usize = 16;
+
+impl<'a> Touched<'a> {
+    fn new(touched: &'a [(GroupId, i64)]) -> Touched<'a> {
+        if touched.len() > LISTED {
+            Touched::Set(touched.iter().copied().collect())
+        } else {
+            Touched::List(touched)
+        }
+    }
+
+    fn contains(&self, key: &(GroupId, i64)) -> bool {
+        match self {
+            Touched::List(list) => list.contains(key),
+            Touched::Set(set) => set.contains(key),
+        }
+    }
+}
 
 /// The decoded ticks of one block, with the bytes they were decoded from.
 #[derive(Debug)]
@@ -38,7 +84,7 @@ pub(crate) struct KeptTicks {
 
 impl KeptTicks {
     fn bytes(&self) -> usize {
-        self.blob.capacity() + self.ticks.capacity() * std::mem::size_of::<Timestamp>()
+        TICKS_ENTRY + self.blob.capacity() + self.ticks.capacity() * size_of::<Timestamp>()
     }
 }
 
@@ -54,7 +100,7 @@ pub(crate) struct KeptColumn {
 
 impl KeptColumn {
     fn bytes(&self) -> usize {
-        self.chunk.capacity() + self.samples.heap_bytes()
+        COLUMN_ENTRY + self.chunk.capacity() + self.samples.heap_bytes()
     }
 }
 
@@ -238,7 +284,8 @@ impl DecodedBlocks {
         // that cannot fit even so is not packed. Packing a compacted day costs about as much as decoding it, and
         // once the budget was full every later read packed its columns to throw them away: `perfy export`'s windows
         // through 16 MiB took as long as reads that keep nothing.
-        if !self.fits(chunk.len().saturating_add(samples.len())) {
+        let least = COLUMN_ENTRY.saturating_add(chunk.len());
+        if !self.fits(least.saturating_add(samples.len())) {
             return None;
         }
         #[cfg(test)]
@@ -281,6 +328,7 @@ impl DecodedBlocks {
         if !columns.is_empty() {
             self.columns.insert(series, columns);
         }
+        let touched = Touched::new(touched);
         let mut freed = 0;
         self.ticks.retain(|key, t| {
             let keep = Arc::strong_count(t) > 1 || touched.contains(key);
@@ -290,5 +338,67 @@ impl DecodedBlocks {
             keep
         });
         self.bytes = self.bytes.saturating_sub(freed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const G: GroupId = GroupId(1);
+
+    /// Ends a read of a series without a chunk that touched `n` blocks of one tick, as only a tampered store holds, over
+    /// `kept`.
+    fn read_blocks(kept: &mut DecodedBlocks, n: i64) {
+        let touched: Vec<(GroupId, i64)> = (0..n).map(|start| (G, start)).collect();
+        drop(kept.take_columns(SeriesId(1)));
+        for (group, start) in &touched {
+            let ticks = KeptTicks {
+                blob: vec![0; 12],
+                tick_count: 1,
+                ticks: vec![Timestamp::from_micros(*start)],
+            };
+            drop(kept.keep_ticks(*group, *start, ticks));
+        }
+        kept.put_columns(SeriesId(1), Vec::new(), &touched);
+    }
+
+    /// Security review queries-2: the budget counts what an entry takes beside its blob and its ticks, so 1 MiB holds
+    /// a few thousand blocks of one tick; counted as 20 bytes each, it held 52,000 of them, about ten times its bytes.
+    /// The next read of fewer blocks leaves only its own.
+    #[test]
+    fn the_budget_counts_what_each_entry_takes() {
+        let mut kept = DecodedBlocks::new(1 << 20);
+        read_blocks(&mut kept, 60_000);
+        let held = kept.ticks.len();
+        let counted = (kept.bytes(), kept.recount());
+        read_blocks(&mut kept, 3);
+        assert_eq!(
+            (
+                (4_000..8_000).contains(&held),
+                counted.0 == counted.1 && counted.0 <= 1 << 20,
+                kept.ticks.len(),
+                kept.bytes() == kept.recount()
+            ),
+            (true, true, 3, true),
+            "{held} entries, {counted:?} bytes"
+        );
+    }
+
+    /// The blocks a read touched are looked up in a set when they are many, so that ending it costs one lookup per kept
+    /// entry and not a walk of the list for each.
+    #[test]
+    fn many_touched_blocks_are_looked_up_in_a_set() {
+        let touched: Vec<(GroupId, i64)> = (0..=LISTED as i64).map(|k| (G, k)).collect();
+        let few = Touched::new(&touched[..LISTED]);
+        let many = Touched::new(&touched);
+        assert_eq!(
+            (
+                matches!(few, Touched::List(_)),
+                matches!(many, Touched::Set(_)),
+                [&few, &many].map(|t| [3, LISTED as i64, 99].map(|k| t.contains(&(G, k))))
+            ),
+            (true, true, [[true, false, false], [true, true, false]])
+        );
     }
 }

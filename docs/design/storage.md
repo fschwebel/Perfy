@@ -1521,7 +1521,9 @@ Resolution = max(sensor LSB, analysis step):
   first difference, item 543). Bytes, not row ids and lengths: the relabel's rewrite can keep a
   chunk's id, its length and the day's row counts (above; BC-2986, BC-3300), and a chunk written again with the same
   bytes changes nothing. A seal, a relabel, a row moved to quarantine, a compaction or a retention pass changes the
-  rows; a new label series changes the series. The open block's part of the day is computed at each read and its
+  rows; a new label series changes the series. A day without a sealed row is not kept (security review queries-3:
+  requests over days to come filled the bound with them, and today's entry then left it until the service restarted).
+  The open block's part of the day is computed at each read and its
   buckets added to the kept ones, also for a bucket that both parts fill: the open block holds the group's ticks after
   every sealed one, so no second is in both parts. A store whose open block's first tick of the day is not after the
   last sealed one (sealed rows over the open block) is computed at once, where a tick of both parts counts once. Only
@@ -1566,7 +1568,9 @@ Resolution = max(sensor LSB, analysis step):
   ticks blob and its tick count, the chunk blob), so the result equals a read that decodes (property test
   `kept_reads_equal_reads_as_the_rows_change`, with rows spoiled, deleted, given another tick count and compacted
   between reads); a block that fails to decode is not kept. BOUND: the bytes kept never exceed the budget the caller
-  gives; a block past it is decoded for its read only, and its samples are not packed when its chunk bytes and one
+  gives, what each entry takes beside its blobs, ticks and samples counted (`kept_blocks::TICKS_ENTRY`,
+  `COLUMN_ENTRY`: a tampered store with a block per microsecond held about ten times the budget, security review
+  queries-2, and ending such a read compared every kept block with every block read); a block past it is decoded for its read only, and its samples are not packed when its chunk bytes and one
   byte per sample already pass the budget (item 506, BC-3415: packing a compacted day costs about as much as
   decoding it). The raw tier of a query reads the same way through `StoreView::query_series_kept` (item 506): a pipe
   connection's `QuerySeries` requests keep each series' blocks for the next request, across views and snapshots, so
@@ -1596,7 +1600,11 @@ Resolution = max(sensor LSB, analysis step):
   overlap it and the last recording change at or before its start, so the wider read changes no part
   (`gap_causes_are_read_once_for_the_range_they_cover`, `the_parts_of_a_gap_depend_only_on_the_events_of_its_window`).
   The events of a read are sorted kind by kind once (`event::GapCauses`), so a gap costs a few binary searches and the
-  events of its window, not a walk over every event read as before.
+  events of its window, not a walk over every event read as before; disk-full episodes that overlap or touch are held
+  as one time, so that a gap under many of them walks one. The loop over the gaps, up to one per pair of ticks of a raw
+  read, asks the job's interrupt at each gap, and the chart replies pass that interrupt on (security review queries-1:
+  with 50 000 episodes over 200 000 gaps, which only a tampered store holds, it held a query thread for minutes after
+  the request had timed out).
   R476-B3 (the class of R479-F1): the disk-full episodes that started before a range read (`event::load_range`,
   for `Timeline`, `Advice`, `Sessions` and the gap parts) and the last recording change before the first gap
   (`event::last_recording_change_within`) are looked for among the 10 000 newest event rows before that time

@@ -21,7 +21,8 @@
 //! BC-3497: the list and the chunk slots are counted with the blobs), so that no read holds every row of its day at
 //! once.
 //!
-//! A read that met a corrupt row is not kept, so every read reports the row until the writer moves it aside.
+//! A read that met a corrupt row is not kept, so every read reports the row until the writer moves it aside; nor is a
+//! day without a sealed row, such as a day to come, which any request can ask for.
 //!
 //! Bound: [`MAX_BYTES`] counted (the rows' bytes, the buckets with their lists, the inputs). The entries of the oldest
 //! days leave first, an entry older than every day kept is not kept once the bound is reached, and an entry larger

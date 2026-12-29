@@ -1437,3 +1437,71 @@ fn slow_bench_sealed_reads_of_a_day() {
         bench(&format!("label rollups of today, {views}"), 40, request);
     }
 }
+
+/// Security review queries-1: the parts of 20,000 gaps of 2 s of a raw read under 50,000 disk-full episodes that all
+/// overlap them, as only a store that was tampered with holds (a request can hold ten times as many gaps), and of the
+/// same gaps under one episode, as an ordinary store holds them.
+#[test]
+fn slow_bench_the_parts_of_many_gaps() {
+    use crate::event::{Event, GapCauses, GapSlack};
+    let gaps: Vec<_> = (0..20_000)
+        .map(|k| (ts(BASE + 2 * k * SECOND), ts(BASE + 2 * (k + 1) * SECOND)))
+        .collect();
+    for (episodes, runs) in [(1i64, 15), (50_000, 3)] {
+        let events: Vec<Event> = (0..episodes)
+            .map(|k| Event::DiskFull {
+                ts: ts(BASE - 1 - k),
+                until: ts(BASE + DAY + k),
+                dropped_frames: 0,
+            })
+            .collect();
+        let causes = GapCauses::new(&events);
+        let slack = GapSlack {
+            window_us: 60 * SECOND,
+            join_us: SECOND,
+        };
+        bench(
+            &format!("the parts of 20,000 gaps, {episodes} disk-full episode(s) over them"),
+            runs,
+            || {
+                timed(|| {
+                    for (from, to) in &gaps {
+                        std::hint::black_box(causes.parts(*from, *to, slack));
+                    }
+                })
+            },
+        );
+    }
+}
+
+/// Security review queries-2: two reads of one series through kept blocks of 16 MiB over a day that holds 60,000 blocks
+/// of its group, each with one tick and no chunk of the series, as only a store that was tampered with holds.
+#[test]
+fn slow_bench_reads_of_a_day_of_many_tiny_blocks_through_kept_blocks() {
+    use crate::kept_blocks::DecodedBlocks;
+    let dir = TestDir::new("bench-tiny-blocks");
+    let (w, ids) = wide_writer(&dir, 1, StagePolicy::default());
+    let conn = w.connection();
+    conn.execute_batch("BEGIN").expect("begin");
+    for k in 0..60_000i64 {
+        let start = BASE + k * SECOND;
+        let blob = crate::ticks::encode_ticks(&[ts(start)]).expect("ticks");
+        conn.execute(
+            "INSERT INTO raw_ticks (sample_group, block_start, tick_count, data) VALUES (1, ?1, 1, ?2)",
+            (start, blob),
+        )
+        .expect("row");
+    }
+    conn.execute_batch("COMMIT").expect("commit");
+    let view = crate::view::StoreView::open(&dir.join("perfy.db")).expect("view");
+    let mut kept = DecodedBlocks::new(16 << 20);
+    bench("a day of 60,000 blocks of one tick, kept blocks", 3, || {
+        timed(|| {
+            let read = view
+                .read_series_kept(ids[0], ts(BASE), ts(BASE + DAY), &mut kept)
+                .expect("read");
+            assert_eq!(read.points.len(), 60_000);
+        })
+    });
+    println!("BENCH kept: {} bytes counted", kept.bytes());
+}

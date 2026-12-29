@@ -1822,3 +1822,40 @@ fn a_rows_copy_counts_its_rows_as_the_kept_days_do() {
         + rows.iter().map(BlockRows::heap_bytes).sum::<usize>();
     assert_eq!(counted, kept);
 }
+
+/// Security review queries-3: requests over months to come, which any reader can send, leave no entry in the shared
+/// state, and today's entry stays. Each day without a sealed row was kept, about 1.6 kB; they are newer than today,
+/// so once they filled the bound today's entry left and none was kept again.
+#[test]
+fn days_without_a_sealed_row_are_not_kept() {
+    use std::sync::Arc;
+    let dir = TestDir::new("label-rollup-empty-days");
+    let db = dir.join("perfy.db");
+    let (mut w, _) = fixture(dir.path(), staged_on_demand());
+    no_flush(&w);
+    let series = label_series(&mut w);
+    let mut t = BASE;
+    while t < BASE + 5 * HOUR {
+        w.accept(&label_frame(&series, t)).expect("frame");
+        t += 10 * SECOND;
+    }
+    w.stage().expect("stage");
+    // The open block holds a label tick, which keeps the state out of the read of a day after it: sealed away.
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    let shared = Arc::new(SharedOpenBlock::new());
+    let read = |from: i64, to: i64| {
+        StoreView::open_shared(&db, &shared)
+            .expect("view")
+            .label_rollups(Level::L1, ts(from), ts(to))
+            .expect("rollups");
+        shared.sealed_label_day_stats().entries
+    };
+    assert_eq!(
+        (
+            read(BASE, BASE + DAY),
+            read(BASE + 100 * DAY, BASE + 131 * DAY),
+            read(BASE, BASE + DAY)
+        ),
+        (1, 1, 1)
+    );
+}

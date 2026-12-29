@@ -1243,7 +1243,7 @@ fn query_envelopes<E>(
         // S6 (#88), item 311: each gap in parts, each with its cause from the stored events (recording stopped,
         // suspend, disk full, clock step); H3-06 (BC-1054): a series with more parts than the wire carries gets them
         // merged, never a refusal of the chart.
-        let gaps = merge_gaps(&gap_parts(&view, &r), MAX_GAPS)
+        let gaps = merge_gaps(&gap_parts(&view, &r).map_err(internal)?, MAX_GAPS)
             .iter()
             .map(|g| Gap {
                 from: g.from,
@@ -1293,18 +1293,25 @@ pub(crate) fn gap_reason(cause: GapCause) -> GapReason {
 }
 
 /// The parts of `r`'s gaps, each named by what happened in it ([`StoreView::gap_parts`], item 311); when the events
-/// cannot be read, each gap whole as `Unknown`.
-pub(crate) fn gap_parts(view: &StoreView, r: &perfy_store::query::QueryResult) -> Vec<GapPart> {
-    view.gap_parts(&r.gaps, r.gap_slack()).unwrap_or_else(|_| {
-        r.gaps
+/// cannot be read, each gap whole as `Unknown`. The job's interrupt is an error: the caller was answered, and the
+/// job goes on for nobody (security review queries-1: taken as events that cannot be read, it left the job to the next
+/// series).
+pub(crate) fn gap_parts(
+    view: &StoreView,
+    r: &perfy_store::query::QueryResult,
+) -> Result<Vec<GapPart>, perfy_store::view::ViewError> {
+    match view.gap_parts(&r.gaps, r.gap_slack()) {
+        Err(e) if !e.is_interrupt() => Ok(r
+            .gaps
             .iter()
             .map(|g| GapPart {
                 from: g.from,
                 to: g.to,
                 cause: GapCause::Unknown,
             })
-            .collect()
-    })
+            .collect()),
+        parts => parts,
+    }
 }
 
 /// H3-06 (BC-1054): `gaps` (in time order, not overlapping) as at most `max` gaps. Over the cap, the gaps around

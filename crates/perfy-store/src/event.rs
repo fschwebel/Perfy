@@ -774,8 +774,9 @@ pub struct GapCauses {
     /// Recording changes: time, and whether recording started.
     recording: Vec<(i64, bool)>,
     sleeps: Vec<(i64, Sleep)>,
-    /// Disk-full episodes by start: start, end, and the latest end of this episode and the ones before it.
-    full: Vec<(i64, i64, i64)>,
+    /// The times of the disk-full episodes, in order: episodes that overlap or touch are one time, so that a gap
+    /// walks those that meet it and not every episode over it (security review queries-1).
+    full: Vec<(i64, i64)>,
     /// Forward clock steps: time after the step, and the step.
     steps: Vec<(i64, i64)>,
 }
@@ -796,7 +797,7 @@ impl GapCauses {
                 )),
                 Event::DiskFull { ts, until, .. } => {
                     let (a, b) = (ts.micros(), until.micros());
-                    c.full.push((a.min(b), a.max(b), i64::MIN));
+                    c.full.push((a.min(b), a.max(b)));
                 }
                 Event::TimeStep { ts, delta_us, .. } if *delta_us > 0 => {
                     c.steps.push((ts.micros(), *delta_us));
@@ -807,13 +808,15 @@ impl GapCauses {
         // Stable sorts: equal times keep the id order.
         c.recording.sort_by_key(|r| r.0);
         c.sleeps.sort_by_key(|s| s.0);
-        c.full.sort_by_key(|f| f.0);
         c.steps.sort_by_key(|s| s.0);
-        let mut latest = i64::MIN;
-        for f in &mut c.full {
-            latest = latest.max(f.1);
-            f.2 = latest;
-        }
+        c.full.sort_unstable();
+        c.full.dedup_by(|next, last| {
+            let joined = next.0 <= last.1;
+            if joined {
+                last.1 = last.1.max(next.1);
+            }
+            joined
+        });
         c
     }
 
@@ -916,15 +919,11 @@ impl GapCauses {
 
     /// The disk-full episodes that overlap `window`.
     fn full_spans(&self, (wlo, whi): (i64, i64), spans: &mut Vec<Span>) {
-        let started = self.full.partition_point(|f| f.0 <= whi);
-        let started = self.full.get(..started).unwrap_or_default();
-        // The latest ends never decrease: the episodes before the first whose latest end reaches the window end
-        // before it.
-        let reaching = started.partition_point(|f| f.2 < wlo);
-        for &(a, b, _) in started.get(reaching..).unwrap_or_default() {
-            if b >= wlo {
-                spans.push((a, b, GapCause::DiskFull));
-            }
+        // Disjoint and in order, so their ends are in order too.
+        let first = self.full.partition_point(|f| f.1 < wlo);
+        let reaching = self.full.get(first..).unwrap_or_default();
+        for &(a, b) in reaching.iter().take_while(|f| f.0 <= whi) {
+            spans.push((a, b, GapCause::DiskFull));
         }
     }
 
@@ -2718,6 +2717,50 @@ mod tests {
                     refused: 0,
                     reason: None,
                 }
+            )
+        );
+    }
+
+    /// Security review queries-1: disk-full episodes that overlap or touch are held as one time, so a gap under 50,000
+    /// of them walks one, and its parts are those of the episodes taken one by one.
+    #[test]
+    fn overlapping_disk_full_episodes_are_one_time() {
+        let full = |from: i64, until: i64| Event::DiskFull {
+            ts: Timestamp::from_secs(from),
+            until: Timestamp::from_secs(until),
+            dropped_frames: 0,
+        };
+        let many: Vec<Event> = (0..50_000).map(|k| full(1_000 - k, 2_000 + k)).collect();
+        let mut some: Vec<Event> = vec![full(10, 20), full(15, 30), full(30, 35), full(40, 41)];
+        some.push(full(12, 13));
+        let causes = GapCauses::new(&some);
+        let slack = GapSlack {
+            window_us: 60_000_000,
+            join_us: 0,
+        };
+        let parts: Vec<(i64, i64, GapCause)> = causes
+            .parts(Timestamp::from_secs(5), Timestamp::from_secs(50), slack)
+            .iter()
+            .map(|p| {
+                (
+                    p.from.micros() / 1_000_000,
+                    p.to.micros() / 1_000_000,
+                    p.cause,
+                )
+            })
+            .collect();
+        assert_eq!(
+            (GapCauses::new(&many).full.len(), causes.full.len(), parts),
+            (
+                1,
+                2,
+                vec![
+                    (5, 10, GapCause::Unknown),
+                    (10, 35, GapCause::DiskFull),
+                    (35, 40, GapCause::Unknown),
+                    (40, 41, GapCause::DiskFull),
+                    (41, 50, GapCause::Unknown)
+                ]
             )
         );
     }

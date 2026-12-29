@@ -3794,6 +3794,34 @@ fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
     );
 }
 
+/// Security review queries-1: the interrupt of a chart's job ends the naming of its gaps as an error, which refuses the
+/// reply that nobody waits for any more; events that do not read still give gaps without a cause. Taken as events that
+/// do not read, the interrupt let the job go on to its next series.
+#[test]
+fn the_interrupt_of_a_chart_job_is_no_gap_without_a_cause() {
+    let store = Store::build("points-chart-gap-interrupt");
+    let e = store.entry("mem.commit", &EntityKey::memory());
+    let view = store.view();
+    let (from, to) = RAW_RANGE;
+    let read = view
+        .query_series(e.id, ts(from), ts(to), 2880)
+        .expect("query");
+    let job = perfy_store::interrupt::Interrupt::new();
+    job.interrupt();
+    let stopped =
+        perfy_store::interrupt::scope(&job, || crate::ipc::handlers::gap_parts(&view, &read));
+    damage_table(&store.db, "event");
+    let unnamed = crate::ipc::handlers::gap_parts(&store.view(), &read).expect("gaps");
+    assert_eq!(
+        (
+            read.gaps.is_empty(),
+            stopped.is_err_and(|e| e.is_interrupt()),
+            unnamed.len() == read.gaps.len()
+        ),
+        (false, true, true)
+    );
+}
+
 /// Overwrites the root pages of `table` and of its indexes in the store's file, after a checkpoint that
 /// leaves no log: every read of the table then fails with SQLITE_CORRUPT, whichever index its plan uses.
 pub(crate) fn damage_table(db: &std::path::Path, table: &str) {

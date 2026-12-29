@@ -2012,9 +2012,11 @@ fn kept_day(
                 .buckets
                 .into();
             // A read that met a corrupt row is not kept: every request reports the row until the writer moves it
-            // aside (the copy is dropped then), nor one whose rows exceed the bound of the kept days.
+            // aside (the copy is dropped then), nor one whose rows exceed the bound of the kept days. Nor a day without
+            // a sealed row (security review queries-3): nothing was computed for it, and requests over months to come
+            // filled the shared state with such days, which are newer than today's, so that today's left it for good.
             if corrupt.is_empty()
-                && let Some(rows) = copy.into_rows()
+                && let Some(rows) = copy.into_rows().filter(|rows| !rows.is_empty())
             {
                 kept.put(
                     (day, level),
