@@ -47,7 +47,7 @@ use crate::ui::pages::timeline;
 use crate::ui::widgets;
 use eframe::egui::{self, RichText, Role, WidgetInfo};
 use perfy_analyze::label::State;
-use perfy_analyze::shares::{Digits, Shown, alone, listed};
+use perfy_analyze::shares::{Digits, Shown, alone, one_list};
 use perfy_model::time::Timestamp;
 use perfy_wire::timeline::{SessionLine, TimelineReply};
 use std::sync::Arc;
@@ -105,8 +105,9 @@ struct Built {
     ranks: Vec<Vec<u8>>,
     /// The share of each run of the answer, in its order: an index into `keys`; `None` for an idle run.
     run_keys: Vec<Option<usize>>,
-    /// The shares: their name (a limiter by its resource, a state by its words) and the fill of their swatch.
-    keys: Vec<(String, Fill)>,
+    /// The shares: their name (a limiter by its resource, a state by its words), the fill of their swatch and whether
+    /// it is a limiter.
+    keys: Vec<(String, Fill, bool)>,
     /// The fill of the idle seconds (the legend's second last entry).
     idle: Fill,
     /// The fill of the seconds no run covers, the Not recorded lane's (the legend's last entry, item 594).
@@ -217,7 +218,7 @@ fn build(
             lane.segments.iter().map(|s| u8::from(notable(s))).collect()
         })
         .collect();
-    let mut keys: Vec<(String, Fill)> = Vec::new();
+    let mut keys: Vec<(String, Fill, bool)> = Vec::new();
     let mut run_keys = Vec::with_capacity(reply.runs.len());
     for r in &reply.runs {
         let state = timeline::state_of(r.state);
@@ -229,11 +230,11 @@ fn build(
         let name = text
             .strip_prefix("Limited by ")
             .map_or_else(|| text.clone(), str::to_owned);
-        let at = match keys.iter().position(|(n, _)| *n == name) {
+        let at = match keys.iter().position(|(n, _, _)| *n == name) {
             Some(at) => at,
             None => {
                 let fill = timeline::limiter_fill(state, code.as_deref(), visuals);
-                keys.push((name, fill));
+                keys.push((name, fill, code.is_some()));
                 keys.len() - 1
             }
         };
@@ -442,8 +443,9 @@ pub struct ShareRow {
 
 /// The shares of the limiters and states over `range` from the runs of `reply` (each counted for its labelled
 /// seconds, in proportion to its part inside `range`; idle seconds left out), the largest first: every share while
-/// there are at most [`MAX_SHARES`], else the largest ones and "Other" for the rest (BC-135), in whole percentages that
-/// add up to 100, "under 1 %" for a share that rounds to zero ([`listed`]); and the seconds counted.
+/// there are at most [`MAX_SHARES`], else the largest ones and "Other" for the sum of the rest (BC-135), in whole
+/// percentages that add up to 100, a limiter with the figure it has on the other pages, "under 1 %" for a share that
+/// rounds to zero ([`one_list`]); and the seconds counted.
 fn shares(
     reply: &TimelineReply,
     built: &Built,
@@ -473,31 +475,42 @@ fn shares(
         sb.total_cmp(&sa).then(a.cmp(b))
     });
     let total: f64 = order.iter().filter_map(|i| seconds.get(*i)).sum();
-    let mut rows: Vec<(String, Fill, f64)> = Vec::new();
+    // Every share is rounded before the smallest are summed up, so that "Other" changes no figure beside it.
+    let parts: Vec<(f64, bool)> = order
+        .iter()
+        .map(|i| {
+            (
+                seconds.get(*i).copied().unwrap_or(0.0),
+                built.keys.get(*i).is_some_and(|k| k.2),
+            )
+        })
+        .collect();
+    let rounded = one_list(&parts, total, Digits::Whole);
     let shown = if order.len() > MAX_SHARES {
         MAX_SHARES - 1
     } else {
         order.len()
     };
-    for i in order.iter().take(shown) {
-        if let (Some((name, fill)), Some(s)) = (built.keys.get(*i), seconds.get(*i)) {
-            rows.push((name.clone(), *fill, *s));
-        }
-    }
-    if order.len() > shown {
-        let rest: f64 = order
-            .iter()
-            .skip(shown)
-            .filter_map(|i| seconds.get(*i))
-            .sum();
-        rows.push((format!("Other ({})", order.len() - shown), other, rest));
-    }
-    let weights: Vec<f64> = rows.iter().map(|(_, _, s)| *s).collect();
-    let rows = rows
-        .into_iter()
-        .zip(listed(&weights, total, Digits::Whole))
-        .map(|((name, fill, _), share)| ShareRow { name, fill, share })
+    let mut rows: Vec<ShareRow> = order
+        .iter()
+        .zip(&rounded)
+        .take(shown)
+        .filter_map(|(i, share)| {
+            let (name, fill, _) = built.keys.get(*i)?;
+            Some(ShareRow {
+                name: name.clone(),
+                fill: *fill,
+                share: *share,
+            })
+        })
         .collect();
+    if let Some(share) = rounded.into_iter().skip(shown).reduce(Shown::plus) {
+        rows.push(ShareRow {
+            name: format!("Other ({})", order.len() - shown),
+            fill: other,
+            share,
+        });
+    }
     (rows, total)
 }
 

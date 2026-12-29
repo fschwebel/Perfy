@@ -7,6 +7,7 @@
 mod common;
 
 use common::*;
+use eframe::egui;
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use perfy::ui::app::{App, Page};
@@ -169,51 +170,89 @@ fn an_opened_session_shows_its_summary_events_and_episodes_in_both_themes() {
     }
 }
 
-/// Review of item 623: the lines of an opened session agree: Limited is the sum of its limiters, the states add up to
-/// 100 %, and the heading and Bottlenecks' line of the session give the limiter the same figure. Rounded each on its own,
-/// 62.5 % read "Limited 62 %" beside "Limited by: GPU 63 %". In both themes.
+/// Review of item 623: a limiter has one figure on every page that lists it, and the lists it stands in add up to 100 %. A
+/// session of 15 min, limited by the GPU for 563 s (62.6 %), not limited for 276 s and capped for 61 s, fills the range:
+/// its heading and its lines on Sessions & events, Limited being the sum of its limiters; the rows of the visible period
+/// and the hover text of the session's row on Bottlenecks; the legend of Measurements' lanes. Each list rounded on its
+/// own read "GPU 62 %" or "Limited 62 %" beside "GPU 63 %". In both themes.
 #[test]
 fn an_opened_sessions_states_and_limiters_agree_in_both_themes() {
+    use perfy::ui::pages::history::lanes_share_node;
     use perfy_wire::sessions::StateSeconds;
-    use perfy_wire::timeline::{NameSeconds, SessionLine};
+    use perfy_wire::timeline::{NameSeconds, SessionLine, TimelinePer, TimelineRun};
+    let end = last_tick(&trace()).micros().div_euclid(1_000_000);
+    let before = |s: i64| perfy_model::time::Timestamp::from_secs(end - s);
+    let limiters = vec![NameSeconds {
+        name: name("GPU"),
+        seconds: 563,
+    }];
     let state = |state, seconds| StateSeconds { state, seconds };
     let session = SessionSummary {
-        seconds: 800,
+        start: before(900),
+        end: before(0),
+        workload: 3,
+        seconds: 900,
         states: vec![
-            state(LabelState::Limited, 500),
-            state(LabelState::Unconstrained, 150),
-            state(LabelState::Capped, 150),
+            state(LabelState::Limited, 563),
+            state(LabelState::Unconstrained, 276),
+            state(LabelState::Capped, 61),
         ],
-        limiters: vec![NameSeconds {
-            name: name("GPU"),
-            seconds: 500,
-        }],
+        limiters: limiters.clone(),
         ..build()
     };
-    let line = SessionLine {
-        start: session.start,
-        end: session.end,
-        workload: session.workload,
-        seconds: session.seconds,
-        limiters: session.limiters.clone(),
-        top: Vec::new(),
-        fps_p50: None,
-        fps_p1: None,
+    let run = |from: i64, to: i64, state, limiter: Option<&str>| TimelineRun {
+        from: before(from),
+        to: before(to),
+        seconds: u32::try_from(from - to).expect("in order"),
+        state,
+        limiter: limiter.map(name),
+        also_on: Vec::new(),
+        workload: Some(3),
+        confidence: Some(0.8),
+        reason: None,
+        tags: Vec::new(),
     };
+    let timeline = TimelineReply {
+        from: before(900),
+        to: before(0),
+        per: TimelinePer::Second,
+        workload: None,
+        runs: vec![
+            run(900, 337, LabelState::Limited, Some("GPU")),
+            run(337, 61, LabelState::Unconstrained, None),
+            run(61, 0, LabelState::Capped, None),
+        ],
+        runs_left_out: 0,
+        episodes: Vec::new(),
+        episodes_left_out: 0,
+        sessions: vec![SessionLine {
+            start: session.start,
+            end: session.end,
+            workload: 3,
+            seconds: 900,
+            limiters,
+            top: Vec::new(),
+            fps_p50: None,
+            fps_p1: None,
+        }],
+        sessions_left_out: 0,
+        events: Vec::new(),
+        notes: Vec::new(),
+    };
+    let limiter = "Limited by: GPU 63\u{a0}% of the time";
     for look in [DARK, LIGHT] {
         let source = trace_source()
             .with_sessions(SessionsReply {
                 sessions: vec![session.clone()],
                 ..reply()
             })
-            .with_timeline(episodes());
+            .with_timeline(timeline.clone());
         let mut h = page(source, look);
         tall(&mut h);
         let title = heading(&h, "Compiling");
         h.get_by_label(&title).click();
         h.run();
         h.run();
-        let limiter = "Limited by: GPU 63\u{a0}% of the time";
         assert!(title.ends_with(limiter), "{title}");
         assert_eq!(
             [
@@ -221,17 +260,36 @@ fn an_opened_sessions_states_and_limiters_agree_in_both_themes() {
                 value_of(&h, "Session 1 limiters")
             ],
             [
-                "States: Limited 63\u{a0}%, Not limited 19\u{a0}%, Capped 18\u{a0}%",
+                "States: Limited 63\u{a0}%, Not limited 30\u{a0}%, Capped 7\u{a0}%",
                 limiter
             ]
         );
-        let on_bottlenecks = perfy::ui::pages::timeline::session_text(
-            &line,
-            &profile(look),
-            false,
-            &perfy::ui::device_names::DeviceNames::default(),
+        open(&mut h, "Bottlenecks");
+        h.run();
+        assert_eq!(
+            [1, 2, 3].map(|k| value_of(&h, &format!("Visible period row 1.{k}"))),
+            [
+                "Limited by GPU \u{b7} 63\u{a0}%",
+                "Not limited \u{b7} 30\u{a0}%",
+                "Capped \u{b7} 7\u{a0}%"
+            ]
         );
-        assert!(on_bottlenecks.ends_with(limiter), "{on_bottlenecks}");
+        // The session's limiters are in the hover text of its row in the Explain panel.
+        h.get_by_label("Bottlenecks lanes").click();
+        h.run();
+        let row = h.get_by_label("Explain session").rect().center();
+        h.event(egui::Event::PointerMoved(row));
+        h.run_steps(60);
+        assert!(
+            h.query_all_by_label_contains(limiter).next().is_some(),
+            "the hover text of the session's row"
+        );
+        open(&mut h, "Measurements");
+        h.run();
+        assert_eq!(
+            ["GPU", "Not limited", "Capped"].map(|n| value_of(&h, &lanes_share_node(n))),
+            ["63\u{a0}%", "30\u{a0}%", "7\u{a0}%"]
+        );
     }
 }
 

@@ -398,9 +398,8 @@ remainders and wrote "0 %": one range read 60 + 32 + 9 = 101 % on one page, and 
 "0 %" row on the other only (BC-2302, BC-321, BC-135).
 
 - Largest remainders: each share is rounded down, then the points that leaves go to the shares with the largest
-  remainders. A list that covers its whole (the workloads of the visible period, the rows of one workload, the legend
-  of Measurements' lanes item, the shares of a strip, a session's states) adds up to 100 %, and each figure is less
-  than one point from its share.
+  remainders. A list that covers its whole (the workloads of the visible period or of a strip) adds up to 100 %, and
+  each figure is less than one point from its share.
 - A share above zero that gets no point reads "under 1 %" and has its row like the others; it counts as 0 in the sum,
   so the other rows add up to 100 % without it (in a list of two, "100 %" beside "under 1 %" is 99.5 % or more and
   0.5 % or less).
@@ -409,12 +408,16 @@ remainders and wrote "0 %": one range read 60 + 32 + 9 = 101 % on one page, and 
 - A list of a part of its whole (the limiters of a session, a side of Compare, a workload on Advice, the top programs)
   is not brought to 100: the time not listed takes part in the rounding, so the listed shares never add up to more
   than 100, and add up to 100 when the list covers everything.
-- States beside the limiters of the same time (an opened session, a workload on Advice, in `perfy report` and in the
-  collector's `query advice`) are rounded with them (`shares::split`, review of item 623), so that Limited is the sum
-  of its limiters; rounded each on its own, the two lines read "Limited 62 %" and "Limited by: GPU 63 %". The limiters
-  keep the figure they have without the states, which a session's heading and Bottlenecks' line of the session show;
-  the points they leave go to the other states by largest remainders. A state's figure can then be two points from its
-  share.
+- States and limiters of the same time are rounded together (reviews of item 623), as two lists (`shares::split`: an
+  opened session, a workload on Advice, in `perfy report` and in the collector's `query advice`), where Limited is the
+  sum of its limiters, or as one (`shares::one_list`: the rows of a workload of the visible period, the hover text of a
+  strip, the legend of Measurements' lanes item, whose "Other (n)" is the sum of the shares it stands for). The limiters
+  are rounded first, with the figure they have where they stand without the states (a session's heading and the hover
+  text of its row on Bottlenecks), so that a limiter reads the same on every page; the points they leave go to the
+  other states by largest remainders. The states, or the one list, still add up to 100 % when they cover the time.
+  Rounded each on its own, one session read "GPU 62 %" in the visible period and "GPU 63 %" on Sessions & events. A
+  state's figure can then be two points from its share, and a slightly larger state can show one point less than a
+  smaller limiter, or the reverse, when their shares are less than a point apart.
 - Compare, Advice's "Time by state" and "Time by limiting part", the same lines of `perfy report` and of `query advice`
   keep one decimal and apply the rule in tenths ("under 0.1 %"), as two periods or sessions are compared there.
 - Not under this rule: shares that overlap ("Rendered on: ..."), each rounded alone with the same "under 1 %"; a load,
@@ -426,7 +429,8 @@ remainders and wrote "0 %": one range read 60 + 32 + 9 = 101 % on one page, and 
 
 Tests: `perfy_analyze::shares::tests`; `timeline::tests`
 `the_shares_of_the_period_add_up_to_100_and_a_small_one_has_its_row`,
-`the_breakdown_of_a_strip_names_a_share_under_1_percent`, `the_shares_of_a_session_follow_the_one_rounding_rule`;
+`the_breakdown_of_a_strip_names_a_share_under_1_percent`, `the_shares_of_a_session_follow_the_one_rounding_rule`,
+`a_strip_and_the_period_give_a_limiter_its_figure_in_the_session`;
 `ui_sessions` `an_opened_sessions_states_and_limiters_agree_in_both_themes`; `ui_advice`
 `limited_is_the_sum_of_its_limiters_in_both_themes`;
 `ui_timeline` `the_shares_of_the_visible_period_add_up_to_100_in_both_themes`; `ui_history_lanes`
@@ -1000,7 +1004,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     past 31 days; node "Measurements Bottlenecks lanes: shares"), then one row per limiter or state, the largest
     first: its swatch in the lane's colour (node "Legend: Memory"), its name and its whole percentage in a cell of
     fixed width (node "Measurements Bottlenecks lanes share: Memory"). Every share is listed while there are at most
-    six, else the five largest and "Other (n)"; the percentages add up to 100, a share that rounds to zero reading
+    six, else the five largest and "Other (n)", the sum of the others; the percentages add up to 100, a share that
+    rounds to zero reading
     "under 1 %" (the rule "Shares" of §3; BC-135); each run counts for its part inside the range shown,
     idle seconds are left out, a row "Not limited (idle), not counted" shows their swatch, and a row "Not recorded, not
     counted" shows the hatch of the Not recorded lane (node "Legend: Not recorded"; item 594: that hatch is the one of

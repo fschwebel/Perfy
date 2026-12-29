@@ -8,8 +8,8 @@
 //!   is not listed, so the listed ones never add up to more than 100.
 //! - A share above zero that gets no point reads "under 1 %" ([`Digits::Whole`]) or "under 0.1 %" ([`Digits::Tenth`]),
 //!   never "0 %". It counts as 0 in the sum: the other shares add up to 100 without it, however many there are.
-//! - The states of a time and the limiters of its state Limited, shown as two lists, are rounded together ([`split`]),
-//!   so that Limited is the sum of its limiters.
+//! - The states of a time and the limiters of its state Limited are rounded together, as two lists ([`split`]), so that
+//!   Limited is the sum of its limiters, or as one ([`one_list`]): a limiter has one figure wherever it is listed.
 
 use std::fmt;
 
@@ -52,6 +52,15 @@ impl Shown {
     /// Whether there is nothing to list: a share of zero, not a small one.
     pub const fn is_zero(self) -> bool {
         !self.above_zero
+    }
+
+    /// This share and `other` of the same list as one entry ("Other (3)").
+    pub const fn plus(self, other: Shown) -> Shown {
+        Shown {
+            points: self.points.saturating_add(other.points),
+            digits: self.digits,
+            above_zero: self.above_zero || other.above_zero,
+        }
     }
 
     /// The points of the last digit this share takes in the sum of its list; 0 for an "under 1 %".
@@ -165,10 +174,11 @@ pub struct Split {
 /// `limited`, Limited, is the sum of its limiters: "Limited 62 %" beside "Limited by: GPU 62 %", where each list
 /// rounded on its own could read 62 and 63.
 ///
-/// The limiters are rounded as [`listed`] rounds them wherever they stand without the states (a session's line on
+/// The limiters are rounded as [`listed`] rounds them where they stand without the states (a session's line on
 /// Bottlenecks and its heading on Sessions & events), so a limiter has one figure on every page. The points they leave
 /// go to the other states by largest remainders, with the limited time that no listed limiter covers, which counts for
-/// Limited. States that cover the whole add up to 100 %; a state's figure can be two points from its share.
+/// Limited. States that cover the whole add up to 100 %; a state's figure can be two points from its share, and a state
+/// and a limiter less than a point apart can show in the other order.
 ///
 /// Without a Limited state the lists are rounded each on its own.
 pub fn split(
@@ -235,6 +245,31 @@ pub fn split(
         })
         .collect();
     Split { states, limiters }
+}
+
+/// The shares of `whole` of `parts`, one list of the limiters (`true`) and the states of a time, with the figures of
+/// [`split`]: those a limiter and a state have where they are listed apart (the visible period and the strips of
+/// Bottlenecks, the legend of Measurements' lanes). Rounded as one list by [`listed`], 62.6 % beside 30.7 and 6.8 % read
+/// "GPU 62 %" there and "GPU 63 %" on Sessions & events (second review of item 623).
+pub fn one_list(parts: &[(f64, bool)], whole: f64, digits: Digits) -> Vec<Shown> {
+    let of = |limiter: bool| -> Vec<f64> {
+        parts
+            .iter()
+            .filter(|p| p.1 == limiter)
+            .map(|p| p.0)
+            .collect()
+    };
+    let limiters = of(true);
+    let mut states = of(false);
+    // Limited, the last state, is not listed: its limiters are.
+    let limited = states.len();
+    states.push(limiters.iter().filter(|w| w.is_finite() && **w > 0.0).sum());
+    let shares = split(&states, Some(limited), &limiters, whole, digits);
+    let (mut limiters, mut states) = (shares.limiters.into_iter(), shares.states.into_iter());
+    parts
+        .iter()
+        .filter_map(|p| if p.1 { limiters.next() } else { states.next() })
+        .collect()
 }
 
 /// One share (0 to 1) that no list holds, or one of a list whose shares overlap: rounded to the nearest, by the same
@@ -357,6 +392,87 @@ mod tests {
         );
         assert_eq!(texts(&s.states), ["10 %", "50 %"]);
         assert_eq!(texts(&s.limiters), ["30 %", "10 %"]);
+    }
+
+    /// Second review of item 623: an hour of which the GPU limited 2 254 s, 1 105 s were not limited and 241 s capped. As
+    /// one list of three shares it read "GPU 62 %" beside "GPU 63 %" where the session's limiters are listed.
+    #[test]
+    fn a_limiter_has_one_figure_in_one_list_and_in_two() {
+        let parts = [(1105.0, false), (2254.0, true), (241.0, false)];
+        let one = one_list(&parts, 3600.0, Digits::Whole);
+        assert_eq!(texts(&one), ["30 %", "63 %", "7 %"]);
+        let s = split(
+            &[2254.0, 1105.0, 241.0],
+            Some(0),
+            &[2254.0],
+            3600.0,
+            Digits::Whole,
+        );
+        assert_eq!(texts(&s.states), ["63 %", "30 %", "7 %"]);
+        assert_eq!(listed(&[2254.0], 3600.0, Digits::Whole), s.limiters);
+        let own = listed(&parts.map(|p| p.0), 3600.0, Digits::Whole);
+        assert_eq!(
+            texts(&own),
+            ["31 %", "62 %", "7 %"],
+            "each share on its own"
+        );
+    }
+
+    /// Whatever the limiters and the states: one list has the figures of [`split`], adds up to 100 % when it covers its
+    /// whole, and keeps the order of the shares among the limiters and among the states.
+    #[test]
+    fn one_list_has_the_figures_of_two_whatever_they_are() {
+        perfy_testkit::check("shares-one-list", 3000, |rng, _| {
+            let n = 1 + rng.below(12) as usize;
+            let parts: Vec<(f64, bool)> = (0..n)
+                .map(|_| (rng.below(5000) as f64, rng.chance(0.5)))
+                .collect();
+            let sum: f64 = parts.iter().map(|p| p.0).sum();
+            let shown = one_list(&parts, sum, Digits::Whole);
+            let fail = |what: &str| Err(format!("{what}: {parts:?} gave {shown:?}"));
+            let total: u32 = shown.iter().map(|s| s.points()).sum();
+            if shown.len() != n || (sum > 0.0 && total != 100) {
+                return fail("the sum");
+            }
+            let limiters: Vec<f64> = parts.iter().filter(|p| p.1).map(|p| p.0).collect();
+            let alone = listed(&limiters, sum, Digits::Whole);
+            let here: Vec<Shown> = parts
+                .iter()
+                .zip(&shown)
+                .filter(|(p, _)| p.1)
+                .map(|(_, s)| *s)
+                .collect();
+            if here != alone {
+                return fail("the limiters without the states");
+            }
+            for (a, x) in parts.iter().zip(&shown) {
+                for (b, y) in parts.iter().zip(&shown) {
+                    let apart = (a.0 - b.0) / sum * 100.0;
+                    if a.0 > b.0 && x.points() < y.points() && (a.1 == b.1 || apart >= 1.0) {
+                        return fail("the order");
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn absurd_lists_of_limiters_and_states_give_a_list() {
+        let one = |parts: &[(f64, bool)], whole| texts(&one_list(parts, whole, Digits::Whole));
+        assert_eq!(one(&[], 0.0), Vec::<String>::new());
+        assert_eq!(one(&[(0.0, true), (f64::NAN, false)], 1.0), ["0 %", "0 %"]);
+        assert_eq!(
+            one(
+                &[(f64::MAX, true), (f64::MAX, true), (f64::INFINITY, false)],
+                0.0
+            ),
+            ["50 %", "50 %", "0 %"]
+        );
+        assert_eq!(
+            one(&[(3.0, true), (-1.0, false)], f64::NAN),
+            ["100 %", "0 %"]
+        );
     }
 
     #[test]

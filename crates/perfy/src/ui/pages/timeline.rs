@@ -52,7 +52,7 @@ use crate::ui::widgets;
 use crate::ui::widgets::range_bar::Step;
 use eframe::egui::{self, Color32, RichText};
 use perfy_analyze::label::{LabelReason, State};
-use perfy_analyze::shares::{Digits, Shown, listed};
+use perfy_analyze::shares::{Digits, Shown, listed, one_list};
 use perfy_model::identity::SeriesId;
 use perfy_model::retention::Choice;
 use perfy_model::sanitize;
@@ -629,14 +629,18 @@ const FIELD_SEP: &str = " \u{b7} ";
 
 /// The breakdown of a strip, one field per line (DEC-128): "Limited by: GPU 62 %, CPU (1 thread) 25 %",
 /// "Not limited: 13 %", "Capped: n %", "Idle: under 1 %", rounded together so that they add up to 100 % (item 623,
-/// A-08, [`listed`]).
+/// A-08, [`one_list`]).
 pub fn strip_lines(strip: &Strip, p: &FormatProfile, devices: &DeviceNames) -> Vec<String> {
-    let seconds: Vec<f64> = strip.parts.iter().map(|(_, s)| *s).collect();
+    let seconds: Vec<(f64, bool)> = strip
+        .parts
+        .iter()
+        .map(|(part, s)| (*s, matches!(part, Part::Resource(_))))
+        .collect();
     let (mut limited, mut others) = (Vec::new(), Vec::new());
     for ((part, _), share) in strip
         .parts
         .iter()
-        .zip(listed(&seconds, strip.recorded(), Digits::Whole))
+        .zip(one_list(&seconds, strip.recorded(), Digits::Whole))
         .filter(|(_, share)| !share.is_zero())
     {
         let share = p.share(share);
@@ -1633,8 +1637,9 @@ pub struct PeriodWorkload {
 
 /// The visible period as a block (DEC-128): a heading "Visible period (1 h 00 min)", a sub-heading per workload by
 /// time, a row per limiter or state by share, and the closing line "19 episodes · Not recorded: 2 gaps (3 min 00 s)".
-/// The workloads' shares add up to 100 %, and so do the shares of each workload's rows; a share above zero that rounds
-/// to zero reads "under 1 %" (item 623, A-08, [`listed`]; LUI-39 left it out).
+/// The workloads' shares add up to 100 % ([`listed`]), and so do the shares of each workload's rows, a limiter with the
+/// figure it has in the session's line and on Sessions & events ([`one_list`]); a share above zero that rounds to zero
+/// reads "under 1 %" (item 623, A-08; LUI-39 left it out).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PeriodBlock {
     pub heading: String,
@@ -1736,12 +1741,15 @@ pub fn period_block(reply: &Answered, p: &FormatProfile, devices: &DeviceNames) 
         .filter(|(_, share)| !share.is_zero())
         .map(|((w, seconds, keys), share)| {
             keys.sort_by_key(|k| std::cmp::Reverse(k.1));
-            let parts: Vec<f64> = keys.iter().map(|k| k.1 as f64).collect();
+            let parts: Vec<(f64, bool)> = keys
+                .iter()
+                .map(|((_, limiter), s)| (*s as f64, limiter.is_some()))
+                .collect();
             // Item 470 (review 447, A2-02): one row per share above zero, as ui.md says (it kept 3 and dropped the
             // others without a count).
             let rows = keys
                 .iter()
-                .zip(listed(&parts, *seconds as f64, Digits::Whole))
+                .zip(one_list(&parts, *seconds as f64, Digits::Whole))
                 .filter(|(_, share)| !share.is_zero())
                 .map(|(((text, resource), s), share)| PeriodRow {
                     text: format!("{text}{FIELD_SEP}{}", p.share(share)),
@@ -5472,6 +5480,51 @@ mod tests {
                 "Limited by CPU (all cores) \u{b7} 100\u{a0}%",
                 "No workload \u{b7} 1\u{a0}min\u{a0}01\u{a0}s (9\u{a0}%)",
                 "Not limited (idle) \u{b7} 100\u{a0}%",
+            ]
+        );
+    }
+
+    /// Second review of item 623: a strip's hover and the visible period give a limiter the figure of the session's line.
+    /// Rounded as one list with the states, they read "GPU 62 %" for the 63 % of the session.
+    #[test]
+    fn a_strip_and_the_period_give_a_limiter_its_figure_in_the_session() {
+        let p = FormatProfile::en_us();
+        let devices = DeviceNames::default();
+        let r = reply(vec![
+            run(0, 563, LabelState::Limited, Some("GPU")),
+            run(563, 839, LabelState::Unconstrained, None),
+            run(839, 900, LabelState::Capped, None),
+        ]);
+        let strip = &strips(&r, 1800, &crate::ui::tz::TimeZone::utc())[0];
+        let limiter = NameSeconds {
+            name: Name::cut("GPU").expect("a name"),
+            seconds: 563,
+        };
+        let session: Vec<String> = limiter_shares(std::slice::from_ref(&limiter), 900)
+            .into_iter()
+            .map(|(l, share)| limiter_text(l, share, &p, &devices))
+            .collect();
+        let period = period_block(&r.clone().into(), &p, &devices);
+        let rows: Vec<&str> = period.workloads[0]
+            .rows
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(session, ["GPU 63\u{a0}%"]);
+        assert_eq!(
+            strip_lines(strip, &p, &devices),
+            [
+                "Limited by: GPU 63\u{a0}%",
+                "Not limited: 30\u{a0}%",
+                "Capped: 7\u{a0}%"
+            ]
+        );
+        assert_eq!(
+            rows,
+            [
+                "Limited by GPU \u{b7} 63\u{a0}%",
+                "Not limited \u{b7} 30\u{a0}%",
+                "Capped \u{b7} 7\u{a0}%"
             ]
         );
     }
