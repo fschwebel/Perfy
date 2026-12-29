@@ -278,7 +278,9 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
 - Timeouts: the default profile marks a test slow after 60 s and terminates it after 2 periods (120 s); the `slow`
   profile uses 600 s periods and terminates after 6 (1 h). Exceptions: the fsync-bound `perfy-store` crash matrix of
   the daily job terminates after 5 periods (300 s), since its time is disk wait that other writers multiply (BC-87;
-  the two oracle tests that shared this limit commit without a flush since item 560); the tests of `relabel-template`
+  the two oracle tests that shared this limit commit without a flush since item 560); so does the `perfy-agent` test
+  of a killed worker, which waits up to 120 s for the agent to be back (SG2-55's bound, item 605); the tests of
+  `relabel-template`
   and of the `live-f10d` groups terminate after 60 s, since each group runs them one after another (BC-3451, above).
 
 Rules per tier:

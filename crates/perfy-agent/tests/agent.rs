@@ -22,7 +22,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(10);
+/// The longest wait for one step of a test, below nextest's limit of 120 s. A hang guard, not a speed the product
+/// promises: most steps wait for a process to start and connect, which a loaded PC delays by several seconds
+/// (item 605, BC-87).
+const WAIT: Duration = Duration::from_secs(60);
+/// A killed worker is back, connected, within this time of the kill (SG2-55). The test that measures it has a longer
+/// nextest limit (`.config/nextest.toml`).
+const BACK_WITHIN: Duration = Duration::from_secs(120);
 /// The supervisor window class of a console host's agent (`supervisor::window_class`, item 207).
 fn supervisor_class(pipe: &str) -> String {
     format!("Perfy.Agent.Supervisor.{pipe}")
@@ -158,13 +164,22 @@ impl Fake {
 
     /// Waits for an event matching `f`, skipping others.
     fn until(&self, what: &str, f: impl Fn(&Seen) -> bool) -> Seen {
-        let end = Instant::now() + WAIT;
+        self.until_within(what, Instant::now(), WAIT, f)
+    }
+
+    /// [`Fake::until`], waiting until `wait` after `since`.
+    fn until_within(
+        &self,
+        what: &str,
+        since: Instant,
+        wait: Duration,
+        f: impl Fn(&Seen) -> bool,
+    ) -> Seen {
         loop {
-            let left = end.saturating_duration_since(Instant::now());
-            match self.next(left) {
+            match self.next(wait.saturating_sub(since.elapsed())) {
                 Some(s) if f(&s) => return s,
                 Some(_) => {}
-                None => panic!("no {what} within {WAIT:?}"),
+                None => panic!("no {what} within {wait:?}"),
             }
         }
     }
@@ -366,7 +381,8 @@ fn os_a_maintenance_notice_ends_the_worker() {
     assert_eq!(wait_exit(&mut worker, WAIT), Some(0));
 }
 
-/// SG2-55 (console host form): a killed worker is back within seconds (1 s backoff), connected again.
+/// SG2-55 (console host form): a killed worker is back, connected again, within 2 minutes of the kill. It takes the
+/// 1 s backoff (`supervisor::next_backoff`, tested there), a process start and a connection.
 #[test]
 fn os_the_supervisor_restarts_a_killed_worker() {
     let f = fake();
@@ -384,17 +400,16 @@ fn os_the_supervisor_restarts_a_killed_worker() {
     );
     let killed = Instant::now();
     kill(first);
-    let second = pids.recv_timeout(WAIT).expect("a new worker");
+    let second = pids
+        .recv_timeout(BACK_WITHIN.saturating_sub(killed.elapsed()))
+        .expect("a new worker");
     let _second = PidGuard(second);
     assert_ne!(first, second);
-    assert_eq!(
-        f.until("hello", |s| matches!(s, Seen::Hello(p) if *p == second)),
-        Seen::Hello(second)
-    );
-    assert!(
-        killed.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        killed.elapsed()
+    f.until_within(
+        "hello of the new worker",
+        killed,
+        BACK_WITHIN,
+        |s| matches!(s, Seen::Hello(p) if *p == second),
     );
     // One supervisor per session (here: per pipe name).
     let mut again = agent(&["--supervise", "--pipe", &f.name])
@@ -522,6 +537,7 @@ fn os_a_supervisor_that_does_not_close_is_not_replaced() {
     let held = perfy_win::session::SingleInstance::acquire(&format!(r"Local\{name}"))
         .unwrap()
         .expect("a new mutex");
+    let replace_wait = Duration::from_secs(10);
     let started = Instant::now();
     let mut sup = agent(&["--supervise", "--replace", "--pipe", &name])
         .stderr(Stdio::piped())
@@ -529,12 +545,8 @@ fn os_a_supervisor_that_does_not_close_is_not_replaced() {
         .map(Guard)
         .unwrap();
     let lines = stderr_lines(&mut sup);
-    assert_eq!(wait_exit(&mut sup, WAIT + WAIT), Some(4));
-    assert!(
-        started.elapsed() >= Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(wait_exit(&mut sup, replace_wait + WAIT), Some(4));
+    assert!(started.elapsed() >= replace_wait, "{:?}", started.elapsed());
     next_line(&lines, "the reason", |l| {
         l.contains("was not replaced within 10 s")
             && l.contains("no supervisor window of this user in this session")

@@ -18,6 +18,12 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = "package(perfy-store) & test(=jobs::tests::a_crash_in_the_daily_job_resumes_exactly)"
 slow-timeout = { period = "60s", terminate-after = 5 }
 
+# Item 605 (BC-87): the test waits up to 120 s for the agent to be back after a kill (SG2-55's bound), after its own
+# waits for the first worker (60 s each), so its hang limit is 5 periods (300 s). It takes about 2 s.
+[[profile.default.overrides]]
+filter = "package(perfy-agent) & test(=os_the_supervisor_restarts_a_killed_worker)"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Item 233: `cargo xtask check --full` (integration, end of a series, release): the default profile with the
 # full-tier tests (.config/full-tier.txt, left out of the per-commit gate by its filter) and a hang limit of
 # 3 periods (180 s): the heaviest UI sweeps took 70 s alone and over 120 s beside other builds (item 234).
