@@ -1239,7 +1239,9 @@ impl Writer {
                 continue;
             }
             match quarantine::move_row(&self.conn, row) {
-                Ok(_) => {}
+                Ok(Some(_)) => {}
+                // The search by its number does not find it: the number of another row of its page is damaged.
+                Ok(None) => left.add(row.id, &row.reason),
                 Err(e) if stage_rows::is_damage(&e) => left.add(row.id, &row.reason),
                 Err(e) => return Err(e.into()),
             }

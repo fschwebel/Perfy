@@ -370,3 +370,46 @@ fn a_walk_passes_a_bounded_number_of_rows_that_do_not_read() {
         (Ok((rows - UNREADABLE_MAX, UNREADABLE_MAX)), Err(true))
     );
 }
+
+/// A row that does not replay and that the search by its number misses, because the number of the row in the middle of
+/// its page is damaged, stays in the table: the start's line counts it. The number itself fits between its neighbours'.
+#[test]
+fn a_refused_row_that_is_not_found_by_its_number_is_reported_as_left() {
+    let store = StageStore::new("stage-refused-missed", 300, false);
+    let numbers = row_numbers(&store.db(), "stage");
+    let leaf: Vec<&RowNumber> = numbers
+        .iter()
+        .filter(|n| !n.interior && n.leaf == 5)
+        .collect();
+    // SQLite compares the middle cell of a page first.
+    let middle = (leaf.len() - 1) / 2;
+    let refused = leaf[middle + 3].number;
+    let copy = store.copy(|path| {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .execute(
+                "UPDATE stage SET data = zeroblob(octet_length(data)) WHERE id = ?1",
+                [refused],
+            )
+            .expect("damage");
+        let numbers = row_numbers(path, "stage");
+        let middle = numbers
+            .iter()
+            .find(|n| !n.interior && n.number == leaf[middle].number)
+            .expect("the middle row");
+        set_row_number(path, middle, 16_000);
+    });
+    let conn = open(&copy.join("perfy.db"), Access::ReadWrite).expect("open");
+    let w = Writer::resume(conn, StagePolicy::default()).expect("the start ends");
+    no_flush(&w);
+    let left = w.stage_rows_left().unwrap_or_default();
+    let quarantined: i64 = w
+        .connection()
+        .query_row("SELECT count(*) FROM quarantine", [], |r| r.get(0))
+        .expect("count");
+    assert!(
+        left.starts_with("1 row(s)") && left.contains(&format!("stage row {refused}:")),
+        "{left}"
+    );
+    assert_eq!(quarantined, 0);
+}
