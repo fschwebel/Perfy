@@ -1257,8 +1257,15 @@ fn query_envelopes<E>(
         if spans == Spans::With {
             // Every id was found in the catalogue above; one entry per envelope whatever happens.
             let unread = match entries.iter().find(|e| e.id == id) {
-                Some(e) => crate::advice_reads::envelope_unread(&view, e, &r, (q.from, q.to))
-                    .map_err(internal)?,
+                Some(e) => match crate::advice_reads::envelope_unread(&view, e, &r, (q.from, q.to))
+                {
+                    Ok(unread) => unread,
+                    Err(err) if err.is_interrupt() => return Err(internal(err)),
+                    // Review 585-robustness-2 (AGENTS.md section 15): the spans are beside the series' data, so a
+                    // quarantine table or block end that does not read leaves the series without a span, its columns
+                    // and gaps sent as before protocol 11, never a refusal of the chart.
+                    Err(_) => Vec::new(),
+                },
                 None => Vec::new(),
             };
             let (spans, left_out) = super::timeline_wire::not_read_spans_at_most(

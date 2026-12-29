@@ -128,20 +128,21 @@ pub const NOT_READ_WHY: &str = "the stored data do not decode";
 ///
 /// Item 585 (BC-3546): the parts of no data inside the not-read spans `not_read` of the chart's series
 /// (`gaps::chart_not_read`) are counted apart, as "not read", not as no data ([`chart_gap_text`]); `left_out`, the
-/// count of older spans the service or the window left out, is said after them. The page's line counts the not-read
-/// spans of its witness series `page_not_read` alike.
+/// count of older spans the service or the window left out among its value series (`gaps::chart_left_out`), is said
+/// after them. The page's line counts the not-read spans of its witness series `page_not_read` and their count left
+/// out `page_left_out` alike (review 585-window-3).
 pub(super) fn gap_line(
     ui: &mut egui::Ui,
     title: &str,
     (gaps, not_read, left_out): (&[Interval], &[(i64, i64)], u32),
-    (page, page_not_read): (&[Interval], &[(i64, i64)]),
+    (page, (page_not_read, page_left_out)): (&[Interval], super::gaps::Unread<'_>),
     (from, to): (Timestamp, Timestamp),
     profile: &FormatProfile,
 ) {
     let Some(text) = chart_gap_text(gaps, (not_read, left_out), (from, to), profile) else {
         return;
     };
-    if chart_gap_text(page, (page_not_read, 0), (from, to), profile).as_deref()
+    if chart_gap_text(page, (page_not_read, page_left_out), (from, to), profile).as_deref()
         != Some(text.as_str())
     {
         widgets::named_value(ui, &format!("Measurements {title}: gaps"), &text, false);
@@ -265,16 +266,8 @@ pub fn at_cursor(
         return column_text(info, profile, c.last, c.min, c.max);
     }
     let gap = super::gaps::at(&env.gaps, x);
-    if gap.is_none_or(|g| g.reason == GapReason::Unknown)
-        && let Some((a, b)) = data.not_read.at(info.id, x.micros())
-    {
-        let (a, b) = (Timestamp::from_micros(a), Timestamp::from_micros(b));
-        return format!(
-            "{NOT_READ_LABEL} ({NOT_READ_WHY}, {}\u{2013}{}, {})",
-            super::chart::cursor_label(profile, a, (data.from, data.to)),
-            super::chart::cursor_label(profile, b, (data.from, data.to)),
-            profile.duration(b.micros_since(a) as f64 / 1e6)
-        );
+    if let Some(text) = not_read_at(data, info.id, gap, x, profile) {
+        return text;
     }
     match gap {
         Some(g) => format!(
@@ -287,6 +280,31 @@ pub fn at_cursor(
         ),
         None => "no data".to_owned(),
     }
+}
+
+/// Item 585 (BC-3546): the value of the series `id` at time `x` of a chart's answer inside a span whose stored data the
+/// service did not read, unless `gap`, the series' gap that holds `x`, has a known cause (a sleep, recording stopped):
+/// "not read (the stored data do not decode, <from>\u{2013}<to>, <duration>)"; `None` outside such a span. Reviews
+/// 585-window-1 and 585-window-2: shared by every value read at a cursor (the legend rows, the power chart's row, the
+/// CPU chart's heat strip), so that a span drawn as not read is never worded as no data.
+pub fn not_read_at(
+    data: &HistoryData,
+    id: SeriesId,
+    gap: Option<&perfy_wire::ui::Gap>,
+    x: Timestamp,
+    profile: &FormatProfile,
+) -> Option<String> {
+    if gap.is_some_and(|g| g.reason != GapReason::Unknown) {
+        return None;
+    }
+    let (a, b) = data.not_read.at(id, x.micros())?;
+    let (a, b) = (Timestamp::from_micros(a), Timestamp::from_micros(b));
+    Some(format!(
+        "{NOT_READ_LABEL} ({NOT_READ_WHY}, {}\u{2013}{}, {})",
+        super::chart::cursor_label(profile, a, (data.from, data.to)),
+        super::chart::cursor_label(profile, b, (data.from, data.to)),
+        profile.duration(b.micros_since(a) as f64 / 1e6)
+    ))
 }
 
 /// The values of a legend row. The mean is the mean of the columns' line values: on rollup tiers those are bucket

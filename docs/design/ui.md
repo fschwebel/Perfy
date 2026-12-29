@@ -1176,16 +1176,25 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   merged and at most 256 per series kept whatever the pipe sent (`history::NotRead`). Where a chart shades a gap of
   no data (cause unknown) inside a not-read span of one of its value series, that part is drawn as a solid grey, the
   Timeline's not-read grey (the weak text colour at 45 %, item 531, `gaps::not_read_fill`), instead of the light fill
-  of no data; a gap of a known cause inside it (a sleep, a stop of the service or of recording, a crash, a full disk,
-  a clock change) keeps its own pattern, as that cause says why the time has no data (`gaps::split_not_read`,
-  `gaps::chart_shading`). A chart without a sample shades its not-read spans whole. The chart's gap line and the
+  of no data; a gap of a known cause inside it (a sleep, a stop of recording, a full disk, a clock change) keeps its
+  own pattern, as that cause says why the time has no data (`gaps::split_not_read`, `gaps::chart_shading`). The
+  service sends a stop of the service and a crash as gaps of unknown cause (the store's events do not tell them
+  apart, [ipc.md](ipc.md) §6.3), so such time inside a span is drawn and worded as not read (review 585-tests-4). The
+  service cuts a raw block's span to the time its ticks row holds ticks, so the hours after a block's last tick (the
+  PC off until midnight) stay a gap of no data, as on the Timeline (review 585-correctness-1). A chart without a
+  sample shades its not-read spans whole. The navigator's track draws a witness's gap of unknown cause inside the
+  witness's own not-read span in the same grey (`navigator::lacking`, review 585-correctness-3). The chart's gap line and the
   status line count those parts apart, "Gaps in range: 1 no data (3 min 00 s), 1 not read (6 min 00 s)"
   (`legend::chart_gap_text`; the status line from the not-read spans of the collector's witness series,
-  `navigator::page_not_read`), and a chart whose series had spans left out past the cap adds ". N older spans not read
-  are counted as no data: choose a shorter range to see them". A series' "At cursor" value inside such a span reads
-  "not read (the stored data do not decode, 13:25:00–13:31:00, 6 min 00 s)", unless a gap of a known cause holds the
-  time. The estimated wall power chart takes a column without an estimate whose middle lies in a not-read span of a
-  power input, with no gap of a known cause there, as not read. A service of protocol 10 or older sends no span: that
+  `navigator::page_not_read`), and a chart whose value series had spans left out past the cap adds ". N older spans
+  not read are counted as no data: choose a shorter range to see them", N the largest count among its value series
+  (`gaps::chart_left_out`: not a limit drawn beside them, and spans left out at the same times by several series of
+  one chart counted once; the status line likewise for its witness series; review 585-window-3). A series' "At
+  cursor" value inside such a span reads "not read (the stored data do not decode, 13:25:00–13:31:00, 6 min 00 s)",
+  unless a gap of a known cause holds the time (`legend::not_read_at`), and so do the estimated wall power chart's
+  value and the CPU chart's heat-strip hover (reviews 585-window-1 and 585-window-2). The estimated wall power chart
+  takes a column without an estimate whose middle lies in a not-read span of a power input, with no gap of a known
+  cause there, as not read, with the largest count its inputs left out. A service of protocol 10 or older sends no span: that
   time keeps the no-data look and words, with no error. Tests: `ui_history_chart`
   `a_block_that_does_not_decode_is_named_not_read_on_its_chart_in_both_themes`,
   `hostile_not_read_spans_keep_the_charts_drawing`; `gaps::tests`, `history::tests`

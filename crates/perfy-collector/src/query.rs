@@ -337,8 +337,16 @@ pub fn render_history(
         .max(1);
     let px = u32::try_from((range / period).clamp(1, i64::from(HISTORY_COLUMNS))).unwrap_or(1);
     // Item 585 (BC-3546): with the spans of the range whose stored data were not read, as the chart replies carry them.
-    let (result, unread) =
-        crate::advice_reads::query_known(view, e, (from, to), px).map_err(ctx("query"))?;
+    // Review 585-robustness-2: the history is printed also when the spans do not read (a damaged quarantine table),
+    // with a line that says so.
+    let result = view
+        .query_series(e.id, from, to, px)
+        .map_err(ctx("query"))?;
+    let unread = match crate::advice_reads::envelope_unread(view, e, &result, (from, to)) {
+        Ok(unread) => Ok(unread),
+        Err(err) if err.is_interrupt() => return Err(ctx("query")(err)),
+        Err(err) => Err(err),
+    };
     let width = range / i64::from(px);
     let column_start = |index: u32| {
         let offset = i128::from(range) * i128::from(index) / i128::from(px);
@@ -405,7 +413,13 @@ pub fn render_history(
         }
     }
     out.push_str(&format!("max per column: {}\n", format::sparkline(&maxima)));
-    out.push_str(&not_read_text(&unread, (from, to)));
+    match &unread {
+        Ok(unread) => out.push_str(&not_read_text(unread, (from, to))),
+        Err(err) => out.push_str(&format!(
+            "not read: unknown, the spans whose stored data were not read could not be read ({err}); \
+             the gaps above may hold some\n"
+        )),
+    }
     Ok(out)
 }
 

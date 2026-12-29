@@ -261,8 +261,9 @@ pub(super) struct PageView<'a> {
     pub pinned: bool,
     pub held: bool,
     pub gaps: &'a [Interval],
-    /// Item 585: the not-read spans of the page's witness series, counted apart in the page's gaps.
-    pub not_read: &'a [(i64, i64)],
+    /// Item 585: the not-read spans of the page's witness series, counted apart in the page's gaps, and the count of
+    /// older spans they left out (review 585-window-3).
+    pub not_read: (&'a [(i64, i64)], u32),
     pub column: TimeColumn,
 }
 
@@ -457,7 +458,15 @@ fn plot_data(
         )]
         .into_iter()
         .collect(),
-        not_read: super::NotRead::one(WALL, unread, (grid.from, grid.to())),
+        // Review 585-tests-5: with the count of older spans its inputs left out.
+        not_read: super::NotRead::one(
+            WALL,
+            (
+                unread,
+                inputs_not_read.left_out_among(inputs.iter().copied()),
+            ),
+            (grid.from, grid.to()),
+        ),
     }
 }
 
@@ -651,7 +660,7 @@ fn draw(
         (
             gaps::chart_lacking(&infos, data, page.gaps).as_slice(),
             &gaps::chart_not_read(&infos, data),
-            data.not_read.left_out,
+            gaps::chart_left_out(&infos, data),
         ),
         (page.gaps, page.not_read),
         page.range,
@@ -683,7 +692,7 @@ fn row_values(
 
 /// The estimate at time `t`: its column's, or the nearest column's within one column (`chart::column_at`); inside a
 /// gap "no data (<cause> <from>-<to>, <duration>)" (UIR-28); "no data" farther from an estimate; a dash outside the
-/// answer.
+/// answer. Review 585-window-1: inside a not-read span of the estimate, "not read (...)" (`legend::not_read_at`).
 fn at_cursor(data: &HistoryData, t: Timestamp, p: &FormatProfile) -> String {
     let Some(env) = data.envelopes.get(&WALL) else {
         return "no data".to_owned();
@@ -694,7 +703,13 @@ fn at_cursor(data: &HistoryData, t: Timestamp, p: &FormatProfile) -> String {
     if let Some(c) = chart::column_at(env, data, t, None) {
         return power::watts(p, f64::from(c.last));
     }
-    match gaps::at(&env.gaps, t) {
+    let gap = gaps::at(&env.gaps, t);
+    // Review 585-window-1: a column without an estimate inside a not-read span of an input, shaded and counted as not
+    // read, is worded so here too.
+    if let Some(text) = legend::not_read_at(data, WALL, gap, t, p) {
+        return text;
+    }
+    match gap {
         Some(g) => format!(
             "no data ({} {}\u{2013}{}, {})",
             legend::gap_label(g.reason),
@@ -1319,5 +1334,60 @@ mod tests {
         );
         let none = plot_data(1, &grid(), (&answer, &[]), &d, &sources());
         assert!(none.not_read.is_empty());
+    }
+
+    /// The answer of [`a_missing_column_in_a_not_read_span_of_an_input_is_not_read`]'s inputs: the CPU power with no
+    /// sample from 0 to 60 s, `not_read` its spans, and the estimate's points at 0 and 60 s.
+    fn estimate_with_unread_input(not_read: perfy_wire::ui::SeriesNotRead) -> HistoryData {
+        let d = Derived {
+            points: vec![(0, 300.0), (60_000_000, 310.0)],
+            ..Derived::default()
+        };
+        let answer = SeriesData {
+            tier: Tier::Raw,
+            series: vec![SeriesEnvelope {
+                id: SeriesId(1),
+                columns: Vec::new(),
+                gaps: vec![Gap {
+                    from: at(0),
+                    to: at(60),
+                    reason: GapReason::Unknown,
+                }],
+            }],
+        };
+        plot_data(1, &grid(), (&answer, &[not_read]), &d, &sources())
+    }
+
+    /// Review 585-window-1: the power chart's value at the cursor inside a not-read span of the estimate reads "not
+    /// read", as its shading and its gap line say; outside it, in the same gap, "no data". Before, it read "no data"
+    /// in both.
+    #[test]
+    fn the_value_at_the_cursor_reads_not_read_inside_a_not_read_span_of_the_estimate() {
+        let data = estimate_with_unread_input(perfy_wire::ui::SeriesNotRead {
+            spans: vec![perfy_wire::timeline::NotReadSpan {
+                from: at(0),
+                to: at(30),
+                cause: perfy_wire::timeline::NotReadCause::Undecodable,
+            }],
+            left_out: 0,
+        });
+        let p = FormatProfile::day_first();
+        let (inside, outside) = (at_cursor(&data, at(15), &p), at_cursor(&data, at(45), &p));
+        assert!(
+            inside.starts_with("not read (the stored data do not decode, ")
+                && outside.starts_with("no data ("),
+            "{inside} / {outside}"
+        );
+    }
+
+    /// Review 585-tests-5: the estimate carries the count of older spans its inputs left out, so that its gap line
+    /// says it; before, the estimate's not-read part counted none.
+    #[test]
+    fn the_estimate_keeps_the_count_its_inputs_left_out() {
+        let data = estimate_with_unread_input(perfy_wire::ui::SeriesNotRead {
+            spans: Vec::new(),
+            left_out: 7,
+        });
+        assert_eq!(data.not_read.left_out_among([WALL]), 7);
     }
 }

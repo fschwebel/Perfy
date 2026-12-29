@@ -457,7 +457,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 app,
                 ((from, to), tier),
-                (&page_gaps, &page_not_read),
+                (&page_gaps, (&page_not_read.0, page_not_read.1)),
                 &profile,
             );
             // The charts keep the last answers while the collector is away (UIR-07, DEC-119).
@@ -535,7 +535,7 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                         pinned: pointer.pinned(&app.history),
                         held: pointer.placed,
                         gaps: &page_gaps,
-                        not_read: &page_not_read,
+                        not_read: (&page_not_read.0, page_not_read.1),
                         column,
                     };
                     let out = power::chart(ui, app, (i, count, number, charts), spec, &page);
@@ -719,9 +719,9 @@ pub fn show(ui: &mut egui::Ui, app: &mut App) {
                             (
                                 &gaps::chart_lacking(&infos, data, &page_gaps),
                                 &gaps::chart_not_read(&infos, data),
-                                data.not_read.left_out,
+                                gaps::chart_left_out(&infos, data),
                             ),
-                            (&page_gaps, &page_not_read),
+                            (&page_gaps, (&page_not_read.0, page_not_read.1)),
                             (from, to),
                             &profile,
                         );
@@ -1273,7 +1273,7 @@ mod tests {
         let s = |x: i64| data.from.micros() + x * 1_000_000;
         data.not_read = NotRead::one(
             info.id,
-            vec![(s(30), s(55)), (s(65), s(80))],
+            (vec![(s(30), s(55)), (s(65), s(80))], 0),
             (data.from, data.to),
         );
         let env = data.envelopes[&info.id].clone();

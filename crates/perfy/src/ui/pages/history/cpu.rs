@@ -343,13 +343,15 @@ impl CpuChart {
         }
         if let (Some((l, _)), Some(t)) = (drawn.hovered, hover) {
             // N4-UI-04: no value inside a gap of the logical processor's series, as "At cursor".
-            let gaps = self
-                .logical_id(l.lp)
+            let id = self.logical_id(l.lp);
+            let gaps = id
                 .and_then(|id| data.envelopes.get(&id))
                 .map_or(&[][..], |e| e.gaps.as_slice());
-            let value = strip.value_at(&l, data, t, gaps).map_or_else(
-                || "no data".to_owned(),
-                |v| with_unit(&view.profile.number(f64::from(v), 0), "%"),
+            let value = strip_value(
+                strip.value_at(&l, data, t, gaps),
+                (data, id, gaps),
+                t,
+                view.profile,
             );
             let text = format!(
                 "{}: {value} at {}",
@@ -862,6 +864,22 @@ fn column_touches_gap(data: &HistoryData, column: usize, gaps: &[Gap]) -> bool {
 /// Most columns a value stands for on either side of it ([`nearest_value`]).
 const MAX_REACH: usize = 64;
 
+/// The value text of the heat strip's hover for a logical processor at `t`: `value` (`Strip::value_at`) in percent;
+/// without one, "not read (...)" inside a not-read span of the processor's series `id` whose gap at `t` (in `gaps`) has
+/// no known cause, as its legend row's "At cursor" reads (`legend::not_read_at`, review 585-window-2), else "no data".
+fn strip_value(
+    value: Option<f32>,
+    (data, id, gaps): (&HistoryData, Option<SeriesId>, &[Gap]),
+    t: Timestamp,
+    profile: &FormatProfile,
+) -> String {
+    if let Some(v) = value {
+        return with_unit(&profile.number(f64::from(v), 0), "%");
+    }
+    id.and_then(|id| super::legend::not_read_at(data, id, super::gaps::at(gaps, t), t, profile))
+        .unwrap_or_else(|| "no data".to_owned())
+}
+
 /// The value of `row` (one per column, NaN without a sample) at column `col`, or of the nearest column with a value
 /// within the row's sample period: the median distance between neighbouring columns with values, at most
 /// [`MAX_REACH`]; the earlier one on a tie. A row of one value is read at its own column only (BC-2670).
@@ -998,6 +1016,33 @@ mod tests {
         assert_eq!(
             [at(9_500_000), at(10_000_000), at(10_600_000)],
             [None, None, None]
+        );
+    }
+
+    /// Review 585-window-2 (BC-3546): inside a not-read span of the logical processor's series, the heat strip's hover
+    /// reads "not read", as the series' "At cursor" does; elsewhere in a gap "no data", and a value as a percentage.
+    /// Before, it read "no data" inside the span too.
+    #[test]
+    fn the_hover_reads_not_read_inside_a_not_read_span() {
+        let (mut data, env, strip) = missed_tick();
+        let s = |k: i64| Timestamp::from_micros(k * 1_000_000);
+        data.not_read = super::super::NotRead::one(
+            SeriesId(1),
+            (vec![(s(9).micros(), s(10).micros())], 0),
+            (data.from, data.to),
+        );
+        let p = FormatProfile::day_first();
+        let hover = |t: Timestamp| {
+            let value = strip.value_at(&LP0, &data, t, &env.gaps);
+            strip_value(value, (&data, Some(SeriesId(1)), &env.gaps), t, &p)
+        };
+        let us = Timestamp::from_micros;
+        let (inside, gap, sampled) = (hover(us(9_500_000)), hover(us(10_600_000)), hover(s(20)));
+        assert!(
+            inside.starts_with("not read (the stored data do not decode, ")
+                && gap == "no data"
+                && sampled.ends_with('%'),
+            "{inside} / {gap} / {sampled}"
         );
     }
 

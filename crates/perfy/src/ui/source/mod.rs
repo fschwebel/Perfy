@@ -998,6 +998,74 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Server);
     }
 
+    /// Review 585-tests-2: a query asked in parts keeps the not-read spans of every part, in time order, and adds up the
+    /// parts' counts left out; a span that crosses the parts' boundary arrives in two halves, which the window's
+    /// `history::NotRead` joins into one. Before this test, no test set the spans of a query asked in parts.
+    #[test]
+    fn a_query_asked_in_parts_keeps_the_not_read_spans_of_every_part() {
+        use perfy_wire::timeline::{NotReadCause, NotReadSpan};
+        let hour = 3_600_000_000i64;
+        let from =
+            perfy_model::time::Timestamp::from_micros(1_790_000_000 * 1_000_000 / hour * hour);
+        let id = perfy_model::identity::SeriesId(4);
+        let query = SeriesQuery {
+            ids: vec![id],
+            from,
+            to: perfy_model::time::Timestamp::from_micros(from.micros() + 8784 * hour),
+            px: 8784,
+        };
+        let boundary = from.micros() + 8192 * hour;
+        let at = perfy_model::time::Timestamp::from_micros;
+        let span = |a: i64, b: i64| NotReadSpan {
+            from: at(a),
+            to: at(b),
+            cause: NotReadCause::Undecodable,
+        };
+        let (_, means) = query_means_in_parts(&query, |q| {
+            let (data, mut means) = part_answer(q, true)?;
+            let first = q.from == from;
+            means.not_read = vec![perfy_wire::ui::SeriesNotRead {
+                spans: if first {
+                    vec![
+                        span(from.micros(), from.micros() + hour),
+                        span(boundary - hour, boundary),
+                    ]
+                } else {
+                    vec![span(boundary, boundary + hour)]
+                },
+                left_out: if first { 3 } else { 4 },
+            }];
+            Ok((data, means))
+        })
+        .expect("joined");
+        let joined = means.not_read.first().expect("one entry per series");
+        let n =
+            crate::ui::pages::history::NotRead::of((query.from, query.to), [id], &means.not_read);
+        assert_eq!(
+            (
+                joined
+                    .spans
+                    .iter()
+                    .map(|s| (s.from.micros(), s.to.micros()))
+                    .collect::<Vec<_>>(),
+                joined.left_out,
+                n.of_series(id).to_vec(),
+            ),
+            (
+                vec![
+                    (from.micros(), from.micros() + hour),
+                    (boundary - hour, boundary),
+                    (boundary, boundary + hour)
+                ],
+                7,
+                vec![
+                    (from.micros(), from.micros() + hour),
+                    (boundary - hour, boundary + hour)
+                ],
+            )
+        );
+    }
+
     /// ADVICE-BG: the service's "being prepared" refusal is its own kind, not a lost connection or a busy
     /// service; the service's own time-out stays a busy reply (BUSY-1).
     #[test]

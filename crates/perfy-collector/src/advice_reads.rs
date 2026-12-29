@@ -222,14 +222,113 @@ pub(crate) const MAX_RUNS_PER_BLOCK: usize = 1_024;
 /// stretches do not fit in what is left gives its block's part of the range whole.
 pub(crate) const MAX_RUNS_PER_READ: usize = 4_096;
 
+/// Item 585 (review 585-correctness-1, BC-3546): the ticks rows of its group that one envelope's spans read at most
+/// ([`TickCut`]): past them, a raw block that does not decode or whose chunk was moved gives its whole extent, as before
+/// the cut. A chart of 31 days of 4 h blocks meets at most 186 blocks of a series; a damaged store holds a few.
+pub(crate) const MAX_TICK_ROWS: usize = 64;
+
+/// Item 585 (review 585-correctness-1, BC-3546): the cut of an envelope's spans of raw blocks to the time their group's
+/// ticks row holds ticks, so that a chart names as not read only the time the block stored samples in, and the time
+/// after the block's last tick (the PC off until its day's end, the block's extent running to midnight) stays a gap of
+/// its own cause, as on the Timeline (`timeline::StoredRead::left_out`, items 531 and 592).
+struct TickCut {
+    /// The join of the envelope's gaps (`QueryResult::gap_slack`), µs: each tick holds this much time after it, so that
+    /// ticks less than this apart make one stretch, and a hole that the query's gap parts join to their neighbour
+    /// joins it here too.
+    join: i64,
+    /// Ticks rows that may still be read ([`MAX_TICK_ROWS`]).
+    rows_left: usize,
+}
+
+impl TickCut {
+    /// The stretches of `[a, b)` (µs) in which the group's ticks row of the block of `group` starting at `start` holds
+    /// ticks, each tick holding [`TickCut::join`] after it, in time order and disjoint; `None` when its ticks are
+    /// unknown: the row is not found (it was moved to quarantine, or the block was compacted into another since), its
+    /// size cap refuses it, it does not decode, more than `max` stretches, or [`MAX_TICK_ROWS`] rows were read already.
+    /// BOUND: one row of at most `perfy_store::ticks::MAX_BLOB` bytes, decoded once, and at most `max` stretches.
+    fn stretches(
+        &mut self,
+        view: &StoreView,
+        (group, start): (perfy_model::frame::GroupId, Timestamp),
+        (a, b): (i64, i64),
+        max: usize,
+    ) -> Result<Option<Vec<(i64, i64)>>, ViewError> {
+        use perfy_store::relabel::RelabelError;
+        if a >= b || self.rows_left == 0 {
+            return Ok(None);
+        }
+        self.rows_left -= 1;
+        let blob = match view.ticks_row(group, start) {
+            Ok(Some((blob, _))) => blob,
+            Ok(None) | Err(ViewError::Relabel(RelabelError::Corrupt(_))) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Ok(ticks) = perfy_store::ticks::decode_ticks(&blob) else {
+            return Ok(None);
+        };
+        let join = self.join.max(1);
+        let mut out: Vec<(i64, i64)> = Vec::new();
+        for t in ticks.into_iter().map(Timestamp::micros) {
+            let (x, y) = (t.max(a), t.saturating_add(join).min(b));
+            if x >= y {
+                continue;
+            }
+            match out.last_mut() {
+                Some(last) if x <= last.1 => last.1 = last.1.max(y),
+                _ => {
+                    if out.len() >= max {
+                        return Ok(None);
+                    }
+                    out.push((x, y));
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Item 585 (review 585-robustness-1): the spans of the rows met in place (`corrupt`), for the check of an envelope's
+/// moved parts against them: sorted by start, with the greatest end so far, so that whether one of them covers a part
+/// is one binary search.
+#[derive(Default)]
+struct InPlace(Vec<(i64, i64)>);
+
+impl InPlace {
+    fn of(out: &[UnreadSpan]) -> InPlace {
+        let mut spans: Vec<(i64, i64)> = out.iter().map(|u| (u.from, u.to)).collect();
+        spans.sort_unstable();
+        let mut end = i64::MIN;
+        for s in &mut spans {
+            end = end.max(s.1);
+            s.1 = end;
+        }
+        InPlace(spans)
+    }
+
+    /// Whether a span that starts at or before `a` reaches `b`. The spans held all lie in one read's range, and the
+    /// ones that overlap come from one row's block and the day of its rollup row, so a part two of them cover only
+    /// together is not left out (review 584-tests-1 covers one row's span).
+    fn covers(&self, (a, b): (i64, i64)) -> bool {
+        let n = self.0.partition_point(|s| s.0 <= a);
+        n.checked_sub(1)
+            .and_then(|i| self.0.get(i))
+            .is_some_and(|s| b <= s.1)
+    }
+}
+
 /// [`unread_spans`], with the spans of the raw rows of `e` moved to quarantine that `moved` selects.
 ///
 /// Item 609: BOUND: the spans of `corrupt` (at most one per row), one span per moved block (two for an envelope) for
 /// at most [`MAX_MOVED_BLOCKS`] blocks, and at most [`MAX_RUNS_PER_READ`] stretches of moved chunks; or, for a range
 /// that meets more than [`MAX_MOVED_BLOCKS`] moved rows, the spans of `corrupt` and one span over the range
 /// ([`UnreadSpan::past_bound`]). Work:
-/// the ticks of `points` sorted once, one binary search per moved chunk, and one set lookup per span (an envelope's
-/// moved part is checked against the spans held, at most `corrupt` plus twice [`MAX_MOVED_BLOCKS`]). The job's
+/// the ticks of `points` sorted once, one binary search per moved chunk, and one set lookup per span. Item 585: an
+/// envelope's moved part is checked against the spans of `corrupt` by one binary search ([`InPlace`]), and whether a
+/// rolled-up day's buckets over it are a gap by one binary search of the result's gaps ([`gap_over`]); before (review
+/// 585-robustness-1), both were linear scans, up to `corrupt` plus twice [`MAX_MOVED_BLOCKS`] spans and every gap of
+/// the result for each moved block. An envelope's raw block that does not decode or whose chunk was moved is cut to its
+/// group's ticks ([`TickCut`]: at most [`MAX_TICK_ROWS`] ticks rows read, and its stretches within
+/// [`MAX_RUNS_PER_BLOCK`] per block and [`MAX_RUNS_PER_READ`] in all, as for the moved chunks of a raw read). The job's
 /// interrupt is checked at each moved block.
 fn spans(
     view: &StoreView,
@@ -242,11 +341,20 @@ fn spans(
     // Item 609 (BC-3710): the extents of the spans held, so that a span already held is found without checking every
     // span (a linear check made a read of S spans cost S^2 comparisons).
     let mut held: std::collections::HashSet<(i64, i64)> = std::collections::HashSet::new();
-    let envelope = matches!(moved, Moved::Envelope(_));
+    // Item 585: an envelope's spans of raw blocks are cut to their group's ticks.
+    let mut tick_cut = match moved {
+        Moved::Envelope(r) => Some(TickCut {
+            join: r.gap_slack().join_us,
+            rows_left: MAX_TICK_ROWS,
+        }),
+        Moved::Raw(_) | Moved::Block => None,
+    };
+    let mut runs_left = MAX_RUNS_PER_READ;
     // `[a, b)` (µs) of the block `[start, end)`, cut to the range; a span already held, or (an envelope's moved part)
-    // a part that a held span covers, is not added again.
+    // a part that a span of the rows met in place covers, is not added again.
     let add = |out: &mut Vec<UnreadSpan>,
                held: &mut std::collections::HashSet<(i64, i64)>,
+               in_place: Option<&InPlace>,
                (a, b): (i64, i64),
                (start, end): (Timestamp, Timestamp),
                cause: &Arc<str>,
@@ -255,11 +363,7 @@ fn spans(
         if a >= b {
             return;
         }
-        let covered = if envelope && quarantined {
-            out.iter().any(|u| u.from <= a && b <= u.to)
-        } else {
-            held.contains(&(a, b))
-        };
+        let covered = held.contains(&(a, b)) || in_place.is_some_and(|p| p.covers((a, b)));
         if !covered {
             held.insert((a, b));
             out.push(UnreadSpan {
@@ -290,15 +394,27 @@ fn spans(
             ),
             _ => (view.block_end(e.group, c.ts)?, "the block"),
         };
-        add(
-            &mut out,
-            &mut held,
-            (c.ts.micros(), end.micros()),
-            (c.ts, end),
-            &cause_of(what, c.ts, IN_PLACE, &c.reason),
-            false,
-        );
+        let cause = cause_of(what, c.ts, IN_PLACE, &c.reason);
+        let whole = (c.ts.micros(), end.micros());
+        // Item 585: an envelope's chunk that does not decode, over the time its group's ticks row holds ticks.
+        let parts = match c.origin {
+            Origin::RawChunk => ticks_of_block(
+                view,
+                (e.group, c.ts),
+                (&mut tick_cut, &mut runs_left),
+                whole,
+                (from, to),
+            )?,
+            _ => vec![whole],
+        };
+        for part in parts {
+            add(&mut out, &mut held, None, part, (c.ts, end), &cause, false);
+        }
     }
+    let in_place = match moved {
+        Moved::Envelope(_) => Some(InPlace::of(&out)),
+        Moved::Raw(_) | Moved::Block => None,
+    };
     // Item 529 (BC-977): a row the daily job or an upgrade's blob rewrite moved to quarantine is no longer read: its
     // chunk's ticks read as samples without a value, its ticks row's seconds as seconds without a tick.
     let rows = view.quarantined_blocks(e.group, e.id, from, to, MAX_MOVED_BLOCKS)?;
@@ -324,7 +440,6 @@ fn spans(
     }
     // Item 609 (BC-3710): the ticks of the caller's read, sorted once for every moved chunk.
     let mut ticks_read: Option<Vec<(i64, bool)>> = None;
-    let mut runs_left = MAX_RUNS_PER_READ;
     for (n, q) in rows.blocks.iter().enumerate() {
         #[cfg(test)]
         seam::on_moved_block(n);
@@ -335,9 +450,9 @@ fn spans(
         let block = (q.ts, q.end);
         let cause = cause_of("the block", q.ts, MOVED, &q.reason);
         match moved {
-            Moved::Block => add(&mut out, &mut held, (start, end), block, &cause, true),
+            Moved::Block => add(&mut out, &mut held, None, (start, end), block, &cause, true),
             Moved::Raw(_) if !q.chunk => {
-                add(&mut out, &mut held, (start, end), block, &cause, true)
+                add(&mut out, &mut held, None, (start, end), block, &cause, true)
             }
             Moved::Raw(points) => {
                 // Item 581 (BC-3571): the ticks the store wrote again since the move hold samples and are read.
@@ -362,18 +477,34 @@ fn spans(
                     Some(runs) => {
                         runs_left = runs_left.saturating_sub(runs.len());
                         for run in runs {
-                            add(&mut out, &mut held, run, block, &cause, true);
+                            add(&mut out, &mut held, None, run, block, &cause, true);
                         }
                     }
                     // Item 609 (BC-3710): past the bound, the block's part of the range whole, as before item 581.
-                    None => add(&mut out, &mut held, cut, block, &cause, true),
+                    None => add(&mut out, &mut held, None, cut, block, &cause, true),
                 }
             }
             Moved::Envelope(r) => {
                 // Item 584 (BC-977): where the query read raw data, the moved row reads as a gap, as the row left in
                 // place reads as one that does not decode.
-                let raw = (start.max(r.raw_from.micros()), end);
-                add(&mut out, &mut held, raw, block, &cause, true);
+                // Item 585: a moved chunk over the time its group's ticks row holds ticks; a moved ticks row leaves
+                // no tick known, and gives its block whole.
+                let parts = if q.chunk {
+                    ticks_of_block(
+                        view,
+                        (e.group, q.ts),
+                        (&mut tick_cut, &mut runs_left),
+                        (start, end),
+                        (from, to),
+                    )?
+                } else {
+                    vec![(start, end)]
+                };
+                let in_place = in_place.as_ref();
+                for &(a, b) in &parts {
+                    let raw = (a.max(r.raw_from.micros()), b);
+                    add(&mut out, &mut held, in_place, raw, block, &cause, true);
+                }
                 // A rolled-up day reads its stored rollup: written while the row decoded, it holds the block's samples
                 // (as for the row left in place); written once the row no longer decoded (the daily job's rollup step
                 // meets such a row, then the job moves it) or after the move, none of them, and its buckets over the
@@ -383,7 +514,10 @@ fn spans(
                     end.min(r.raw_from.micros()).min(to.micros()),
                 );
                 if rolled.0 < rolled.1 && gap_over(r, rolled) {
-                    add(&mut out, &mut held, rolled, block, &cause, true);
+                    for &(a, b) in &parts {
+                        let piece = (a.max(rolled.0), b.min(rolled.1));
+                        add(&mut out, &mut held, in_place, piece, block, &cause, true);
+                    }
                 }
             }
         }
@@ -420,10 +554,44 @@ pub(crate) mod seam {
 
 /// Item 584 (BC-977): whether one gap of `r` covers `[a, b)` (µs): on a rollup tier, every bucket of `[a, b)` holds no
 /// sample (or its day no stored rollup).
+///
+/// Item 585 (review 585-robustness-1): one binary search. The gaps are in time order without overlap (rollup gaps that
+/// touch are merged; raw-tier gaps touch only at a tick, perfy-store `query`), so the only gap that can hold `a` is the
+/// last one starting at or before it.
 fn gap_over(r: &QueryResult, (a, b): (i64, i64)) -> bool {
-    r.gaps
-        .iter()
-        .any(|g| g.from.micros() <= a && b <= g.to.micros())
+    let n = r.gaps.partition_point(|g| g.from.micros() <= a);
+    n.checked_sub(1)
+        .and_then(|i| r.gaps.get(i))
+        .is_some_and(|g| b <= g.to.micros())
+}
+
+/// Item 585 (review 585-correctness-1, BC-3546): the parts of `whole` (µs, the extent of the raw block of `group` that
+/// starts at `start`) that an envelope's span takes, cut to `[from, to)`: with a [`TickCut`] (an envelope's spans), the
+/// stretches in which the group's ticks row holds ticks ([`TickCut::stretches`], within what is left of
+/// [`MAX_RUNS_PER_READ`] and at most [`MAX_RUNS_PER_BLOCK`]); the part whole when those ticks are unknown or past the
+/// bounds, and without a [`TickCut`] (the other readers keep their own rules).
+fn ticks_of_block(
+    view: &StoreView,
+    (group, start): (perfy_model::frame::GroupId, Timestamp),
+    (tick_cut, runs_left): (&mut Option<TickCut>, &mut usize),
+    whole: (i64, i64),
+    (from, to): (Timestamp, Timestamp),
+) -> Result<Vec<(i64, i64)>, ViewError> {
+    let part = (whole.0.max(from.micros()), whole.1.min(to.micros()));
+    if part.0 >= part.1 {
+        return Ok(Vec::new());
+    }
+    let Some(cut) = tick_cut.as_mut() else {
+        return Ok(vec![part]);
+    };
+    let max = MAX_RUNS_PER_BLOCK.min(*runs_left);
+    Ok(match cut.stretches(view, (group, start), part, max)? {
+        Some(stretches) => {
+            *runs_left = runs_left.saturating_sub(stretches.len());
+            stretches
+        }
+        None => vec![part],
+    })
 }
 
 /// Item 609 (BC-3710): the ticks of `points` (µs) in time order, each once, with whether a read of it holds a value
@@ -566,6 +734,12 @@ pub(crate) fn query_known(
 /// Item 585 (BC-977): the spans of [`query_known`] for `result`, a query of `e` over `[from, to)` read another way: the
 /// chart replies of the UI pipe (`ipc::handlers::query_envelopes`), whose `QuerySeries` reads the raw tier through a
 /// connection's kept blocks. BOUND and work: [`spans`].
+///
+/// Review 585-correctness-1 (BC-3546): a raw block that does not decode in place, or whose chunk was moved to
+/// quarantine, gives the time its group's ticks row holds ticks ([`TickCut`]), not its whole extent, which runs to the
+/// next block's start or to its UTC day's end: the time after the block's last tick, with no tick stored, is a gap of
+/// its own cause. This holds for every reader of [`query_known`] (the readers of envelopes of item 557), which took the
+/// extent before.
 pub(crate) fn envelope_unread(
     view: &StoreView,
     e: &SeriesEntry,

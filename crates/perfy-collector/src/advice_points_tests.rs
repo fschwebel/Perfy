@@ -3639,3 +3639,180 @@ fn query_history_names_the_spans_not_read() {
         "{moved}"
     );
 }
+
+/// Review 585-correctness-1: the third day's 10:00, where the short block of [`short_block_store`] starts.
+const SHORT: i64 = T0 + 2 * DAY + 10 * H;
+/// Review 585-correctness-1: the short block's last tick, 30 min after its first.
+const SHORT_LAST: i64 = SHORT + 1_800;
+/// Review 585-correctness-1: the start of the stored block that holds the short block's ticks (the 4 h grid).
+const SHORT_BLOCK: i64 = T0 + 2 * DAY + 8 * H;
+
+/// Review 585-correctness-1: a store of `mem.commit` in a 1 s group with one tick a second from the third day's 10:00
+/// to 10:30 and from the fourth day's 00:00 to 00:10, both blocks sealed. The first block's extent runs to the third
+/// day's midnight (`relabel::block_end`: the next block starts the next day), 13.5 h after its last tick: the PC was
+/// off from 10:30 on.
+fn short_block_store(name: &str) -> Store {
+    let dir = TestDir::new(name);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).expect("data directory");
+    let db = data.join(crate::datadir::DB_FILE);
+    let mut w = Writer::new(
+        open(&db, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
+    );
+    crate::analytics::tests::no_flush(&w);
+    w.register_group(FAST, "1s", 1_000_000).expect("group");
+    let d = metrics::desc("mem.commit", EntityKey::memory(), "pdh-mem").expect("series");
+    let id = w.register_series(&d, FAST, ts(T0)).expect("register");
+    let ticks = (SHORT..=SHORT_LAST).chain(T0 + 3 * DAY..=T0 + 3 * DAY + 600);
+    for t in ticks {
+        w.accept(&GroupFrame {
+            group: FAST,
+            tick: ts(t),
+            samples: vec![(
+                id,
+                Sample {
+                    value: Some(8.0 * GIB),
+                    flags: SampleFlags::NONE,
+                },
+            )],
+        })
+        .expect("accept");
+    }
+    w.stage().expect("stage");
+    w.seal_due(ts(T0 + 3 * DAY + H)).expect("seal");
+    w.stage().expect("stage");
+    drop(w);
+    let store = Store { db, _dir: dir };
+    let e = store.entry("mem.commit", &EntityKey::memory());
+    let view = store.view();
+    assert_eq!(
+        view.block_end(e.group, ts(SHORT_BLOCK)).expect("block end"),
+        ts(T0 + 3 * DAY),
+        "the short block's extent runs to midnight"
+    );
+    store
+}
+
+/// Review 585-correctness-1 (BC-3546): a block that does not decode, whose PC was off from its last tick to the end of
+/// its extent, gives the chart replies a span over its ticks only (each tick holding the query's gap join, 60 s, after
+/// it); the hours after stay a gap of their own cause, as on the Timeline. Before, the span ran to the extent's end at
+/// midnight, and the window drew the hours of the PC off as not read.
+#[test]
+fn the_chart_replies_cut_a_block_that_does_not_decode_to_its_ticks() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = short_block_store("points-585-chart-short-block");
+    let mem = EntityKey::memory();
+    let range = (SHORT, SHORT + 2 * H);
+    let (data, coverage) = store.spoiled(("mem.commit", &mem, SHORT_BLOCK), |s| {
+        chart_replies(s, ("mem.commit", &mem), range, 720)
+    });
+    let want = (vec![(SHORT, SHORT_LAST + 60, NotReadCause::Undecodable)], 0);
+    assert_eq!(
+        (chart_spans(&data.not_read), chart_spans(&coverage.not_read)),
+        (want.clone(), want)
+    );
+}
+
+/// Review 585-correctness-1: the same block with its chunk moved to quarantine gives the same span, "moved to
+/// quarantine".
+#[test]
+fn the_chart_replies_cut_a_moved_chunk_to_its_ticks() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = short_block_store("points-585-chart-short-moved");
+    let mem = EntityKey::memory();
+    store.quarantine_chunk("mem.commit", &mem, SHORT_BLOCK);
+    let (data, _) = chart_replies(&store, ("mem.commit", &mem), (SHORT, SHORT + 2 * H), 720);
+    assert_eq!(
+        chart_spans(&data.not_read),
+        (vec![(SHORT, SHORT_LAST + 60, NotReadCause::Quarantined)], 0)
+    );
+}
+
+/// Review 585-correctness-1: with the group's ticks row of the block moved to quarantine, the block's ticks are
+/// unknown, and the span keeps the block's extent within the range, as before the cut.
+#[test]
+fn the_chart_replies_keep_the_extent_of_a_block_whose_ticks_are_unknown() {
+    use perfy_wire::timeline::NotReadCause;
+    let store = short_block_store("points-585-chart-short-ticks");
+    let mem = EntityKey::memory();
+    store.quarantine_ticks(FAST, ("mem.commit", &mem), SHORT_BLOCK);
+    let (data, _) = chart_replies(&store, ("mem.commit", &mem), (SHORT, SHORT + 2 * H), 720);
+    assert_eq!(
+        chart_spans(&data.not_read),
+        (vec![(SHORT, SHORT + 2 * H, NotReadCause::Quarantined)], 0)
+    );
+}
+
+/// Review 585-robustness-2 (AGENTS.md section 15): a store whose quarantine row in the range does not read (its reason
+/// is not UTF-8, as a damaged page can leave it) still answers both chart replies with the series' columns and gaps,
+/// without a span; before, the whole reply was refused with `Internal`, and every chart of Measurements lost its data.
+/// `query history` prints the history with a line saying that the spans could not be read.
+#[test]
+fn the_chart_replies_keep_their_data_when_the_spans_do_not_read() {
+    let store = Store::build("points-585-chart-bad-quarantine");
+    let mem = EntityKey::memory();
+    store.quarantine_chunk("mem.commit", &mem, T0 + 2 * DAY);
+    let (moved, _) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
+    assert_eq!(
+        chart_spans(&moved.not_read).0.len(),
+        1,
+        "the moved chunk's span"
+    );
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    conn.execute(
+        "UPDATE quarantine SET reason = CAST(x'FFFE' AS TEXT) WHERE origin = 'raw_chunk'",
+        [],
+    )
+    .expect("damage the quarantine row");
+    drop(conn);
+    let (data, coverage) = chart_replies(&store, ("mem.commit", &mem), RAW_RANGE, 2880);
+    let history = history_text(&store);
+    assert_eq!(
+        (
+            &data.data,
+            chart_spans(&data.not_read),
+            chart_spans(&coverage.not_read),
+            history.contains(
+                "not read: unknown, the spans whose stored data were not read could not be read"
+            ),
+        ),
+        (&moved.data, (Vec::new(), 0), (Vec::new(), 0), true),
+        "{history}"
+    );
+}
+
+/// Review 585-tests-3: the not-read form of `QuerySeries` read through a connection's kept blocks (the path of a pipe
+/// session) names the same span of a block that does not decode on a second request of the same range, after a
+/// request of the neighbouring block between them.
+#[test]
+fn the_chart_reply_names_a_block_that_does_not_decode_again_through_kept_blocks() {
+    let store = Store::build("points-585-chart-kept");
+    let mem = EntityKey::memory();
+    let block = T0 + 2 * DAY;
+    let e = store.entry("mem.commit", &mem);
+    let q = |(from, to): (i64, i64)| perfy_wire::ui::SeriesQuery {
+        ids: vec![e.id],
+        from: ts(from),
+        to: ts(to),
+        px: 480,
+    };
+    let spans = store.spoiled(("mem.commit", &mem, block), |s| {
+        let shared = std::sync::Arc::new(perfy_store::shared_open::SharedOpenBlock::new());
+        let mut kept =
+            perfy_store::kept_blocks::DecodedBlocks::new(crate::ipc::kept_reads::KEPT_BYTES);
+        let mut ask = |range| {
+            crate::ipc::handlers::query_series_not_read(&s.db, &shared, &q(range), Some(&mut kept))
+                .expect("QuerySeriesNotRead")
+        };
+        let first = ask((block, LAST));
+        let _neighbour = ask((LAST, END));
+        let again = ask((block, LAST));
+        (chart_spans(&first.not_read), chart_spans(&again.not_read))
+    });
+    let want = (
+        vec![(block, LAST, perfy_wire::timeline::NotReadCause::Undecodable)],
+        0,
+    );
+    assert_eq!(spans, (want.clone(), want));
+}

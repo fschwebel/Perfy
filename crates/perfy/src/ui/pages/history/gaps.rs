@@ -418,11 +418,14 @@ fn with_uncovered(counted: Vec<Interval>, (a, b): (i64, i64)) -> Vec<Interval> {
 /// the service, or past that bound here), saturated. The envelopes have gaps there, of the cause the store gives them;
 /// a chart draws the parts of no data (cause unknown) inside them as not read ([`split_not_read`]), not as time without
 /// data.
+///
+/// Review 585-window-3: the counts left out are kept per series ([`NotRead::left_out_among`]), so that a chart counts
+/// only those of the series whose spans it draws.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NotRead {
     spans: BTreeMap<SeriesId, Vec<(i64, i64)>>,
-    /// Spans the service left out past its bound, and those left out here.
-    pub left_out: u32,
+    /// Per series, the spans the service left out past its bound, and those left out here, saturated.
+    left_out: BTreeMap<SeriesId, u32>,
 }
 
 impl NotRead {
@@ -436,7 +439,7 @@ impl NotRead {
         let mut out = NotRead::default();
         let mut raw: BTreeMap<SeriesId, Vec<(i64, i64)>> = BTreeMap::new();
         for (id, n) in ids.into_iter().zip(not_read) {
-            out.left_out = out.left_out.saturating_add(n.left_out);
+            out.count_left_out(id, n.left_out);
             raw.entry(id)
                 .or_default()
                 .extend(n.spans.iter().map(|s| (s.from.micros(), s.to.micros())));
@@ -448,11 +451,40 @@ impl NotRead {
     }
 
     /// The not-read part of a derived series `id` of an answer over `range` (the power chart's estimate): `spans` in
-    /// µs, in any order.
-    pub fn one(id: SeriesId, spans: Vec<(i64, i64)>, range: (Timestamp, Timestamp)) -> NotRead {
+    /// µs, in any order, and `left_out`, the count left out of the series it is derived from (review 585-tests-5).
+    pub fn one(
+        id: SeriesId,
+        (spans, left_out): (Vec<(i64, i64)>, u32),
+        range: (Timestamp, Timestamp),
+    ) -> NotRead {
         let mut out = NotRead::default();
+        out.count_left_out(id, left_out);
         out.add(id, spans, range);
         out
+    }
+
+    /// Adds `n` to the count left out of `id`, saturated.
+    fn count_left_out(&mut self, id: SeriesId, n: u32) {
+        if n > 0 {
+            let count = self.left_out.entry(id).or_default();
+            *count = count.saturating_add(n);
+        }
+    }
+
+    /// Review 585-window-3: the count of older spans left out among the series `ids`: the largest of their counts. The
+    /// series of one chart or of the page's witnesses are sampled together, so the spans one leaves out lie mostly at
+    /// the times another leaves out; a sum would count the same time once per series (32 logical processors with 10
+    /// spans left out each at the same times are 10 spans, not 320).
+    pub fn left_out_among(&self, ids: impl IntoIterator<Item = SeriesId>) -> u32 {
+        ids.into_iter()
+            .filter_map(|id| self.left_out.get(&id).copied())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The largest count left out among every series ([`NotRead::left_out_among`]).
+    pub fn left_out_max(&self) -> u32 {
+        self.left_out.values().copied().max().unwrap_or(0)
     }
 
     /// Adds `spans` of `id`, cut to `range`, sorted, merged and bounded.
@@ -474,9 +506,7 @@ impl NotRead {
         if merged.len() > MAX_SERIES_NOT_READ {
             let over = merged.len() - MAX_SERIES_NOT_READ;
             merged.drain(..over);
-            self.left_out = self
-                .left_out
-                .saturating_add(u32::try_from(over).unwrap_or(u32::MAX));
+            self.count_left_out(id, u32::try_from(over).unwrap_or(u32::MAX));
         }
         if !merged.is_empty() {
             self.spans.insert(id, merged);
@@ -501,6 +531,10 @@ impl NotRead {
     }
 }
 
+/// Review 585-window-3: not-read spans of a chart or of the page (µs, in time order, merged) with the count of older
+/// spans left out among their series ([`NotRead::left_out_among`]).
+pub type Unread<'a> = (&'a [(i64, i64)], u32);
+
 /// Item 585: the union of the not-read spans of a chart's value series ([`value_series`]: not the limits drawn with
 /// them), hidden ones included, as a gap belongs to the time range: in time order, merged where they overlap or touch.
 pub fn chart_not_read(infos: &[&SeriesInfo], data: &HistoryData) -> Vec<(i64, i64)> {
@@ -522,12 +556,26 @@ pub fn chart_not_read(infos: &[&SeriesInfo], data: &HistoryData) -> Vec<(i64, i6
     out
 }
 
+/// Review 585-window-3: the count of older spans left out among a chart's value series ([`value_series`], those whose
+/// spans [`chart_not_read`] draws; not the limits drawn with them): [`NotRead::left_out_among`].
+pub fn chart_left_out(infos: &[&SeriesInfo], data: &HistoryData) -> u32 {
+    data.not_read
+        .left_out_among(value_series(infos).iter().map(|i| i.id))
+}
+
 /// Item 585: the union of the not-read spans of every series of `answers`, in time order, merged where they overlap or
-/// touch: what the page's gaps of no data, where every witness lacks data, count as not read.
-pub fn all_not_read<'a>(answers: impl IntoIterator<Item = &'a HistoryData>) -> Vec<(i64, i64)> {
+/// touch: what the page's gaps of no data, where every witness lacks data, count as not read; review 585-window-3: with
+/// the largest count of older spans left out among those series ([`NotRead::left_out_max`]).
+pub fn all_not_read<'a>(
+    answers: impl IntoIterator<Item = &'a HistoryData>,
+) -> (Vec<(i64, i64)>, u32) {
+    let mut left_out = 0u32;
     let mut all: Vec<(i64, i64)> = answers
         .into_iter()
-        .flat_map(|d| d.not_read.spans.values().flatten().copied())
+        .flat_map(|d| {
+            left_out = left_out.max(d.not_read.left_out_max());
+            d.not_read.spans.values().flatten().copied()
+        })
         .collect();
     all.sort_unstable();
     let mut out: Vec<(i64, i64)> = Vec::with_capacity(all.len());
@@ -537,13 +585,15 @@ pub fn all_not_read<'a>(answers: impl IntoIterator<Item = &'a HistoryData>) -> V
             _ => out.push((a, b)),
         }
     }
-    out
+    (out, left_out)
 }
 
 /// Item 585 (BC-3546): `gaps` (sorted and merged) with the parts of no data (cause unknown) inside `unread` (in time
 /// order without overlap) taken out, and those parts, merged: a chart draws them as not read. A gap of a known cause
-/// (sleep, the service stopped, a crash, a full disk, a clock change) keeps its part inside a not-read span, as that
-/// cause, not the stored data, says why the time has no data. Each gap finds the spans that meet it by bisection.
+/// (sleep, recording stopped, a full disk, a clock change) keeps its part inside a not-read span, as that cause, not the
+/// stored data, says why the time has no data. The service sends a stop of the service and a crash as gaps of unknown
+/// cause (`ipc::handlers::gap_reason` in perfy-collector), so such time inside a span is drawn as not read. Each gap
+/// finds the spans that meet it by bisection.
 pub fn split_not_read(
     gaps: &[Interval],
     unread: &[(i64, i64)],
@@ -1288,13 +1338,13 @@ mod tests {
                 n.of_series(SeriesId(1)),
                 n.of_series(SeriesId(2)),
                 n.of_series(SeriesId(3)),
-                n.left_out
+                (n.left_out_among([SeriesId(1)]), n.left_out_max())
             ),
             (
                 &[(0, s(5)), (s(50), s(80))][..],
                 &[(0, s(100))][..],
                 &[][..],
-                u32::MAX
+                (2, u32::MAX)
             )
         );
         let many: Vec<_> = (0..300).map(|i| span(s(i) / 4, s(i) / 4 + 100)).collect();
@@ -1302,7 +1352,7 @@ mod tests {
         assert_eq!(
             (
                 n.of_series(SeriesId(1)).len(),
-                n.left_out,
+                n.left_out_among([SeriesId(1)]),
                 n.of_series(SeriesId(1)).first().copied()
             ),
             (256, 44, Some((s(44) / 4, s(44) / 4 + 100)))
@@ -1355,23 +1405,55 @@ mod tests {
             (1, vec![gap(40, 60, GapReason::Unknown)]),
             (2, vec![gap(40, 60, GapReason::Unknown)]),
         ]);
-        data.not_read = NotRead::one(SeriesId(1), vec![(s(40), s(60))], (data.from, data.to));
+        data.not_read = NotRead::one(SeriesId(1), (vec![(s(40), s(60))], 0), (data.from, data.to));
         assert_eq!(
             chart_shading(&[&tctl, &htc], &data),
             (Vec::new(), vec![(s(40), s(60))])
         );
-        data.not_read = NotRead::one(SeriesId(2), vec![(s(40), s(60))], (data.from, data.to));
+        data.not_read = NotRead::one(SeriesId(2), (vec![(s(40), s(60))], 0), (data.from, data.to));
         assert_eq!(
             chart_shading(&[&tctl, &htc], &data),
             (vec![(s(40), s(60), GapReason::Unknown)], Vec::new())
         );
-        data.not_read = NotRead::one(SeriesId(1), vec![(s(40), s(60))], (data.from, data.to));
+        data.not_read = NotRead::one(SeriesId(1), (vec![(s(40), s(60))], 0), (data.from, data.to));
         for env in data.envelopes.values_mut() {
             env.columns.clear();
         }
         assert_eq!(
             chart_shading(&[&tctl, &htc], &data),
             (Vec::new(), vec![(s(40), s(60))])
+        );
+    }
+
+    /// Review 585-window-3 and 585-tests-5: a chart's count of older spans left out is that of its value series, the
+    /// largest of them: a limit's count, whose spans the chart draws only when it holds nothing but limits, is not said
+    /// beside a value series, and two value series that left out spans at the same times count them once, not once per
+    /// series. Before, every series' count of the answer was added up.
+    #[test]
+    fn a_charts_count_left_out_is_the_largest_of_its_value_series() {
+        let (tctl, other, htc) = (
+            rmsdk(1, "cpu.tctl"),
+            rmsdk(3, "cpu.tctl"),
+            rmsdk(2, "cpu.htc.limit"),
+        );
+        let mut data = answer(&[(1, Vec::new()), (2, Vec::new()), (3, Vec::new())]);
+        data.not_read = NotRead::of(
+            (data.from, data.to),
+            [SeriesId(1), SeriesId(2), SeriesId(3)],
+            &[
+                not_read(Vec::new(), 10),
+                not_read(Vec::new(), 40),
+                not_read(Vec::new(), 10),
+            ],
+        );
+        assert_eq!(
+            (
+                chart_left_out(&[&tctl, &htc], &data),
+                chart_left_out(&[&tctl, &other, &htc], &data),
+                chart_left_out(&[&htc], &data),
+            ),
+            (10, 10, 40),
+            "a chart of nothing but limits draws and counts the limits' spans"
         );
     }
 }

@@ -558,17 +558,30 @@ v11 (`proto_version` 11, item 585, BC-3546, BC-977): two read-only requests, ans
 - The spans of a series are the parts of the range whose stored data the query did not read, as
   `advice_reads::query_known` gives them to Advice's readers (`advice_reads::envelope_unread`): the stored rows the
   query could not decode (`QueryResult::corrupt`: a rollup row of a day, or a sealed block read for a day without
-  one), each over its whole row (a block's extent, or the day of a rollup row), and the raw rows moved to quarantine
-  (item 529) within the part of the range the query read from raw data (`QueryResult::raw_from` on, item 584), plus
-  those of a rolled-up day whose rollup holds none of their samples (every bucket over the block a gap); a raw row
-  moved after its day's rollup was written, which the query reads from that rollup, gives none. More than 64 moved rows
-  in the range give one span over the whole range (item 609). The query returns that data as gaps, whose parts and
-  causes stay as they are: the spans are sent beside them, not instead of them. Spans that overlap or touch are
-  merged, cut to the query's range, sent in time order, the newest 256 per series kept and the rest counted
-  (`timeline_wire::not_read_spans_at_most`).
-- Cost: for each series, the spans of its corrupt rows (one block end each) and one bounded read of its quarantine
-  rows in the range (`StoreView::quarantined_blocks`, at most 64 rows, through its index), on top of the query; no
-  other read of the series' data. On a store without damaged or moved rows the spans are empty.
+  one), a rollup row over its day and a raw block over its extent, and the raw rows moved to quarantine (item 529)
+  within the part of the range the query read from raw data (`QueryResult::raw_from` on, item 584), plus those of a
+  rolled-up day whose rollup holds none of their samples (every bucket over the block a gap); a raw row moved after
+  its day's rollup was written, which the query reads from that rollup, gives none. A raw block whose chunk does not
+  decode or was moved is cut to the time its group's ticks row holds ticks, each tick holding the join of the
+  envelope's gaps after it (`QueryResult::gap_slack`, at least 60 s), as the Timeline cuts its spans to the ticks of
+  their block (items 531 and 592): a block's extent runs to the next block's start or to its UTC day's end, so a
+  block after which the PC was off until midnight would otherwise name those hours as not read, while they are a gap
+  of their own cause (review 585-correctness-1). The block keeps its extent when its ticks are unknown: its ticks row
+  was moved, does not decode or is not found, more than 64 ticks rows were read for the series, or its ticks give more
+  than 1,024 stretches (4,096 for the series). More than 1,024 moved rows in the range
+  (`advice_reads::MAX_MOVED_BLOCKS`) give one span over the whole range (item 609). The query returns that data as
+  gaps, whose parts and causes stay as they are: the spans are sent beside them, not instead of them. Spans that
+  overlap or touch are merged, cut to the query's range, sent in time order, the newest 256 per series kept and the
+  rest counted (`timeline_wire::not_read_spans_at_most`). When the spans cannot be read (a quarantine row or a block
+  end that does not read), the series' entry holds no span, and the reply keeps its columns and gaps, as before
+  protocol 11 (review 585-robustness-2); a job interrupt still ends the request.
+- Cost: for each series, on top of the query, the spans of its corrupt rows (one block end each), one bounded read of
+  its quarantine rows in the range (`StoreView::quarantined_blocks`, at most 1,024 rows, through its index), for each
+  raw block that does not decode or whose chunk was moved one read of its group's ticks row (at most 64 rows of at
+  most 8 478 744 bytes per series, each decoded once), and for each moved row two binary searches (against the spans
+  of the rows met in place, and in the result's gaps for a rolled-up day); no other read of the series' data. On a
+  store without damaged or moved rows the spans are empty, and the added work is one indexed quarantine read per
+  series that returns no row. The time this adds to a chart reply was not measured (2026-12-29).
 - Each part: the query's range (`from` < `to`, timestamps), then one entry per envelope, in the reply's order: its
   spans (list ≤ 256 of `from` < `to` within the range, in time order without overlap, with the cause of v10: 1 a
   stored row that does not decode, 2 one moved to quarantine) and their count left out (u32, above 0 only with 256

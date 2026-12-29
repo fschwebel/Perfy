@@ -71,13 +71,14 @@ fn text(profile: &FormatProfile, at: Option<Timestamp>, range: (Timestamp, Times
 
 /// The text of the gaps cell: the page's gaps per cause over `(from, to)` (`legend::gap_summary`), their parts of no
 /// data inside the not-read spans `not_read` of the same series counted as "not read" (item 585,
-/// `legend::chart_gap_text`), else [`NO_GAPS`].
+/// `legend::chart_gap_text`), with the count of older spans those series left out, `left_out` (review
+/// 585-window-3), else [`NO_GAPS`].
 pub(super) fn gaps_text(
     profile: &FormatProfile,
-    (page, not_read): (&[Interval], &[(i64, i64)]),
+    (page, (not_read, left_out)): (&[Interval], super::gaps::Unread<'_>),
     (from, to): (Timestamp, Timestamp),
 ) -> String {
-    legend::chart_gap_text(page, (not_read, 0), (from, to), profile)
+    legend::chart_gap_text(page, (not_read, left_out), (from, to), profile)
         .unwrap_or_else(|| NO_GAPS.to_owned())
 }
 
@@ -147,7 +148,7 @@ pub(super) fn show(
     ui: &mut egui::Ui,
     app: &mut App,
     (range, tier): ((Timestamp, Timestamp), Tier),
-    page_gaps: (&[Interval], &[(i64, i64)]),
+    page_gaps: (&[Interval], super::gaps::Unread<'_>),
     profile: &FormatProfile,
 ) {
     let at = app.history.readout_second(range);
@@ -239,19 +240,38 @@ mod tests {
         let p = FormatProfile::day_first();
         let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
         let range = (t(0), t(100));
-        assert_eq!(gaps_text(&p, (&[], &[]), range), NO_GAPS);
+        assert_eq!(gaps_text(&p, (&[], (&[], 0)), range), NO_GAPS);
         let sleep = (t(10).micros(), t(20).micros(), GapReason::Suspend);
         assert_eq!(
-            gaps_text(&p, (&[sleep], &[]), range),
+            gaps_text(&p, (&[sleep], (&[], 0)), range),
             "Gaps in range: 1 sleep (10\u{a0}s)"
         );
         let outside = (t(200).micros(), t(300).micros(), GapReason::Suspend);
-        assert_eq!(gaps_text(&p, (&[outside], &[]), range), NO_GAPS);
+        assert_eq!(gaps_text(&p, (&[outside], (&[], 0)), range), NO_GAPS);
         // Item 585: the no data of the page's witnesses inside their not-read spans is counted as not read.
         let hole = (t(30).micros(), t(40).micros(), GapReason::Unknown);
         assert_eq!(
-            gaps_text(&p, (&[hole], &[(t(30).micros(), t(40).micros())]), range),
+            gaps_text(
+                &p,
+                (&[hole], (&[(t(30).micros(), t(40).micros())], 0)),
+                range
+            ),
             "Gaps in range: 1 not read (10\u{a0}s)"
+        );
+    }
+
+    /// Review 585-window-3: the gaps cell says how many older spans not read the page's witnesses left out past the
+    /// bound, so that the no data they are counted as is not taken for time without data; before, the status line
+    /// passed none on.
+    #[test]
+    fn the_gaps_cell_names_the_spans_not_read_left_out() {
+        let p = FormatProfile::day_first();
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let hole = (t(30).micros(), t(40).micros(), GapReason::Unknown);
+        assert_eq!(
+            gaps_text(&p, (&[hole], (&[], 3)), (t(0), t(100))),
+            "Gaps in range: 1 no data (10\u{a0}s). 3 older spans not read are counted as no data: choose a shorter \
+             range to see them"
         );
     }
 }

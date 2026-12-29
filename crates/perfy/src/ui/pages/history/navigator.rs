@@ -284,7 +284,12 @@ impl Navigator {
                     px: round.px,
                     tier: data.tier,
                     envelopes: data.series.iter().map(|e| (e.id, e.clone())).collect(),
-                    not_read: Default::default(),
+                    // Review 585-correctness-3: the strip draws the witnesses' time not read as the charts do.
+                    not_read: super::NotRead::of(
+                        (round.from, round.to),
+                        data.series.iter().map(|e| e.id),
+                        &means.not_read,
+                    ),
                 },
                 loads: column_loads(data, means, &self.weights),
             }),
@@ -583,8 +588,9 @@ pub(super) fn page_gaps(state: &HistoryState) -> Option<Vec<gaps::Interval>> {
 }
 
 /// Item 585: the not-read spans of the witness series in the answer [`page_gaps`] reads (`gaps::all_not_read`): the
-/// status line counts the page's gaps of no data inside them as not read. `None` when [`page_gaps`] is.
-pub(super) fn page_not_read(state: &HistoryState) -> Option<Vec<(i64, i64)>> {
+/// status line counts the page's gaps of no data inside them as not read; review 585-window-3: with the largest count
+/// of older spans those series left out. `None` when [`page_gaps`] is.
+pub(super) fn page_not_read(state: &HistoryState) -> Option<(Vec<(i64, i64)>, u32)> {
     match &state.nav.page.answer {
         Some(Ok(data)) => Some(gaps::all_not_read([data])),
         _ => None,
@@ -805,7 +811,9 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
         let marks = egui::Rect::from_min_max(egui::pos2(outer.left(), bars.bottom()), outer.max);
         paint_marks(ui, (track, marks), (lo, hi), &font, &app.profile);
         paint_bars(ui, track, answer, x_of);
-        gaps::paint_all(ui, track, &lacking(data), x_of);
+        let (missing, unread) = lacking(data);
+        gaps::paint_all(ui, track, &missing, x_of);
+        gaps::paint_not_read(ui, track, &unread, x_of);
         if let Some(brush) = brush {
             paint_brush(ui, (bars, track), (x_of(brush.0), x_of(brush.1)));
         }
@@ -828,15 +836,32 @@ pub(super) fn show(ui: &mut egui::Ui, app: &App) -> Option<ViewChange> {
 }
 
 /// The intervals of the navigator's answer without data: the gaps of its series by cause, and the span before its
-/// first sample; an interval that several processors' series share is listed once (#186).
-fn lacking(data: &HistoryData) -> Vec<gaps::Interval> {
+/// first sample; an interval that several processors' series share is listed once (#186). Review 585-correctness-3:
+/// a series' parts of no data (cause unknown) inside its own not-read spans are taken out of them
+/// (`gaps::split_not_read`) and returned apart, in time order and merged, for the strip to draw in the not-read grey
+/// as the charts above it do.
+fn lacking(data: &HistoryData) -> (Vec<gaps::Interval>, Vec<(i64, i64)>) {
     let mut out: Vec<gaps::Interval> = Vec::new();
-    for i in data.envelopes.values().flat_map(|e| gaps::lacking(e, data)) {
-        if !out.contains(&i) {
-            out.push(i);
+    let mut unread: Vec<(i64, i64)> = Vec::new();
+    for e in data.envelopes.values() {
+        let (kept, read) =
+            gaps::split_not_read(&gaps::lacking(e, data), data.not_read.of_series(e.id));
+        for i in kept {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        unread.extend(read);
+    }
+    unread.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(unread.len());
+    for (a, b) in unread {
+        match merged.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => merged.push((a, b)),
         }
     }
-    out
+    (out, merged)
 }
 
 /// Paints the machine's Load per column from the bottom of `track` ([`column_loads`]): the column maximum as a light
@@ -1413,6 +1438,45 @@ mod tests {
         assert_eq!(
             due_at(&mut nav, t(1 + REFRESH_S), ON),
             Some(first_look_back(t(1 + REFRESH_S)))
+        );
+    }
+
+    /// Review 585-correctness-3 (BC-3546): the strip of the overview takes the not-read spans of its answer, and draws
+    /// a witness's gap of unknown cause inside one in the not-read grey, as the charts above it, not as no data. Before,
+    /// the overview's answer dropped them, and the strip drew that time as no data.
+    #[test]
+    fn the_strip_draws_the_witnesses_time_not_read_as_not_read() {
+        use perfy_wire::timeline::{NotReadCause, NotReadSpan};
+        use perfy_wire::ui::{Gap, GapReason, SeriesNotRead};
+        let mut nav = Navigator::default();
+        ask(&mut nav, t(0), ON, &answered()).expect("the first look back");
+        let round = due_at(&mut nav, t(0), ON).expect("the span found");
+        let mid =
+            Timestamp::from_micros(round.from.micros() + round.to.micros_since(round.from) / 2);
+        let (mut env, means) = series_of(1, &[(0, 0.5, 1.0)]);
+        env.gaps = vec![Gap {
+            from: mid,
+            to: round.to,
+            reason: GapReason::Unknown,
+        }];
+        let (data, mut column_means) = answer_of(vec![(env, means)]);
+        column_means.not_read = vec![SeriesNotRead {
+            spans: vec![NotReadSpan {
+                from: mid,
+                to: round.to,
+                cause: NotReadCause::Undecodable,
+            }],
+            left_out: 0,
+        }];
+        nav.sent(7, round, t(0), ON);
+        assert!(nav.accept(7, &Ok((data, column_means))));
+        let Some(Ok(answer)) = &nav.answer else {
+            panic!("drawn: {:?}", nav.answer.is_some());
+        };
+        let (missing, unread) = lacking(&answer.data);
+        assert_eq!(
+            (missing, unread),
+            (Vec::new(), vec![(mid.micros(), round.to.micros())])
         );
     }
 

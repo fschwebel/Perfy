@@ -875,9 +875,12 @@ fn d17_takes_a_free_space_block_that_does_not_decode_as_not_read() {
         "{:?}",
         d17.missing
     );
+    // Review 585-correctness-1: the block's time within the 24 h where its group's ticks row holds ticks, each tick
+    // holding the query's gap join (150 s for the minute group) after it: the fill reading's tick at 12:00 (150 s) and
+    // the free space's ticks from 20:00 to midnight (14,400 s). Before, the block's whole part of the 24 h, 43,200 s.
     assert!(
         inputs.contains(
-            "(free space of the disks over the last 24 h): 0 drives; 43200 s not read, left out"
+            "(free space of the disks over the last 24 h): 0 drives; 14550 s not read, left out"
         ),
         "{inputs}"
     );
