@@ -44,14 +44,18 @@ fn keys(conn: &Connection) -> Vec<(&'static str, Vec<String>, Vec<String>)> {
         .collect()
 }
 
+/// Every entry compared with its record.
+const ALL: Compared = Compared {
+    from: i64::MIN,
+    until: i64::MIN,
+};
+
 /// The check of the whole of every table on `day`, without a deadline.
 fn check(conn: &Connection, state: &mut KeyCheck, day: i64) -> (bool, KeyRepairs) {
     let mut report = KeyRepairs::default();
-    let all = Compared {
-        from: i64::MIN,
-        until: i64::MIN,
-    };
-    let done = state.run(conn, day, all, &Deadline::none(), &mut report);
+    let done = state
+        .run(conn, day, ALL, false, &Deadline::none(), &mut report)
+        .expect("check");
     (done, report)
 }
 
@@ -62,42 +66,90 @@ fn chunk(store: &Store, series: i64, start: i64) -> i64 {
     ))
 }
 
-/// A store whose series 2 is even and has a chunk in the last block (28 h) while series 3 has none at all, so that
-/// bit 0 of a copy of that chunk's series gives a key that no other row has, that fits its place in the index, and
-/// whose group has ticks at that start.
-fn ambiguous(name: &str) -> (Store, i64) {
-    let store = store(name, false);
-    rusqlite::Connection::open(store.db())
-        .expect("open")
-        .execute("DELETE FROM raw_chunk WHERE series = 3", [])
-        .expect("delete");
-    let id = chunk(&store, 2, BASE + 28 * HOUR);
-    (store, id)
+/// The newest block of the stores of `key_damage_tests`.
+const NEWEST: i64 = BASE + 2 * DAY + 4 * HOUR;
+
+/// The last series with chunks (a label series), and the bit of it that gives a series without any (15), whose group has
+/// ticks at every start: no other row has the changed key, and it fits the place of the newest chunk's entry, the last one
+/// of the index.
+const LAST: i64 = 11;
+const SILENT: u32 = 2;
+
+fn refused(table: &'static str, why: &str, days: i64) -> KeyRepairs {
+    KeyRepairs {
+        refused: vec![Refused {
+            table,
+            why: why.to_owned(),
+            days,
+        }],
+        ..KeyRepairs::default()
+    }
 }
 
-/// A changed series for which nothing tells which copy is right (the group's only other series has no chunk there) is
-/// left as it is, whichever copy was changed, and named as not proven.
+/// Finding keyrepair-1 (BC-3963): the series of a series' newest chunk changed in either copy to one that has no chunk.
+/// Nothing tells which copy is right, whatever is sealed before the check: the next block of the series stands before the
+/// changed entry, so that the record's key is out of its place, and it is the right one. The table is left as it is and
+/// named.
 #[test]
-fn a_key_that_nothing_proves_is_left_as_it_is() {
-    let outcomes: Vec<_> = [("raw_chunk", 1), (index_of("raw_chunk"), 0)]
-        .into_iter()
-        .map(|(btree, column)| {
-            let (store, id) = ambiguous("key-repair-ambiguous");
-            flip_key_bit(&store.db(), btree, id, column, KeyPart::Value, 0);
-            let w = resumed(&store.db()).expect("writer");
+fn a_key_that_nothing_proves_is_left_whatever_was_sealed_after_the_damage() {
+    let store = store("key-repair-ambiguous", false);
+    let id = chunk(&store, LAST, NEWEST);
+    let mut outcomes = Vec::new();
+    for (btree, column) in [("raw_chunk", 1), (index_of("raw_chunk"), 0)] {
+        for seals in [0, 1, 3] {
+            let copy = TestDir::new("key-repair-ambiguous-copy");
+            let path = copy.join("perfy.db");
+            std::fs::copy(store.db(), &path).expect("copy");
+            assert!(flip_key_bit(
+                &path,
+                btree,
+                id,
+                column,
+                KeyPart::Value,
+                SILENT
+            ));
+            let mut w = resumed(&path).expect("writer");
+            store.seal_more(&mut w, seals);
             let before = keys(w.connection());
             let (_, report) = check(w.connection(), &mut KeyCheck::default(), BASE);
-            (report, keys(w.connection()) == before)
-        })
-        .collect();
-    let left = KeyRepairs {
-        repaired: Vec::new(),
-        refused: vec![(
-            "raw_chunk",
-            "which copy of a key is right is not proven".to_owned(),
-        )],
-    };
-    assert_eq!(outcomes, vec![(left, true); 2]);
+            outcomes.push((report, keys(w.connection()) == before));
+        }
+    }
+    assert_eq!(
+        outcomes,
+        vec![(refused("raw_chunk", NOT_PROVEN, REST_DAYS), true); 6]
+    );
+}
+
+/// Finding keyrepair-3: a start changed in an entry misleads the searches of the blocks sealed after it, whose sound
+/// entries then stand out of their places. The key is still repaired, and the rebuilt index is sound.
+#[test]
+fn a_damaged_entry_is_repaired_after_it_misled_the_blocks_sealed_after_it() {
+    let store = store("key-repair-misled", false);
+    let path = store.db();
+    let id = chunk(&store, 2, NEWEST);
+    flip_key_bit(&path, index_of("raw_chunk"), id, 1, KeyPart::Value, 40);
+    let mut w = resumed(&path).expect("writer");
+    store.seal_more(&mut w, 3);
+    let (_, report) = check(w.connection(), &mut KeyCheck::default(), BASE);
+    let sound: String = w
+        .connection()
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .expect("check");
+    assert_eq!(
+        (report, sound),
+        (
+            KeyRepairs {
+                repaired: vec![Repaired {
+                    table: "raw_chunk",
+                    entries: vec![id],
+                    records: Vec::new()
+                }],
+                ..KeyRepairs::default()
+            },
+            "ok".to_owned()
+        )
+    );
 }
 
 /// Two damages in one table: a chunk's start in its entry, whose record is proven right, and the series of another
@@ -105,10 +157,11 @@ fn a_key_that_nothing_proves_is_left_as_it_is() {
 /// as it is; the other table's damage is repaired.
 #[test]
 fn a_table_with_one_key_not_proven_is_left_and_the_others_are_repaired() {
-    let (store, id) = ambiguous("key-repair-two");
+    let store = store("key-repair-two", false);
+    let id = chunk(&store, LAST, NEWEST);
     let path = store.db();
     let index = index_of("raw_chunk");
-    flip_key_bit(&path, "raw_chunk", id, 1, KeyPart::Value, 0);
+    flip_key_bit(&path, "raw_chunk", id, 1, KeyPart::Value, SILENT);
     let other = chunk(&store, 1, BASE + 4 * HOUR);
     flip_key_bit(&path, index, other, 1, KeyPart::Value, 20);
     let ticks = store.id(&format!(
@@ -182,37 +235,202 @@ fn damaged(name: &str) -> (Store, std::path::PathBuf) {
     (store, path)
 }
 
-/// A full disk, or a statement that is stopped, in the middle of a repair (after the rebuild of the index, which holds the
-/// damaged key then): the transaction rolls back, every key is as before, the table is named, and the check goes on. The
-/// day's check does not try again; the next day's repairs it.
+/// One call of the check on `day` with what it meets after the rebuild of the index: its result (the error's code), its
+/// report, and whether it left the keys as they were, outside a transaction.
+fn check_meeting(
+    conn: &Connection,
+    state: &mut KeyCheck,
+    day: i64,
+    mid: Mid,
+) -> (Result<bool, Option<ErrorCode>>, KeyRepairs, bool) {
+    let before = keys(conn);
+    let mut report = KeyRepairs::default();
+    MID.with(|m| m.set(mid));
+    let result = state
+        .run(conn, day, ALL, false, &Deadline::none(), &mut report)
+        .map_err(|e| e.sqlite_error_code());
+    MID.with(|m| m.set(Mid::Nothing));
+    (result, report, keys(conn) == before && conn.is_autocommit())
+}
+
+/// Finding operation-5: a full disk in the middle of a repair (after the rebuild of the index, which holds the damaged key
+/// then) changes nothing and ends the job's pass, so that the steps wait; the next pass repairs. A disk that stays full
+/// lets the steps go on after five tries, and the next UTC day's check tries again.
 #[test]
-fn a_repair_that_fails_in_the_middle_changes_nothing_and_is_tried_the_next_day() {
+fn a_full_disk_does_not_use_up_the_days_repair() {
     let (_store, path) = damaged("key-repair-full");
+    let full = Mid::Fail(rusqlite::ffi::SQLITE_FULL);
     let w = resumed(&path).expect("writer");
     let conn = w.connection();
-    let before = keys(conn);
     let mut state = KeyCheck::default();
-    let mut failed = Vec::new();
-    for (day, code) in [
-        (0, rusqlite::ffi::SQLITE_FULL),
-        (1, rusqlite::ffi::SQLITE_INTERRUPT),
-    ] {
-        FAIL_MID.with(|c| c.set(Some(code)));
-        let (done, report) = check(conn, &mut state, BASE + day * DAY);
-        FAIL_MID.with(|c| c.set(None));
-        let (_, again) = check(conn, &mut state, BASE + day * DAY);
-        failed.push((
-            done,
-            report.refused.len(),
-            again.is_empty(),
-            keys(conn) == before,
-            conn.is_autocommit(),
-        ));
-    }
-    let (_, report) = check(conn, &mut state, BASE + 2 * DAY);
+    let passes: Vec<_> = (0..=TRIES)
+        .map(|_| check_meeting(conn, &mut state, BASE, full))
+        .collect();
+    let failed = Err(Some(ErrorCode::DiskFull));
+    let mut expected = vec![(failed, KeyRepairs::default(), true); usize::from(TRIES)];
+    let given_up = refused("raw_chunk", "Error code 13: database or disk is full", 1);
+    expected.push((Ok(true), given_up, true));
+    assert_eq!(passes, expected);
+    let next_day: Vec<_> = [full, Mid::Nothing]
+        .into_iter()
+        .map(|mid| check_meeting(conn, &mut state, BASE + DAY, mid))
+        .map(|(result, report, _)| (result, report.repaired.len()))
+        .collect();
+    assert_eq!(next_day, vec![(failed, 0), (Ok(true), 1)]);
+}
+
+/// Finding operation-5: another program holds the file's write lock: the pass ends with SQLite's error, nothing is
+/// reported, and the next pass on the same day repairs.
+#[test]
+fn a_busy_file_does_not_use_up_the_days_repair() {
+    let (_store, path) = damaged("key-repair-busy");
+    let w = resumed(&path).expect("writer");
+    let mut state = KeyCheck::default();
+    let other = open(&path, Access::ReadWrite).expect("other");
+    other.execute_batch("BEGIN IMMEDIATE").expect("lock");
+    let busy = check_meeting(w.connection(), &mut state, BASE, Mid::Nothing);
+    drop(other);
+    let free = check_meeting(w.connection(), &mut state, BASE, Mid::Nothing);
     assert_eq!(
-        (failed, report.repaired.len(), report.refused.len()),
-        (vec![(true, 1, true, true, true); 2], 1, 0)
+        (busy, free.0, free.1.repaired.len()),
+        (
+            (
+                Err(Some(ErrorCode::DatabaseBusy)),
+                KeyRepairs::default(),
+                true
+            ),
+            Ok(true),
+            1
+        )
+    );
+}
+
+/// Finding operation-5: while the disk is known to be full, no repair is tried and the steps go on, without the compaction;
+/// once there is space, the same day's check repairs.
+#[test]
+fn a_repair_waits_while_the_disk_is_full() {
+    let (_store, path) = damaged("key-repair-known-full");
+    let w = resumed(&path).expect("writer");
+    let mut state = KeyCheck::default();
+    let calls: Vec<_> = [true, true, false]
+        .into_iter()
+        .map(|full| {
+            let mut report = KeyRepairs::default();
+            let done = state
+                .run(
+                    w.connection(),
+                    BASE,
+                    ALL,
+                    full,
+                    &Deadline::none(),
+                    &mut report,
+                )
+                .expect("check");
+            (
+                done,
+                report.repaired.len(),
+                report.refused.len(),
+                state.compacts(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        vec![(true, 0, 0, false), (true, 0, 0, false), (true, 1, 0, true)]
+    );
+}
+
+/// Finding operation-2 (BC-3964): a repair that takes longer than its limit ends there with nothing changed, and the table
+/// is not compared again for ten days, also by a service started in between; then it is repaired.
+#[test]
+fn a_repair_past_its_time_limit_changes_nothing_and_rests() {
+    let (_store, path) = damaged("key-repair-limit");
+    let w = resumed(&path).expect("writer");
+    LIMIT.with(|l| l.set(Duration::from_millis(50)));
+    let held = std::time::Instant::now();
+    let late = check_meeting(w.connection(), &mut KeyCheck::default(), BASE, Mid::Endless);
+    let held = held.elapsed();
+    LIMIT.with(|l| l.set(WRITE_MAX));
+    let why = "the repair did not end within 5 s";
+    let later: Vec<usize> = (1..=REST_DAYS)
+        .map(|day| {
+            let (_, report) = check(w.connection(), &mut KeyCheck::default(), BASE + day * DAY);
+            report.repaired.len()
+        })
+        .collect();
+    assert_eq!(
+        (late, later),
+        (
+            (Ok(true), refused("raw_chunk", why, REST_DAYS), true),
+            [vec![0; 9], vec![1]].concat()
+        )
+    );
+    assert!(held < Duration::from_secs(20), "{held:?}");
+}
+
+/// Finding operation-2: a stop of the writer ends a repair under way at once, with nothing changed and nothing reported.
+#[test]
+fn a_stop_ends_a_repair_with_nothing_changed() {
+    let (_store, path) = damaged("key-repair-stop");
+    let w = resumed(&path).expect("writer");
+    let mut state = KeyCheck::default();
+    let stopping = Arc::clone(&state.stopping);
+    LIMIT.with(|l| l.set(Duration::from_secs(600)));
+    let stopped = std::thread::scope(|s| {
+        s.spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopping.store(true, Ordering::SeqCst);
+        });
+        check_meeting(w.connection(), &mut state, BASE, Mid::Endless)
+    });
+    LIMIT.with(|l| l.set(WRITE_MAX));
+    assert_eq!(stopped, (Ok(false), KeyRepairs::default(), true));
+}
+
+/// Finding keyrepair-5 (BC-3965): the catalogue does not read, or gives a group another period, by which none of its
+/// starts would be possible: the keys themselves are sound, and nothing is reported.
+#[test]
+fn a_damaged_catalogue_is_not_reported_as_damaged_keys() {
+    let reports: Vec<KeyRepairs> = [false, true]
+        .into_iter()
+        .map(|unread| {
+            let store = store("key-repair-catalogue", false);
+            let path = store.db();
+            if unread {
+                crate::testutil::break_record_header(&path, "sample_group", 1);
+            } else {
+                rusqlite::Connection::open(&path)
+                    .expect("open")
+                    .execute("UPDATE sample_group SET period_us = 60000000", [])
+                    .expect("period");
+            }
+            let conn = open(&path, Access::ReadWrite).expect("open");
+            check(&conn, &mut KeyCheck::default(), BASE).1
+        })
+        .collect();
+    assert_eq!(reports, vec![KeyRepairs::default(); 2]);
+}
+
+/// The log line keeps apart a repair, damaged keys that stay and a check that met an error (findings keyrepair-5 and
+/// operation-4).
+#[test]
+fn the_line_tells_damaged_keys_from_a_check_that_failed() {
+    let mut report = refused("raw_chunk", NOT_PROVEN, REST_DAYS);
+    report.repaired.push(Repaired {
+        table: "raw_ticks",
+        entries: vec![3],
+        records: vec![4, 5],
+    });
+    report
+        .unchecked
+        .push(("proc_block", "disk I/O error".to_owned()));
+    assert_eq!(
+        report.to_string(),
+        "repaired table raw_ticks of the store file: 3 damaged key(s) set right and its index rebuilt, so that the blocks \
+         they hid are read again; table raw_chunk of the store file holds damaged keys that were not repaired: which copy \
+         of a key is right is not proven; nothing was changed, and the maintenance will check them again in 10 day(s); \
+         the keys of table proc_block in the store file could not be checked: disk I/O error; the maintenance will check \
+         them again in 1 day(s)"
     );
 }
 
@@ -256,36 +474,85 @@ fn a_kill_in_the_middle_of_a_repair_changes_nothing() {
     );
 }
 
-/// A walk that meets its deadline stops, with nothing of the daily steps done in that call (the job is pending), and
-/// goes on from there in the next call: a damage past the first stop is found, once.
+/// A check that meets its deadline stops, with nothing of the daily steps done in that call (the job is pending), and goes
+/// on from there in the next call, in the walk and in the comparison: a damaged entry beside the first stop, which
+/// misleads a search for the place where the walk stopped, is found and repaired once.
 #[test]
-fn a_walk_past_its_deadline_goes_on_in_the_next_call() {
+fn a_check_past_its_deadline_goes_on_in_the_next_call() {
     let store = store("key-repair-deadline", false);
-    let path = store.db();
     {
-        let conn = open(&path, Access::ReadWrite).expect("open");
-        fill(&conn, 3 * i64::from(WALK_STEP));
+        let conn = open(&store.db(), Access::ReadWrite).expect("open");
+        fill(&conn, 3 * LOOK as i64);
     }
-    let id = store.id("SELECT id FROM raw_chunk ORDER BY series DESC, block_start DESC LIMIT 1");
-    flip_key_bit(&path, index_of("raw_chunk"), id, 1, KeyPart::Value, 3);
-    let mut w = resumed(&path).expect("writer");
     let policy = JobPolicy {
         pass_budget: Some(std::time::Duration::ZERO),
         ..JobPolicy::default()
     };
-    let now = ts(BASE + 2 * DAY + HOUR);
-    let mut calls = Vec::new();
-    for _ in 0..6 {
-        let report = w.run_daily(now, &policy).expect("job");
-        let worked = !report.days_rolled_up.is_empty() || report.series_days > 0;
-        calls.push((report.keys.repaired.len(), report.pending, worked));
+    for place in LOOK - 2..LOOK + 3 {
+        let id = store.id(&format!(
+            "SELECT id FROM raw_chunk ORDER BY series, block_start LIMIT 1 OFFSET {place}"
+        ));
+        let copy = TestDir::new("key-repair-deadline-copy");
+        let path = copy.join("perfy.db");
+        std::fs::copy(store.db(), &path).expect("copy");
+        flip_key_bit(&path, index_of("raw_chunk"), id, 1, KeyPart::Value, 45);
+        let mut w = resumed(&path).expect("writer");
+        let mut calls = Vec::new();
+        for _ in 0..16 {
+            let report = w
+                .run_daily(ts(BASE + 3 * DAY + HOUR), &policy)
+                .expect("job");
+            let worked = !report.days_rolled_up.is_empty() || report.series_days > 0;
+            assert_eq!(report.keys.refused, Vec::new(), "{place}");
+            calls.push((report.keys.repaired.len(), report.pending, worked));
+        }
+        let found = calls.iter().position(|c| c.0 == 1);
+        assert!(
+            found.is_some_and(|n| n >= 4 && calls[..n].iter().all(|c| c.1 && !c.2)),
+            "{place} {calls:?}"
+        );
+        assert_eq!(calls.iter().map(|c| c.0).sum::<usize>(), 1, "{calls:?}");
     }
-    let found = calls.iter().position(|c| c.0 == 1);
-    assert!(
-        found.is_some_and(|n| n >= 2 && calls[..n].iter().all(|c| c.1 && !c.2)),
-        "{calls:?}"
+}
+
+/// A block sealed between two calls of a comparison, whose rows it saw in part, starts it again: the key is repaired on the
+/// same day, and nothing is reported as undecided.
+#[test]
+fn a_block_sealed_during_the_comparison_starts_it_again() {
+    let store = store("key-repair-sealed-during", false);
+    let path = store.db();
+    {
+        let conn = open(&path, Access::ReadWrite).expect("open");
+        fill(&conn, 3 * LOOK as i64);
+    }
+    flip_key_bit(
+        &path,
+        index_of("raw_chunk"),
+        chunk(&store, 2, NEWEST),
+        1,
+        KeyPart::Value,
+        40,
     );
-    assert_eq!(calls.iter().map(|c| c.0).sum::<usize>(), 1, "{calls:?}");
+    let mut w = resumed(&path).expect("writer");
+    let mut state = KeyCheck::default();
+    let mut report = KeyRepairs::default();
+    let (mut done, mut sealed) = (false, 0);
+    for _ in 0..40 {
+        let deadline = Deadline::after(Some(Duration::ZERO));
+        done = state
+            .run(w.connection(), BASE, ALL, false, &deadline, &mut report)
+            .expect("check");
+        if done {
+            break;
+        }
+        let compared = state.whole.as_ref().map_or(0, |whole| whole.next);
+        if sealed == 0 && compared > 0 {
+            store.seal_more(&mut w, 1);
+            sealed = compared;
+        }
+    }
+    assert!(sealed > 0 && done, "{sealed} {done}");
+    assert_eq!((report.repaired.len(), report.refused), (1, Vec::new()));
 }
 
 /// `n` more chunks, of a series of a group of their own, 4 h apart up to `BASE`.
@@ -307,7 +574,7 @@ fn a_relabel_planned_before_a_repair_is_stale() {
     let store = store("key-repair-relabel", false);
     let path = store.db();
     let start = BASE + 4 * HOUR;
-    let id = chunk(&store, i64::from(store.labels[0].0), start);
+    let id = chunk(&store, i64::from(store.labels[0].0.0), start);
     flip_key_bit(&path, index_of("raw_chunk"), id, 1, KeyPart::Value, 44);
     let mut w = resumed(&path).expect("writer");
     let ticks: Vec<u8> = w
@@ -341,17 +608,17 @@ fn a_repaired_store_goes_through_the_daily_job_whole() {
     let (store, path) = damaged("key-repair-whole");
     let mut w = resumed(&path).expect("writer");
     let report = w
-        .run_daily(ts(BASE + 2 * DAY + HOUR), &JobPolicy::default())
+        .run_daily(ts(BASE + 3 * DAY + HOUR), &JobPolicy::default())
         .expect("job");
-    let k = kept(&w, &store);
     assert_eq!(
         (
             report.keys.repaired.len(),
             report.left.is_empty(),
-            report.compact.group_days > 0,
-            k.raw
+            report.compact.group_days,
+            kept(&w, &store).0[0]
         ),
-        (1, true, true, 2520)
+        // Two groups on three days; three series of 19 hours with a sample each minute.
+        (1, true, 6, 3 * 19 * 60)
     );
 }
 
@@ -372,13 +639,16 @@ fn a_damaged_row_id_of_an_old_day_is_repaired_within_ten_days() {
     let mut report = KeyRepairs::default();
     for day in 1..=10 {
         let today = BASE + day * DAY;
-        state.run(
-            w.connection(),
-            today,
-            recent,
-            &Deadline::none(),
-            &mut report,
-        );
+        state
+            .run(
+                w.connection(),
+                today,
+                recent,
+                false,
+                &Deadline::none(),
+                &mut report,
+            )
+            .expect("check");
     }
     assert_eq!(
         report,
@@ -388,54 +658,49 @@ fn a_damaged_row_id_of_an_old_day_is_repaired_within_ten_days() {
                 entries: vec![id],
                 records: Vec::new()
             }],
-            refused: Vec::new()
+            ..KeyRepairs::default()
         }
     );
 }
 
-/// The walk reads the unique index alone, in its order, from its first entry and from a key on.
+/// The walk reads the unique index alone, in its order.
 #[test]
 fn the_walk_reads_the_unique_index_in_its_order() {
     let dir = TestDir::new("key-repair-plan");
     let conn = open(&dir.join("perfy.db"), Access::ReadWrite).expect("open");
     let plans: Vec<Vec<String>> = TABLES
         .iter()
-        .flat_map(|t| [t.walk(), t.walk_from()])
+        .flat_map(|t| [t.walk(), t.entries()])
         .map(|sql| crate::testutil::query_plan(&conn, &sql))
         .collect();
     let expected: Vec<Vec<String>> = TABLES
         .iter()
-        .flat_map(|t| {
-            let index = format!("{} USING COVERING INDEX {}", t.name, index_of(t.name));
-            [
-                vec![format!("SCAN {index}")],
-                vec![format!("SEARCH {index} (({},block_start)>(?,?))", t.owner)],
-            ]
-        })
+        .map(|t| format!("SCAN {} USING COVERING INDEX {}", t.name, index_of(t.name)))
+        .flat_map(|plan| [vec![plan.clone()], vec![plan]])
         .collect();
     assert_eq!(plans, expected);
 }
 
-/// 1,000 random pairs of damaged bits in the keys of the block tables, three in four of them in one table: whatever the
-/// check repairs or leaves, every sample, process row and rollup count read before it reads after it.
+/// 1,500 random pairs of damaged bits (or as many as `PERFY_DAMAGE_PAIRS` says) in the keys of the block tables, three in
+/// four of them in one table, with none, one or three blocks sealed after them: whatever the check repairs or leaves,
+/// every sample, process row and rollup count read before it reads after it.
 #[test]
 fn slow_two_random_damages_cost_nothing_that_was_read_before_the_check() {
-    let mut rng = perfy_testkit::Rng::new(635);
-    let stores = [store("key-pairs", false), store("key-pairs", true)];
+    let stores = [false, true].map(|compacted| store("key-pairs", compacted));
     let ids = stores.each_ref().map(|store| {
         let conn = rusqlite::Connection::open(store.db()).expect("open");
         TABLES.map(|t| -> Vec<i64> {
             conn.prepare(&t.ids())
                 .expect("prepare")
-                .query_map([], |r| r.get(0))
+                .query_map([i64::MIN], |r| r.get(0))
                 .expect("query")
                 .collect::<Result<_, _>>()
                 .expect("ids")
         })
     });
-    let mut pick = |n: usize| rng.below(n as u64) as usize;
-    let (mut repaired, mut worse) = (0, Vec::new());
-    for _ in 0..1_000 {
+    let run = |seed: u64| {
+        let mut rng = perfy_testkit::Rng::new(seed);
+        let mut pick = |n: usize| rng.below(n as u64) as usize;
         let which = pick(2);
         let copy = TestDir::new("key-pair");
         let path = copy.join("perfy.db");
@@ -464,69 +729,131 @@ fn slow_two_random_damages_cost_nothing_that_was_read_before_the_check() {
         for (btree, id, column, part, bit) in &damages {
             flip_key_bit(&path, btree, *id, *column, *part, *bit);
         }
-        let w = resumed(&path).expect("writer");
+        let mut w = resumed(&path).expect("writer");
+        let seals = [0, 1, 3][pick(3)];
+        stores[which].seal_more(&mut w, seals);
         let before = kept(&w, &stores[which]);
         let (_, report) = check(w.connection(), &mut KeyCheck::default(), BASE);
-        repaired += report.repaired.len();
         let after = kept(&w, &stores[which]);
-        if !after.at_least(before) {
-            worse.push((damages, before, after));
-        }
-    }
-    assert!(repaired > 500 && worse.is_empty(), "{repaired} {worse:?}");
+        let worse = (!after.at_least(before)).then_some((seed, seals, damages, before, after));
+        (report.repaired.len(), report.refused.len(), worse)
+    };
+    let pairs = std::env::var("PERFY_DAMAGE_PAIRS").ok();
+    let pairs = pairs.and_then(|n| n.parse().ok()).unwrap_or(1_500);
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let outcomes: Vec<_> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                s.spawn(|| {
+                    let seeds = std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed));
+                    seeds
+                        .take_while(|n| *n < pairs)
+                        .map(run)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("worker"))
+            .collect()
+    });
+    let repaired: usize = outcomes.iter().map(|o| o.0).sum();
+    let left: usize = outcomes.iter().map(|o| o.1).sum();
+    let worse: Vec<_> = outcomes.into_iter().filter_map(|o| o.2).collect();
+    println!("{pairs} pairs: {repaired} tables repaired, {left} left");
+    let some = u64::try_from(repaired).is_ok_and(|n| n > pairs / 2);
+    assert!(some && worse.is_empty(), "{repaired} {worse:?}");
 }
 
-/// The cost of the check on 1,000,000 chunks: the walk of a sound index (nothing compared with the records, then
-/// everything), the compaction's walk of the raw indexes, and the repair of one damaged record.
+/// Drops the pages of the closed file at `path` from Windows' file cache, as opening it unbuffered does.
+fn uncache(path: &Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_NO_BUFFERING)
+        .open(path)
+        .expect("unbuffered");
+}
+
+/// The cost of the check on a store laid out as the seals and the compactions write it: day blocks of 500 series, one row
+/// per series for each day, with blobs that leave two rows to a page of the table and take a page of their own. For a
+/// file in Windows' cache and one outside it: the walk (nothing compared, then a day in ten), the comparison and the
+/// repair of one damaged record, with the longest that one pass of 200 ms held the writer.
 #[test]
-fn slow_bench_key_check_of_a_million_chunks() {
+fn slow_bench_key_check_of_a_store_laid_out_by_the_jobs() {
+    let set = |name: &str, or: i64| -> i64 {
+        let value = std::env::var(name).ok().and_then(|n| n.parse().ok());
+        value.unwrap_or(or)
+    };
+    let (days, blob) = (set("PERFY_BENCH_DAYS", 30), set("PERFY_BENCH_BLOB", 6_144));
     let store = store("bench-key-repair", false);
     let path = store.db();
     {
-        let conn = open(&path, Access::ReadWrite).expect("open");
-        fill(&conn, 1_000_000);
+        let conn = rusqlite::Connection::open(&path).expect("open");
+        conn.execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE; PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; BEGIN; \
+             WITH RECURSIVE k(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM k WHERE i < 1499) \
+             INSERT INTO series (id, metric, entity, source, sample_group, scale) \
+             SELECT k.i, s.metric, s.entity, 'fill' || k.i, s.sample_group, s.scale \
+             FROM k CROSS JOIN series s WHERE s.id = 1; \
+             WITH RECURSIVE d(i) AS (SELECT {days} UNION ALL SELECT i - 1 FROM d WHERE i > 1) \
+             INSERT INTO raw_chunk (series, block_start, valid_count, data) \
+             SELECT s.id, {BASE} - d.i * {DAY}, 0, zeroblob({blob}) \
+             FROM d CROSS JOIN series s WHERE s.id >= 1000; \
+             COMMIT; PRAGMA journal_mode = WAL;"
+        ))
+        .expect("fill");
     }
+    let rows = store.id("SELECT count(*) FROM raw_chunk");
+    let size = std::fs::metadata(&path).expect("size").len() >> 20;
+    println!("BENCH {rows} chunks, {size} MiB");
+    let id = chunk(&store, 2, BASE + 4 * HOUR);
     let timed = |what: &str, compared: Compared| {
         let conn = open(&path, Access::ReadWrite).expect("open");
+        let mut state = KeyCheck::default();
         let mut report = KeyRepairs::default();
-        for round in 0..3 {
-            let mut state = KeyCheck::default();
-            let at = std::time::Instant::now();
-            state.run(&conn, BASE, compared, &Deadline::none(), &mut report);
-            println!("BENCH {what}, round {round}: {:?}", at.elapsed());
+        let started = std::time::Instant::now();
+        let (mut passes, mut longest) = (0, Duration::ZERO);
+        loop {
+            let deadline = Deadline::after(Some(Duration::from_millis(200)));
+            let pass = std::time::Instant::now();
+            let done = state
+                .run(&conn, BASE, compared, false, &deadline, &mut report)
+                .expect("check");
+            longest = longest.max(pass.elapsed());
+            passes += 1;
+            if done {
+                break;
+            }
         }
+        println!(
+            "BENCH {what}: {:?} in {passes} pass(es), the longest {longest:?}, repaired {}",
+            started.elapsed(),
+            report.repaired.len()
+        );
         report
     };
-    let none = Compared {
+    let recent = Compared {
         from: i64::MAX,
         until: i64::MIN,
     };
-    let all = Compared {
-        from: i64::MIN,
-        until: i64::MIN,
-    };
-    let sound = (timed("walk", none), timed("walk and records", all));
-    {
-        let conn = open(&path, Access::ReadWrite).expect("open");
-        for round in 0..3 {
-            let at = std::time::Instant::now();
-            let order = crate::compact::order_of_indexes(&conn).expect("walk");
-            println!(
-                "BENCH compaction's walk, round {round}: {:?} ({order:?})",
-                at.elapsed()
-            );
+    for cached in [true, false] {
+        for (what, compared) in [
+            ("walk, one day in ten compared", recent),
+            ("walk, all compared", ALL),
+        ] {
+            if !cached {
+                uncache(&path);
+            }
+            assert!(timed(&format!("{what}, cached {cached}"), compared).is_empty());
         }
+        assert!(flip_key_bit(&path, "raw_chunk", id, 1, KeyPart::Value, 5));
+        if !cached {
+            uncache(&path);
+        }
+        let report = timed(&format!("repair, cached {cached}"), ALL);
+        assert_eq!((report.repaired.len(), report.refused.len()), (1, 0));
     }
-    let id = chunk(&store, 2, BASE + 4 * HOUR);
-    flip_key_bit(&path, "raw_chunk", id, 1, KeyPart::Value, 5);
-    let repaired = timed("repair, then walks", all);
-    assert_eq!(
-        (
-            sound.0.is_empty(),
-            sound.1.is_empty(),
-            repaired.repaired.len(),
-            repaired.refused.len()
-        ),
-        (true, true, 1, 0)
-    );
 }

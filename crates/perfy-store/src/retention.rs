@@ -33,7 +33,7 @@
 //! keeps what the longer of the old and the new policy keeps ([`Grace`], [`policy_in_force`]). An Undo, a change
 //! back before `not_before`, therefore deletes nothing that the old policy keeps. [`pending_deletion`] tells the window what a change will delete and when.
 
-use crate::damaged_key::{LeftRows, change_row, delete_rows, whole_or_by_row};
+use crate::damaged_key::{LeftRows, whole_or_by_row};
 use crate::event::EventKind;
 use crate::failpoint;
 use crate::jobs::{JobError, JobPolicy, START_AFTER_MIDNIGHT_US, mark, set_mark};
@@ -186,6 +186,14 @@ fn recording_in_force(conn: &Connection, cutoff: i64) -> rusqlite::Result<Option
     Ok(None)
 }
 
+/// The deletes of every pass, for the test of their row by row form ([`crate::damaged_key`]).
+#[cfg(test)]
+pub(crate) fn deletes() -> impl Iterator<Item = &'static str> {
+    [LABEL_L1, L2, HISTORY]
+        .into_iter()
+        .flat_map(|pass| pass.delete.iter().copied())
+}
+
 /// The named parameter by which a statement of a pass names the row it keeps (item 192: by name, not by the
 /// statement's parameter count).
 const KEEP: &str = ":keep";
@@ -258,20 +266,26 @@ fn run_pass(
             return Ok((days, rows, false));
         }
         let end = day.saturating_add(DAY_US);
-        let deleted = whole_or_by_row(|by_row| {
+        let (deleted, kept, done) = whole_or_by_row(deadline, |by_row| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let mut deleted = 0u64;
             for sql in pass.delete {
-                let n = delete_rows(&tx, sql, |st| bind(st, &[day, end], keep), by_row, left)?;
+                let n = by_row.delete(&tx, sql, |st| bind(st, &[day, end], keep))?;
                 deleted = deleted.saturating_add(n);
             }
-            let done = mark(&tx, pass.key)?.map_or(end, |m| m.micros().max(end));
-            set_mark(&tx, pass.key, Timestamp::from_micros(done))?;
+            if !by_row.stopped() {
+                let done = mark(&tx, pass.key)?.map_or(end, |m| m.micros().max(end));
+                set_mark(&tx, pass.key, Timestamp::from_micros(done))?;
+            }
             failpoint::hit(pass.point);
             tx.commit()?;
             Ok(deleted)
         })?;
+        left.append(&kept);
         rows = rows.saturating_add(deleted);
+        if !done {
+            return Ok((days, rows, false));
+        }
         days = days.saturating_add(1);
         deadline.worked();
     }
@@ -285,25 +299,27 @@ fn delete_unnamed_images(
     keep: &BTreeSet<i64>,
     left: &mut LeftRows,
 ) -> rusqlite::Result<u64> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let unnamed: Vec<i64> = {
-        let mut st = tx.prepare(
-            "SELECT id FROM proc_image WHERE id NOT IN (SELECT image FROM proc_instance) \
-             AND id NOT IN (SELECT image FROM proc_day)",
-        )?;
-        st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
-    let mut deleted = 0u64;
-    {
-        let mut delete = tx.prepare("DELETE FROM proc_image WHERE id = ?1")?;
-        for id in unnamed.into_iter().filter(|id| !keep.contains(id)) {
-            match change_row(&tx, &mut delete, [id])? {
-                Some(n) => deleted = deleted.saturating_add(n as u64),
-                None => left.add("proc_image", id),
+    let (deleted, kept, _) = whole_or_by_row(&crate::jobs::Deadline::none(), |pass| {
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let unnamed: Vec<i64> = {
+            let mut st = tx.prepare(
+                "SELECT id FROM proc_image WHERE id NOT IN (SELECT image FROM proc_instance) \
+                 AND id NOT IN (SELECT image FROM proc_day)",
+            )?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let mut deleted = 0u64;
+        {
+            let mut delete = tx.prepare("DELETE FROM proc_image WHERE id = ?1")?;
+            for id in unnamed.into_iter().filter(|id| !keep.contains(id)) {
+                let n = pass.delete_id(&tx, "proc_image", &mut delete, id)?;
+                deleted = deleted.saturating_add(n);
             }
         }
-    }
-    tx.commit()?;
+        tx.commit()?;
+        Ok(deleted)
+    })?;
+    left.append(&kept);
     Ok(deleted)
 }
 

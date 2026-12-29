@@ -769,7 +769,7 @@ pub fn rewrite_pass(
                         .query_row(
                             &format!("SELECT {time} FROM {table} WHERE id = ?1"),
                             [id],
-                            |r| crate::typed::time_at(r, 0),
+                            |r| crate::typed::integer_at(r, 0),
                         )?
                         .unwrap_or(0);
                     let row = CorruptRow {
@@ -783,7 +783,7 @@ pub fn rewrite_pass(
                             *report.quarantined.entry(blob).or_default() += 1;
                         }
                         quarantine::Moved::Gone => {}
-                        quarantine::Moved::Left => report.left.add(origin.table(), id),
+                        quarantine::Moved::Left(why) => report.left.add(why, origin.table(), id),
                     }
                 }
                 None => report.skipped.entry(blob).or_default().push(id),

@@ -328,34 +328,79 @@ impl Inputs {
     }
 }
 
+/// A label series: its id, metric name, entity key, sample group and scale.
+type LabelSeriesRow = (u32, String, String, i64, f64);
+
+/// The label series of the catalogue, by id: those whose metric name starts with `label.`.
+///
+/// Item 635 (BC-3931): a metric's name and a series' metric are stored twice, in their record and in the entry of a
+/// unique index, and a damaged copy leaves the series out, or gives it a name that is no input's: a day written then
+/// lacks the label, for good. The series are therefore read by the indexes and by the records. Where the two differ, the
+/// one whose name is an input's is taken ([`is_input`]), the index's when both are, as before, unless the index gives the
+/// series twice: an entry whose row id is damaged names it beside its own. A name that is not UTF-8 in both fails the
+/// read, and with it the day, whose mark stays.
+fn label_series_rows(conn: &Connection) -> Result<Vec<LabelSeriesRow>, JobError> {
+    // The metric names that start with `label.`, from their index ('/' follows '.').
+    const BY_INDEX: &str = "SELECT s.id, m.name, e.stable_key, s.sample_group, s.scale FROM series s \
+         JOIN metric m ON m.id = s.metric JOIN entity e ON e.id = s.entity \
+         WHERE m.name >= 'label.' AND m.name < 'label/' ORDER BY s.id";
+    const BY_RECORD: &str = "SELECT s.id, m.name, e.stable_key, s.sample_group, s.scale \
+         FROM series s NOT INDEXED CROSS JOIN metric m NOT INDEXED ON m.id = s.metric \
+         JOIN entity e NOT INDEXED ON e.id = s.entity \
+         WHERE m.name >= 'label.' AND m.name < 'label/' ORDER BY s.id";
+    type Found = std::collections::BTreeMap<u32, (Vec<u8>, rusqlite::Result<(String, i64, f64)>)>;
+    let read = |sql: &str| -> rusqlite::Result<(Found, BTreeSet<u32>)> {
+        let mut st = conn.prepare(sql)?;
+        let mut rows = st.query([])?;
+        let (mut out, mut twice) = (Found::new(), BTreeSet::new());
+        while let Some(r) = rows.next()? {
+            let name = match r.get_ref(1)? {
+                rusqlite::types::ValueRef::Text(name) => name.to_vec(),
+                _ => Vec::new(),
+            };
+            let rest = (|| Ok((r.get(2)?, r.get(3)?, r.get(4)?)))();
+            let id = r.get(0)?;
+            if out.insert(id, (name, rest)).is_some() {
+                twice.insert(id);
+            }
+        }
+        Ok((out, twice))
+    };
+    let (mut rows, _) = read(BY_RECORD)?;
+    // An index that does not read to its end leaves the records.
+    let (by_index, twice) = read(BY_INDEX).unwrap_or_default();
+    for (id, row) in by_index {
+        let recorded = rows.get(&id).is_some_and(|stored| is_input(&stored.0));
+        if !recorded || (is_input(&row.0) && !twice.contains(&id)) {
+            rows.insert(id, row);
+        }
+    }
+    rows.into_iter()
+        .map(|(id, (name, rest))| {
+            let (entity, group, scale) = rest?;
+            let name = String::from_utf8(name).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            Ok((id, name, entity, group, scale))
+        })
+        .collect()
+}
+
+/// Whether `name` is the name of a label that the rollups hold ([`read_inputs`]).
+fn is_input(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"label.state" | b"label.workload" | b"label.confidence" | b"label.tags" | b"label.version"
+    ) || std::str::from_utf8(name).is_ok_and(|name| name.starts_with("label.role."))
+}
+
 /// The series of the label rollups ([`Inputs`]), from the catalogue of `conn`.
 pub(crate) fn read_inputs(conn: &Connection) -> Result<Inputs, JobError> {
-    // The metric names that start with `label.`, from their index ('/' follows '.').
-    let rows: Vec<(u32, String, String, i64, f64)> = {
-        let mut st = conn.prepare(
-            "SELECT s.id, m.name, e.stable_key, s.sample_group, s.scale FROM series s \
-             JOIN metric m ON m.id = s.metric JOIN entity e ON e.id = s.entity \
-             WHERE m.name >= 'label.' AND m.name < 'label/' ORDER BY s.id",
-        )?;
-        // Item 635 (BC-3747, BC-3804): the names decoded lossily, and a series whose group is not an integer left
-        // out, where a name that is not UTF-8 or such a group failed every label rollup, and with them the raw
-        // retention, which waits for their mark. `s.id` is a row id, always an integer.
-        let mut rows = st.query([])?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let Some(group) = crate::typed::integer_at(r, 3)? else {
-                continue;
-            };
-            out.push((
-                r.get(0)?,
-                crate::typed::text_at(r, 1)?,
-                crate::typed::text_at(r, 2)?,
-                group,
-                r.get(4)?,
-            ));
-        }
-        out
-    };
+    let rows = label_series_rows(conn)?;
     let resources: Vec<(String, String)> = rows
         .iter()
         .filter_map(|(_, metric, entity, _, _)| {
@@ -912,7 +957,7 @@ fn records(
                     corrupt.push(crate::typed::not_integer(
                         crate::quarantine::Origin::RawTicks,
                         id,
-                        crate::typed::time_at(r, 0)?,
+                        crate::typed::integer_at(r, 0)?,
                         from,
                     ));
                     drop_copy(copy.as_deref_mut());
@@ -1008,7 +1053,7 @@ fn records(
                     corrupt.push(crate::typed::not_integer(
                         crate::quarantine::Origin::RawChunk,
                         r.get(1)?,
-                        crate::typed::time_at(r, 0)?,
+                        crate::typed::integer_at(r, 0)?,
                         from,
                     ));
                     drop_copy(copy.as_deref_mut());
@@ -1595,9 +1640,12 @@ fn next_label_day(
     let mut first: Option<i64> = None;
     for g in label_groups(conn)? {
         let t = conn.query_row(
-            "SELECT min(block_start) FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2",
+            concat!(
+                "SELECT min(block_start) FROM raw_ticks WHERE sample_group = ?1 AND block_start >= ?2 AND ",
+                crate::typed::is_time!("block_start")
+            ),
             (g.0, from.map_or(i64::MIN, Timestamp::micros)),
-            |r| crate::typed::time_at(r, 0),
+            |r| crate::typed::integer_at(r, 0),
         )?;
         first = match (first, t) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1631,6 +1679,16 @@ pub fn write_day(conn: &Connection, day: Timestamp) -> Result<Vec<CorruptRow>, J
     let inputs = read_inputs(conn)?;
     let (mut records, corrupt) = day_records(conn, None, &inputs, day)?;
     let end = Timestamp::from_micros(day.micros().saturating_add(DAY_US));
+    // Item 635 (review damage-3): a day that has its rollups already (the mark was lost) keeps them unless every row of
+    // the day is still there and decodes, as in `write_day_if_whole`.
+    let whole = corrupt.is_empty() && !crate::quarantine::holds_sealed_rows(conn, day, end)?;
+    if !whole
+        && conn
+            .prepare("SELECT 1 FROM label_rollup WHERE day = ?1")?
+            .exists([day.micros()])?
+    {
+        return Ok(corrupt);
+    }
     records.leave_out(&unread_blocks(conn, &inputs, &corrupt, (day, end))?);
     store_day(conn, day, &records, &inputs.resources)?;
     Ok(corrupt)

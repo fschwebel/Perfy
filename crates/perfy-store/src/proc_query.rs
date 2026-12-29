@@ -96,7 +96,7 @@ pub fn for_each_sealed(
             corrupt.push(crate::typed::not_integer(
                 Origin::ProcBlock,
                 id,
-                crate::typed::time_at(r, 2)?,
+                crate::typed::integer_at(r, 2)?,
                 from,
             ));
             continue;
@@ -238,7 +238,7 @@ pub fn instances(
     for id in ids {
         let mut rows = st.query([id])?;
         if let Some(r) = rows.next()? {
-            let time = |i| crate::typed::time_at(r, i);
+            let time = |i| crate::typed::integer_at(r, i);
             let (Some(pid), Some(create_time), Some(parent_pid), Some(first_ts), Some(last_ts)) =
                 (time(1)?, time(2)?, time(4)?, time(6)?, time(7)?)
             else {

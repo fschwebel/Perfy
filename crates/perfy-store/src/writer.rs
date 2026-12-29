@@ -45,7 +45,7 @@
 
 use crate::catalogue::{self, CatalogueError, SeriesSpan};
 use crate::chunk::ChunkSample;
-use crate::damaged_key::LeftRows;
+use crate::damaged_key::{LeftRows, Why};
 use crate::db::DbError;
 use crate::event::{self, Event};
 use crate::failpoint;
@@ -213,12 +213,10 @@ impl fmt::Display for WriterError {
 
 impl std::error::Error for WriterError {}
 
-/// What [`Writer::quarantine_rows`] did: the rows moved, the rows that could not be moved (at most one entry per row
-/// given) with the first error met, and those a damaged key keeps in place.
+/// What [`Writer::quarantine_rows`] did: the rows moved, those that stay in place, and the first error met.
 #[derive(Debug, Default)]
 struct Quarantined {
     moved: usize,
-    unmoved: Vec<(Origin, i64)>,
     left: LeftRows,
     error: Option<rusqlite::Error>,
 }
@@ -400,8 +398,10 @@ pub struct Writer {
     inventory_pace: crate::inventory::Pace,
     /// Advanced by each registration that added a series or failed (item 258, [`catalogue::Revision`]).
     catalogue: catalogue::Revision,
-    /// The rows a damaged key kept in place since the last line about them (item 635, [`crate::damaged_key`]).
+    /// The rows that damage in the store kept in place since the last line about them, and those of that line (item 635,
+    /// [`crate::damaged_key`]).
     left: LeftRows,
+    left_told: LeftRows,
     /// The last such line and its UTC day ([`Writer::rows_left`]).
     left_line: Option<(i64, String)>,
     /// Where the day's check of the block tables' keys stands, and what it did (item 635, [`crate::key_repair`]).
@@ -438,6 +438,7 @@ impl Writer {
             inventory_pace: crate::inventory::Pace::new(),
             catalogue: catalogue::Revision::default(),
             left: LeftRows::default(),
+            left_told: LeftRows::default(),
             left_line: None,
             keys: KeyCheck::default(),
             key_repairs: (None, KeyRepairs::default()),
@@ -1159,16 +1160,14 @@ impl Writer {
         // failed the start on a `t0` that is not an integer or on data that is no blob (one flipped bit of a serial
         // type: integer to real, blob to text), so the service did not start. Such a row is moved to quarantine as a
         // row that does not replay is. Its time is `t1` when `t0` is not an integer (a flipped `t0` reads as a real
-        // of about 1e-308), else the stored `t0` as `typed::time_of` takes it, else 0.
+        // of about 1e-308), else 0.
         let read = |r: &rusqlite::Row| -> rusqlite::Result<(i64, StageRead)> {
             let id: i64 = r.get(0)?;
             let data = match (r.get_ref(1)?, r.get_ref(2)?) {
                 (ValueRef::Integer(t0), ValueRef::Blob(b)) => Ok((t0, held::Blob::new(b.to_vec()))),
                 (ValueRef::Integer(t0), _) => Err((t0, "data that is no blob".to_owned())),
-                (t0, _) => Err((
-                    crate::typed::integer_at(r, 3)?
-                        .or(crate::typed::time_of(t0))
-                        .unwrap_or(0),
+                _ => Err((
+                    crate::typed::integer_at(r, 3)?.unwrap_or(0),
                     "a start that is not an integer".to_owned(),
                 )),
             };
@@ -1231,9 +1230,14 @@ impl Writer {
             match quarantine::move_row_within(&self.conn, row, &mut search) {
                 Ok(Moved::To(_)) => outcome.moved += 1,
                 Ok(Moved::Gone) => {}
-                Ok(Moved::Left) => outcome.left.add(row.origin.table(), row.id),
+                Ok(Moved::Left(why)) => outcome.left.add(why, row.origin.table(), row.id),
                 Err(e) => {
-                    outcome.unmoved.push((row.origin, row.id));
+                    outcome
+                        .left
+                        .add(Why::MoveFailed, row.origin.table(), row.id);
+                    outcome
+                        .left
+                        .note(&format!("a move to quarantine failed ({e})"));
                     outcome.error.get_or_insert(e);
                 }
             }
@@ -1250,22 +1254,31 @@ impl Writer {
     /// Makes the daily job of `now`'s UTC day run without the check of the keys, as when it could not repair them.
     #[cfg(test)]
     pub(crate) fn without_key_check(&mut self, now: Timestamp) {
-        self.keys = KeyCheck::done(crate::rollup::day_start(now).micros());
+        self.keys = KeyCheck::unrepaired(&self.conn, crate::rollup::day_start(now).micros());
     }
 
-    /// What the last check of the block tables' keys that met a damaged one did, on its UTC day (item 635,
-    /// [`crate::key_repair`]): at most one entry per table and day.
-    pub fn key_repairs(&self) -> &KeyRepairs {
-        &self.key_repairs.1
+    /// What the last check of the block tables' keys that met a damaged one did, as a log line, and the start (µs) of its
+    /// UTC day (item 635, [`crate::key_repair`]): at most one entry per table and day.
+    pub fn key_repairs(&self) -> Option<(i64, String)> {
+        let (day, done) = &self.key_repairs;
+        day.map(|day| (day, done.to_string()))
     }
 
-    /// Makes the line of the rows left since the last one, once the UTC day of `now` has none yet.
+    /// What ends a repair of the keys under way, with nothing changed, once it is set.
+    pub(crate) fn stopping(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.keys.stopping)
+    }
+
+    /// Makes the line of the rows left since the last one, once the UTC day of `now` has none yet. Rows met later on that
+    /// day wait for the next day's line, without those the day's line named: the marks may have passed them, and no
+    /// later job would meet them again.
     fn report_left(&mut self, now: Timestamp) {
         let day = crate::rollup::day_start(now).micros();
-        let reported = self.left_line.as_ref().is_some_and(|(d, _)| *d == day);
-        let left = std::mem::take(&mut self.left);
-        if !reported && !left.is_empty() {
-            self.left_line = Some((day, left.to_string()));
+        if self.left_line.as_ref().is_some_and(|(d, _)| *d == day) {
+            self.left = std::mem::take(&mut self.left).without(&self.left_told);
+        } else if !self.left.is_empty() {
+            self.left_line = Some((day, self.left.to_string()));
+            self.left_told = std::mem::take(&mut self.left);
         }
     }
 
@@ -1309,20 +1322,17 @@ impl Writer {
             if self.key_repairs.0 != day {
                 self.key_repairs = (day, KeyRepairs::default());
             }
-            let (_, done) = &mut self.key_repairs;
-            done.repaired.extend(report.keys.repaired.iter().cloned());
-            done.refused.extend(report.keys.refused.iter().cloned());
+            self.key_repairs.1.append(&report.keys);
         }
         // Retention may have deleted instances, also in a run that failed at another step (retention runs
         // after a failed step, S-F06): look the committed ones up again from now on.
         self.procs.forget_committed();
         // The corrupt rows the steps found go to quarantine also when a step failed: the steps after it moved
-        // their marks past them (BC-2509). Rows that cannot be moved are reported in the job's report, not as a
-        // failed job (item 635, BC-3930): the job did its work, and the next daily pass tries them again.
-        let outcome = self.quarantine_rows(&report.corrupt);
-        report.unmoved = outcome.unmoved;
-        report.quarantine_error = outcome.error.map(|e| e.to_string());
-        report.left.append(&outcome.left);
+        // their marks past them (BC-2509). Rows that cannot be moved are reported with the rows left, not as a failed
+        // job (item 635, BC-3930): the job did its work, and the next daily job that reports them tries them again.
+        report
+            .left
+            .append(&self.quarantine_rows(&report.corrupt).left);
         self.left.append(&report.left);
         // A job stopped at its budget goes on at once: its rows are reported with the last call's.
         if !report.pending {

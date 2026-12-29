@@ -649,7 +649,7 @@ pub fn block_end(
     let next = conn.query_row(
         "SELECT min(block_start) FROM raw_ticks WHERE sample_group = ?1 AND block_start > ?2",
         (i64::from(group.0), start.micros()),
-        |r| crate::typed::time_at(r, 0),
+        |r| crate::typed::integer_at(r, 0),
     )?;
     let day_end = day_start(start).micros().saturating_add(DAY_US);
     let sealed = crate::seal::sealed_until(conn, group)?.map_or(day_end, Timestamp::micros);

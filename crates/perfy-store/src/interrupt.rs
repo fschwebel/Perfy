@@ -88,12 +88,16 @@ pub fn interrupted() -> bool {
 /// error an interrupted statement returns, so every reader's `?` path already ends the job on it.
 pub fn check() -> rusqlite::Result<()> {
     if interrupted() || armed_check_fails() {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
-            Some("interrupted between statements".to_owned()),
-        ));
+        return Err(interrupt_error());
     }
     Ok(())
+}
+
+fn interrupt_error() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+        Some("interrupted between statements".to_owned()),
+    )
 }
 
 #[cfg(test)]
@@ -125,6 +129,51 @@ fn armed_check_fails() -> bool {
 #[inline(always)]
 fn armed_check_fails() -> bool {
     false
+}
+
+/// Runs `f`, whose statements on `conn` fail with the interrupt error once `limit` passed or `stopping` is set (asked
+/// every 20 ms): what a long write of the writer holds of its thread. Rust code between the statements is not
+/// interrupted: a loop of `f` calls the check it is given, which fails the same way.
+pub(crate) fn limited<T>(
+    conn: &rusqlite::Connection,
+    limit: std::time::Duration,
+    stopping: &AtomicBool,
+    f: impl FnOnce(&dyn Fn() -> rusqlite::Result<()>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    let handle = conn.get_interrupt_handle();
+    let started = std::time::Instant::now();
+    let over = || stopping.load(Ordering::SeqCst) || started.elapsed() >= limit;
+    let (ended, running) = channel::<()>();
+    std::thread::scope(|s| {
+        let watch = std::thread::Builder::new()
+            .name("perfy-writer-limit".to_owned())
+            .spawn_scoped(s, || {
+                let (running, handle) = (running, handle);
+                let step = std::time::Duration::from_millis(20);
+                // Again and again: SQLite drops an interrupt that comes between two statements.
+                while running.recv_timeout(step) == Err(RecvTimeoutError::Timeout) {
+                    if over() {
+                        handle.interrupt();
+                    }
+                }
+            });
+        if let Err(e) = watch {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_NOMEM),
+                Some(format!("no thread for the time limit: {e}")),
+            ));
+        }
+        let out = f(&|| {
+            if over() {
+                Err(interrupt_error())
+            } else {
+                Ok(())
+            }
+        });
+        drop(ended);
+        out
+    })
 }
 
 /// Whether `e` is the error of an interrupted statement or of [`check`].

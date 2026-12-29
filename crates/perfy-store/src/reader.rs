@@ -462,7 +462,7 @@ fn block_rows(
         return Ok(Err(crate::typed::not_integer(
             Origin::RawTicks,
             ticks_id,
-            crate::typed::time_at(r, 0)?,
+            crate::typed::integer_at(r, 0)?,
             from,
         )));
     };

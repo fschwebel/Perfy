@@ -3,6 +3,7 @@
 //! data is kept for inspection, except a blob longer than its origin's cap, which is not read, and a value that is no
 //! blob (item 518); startup and queries continue without it.
 
+use crate::damaged_key::Why;
 use crate::event::{self, Event};
 use crate::typed::integer_at;
 use perfy_model::frame::GroupId;
@@ -590,7 +591,7 @@ pub(crate) fn raw_place(
                 integer_at(r, 0)?,
                 integer_at(r, 1)?,
                 integer_at(r, 2)?,
-                crate::typed::time_at(r, 2)?,
+                crate::typed::integer_at(r, 2)?,
             ))
         })
         .optional()?;
@@ -678,7 +679,7 @@ pub(crate) fn stray_rows(conn: &Connection) -> rusqlite::Result<Vec<CorruptRow>>
         ))?;
         let found = st
             .query_map([], |r| {
-                Ok((r.get::<_, i64>(0)?, crate::typed::time_at(r, 1)?))
+                Ok((r.get::<_, i64>(0)?, crate::typed::integer_at(r, 1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (id, start) in found {
@@ -710,7 +711,7 @@ pub fn move_row(conn: &Connection, row: &CorruptRow) -> rusqlite::Result<Option<
     Ok(
         match move_row_within(conn, row, &mut RecordSearch::default())? {
             Moved::To(id) => Some(id),
-            Moved::Gone | Moved::Left => None,
+            Moved::Gone | Moved::Left(_) => None,
         },
     )
 }
@@ -722,10 +723,10 @@ pub(crate) enum Moved {
     To(i64),
     /// No longer stored (moved already).
     Gone,
-    /// Left in its table: a key differs between a record and its index entry (item 635, BC-3931,
-    /// [`crate::damaged_key`]). Either the reason is not true of the stored records ([`still_corrupt`]), or the row's
-    /// delete does not find its entry (SQLITE_CORRUPT_INDEX), and then every read finds the row as before.
-    Left,
+    /// Left in its table, for this reason (item 635, BC-3931, [`crate::damaged_key`]): the reason of the row is not true of
+    /// the stored records ([`stays`]), or its delete does not find its index entry (SQLITE_CORRUPT_INDEX), and then every
+    /// read finds the row as before.
+    Left(Why),
 }
 
 /// [`move_row`], with the searches of the ticks records of several moves bounded together by `search`.
@@ -735,7 +736,7 @@ pub(crate) fn move_row_within(
     search: &mut RecordSearch,
 ) -> rusqlite::Result<Moved> {
     match move_once(conn, row, search) {
-        Err(e) if crate::damaged_key::is_corrupt_index(&e) => Ok(Moved::Left),
+        Err(e) if crate::damaged_key::is_corrupt_index(&e) => Ok(Moved::Left(Why::KeyDiffers)),
         done => done,
     }
 }
@@ -778,110 +779,84 @@ impl Default for RecordSearch {
     }
 }
 
-/// Whether the reason of `row` still holds in the stored records, read without the indexes: true for a reason that was
-/// drawn from the row's blob, which only its record holds.
+/// Why `row` stays in its table: its reason does not hold in the stored records, read without the indexes, or they could
+/// not be searched. `None`: it is moved, as is every row whose reason was drawn from its blob, which only its record
+/// holds.
 ///
 /// Item 635 (BC-3931): the searches of the daily job take a row's group or series and its block start from an index
 /// entry, which may be the damaged copy (one flipped bit): the row's own, or, for the two reasons that join a chunk to
 /// its ticks, the entry of the ticks row. An intact row was then moved to quarantine, its samples lost to every read;
 /// the records now decide.
-fn still_corrupt(
+fn stays(
     tx: &Connection,
     row: &CorruptRow,
     search: &mut RecordSearch,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<Why>> {
     if row.reason == crate::typed::NOT_INTEGER {
-        still_not_integer(tx, row.origin, row.id)
+        Ok((!still_not_integer(tx, row.origin, row.id)?).then_some(Why::RecordWhole))
     } else if row.origin == Origin::RawChunk && joins_ticks(&row.reason) {
-        Ok(!has_its_ticks(tx, row.id, search)?)
+        has_its_ticks(tx, row.id, search)
     } else {
-        Ok(true)
+        Ok(None)
     }
 }
 
-/// Whether the record of chunk `id` holds as many samples as the ticks record of its group and block start holds
-/// ticks. The ticks row is looked for through its index first, and taken only when its record holds the key; otherwise
-/// among the records, from the newest on, as many as `search` still allows. Past that bound the chunk counts as whole,
-/// so that it stays: only a damaged or crafted file holds so many ticks rows or chunks without ticks.
-fn has_its_ticks(tx: &Connection, id: i64, search: &mut RecordSearch) -> rusqlite::Result<bool> {
+/// [`stays`] for a chunk reported without ticks or with another count: when the ticks record of some group starts where
+/// the chunk's record does and holds as many ticks as the chunk holds samples. Of any group, not of the chunk's: the group
+/// is read from the record of the series, whose damaged value makes every chunk of the series look wrong (review
+/// damage-6). The records are read from the newest on, as many as `search` still allows; past that bound, which only a
+/// damaged or crafted file reaches, the chunk stays.
+fn has_its_ticks(
+    tx: &Connection,
+    id: i64,
+    search: &mut RecordSearch,
+) -> rusqlite::Result<Option<Why>> {
     let chunk = tx
         .query_row(
             &format!(
-                "SELECT series, block_start, {} FROM raw_chunk NOT INDEXED WHERE id = ?1",
+                "SELECT block_start, {} FROM raw_chunk NOT INDEXED WHERE id = ?1",
                 crate::chunk::chunk_data!("data")
             ),
             [id],
             |r| {
-                let samples = crate::chunk::stored(r.get_ref(2)?)
+                let samples = crate::chunk::stored(r.get_ref(1)?)
                     .ok()
                     .and_then(|blob| crate::chunk::decode_chunk(blob).ok())
                     .map(|samples| samples.len());
-                Ok((integer_at(r, 0)?, integer_at(r, 1)?, samples))
+                Ok(integer_at(r, 0)?.zip(samples))
             },
-        )
-        .optional()?;
-    let Some((Some(series), Some(start), Some(samples))) = chunk else {
-        return Ok(false);
-    };
-    let group = tx
-        .query_row(
-            "SELECT sample_group FROM series WHERE id = ?1",
-            [series],
-            |r| integer_at(r, 0),
         )
         .optional()?
         .flatten();
-    let Some(group) = group else {
-        return Ok(false);
+    let Some((start, samples)) = chunk else {
+        return Ok(None);
     };
-    let ticks_of = |ticks_id: i64| {
-        tx.query_row(
-            &format!(
-                "SELECT sample_group, block_start, {} FROM raw_ticks NOT INDEXED WHERE id = ?1",
-                crate::ticks::ticks_data!("data")
-            ),
-            [ticks_id],
-            |r| {
-                if (integer_at(r, 0)?, integer_at(r, 1)?) != (Some(group), Some(start)) {
-                    return Ok(None);
-                }
-                Ok(Some(
-                    crate::ticks::stored(r.get_ref(2)?)
-                        .ok()
-                        .and_then(|blob| crate::ticks::decode_ticks(blob).ok())
-                        .map(|ticks| ticks.len()),
-                ))
-            },
-        )
-        .optional()
-        .map(Option::flatten)
-    };
-    let named: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM raw_ticks WHERE sample_group = ?1 AND block_start = ?2",
-            (group, start),
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(ticks_id) = named
-        && let Some(ticks) = ticks_of(ticks_id)?
-    {
-        return Ok(ticks == Some(samples));
-    }
-    let mut st = tx.prepare(
-        "SELECT id, sample_group, block_start FROM raw_ticks NOT INDEXED ORDER BY id DESC",
-    )?;
+    let mut ticks = tx.prepare(&format!(
+        "SELECT {} FROM raw_ticks NOT INDEXED WHERE id = ?1",
+        crate::ticks::ticks_data!("data")
+    ))?;
+    let mut st =
+        tx.prepare("SELECT id, block_start FROM raw_ticks NOT INDEXED ORDER BY id DESC")?;
     let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
         let Some(left) = search.left.checked_sub(1) else {
-            return Ok(true);
+            return Ok(Some(Why::NotSearched));
         };
         search.left = left;
-        if (integer_at(r, 1)?, integer_at(r, 2)?) == (Some(group), Some(start)) {
-            return Ok(ticks_of(r.get(0)?)?.flatten() == Some(samples));
+        if integer_at(r, 1)? != Some(start) {
+            continue;
+        }
+        let count = ticks.query_row([r.get::<_, i64>(0)?], |r| {
+            Ok(crate::ticks::stored(r.get_ref(0)?)
+                .ok()
+                .and_then(|blob| crate::ticks::decode_ticks(blob).ok())
+                .map(|ticks| ticks.len()))
+        })?;
+        if count == Some(samples) {
+            return Ok(Some(Why::RecordWhole));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// The block start in the record of a raw or process row, when it is an integer: the row's place on the timeline,
@@ -934,15 +909,15 @@ fn still_not_integer(tx: &Connection, origin: Origin, id: i64) -> rusqlite::Resu
 }
 
 /// The transaction of [`move_row`]: everything the quarantine row holds is read in it, but the
-/// reason, which [`still_corrupt`] checks, and the time of a row whose record holds no integer start.
+/// reason, which [`stays`] checks, and the time of a row whose record holds no integer start.
 fn move_once(
     conn: &Connection,
     row: &CorruptRow,
     search: &mut RecordSearch,
 ) -> rusqlite::Result<Moved> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    if !still_corrupt(&tx, row, search)? {
-        return Ok(Moved::Left);
+    if let Some(why) = stays(&tx, row, search)? {
+        return Ok(Moved::Left(why));
     }
     let ts = recorded_start(&tx, row)?.map_or(row.ts, Timestamp::from_micros);
     let table = row.origin.table();

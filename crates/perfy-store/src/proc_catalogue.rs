@@ -10,7 +10,7 @@
 //! children it fits better, so the link follows the rule whatever order the instances arrive in. Instances that
 //! never reached the top-N rows are not known, and their children keep only the parent PID.
 
-use crate::damaged_key::{LeftRows, change_row};
+use crate::damaged_key::{LeftRows, Why, change_row};
 use crate::procs::{ProcTick, bounded_image};
 use perfy_model::process::ProcessRow;
 use perfy_model::time::Timestamp;
@@ -56,7 +56,7 @@ fn adopt_by_row(
     let mut adopt = conn.prepare("UPDATE proc_instance SET parent = ?1 WHERE id = ?2")?;
     for child in children {
         if change_row(conn, &mut adopt, (new.0, child))?.is_none() {
-            left.add("proc_instance", child);
+            left.add(Why::KeyDiffers, "proc_instance", child);
         }
     }
     Ok(())
@@ -148,7 +148,7 @@ impl ProcCatalogue {
             .query_row(
                 "SELECT id, last_ts FROM proc_instance WHERE pid = ?1 AND create_time = ?2",
                 key,
-                |r| Ok((r.get(0)?, crate::typed::time_at(r, 1)?)),
+                |r| Ok((r.get(0)?, crate::typed::integer_at(r, 1)?)),
             )
             .optional()?;
         let (id, entry) = match stored {

@@ -1000,7 +1000,7 @@ fn every_test_writer_commits_without_a_flush_or_says_why_not() {
 /// closed; its log is checkpointed first. Returns the old serial type.
 pub fn flip_serial_type(path: &Path, btree: &str, rowid: i64, column: usize) -> u64 {
     let (mut file, page_size, root) = file_and_root(path, btree);
-    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    let record = find_record(&file, page_size, root, Of::Row(rowid)).expect("row found");
     let (header, n) = varint(&file, record);
     let mut at = record + n;
     let mut col = 0;
@@ -1028,7 +1028,7 @@ pub fn flip_serial_type(path: &Path, btree: &str, rowid: i64, column: usize) -> 
 /// be closed; its log is checkpointed first. Returns the new value.
 pub fn flip_integer_bit(path: &Path, btree: &str, rowid: i64, column: usize, bit: u32) -> i64 {
     let (mut file, page_size, root) = file_and_root(path, btree);
-    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    let record = find_record(&file, page_size, root, Of::Row(rowid)).expect("row found");
     let (header, n) = varint(&file, record);
     let mut at = record + n;
     let mut body = record + header as usize;
@@ -1060,7 +1060,7 @@ pub fn flip_integer_bit(path: &Path, btree: &str, rowid: i64, column: usize, bit
 /// (and no other row changes). The record must be shorter than 16256 bytes.
 pub fn break_record_header(path: &Path, table: &str, rowid: i64) {
     let (mut file, page_size, root) = file_and_root(path, table);
-    let record = find_record(&file, page_size, root, rowid).expect("row found");
+    let record = find_record(&file, page_size, root, Of::Row(rowid)).expect("row found");
     assert!(file[record] < 0x80, "a one-byte header length");
     // A first serial type below 0x80 follows: the varint 0xFF, x reads (0x7F << 7) | x, at least 16256.
     file[record] = 0xFF;
@@ -1087,9 +1087,16 @@ pub fn break_last_leaf(path: &Path, btree: &str) {
     }
 }
 
-/// The file offset of the record of row `rowid` in the b-tree whose root is `page` (SQLite file format, section
-/// "B-tree Pages"): a table leaf cell's key, or the last column of an index record.
-fn find_record(file: &[u8], page_size: usize, page: u32, rowid: i64) -> Option<usize> {
+/// A record of a b-tree: a row's, by its id, or a mark's of `job_state`, whose b-tree is keyed by the name.
+#[derive(Debug, Clone, Copy)]
+enum Of<'a> {
+    Row(i64),
+    Mark(&'a str),
+}
+
+/// The file offset of the record `of` in the b-tree whose root is `page` (SQLite file format, section "B-tree Pages"): a
+/// table leaf cell's key, or the last column (a mark: the first one) of an index record.
+fn find_record(file: &[u8], page_size: usize, page: u32, of: Of<'_>) -> Option<usize> {
     let base = (page as usize - 1) * page_size;
     let header = if page == 1 { base + 100 } else { base };
     let kind = file[header];
@@ -1106,27 +1113,37 @@ fn find_record(file: &[u8], page_size: usize, page: u32, rowid: i64) -> Option<u
             ]));
         match kind {
             0x05 => {
-                if let Some(found) = find_record(file, page_size, child(cell), rowid) {
+                if let Some(found) = find_record(file, page_size, child(cell), of) {
                     return Some(found);
                 }
             }
             0x0D => {
                 let (_, n) = varint(file, cell);
                 let (key, m) = varint(file, cell + n);
-                if key as i64 == rowid {
+                if matches!(of, Of::Row(rowid) if key as i64 == rowid) {
                     return Some(cell + n + m);
                 }
             }
             0x02 | 0x0A => {
                 let mut at = cell;
                 if kind == 0x02 {
-                    if let Some(found) = find_record(file, page_size, child(cell), rowid) {
+                    if let Some(found) = find_record(file, page_size, child(cell), of) {
                         return Some(found);
                     }
                     at += 4;
                 }
                 let (_, n) = varint(file, at);
-                if record_rowid(file, at + n) == Some(rowid) {
+                let found = match of {
+                    Of::Row(rowid) => record_rowid(file, at + n) == Some(rowid),
+                    Of::Mark(name) => {
+                        let (header, m) = varint(file, at + n);
+                        let (serial, _) = varint(file, at + n + m);
+                        let from = at + n + header as usize;
+                        serial == 13 + 2 * name.len() as u64
+                            && file[from..from + name.len()] == *name.as_bytes()
+                    }
+                };
+                if found {
                     return Some(at + n);
                 }
             }
@@ -1134,7 +1151,7 @@ fn find_record(file: &[u8], page_size: usize, page: u32, rowid: i64) -> Option<u
         }
     }
     if interior {
-        return find_record(file, page_size, child(header + 8), rowid);
+        return find_record(file, page_size, child(header + 8), of);
     }
     None
 }
@@ -1191,7 +1208,7 @@ fn varint(file: &[u8], at: usize) -> (u64, usize) {
 }
 
 /// Which bytes of a column [`flip_key_bit`] changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyPart {
     /// Its serial type in the record header.
     Type,
@@ -1201,33 +1218,69 @@ pub enum KeyPart {
 
 /// Item 635 (BC-3931): flips bit `bit` (0 the lowest) of the serial type or of the value of column `column` in the
 /// record of row `rowid` of the b-tree `btree` (a table, or an index, whose records end with the rowid) in the closed
-/// store at `path`, as one flipped bit on disk does: only that copy of the key changes. A bit past the end of the value
-/// changes nothing (0 and 1 have no bytes). The store's other connections must be closed; its log is checkpointed first.
-pub fn flip_key_bit(path: &Path, btree: &str, rowid: i64, column: usize, part: KeyPart, bit: u32) {
+/// store at `path`, as one flipped bit on disk does: only that copy of the key changes. False, and nothing changed, for a
+/// bit past the end of the value (0 and 1 have no bytes). The store's other connections must be closed; its log is
+/// checkpointed first.
+pub fn flip_key_bit(
+    path: &Path,
+    btree: &str,
+    rowid: i64,
+    column: usize,
+    part: KeyPart,
+    bit: u32,
+) -> bool {
+    flip_key_bits(path, btree, &[rowid], column, part, bit)
+}
+
+/// [`flip_key_bit`] in the records of several rows.
+pub fn flip_key_bits(
+    path: &Path,
+    btree: &str,
+    rowids: &[i64],
+    column: usize,
+    part: KeyPart,
+    bit: u32,
+) -> bool {
+    let rows: Vec<Of<'_>> = rowids.iter().map(|id| Of::Row(*id)).collect();
+    flip_bits(path, btree, &rows, column, part, bit)
+}
+
+/// [`flip_key_bit`] in the time of the `job_state` mark `name`.
+pub fn flip_mark_bit(path: &Path, name: &str, part: KeyPart, bit: u32) -> bool {
+    flip_bits(path, "job_state", &[Of::Mark(name)], 1, part, bit)
+}
+
+fn flip_bits(
+    path: &Path,
+    btree: &str,
+    records: &[Of<'_>],
+    column: usize,
+    part: KeyPart,
+    bit: u32,
+) -> bool {
     let (mut file, page_size, root) = file_and_root(path, btree);
-    let record = find_record(&file, page_size, root, rowid).expect("row found");
-    let (header, n) = varint(&file, record);
-    let mut at = record + n;
-    let mut body = record + header as usize;
-    let mut col = 0;
-    while at < record + header as usize {
-        let (serial, n) = varint(&file, at);
-        if col == column {
-            match part {
-                KeyPart::Type => file[at + n - 1] ^= 1 << bit,
-                KeyPart::Value if (bit as usize) < 8 * serial_size(serial) => {
-                    file[body + serial_size(serial) - 1 - bit as usize / 8] ^= 1 << (bit % 8);
-                }
-                KeyPart::Value => {}
-            }
-            std::fs::write(path, &file).expect("write");
-            return;
+    for of in records {
+        let record = find_record(&file, page_size, root, *of).expect("record found");
+        let (header, n) = varint(&file, record);
+        let mut at = record + n;
+        let mut body = record + header as usize;
+        for _ in 0..column {
+            let (serial, n) = varint(&file, at);
+            body += serial_size(serial);
+            at += n;
         }
-        body += serial_size(serial);
-        at += n;
-        col += 1;
+        assert!(at < record + header as usize, "column {column} of {btree}");
+        let (serial, n) = varint(&file, at);
+        match part {
+            KeyPart::Type => file[at + n - 1] ^= 1 << bit,
+            KeyPart::Value if (bit as usize) < 8 * serial_size(serial) => {
+                file[body + serial_size(serial) - 1 - bit as usize / 8] ^= 1 << (bit % 8);
+            }
+            KeyPart::Value => return false,
+        }
     }
-    panic!("no column {column} in the record of row {rowid} of {btree}");
+    std::fs::write(path, &file).expect("write");
+    true
 }
 
 /// The bytes of the closed store at `path` after a checkpoint of its log, its page size and the root page of `btree`.

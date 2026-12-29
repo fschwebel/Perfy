@@ -1651,7 +1651,7 @@ struct StoreWatch {
     /// Item 635: the writer's line on the rows that a damaged key keeps in place, last seen.
     rows_left: Option<(i64, String)>,
     /// Item 635: the writer's line on damaged keys repaired or not, last seen.
-    keys_repaired: Option<String>,
+    keys_repaired: Option<(i64, String)>,
     /// Item 632: the writer's line on planner statistics in the store, last seen.
     statistics: Option<(i64, String)>,
 }
@@ -1693,11 +1693,6 @@ impl StoreWatch {
         };
         if let Some(e) = &st.last_error
             && st.last_error != self.last_error
-            // Logged at Warn below.
-            && !st
-                .rows_left
-                .as_ref()
-                .is_some_and(|(_, line)| *e == perfy_store::writer_thread::rows_left_error(line))
         {
             log.error("store", e);
         }
@@ -1709,8 +1704,8 @@ impl StoreWatch {
             log.warn("store", line);
         }
         self.rows_left.clone_from(&st.rows_left);
-        // Item 635: the damaged keys the daily check met, once per line (a table more on a day makes a new one).
-        if let Some(line) = &st.keys_repaired
+        // Item 635: the damaged keys the daily check met, once per line and UTC day (a table more makes a new line).
+        if let Some((_, line)) = &st.keys_repaired
             && st.keys_repaired != self.keys_repaired
         {
             log.warn("store", line);
@@ -2073,8 +2068,8 @@ mod store_watch_tests {
         }
     }
 
-    /// Item 635 (BC-3931): the rows that a damaged key keeps in place are logged at Warn once per UTC day, however many
-    /// statuses repeat the line, and not again at Error for the writer's last error, which holds the same line.
+    /// Item 635 (BC-3931): the rows that damage in the store keeps in place are logged at Warn once per UTC day, however many
+    /// statuses repeat the line.
     #[test]
     fn the_store_watch_logs_the_rows_left_once_per_day() {
         let memory = perfy_model::log::Memory::default();
@@ -2083,7 +2078,6 @@ mod store_watch_tests {
         log.add_target(Box::new(memory.clone()), Level::Warn, false);
         let left = |day: i64| WriterStatus {
             rows_left: Some((day, "raw_chunk 3".to_owned())),
-            last_error: Some(perfy_store::writer_thread::rows_left_error("raw_chunk 3")),
             ..WriterStatus::default()
         };
         let mut watch = StoreWatch::default();
@@ -2098,28 +2092,29 @@ mod store_watch_tests {
         assert_eq!(levels, vec!["WARN".to_owned(); 2]);
     }
 
-    /// Item 635: what the daily check of the keys repaired, or could not, is logged at Warn once per line, and a line that
-    /// changes (another table of the day) again.
+    /// Item 635 (finding operation-4): what the daily check of the keys repaired, or could not, is logged at Warn once per
+    /// line, a line that changes (another table of the day) again, and the same line on a later day again.
     #[test]
-    fn the_store_watch_logs_the_key_repairs_once_per_line() {
+    fn the_store_watch_logs_the_key_repairs_once_per_line_and_day() {
         let memory = perfy_model::log::Memory::default();
         let log = crate::logging::null();
         log.set_level(Level::Warn);
         log.add_target(Box::new(memory.clone()), Level::Warn, false);
-        let st = |line: Option<&str>| WriterStatus {
-            keys_repaired: line.map(str::to_owned),
-            ..WriterStatus::default()
-        };
         let mut watch = StoreWatch::default();
         for line in [
             None,
-            Some("raw_ticks"),
-            Some("raw_ticks"),
-            Some("raw_ticks; raw_chunk"),
+            Some((1, "raw_ticks")),
+            Some((1, "raw_ticks")),
+            Some((1, "raw_ticks; raw_chunk")),
+            Some((2, "raw_ticks; raw_chunk")),
         ] {
-            watch.check(&st(line), &log);
+            let st = WriterStatus {
+                keys_repaired: line.map(|(day, line)| (day, line.to_owned())),
+                ..WriterStatus::default()
+            };
+            watch.check(&st, &log);
         }
-        assert_eq!(memory.lines().len(), 2, "{:?}", memory.lines());
+        assert_eq!(memory.lines().len(), 3, "{:?}", memory.lines());
     }
 }
 

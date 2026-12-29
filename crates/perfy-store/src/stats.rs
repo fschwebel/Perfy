@@ -345,10 +345,9 @@ pub struct TierSpan {
 
 /// Reads [`TierSpan`] (min queries; the large tables by their time or day index where one orders the column).
 ///
-/// Each time is read as the retention compares it (review 633-correctness-1, BC-3812, [`crate::typed::time_of`]):
-/// an integer as it is, a finite real at its floor (the day of its floor is the one a retention pass deletes it
-/// with), and an infinite real, a text or a blob, which no pass lists, not at all. `typeof` takes the type from the
-/// record header, so a text that a damaged file holds in a column no index orders is not read (`min()` loaded it
+/// Each time is read as the retention lists its days (review 633-correctness-1, BC-3812, [`crate::typed::time_data!`]):
+/// an integer as it is, and a real, a text or a blob, which only a damaged file holds and no pass lists, not at all.
+/// `typeof` takes the type from the record header, so a text in a column no index orders is not read (`min()` loaded it
 /// whole), and a real no longer fails the reply (`Option<i64>` refused it). A column that an index orders keeps the
 /// index walk (`typed::is_time!`); the key comparisons of SQLite's b-tree may still load a text key whole (BC-3813,
 /// storage.md).
@@ -357,7 +356,7 @@ pub fn tier_span(conn: &Connection) -> rusqlite::Result<TierSpan> {
     let oldest = |queries: &[&str]| -> rusqlite::Result<Option<Timestamp>> {
         let mut out: Option<i64> = None;
         for q in queries {
-            let v = conn.query_row(q, [], |r| crate::typed::time_at(r, 0))?;
+            let v = conn.query_row(q, [], |r| crate::typed::integer_at(r, 0))?;
             out = match (out, v) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
@@ -427,8 +426,8 @@ pub fn tier_span(conn: &Connection) -> rusqlite::Result<TierSpan> {
 /// the time of the next row stands for the answer: no later than the real one, so the tier reads older and the window
 /// asks before a shortening (the safe side of [`TierSpan`]). `None` without such an event.
 ///
-/// The times are read as the history pass compares them (BC-3812, `retention::HISTORY`), through
-/// `typed::time_data!`: a real at its floor, where `Option<i64>` failed the reply.
+/// The times are read as the history pass lists their days (BC-3812, `retention::HISTORY`), through
+/// `typed::time_data!`: without a real, on which `Option<i64>` failed the reply.
 fn oldest_history_event(conn: &Connection, rows: usize) -> rusqlite::Result<Option<i64>> {
     use crate::typed::time_data;
     let limit = i64::try_from(rows).unwrap_or(i64::MAX);
@@ -439,7 +438,7 @@ fn oldest_history_event(conn: &Connection, rows: usize) -> rusqlite::Result<Opti
             ") FROM event WHERE id IN (SELECT id FROM event ORDER BY ts LIMIT ?1) AND kind <> 6"
         ),
         [limit],
-        |r| crate::typed::time_at(r, 0),
+        |r| crate::typed::integer_at(r, 0),
     )?;
     if found.is_some() {
         return Ok(found);
@@ -451,7 +450,7 @@ fn oldest_history_event(conn: &Connection, rows: usize) -> rusqlite::Result<Opti
             " AS t FROM event ORDER BY ts LIMIT ?1)"
         ),
         [limit.saturating_add(1)],
-        |r| Ok((r.get(0)?, crate::typed::time_at(r, 1)?)),
+        |r| Ok((r.get(0)?, crate::typed::integer_at(r, 1)?)),
     )?;
     Ok(last.filter(|_| read > limit))
 }
@@ -545,7 +544,7 @@ fn recording_share(conn: &Connection, now: Timestamp) -> rusqlite::Result<Option
          JOIN sample_group g ON g.id = t.sample_group WHERE g.period_us = ?3 AND t.block_start >= ?1 \
          AND t.block_start < ?2 GROUP BY t.sample_group) ORDER BY n DESC LIMIT 1",
         (window, now.micros(), RECORDED_PERIOD_US),
-        |r| Ok((crate::typed::time_at(r, 0)?, r.get(1)?)),
+        |r| Ok((crate::typed::integer_at(r, 0)?, r.get(1)?)),
     )
     .optional()?
     .unwrap_or((None, None));
@@ -698,10 +697,9 @@ mod tests {
     }
 
     /// Item 633 (BC-3745, BC-3812): the history tier's span takes the oldest quarantine row by its time as the
-    /// retention compares it. A TEXT of 3 MiB in a time is not read (a heap limit of 2 MiB; `min()` loaded it whole);
-    /// a finite REAL (a flipped serial type) counts at its floor, the day the history pass deletes it with (review
-    /// 633-correctness-1: left out, it let a shortening delete a row older than the span); an infinite one, which no
-    /// pass lists, does not count. In a process of its own, as the heap limit is the process's.
+    /// retention lists it. A TEXT of 3 MiB in a time is not read (a heap limit of 2 MiB; `min()` loaded it whole), and a
+    /// REAL (a flipped serial type) names no day, so no pass goes to it and it does not count. In a process of its own,
+    /// as the heap limit is the process's.
     #[test]
     fn the_history_span_takes_the_quarantine_times_as_the_retention_compares_them() {
         use crate::inventory::tests::fresh;
@@ -737,7 +735,7 @@ mod tests {
             .map_err(|e| e.to_string());
         assert_eq!(
             (limit, inserted, span),
-            (LIMIT, 5, Ok(Some(ts(BASE + HOUR))))
+            (LIMIT, 5, Ok(Some(ts(BASE + DAY))))
         );
     }
 
@@ -799,14 +797,11 @@ mod tests {
         );
     }
 
-    /// Review 633-robustness-2 (BC-3812): a REAL time in any table of the span (a flipped serial type; STRICT checks
-    /// the types on write only) counts at its floor, the day a retention pass deletes it with, where `Option<i64>`
-    /// refused it and failed the whole HistorySpan reply; an infinite one (in the quarantine), which no pass lists, does
-    /// not count. Every
-    /// time of the store is a REAL: half a microsecond past its value, except the oldest of each tier, half a
-    /// microsecond before.
+    /// Review 633-robustness-2 (BC-3812): a REAL time in any table of the span (a flipped serial type; STRICT checks the
+    /// types on write only) names no day, so it does not count, where `Option<i64>` refused it and failed the whole
+    /// HistorySpan reply. Every time of the store is a REAL.
     #[test]
-    fn the_tier_span_takes_a_real_time_at_its_floor() {
+    fn the_tier_span_leaves_a_real_time_out() {
         let dir = TestDir::new("stats-span-real");
         let path = store_with_a_blob_row_in_each_table(&dir);
         {
@@ -821,47 +816,35 @@ mod tests {
             )
             .expect("rows");
         }
-        // Each table's condition for the rows moved before their value: the oldest of each tier.
-        for (table, column, oldest) in [
-            ("rollup", "day", "level = 60"),
-            ("label_rollup", "day", "0"),
-            ("proc_day", "day", "0"),
-            ("event", "ts", "0"),
-            ("episode", "end_ts", "0"),
-            ("workload_session", "end_ts", "0"),
-            ("session", "end_ts", "0"),
-            ("quarantine", "ts", "1"),
-            ("system_event", "ts", "0"),
-            ("raw_ticks", "block_start", "0"),
-            ("raw_chunk", "block_start", "1"),
-            ("proc_block", "block_start", "0"),
+        for (table, column) in [
+            ("rollup", "day"),
+            ("label_rollup", "day"),
+            ("proc_day", "day"),
+            ("event", "ts"),
+            ("episode", "end_ts"),
+            ("workload_session", "end_ts"),
+            ("session", "end_ts"),
+            ("quarantine", "ts"),
+            ("system_event", "ts"),
+            ("raw_ticks", "block_start"),
+            ("raw_chunk", "block_start"),
+            ("proc_block", "block_start"),
         ] {
             let changed = crate::testutil::loosened(
                 &path,
                 table,
                 (column, column),
-                &format!(
-                    "UPDATE {table} SET {column} = {column} + CASE WHEN {oldest} THEN -0.5 ELSE 0.5 END"
-                ),
+                &format!("UPDATE {table} SET {column} = {column} + 0.5"),
             );
             assert!(changed > 0, "{table}");
         }
-        // Counted, it would make the quarantine's oldest time unknown and the span that of the other history rows.
-        crate::testutil::loosened(
-            &path,
-            "quarantine",
-            ("ts", "ts"),
-            "INSERT INTO quarantine (ts, origin, origin_id, reason, data) VALUES (-9e999, 'stage', 2, 'r', x'')",
-        );
         let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("open");
-        // The oldest of each tier, at 1 - 0.5, floor 0: the chunk (raw), the minute rollup, the quarantine row (history;
-        // every other history time is 1 + 0.5 or later, floor 1 or later).
         assert_eq!(
             tier_span(&conn).map_err(|e| e.to_string()),
             Ok(TierSpan {
-                raw: Some(ts(0)),
-                minute: Some(ts(0)),
-                history: Some(ts(0)),
+                raw: None,
+                minute: None,
+                history: None,
             })
         );
     }

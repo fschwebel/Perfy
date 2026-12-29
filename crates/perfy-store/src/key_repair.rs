@@ -6,26 +6,32 @@
 //! found by none any more. So the daily job repairs a table only when it can say, for each row whose two copies differ,
 //! which copy is right, and proves the result before it commits.
 //!
-//! [`KeyCheck::run`] walks the unique indexes of `raw_ticks`, `raw_chunk` and `proc_block` once per UTC day, before the
-//! daily steps, until the job's deadline, going on in the next call. A sound store pays that walk only: the index is
-//! read, not the table, but for the entries of the days the steps work on (not rolled up or compacted yet, or past the
-//! raw retention) and a tenth of the others, each compared with its record. An entry out of order, one that no block can have, or one that differs
-//! from its record sends the table to [`repair`].
+//! [`KeyCheck::run`] does three things for each of `raw_ticks`, `raw_chunk` and `proc_block`, once per UTC day, before the
+//! daily steps:
+//! 1. It walks the unique index ([`KeyCheck::walk`]). A sound store pays that only: the index is read, not the table, but
+//!    for the entries of the days the steps work on and a tenth of the others, each compared with its record.
+//! 2. When an entry is out of order, does not read or differs from its record, it compares every entry with its record
+//!    ([`Whole`]). Both parts stop at the job's deadline and go on in the next call.
+//! 3. [`Whole::decide`] takes, for each row that differs, the copy that is right, only from proof. When one row stays
+//!    undecided, nothing is changed. Otherwise [`write`], in one transaction, rebuilds the index from the records, writes
+//!    the right key to each record that was the damaged copy, and commits only when the index then holds exactly the keys
+//!    expected: those of the sound rows and those decided. This part ends after [`WRITE_MAX`] at most and at a stop of the
+//!    writer, with nothing changed ([`crate::interrupt::limited`]).
 //!
-//! [`repair`] compares every entry with its record; for each that differs, [`decide`] takes the copy that is right only
-//! from proof. When one row stays undecided, nothing is changed. Otherwise, in one transaction, it rebuilds the index
-//! from the records, writes the right key to each record that was the damaged copy, and then checks, before the COMMIT,
-//! that every entry equals its record and is in order, that each decided row has its key, that every other entry
-//! is the one it was, and that no row came or went; otherwise it rolls back. Nothing is retried after it, and the steps
-//! read the store after it. A relabel planned before a repair is refused ([`repairs`]).
+//! A relabel planned before a repair is refused ([`repairs`]).
 
+use crate::interrupt::{is_interrupt, limited};
 use crate::jobs::{Deadline, mark, set_mark};
+use crate::quarantine::column_data;
 use crate::rollup::DAY_US;
 use crate::seal::{BLOCK_4H_US, BLOCK_DAY_US, block_span_us};
 use crate::typed::integer_at;
 use perfy_model::time::Timestamp;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
-use std::collections::HashMap;
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 /// The key of a stored block: its group or series, and its start (µs).
 type Key = (i64, i64);
@@ -33,21 +39,46 @@ type Key = (i64, i64);
 /// The `job_state` mark that every repair raises ([`repairs`]).
 const REPAIRS_KEY: &str = "keys/repairs";
 
-/// The most rows of a table a repair takes: it runs whole on the writer thread, between two commands (cost: storage.md
-/// section 10). A store kept for ten years with 500 series holds about 1.8 million chunks.
-const REPAIR_ROWS_MAX: u64 = 4_000_000;
+/// The most rows of a table that is compared whole and repaired: the rebuild of an index sorts it in memory (cost:
+/// storage.md section 10; DEC-81).
+const ROWS_MAX: usize = 500_000;
 
 /// The most rows whose two copies differ that a repair takes: one damaged page of an index holds a few hundred entries.
 const DIFFERENT_MAX: usize = 1_024;
 
-/// Entries walked between two looks at the clock.
-const WALK_STEP: u32 = 4_096;
+/// Entries of an index read at once by the comparison.
+const ENTRIES: usize = 4_096;
+
+/// Entries or rows compared between two looks at the clock: each may read a page of the table that is not in memory.
+const LOOK: usize = 256;
+
+/// The longest that one repair holds the writer, from the decisions to the commit.
+const WRITE_MAX: Duration = Duration::from_secs(5);
+
+/// The days after which a table that could not be repaired is compared whole again: the same rows would stay undecided
+/// each day.
+const REST_DAYS: i64 = 10;
+
+/// The calls in which a repair may meet a busy file, a full disk or rows that changed meanwhile, before the check goes on
+/// without it until the next UTC day.
+const TRIES: u8 = 5;
 
 #[cfg(test)]
 thread_local! {
-    /// Test seam: the SQLite result code with which a repair fails after the rebuild of the index (a full disk, a
-    /// statement stopped).
-    static FAIL_MID: std::cell::Cell<Option<std::ffi::c_int>> = const { std::cell::Cell::new(None) };
+    /// Test seam: what a repair meets after the rebuild of the index.
+    static MID: std::cell::Cell<Mid> = const { std::cell::Cell::new(Mid::Nothing) };
+    /// Test seam: the limit in place of [`WRITE_MAX`].
+    static LIMIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(WRITE_MAX) };
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+enum Mid {
+    Nothing,
+    /// The error of this SQLite result code.
+    Fail(std::ffi::c_int),
+    /// A statement that never ends.
+    Endless,
 }
 
 /// How many repairs the store has had (`None`: none): a plan made from reads before a repair is not applied after it.
@@ -81,41 +112,36 @@ impl Table {
     /// The entries of the unique index in its order (id, owner, start), from its first one.
     fn walk(self) -> String {
         let Table { name, owner } = self;
-        format!("SELECT id, {owner}, block_start FROM {name} ORDER BY {owner}, block_start")
-    }
-
-    /// [`Table::walk`] from after the key (`?1`, `?2`).
-    fn walk_from(self) -> String {
-        let Table { name, owner } = self;
         format!(
-            "SELECT id, {owner}, block_start FROM {name} WHERE ({owner}, block_start) > (?1, ?2) \
+            "SELECT id, {owner}, block_start FROM {name} INDEXED BY sqlite_autoindex_{name}_1 \
              ORDER BY {owner}, block_start"
         )
     }
 
-    /// [`Table::walk`] from the last entry back.
-    fn walk_back(self) -> String {
-        let Table { name, owner } = self;
+    /// `?1` entries of [`Table::walk`] (-1: all) after the first `?2`: found by their place, since a search by key passes
+    /// over entries of an index out of order.
+    fn entries(self) -> String {
+        format!("{} LIMIT ?1 OFFSET ?2", self.walk())
+    }
+
+    /// The row ids of the table from `?1` on, read without the index.
+    fn ids(self) -> String {
         format!(
-            "SELECT id, {owner}, block_start FROM {name} ORDER BY {owner} DESC, block_start DESC"
+            "SELECT id FROM {} NOT INDEXED WHERE id >= ?1 ORDER BY id",
+            self.name
         )
     }
 
-    /// The row ids of the table, read without the index.
-    fn ids(self) -> String {
-        format!("SELECT id FROM {} NOT INDEXED", self.name)
+    /// The newest row id: every seal and every relabel of a label chunk raises it.
+    fn newest(self, conn: &Connection) -> rusqlite::Result<Option<i64>> {
+        let sql = format!("SELECT max(id) FROM {} NOT INDEXED", self.name);
+        conn.query_row(&sql, [], |r| r.get(0))
     }
 
     /// The key in the record of row `?1`, read without the index.
     fn record(self) -> String {
         let Table { name, owner } = self;
         format!("SELECT {owner}, block_start FROM {name} NOT INDEXED WHERE id = ?1")
-    }
-
-    /// The row found by the key (`?1`, `?2`).
-    fn by_key(self) -> String {
-        let Table { name, owner } = self;
-        format!("SELECT id FROM {name} WHERE {owner} = ?1 AND block_start = ?2")
     }
 }
 
@@ -125,6 +151,7 @@ fn key_at(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Key>> {
 }
 
 /// The groups and series of the catalogue.
+#[derive(Default)]
 struct Catalogue {
     /// The span of a group's blocks.
     groups: HashMap<i64, i64>,
@@ -190,56 +217,81 @@ pub struct Repaired {
     pub records: Vec<i64>,
 }
 
+/// A table that holds damaged keys and was left as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused {
+    pub table: &'static str,
+    pub why: String,
+    /// The UTC days until it is checked again.
+    pub days: i64,
+}
+
 /// What the check did in one daily job.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyRepairs {
     pub repaired: Vec<Repaired>,
-    /// Why a table with damaged keys was not repaired, or not checked to its end.
-    pub refused: Vec<(&'static str, String)>,
+    pub refused: Vec<Refused>,
+    /// The tables whose check met an error that tells nothing of their keys, with the error.
+    pub unchecked: Vec<(&'static str, String)>,
 }
 
 impl std::fmt::Display for KeyRepairs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut first = true;
-        let mut sep = |f: &mut std::fmt::Formatter<'_>| {
-            let sep = if first { "" } else { "; " };
-            first = false;
-            f.write_str(sep)
-        };
-        for r in &self.repaired {
-            sep(f)?;
-            write!(
-                f,
-                "repaired {} damaged key(s) of table {} in the store file: their blocks are read again",
-                r.entries.len() + r.records.len(),
-                r.table
-            )?;
-        }
-        for (table, why) in &self.refused {
-            sep(f)?;
-            write!(
-                f,
-                "the keys of table {table} in the store file are damaged and were not repaired: {why}; nothing was \
-                 changed, and the next UTC day's maintenance will try again"
-            )?;
-        }
-        Ok(())
+        let repaired = self.repaired.iter().map(|r| {
+            format!(
+                "repaired table {} of the store file: {} damaged key(s) set right and its index rebuilt, so that the \
+                 blocks they hid are read again",
+                r.table,
+                r.entries.len() + r.records.len()
+            )
+        });
+        let refused = self.refused.iter().map(|r| {
+            format!(
+                "table {} of the store file holds damaged keys that were not repaired: {}; nothing was changed, and the \
+                 maintenance will check them again in {} day(s)",
+                r.table, r.why, r.days
+            )
+        });
+        let unchecked = self.unchecked.iter().map(|(table, why)| {
+            format!(
+                "the keys of table {table} in the store file could not be checked: {why}; the maintenance will check them \
+                 again in 1 day(s)"
+            )
+        });
+        let lines: Vec<String> = repaired.chain(refused).chain(unchecked).collect();
+        f.write_str(&lines.join("; "))
     }
 }
 
 impl KeyRepairs {
     pub fn is_empty(&self) -> bool {
-        self.repaired.is_empty() && self.refused.is_empty()
+        self.repaired.is_empty() && self.refused.is_empty() && self.unchecked.is_empty()
+    }
+
+    pub(crate) fn append(&mut self, other: &KeyRepairs) {
+        self.repaired.extend_from_slice(&other.repaired);
+        self.refused.extend_from_slice(&other.refused);
+        self.unchecked.extend_from_slice(&other.unchecked);
     }
 }
 
 /// Where the check of one UTC day stands. The writer keeps it across its passes; a restart checks again.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct KeyCheck {
+    /// Set when the writer is asked to stop: a repair under way ends with nothing changed.
+    pub(crate) stopping: Arc<AtomicBool>,
     day: Option<i64>,
-    /// The table being walked, and the last key seen in it.
+    /// The table being checked, the number of entries its walk saw and the key of the last one.
     table: usize,
-    after: Option<Key>,
+    seen: i64,
+    last: Option<Key>,
+    /// The comparison of the table once its walk met a damage, and the calls its repair had to give up in.
+    whole: Option<Whole>,
+    tries: u8,
+    /// The tables that hold a damaged key.
+    unsound: Vec<&'static str>,
+    /// The day's search by type was done ([`KeyCheck::first_search`]).
+    searched: bool,
 }
 
 /// The entries that the check compares with their records: those of blocks that start at or after `from` (a step still
@@ -265,62 +317,164 @@ impl Compared {
     }
 }
 
+/// How the walk of one table ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    Sound,
+    /// An entry is out of order, holds no pair of integers, does not read or differs from its record.
+    Damaged,
+    /// The deadline passed.
+    Stopped,
+}
+
+/// How one call of [`KeyCheck::repair`] ended.
+enum Repair {
+    /// Every entry equals its record, in order.
+    Sound,
+    Done(Repaired),
+    /// The table stays as it is, for this reason.
+    Undecided(String),
+    /// The rows changed since the comparison.
+    Changed,
+    /// The deadline passed, or the writer stops.
+    Stopped,
+}
+
 impl KeyCheck {
-    /// A check done on the UTC day `day`: the tests of what the daily steps do with keys that are not repaired.
+    /// A check of the UTC day `day` that repaired nothing: the tests of what the daily steps do then.
     #[cfg(test)]
-    pub(crate) fn done(day: i64) -> KeyCheck {
+    pub(crate) fn unrepaired(conn: &Connection, day: i64) -> KeyCheck {
+        let all = Compared {
+            from: i64::MIN,
+            until: i64::MIN,
+        };
+        let damaged = |table: &Table| {
+            let mut check = KeyCheck::default();
+            let walked = check.walk(conn, *table, &Catalogue::default(), all, &Deadline::none());
+            !matches!(walked, Ok(Walk::Sound))
+        };
         KeyCheck {
             day: Some(day),
             table: TABLES.len(),
-            after: None,
+            unsound: TABLES
+                .iter()
+                .filter(|t| damaged(t))
+                .map(|t| t.name)
+                .collect(),
+            ..KeyCheck::default()
         }
     }
 
+    /// Whether the days may be compacted: the raw tables were walked and hold no damaged key ([`crate::compact`]).
+    pub(crate) fn compacts(&self) -> bool {
+        crate::compact::RAW_TABLES.iter().all(|table| {
+            TABLES.iter().take(self.table).any(|t| t.name == *table)
+                && !self.unsound.contains(table)
+        })
+    }
+
+    /// True once per UTC day: the search for rows whose key is not an integer walks the same indexes again.
+    pub(crate) fn first_search(&mut self) -> bool {
+        !std::mem::replace(&mut self.searched, true)
+    }
+
     /// Checks and repairs the block tables until `deadline`: false when it passed before the last table was done; the
-    /// next call goes on. Nothing more on the UTC day `day` (its start, µs) once done. An error of a table (a page
-    /// that does not read, a full disk) is kept in `report`, and the check goes on with the next table.
+    /// next call goes on. Nothing more on the UTC day `day` (its start, µs) once done. A table that fails is kept in
+    /// `report`, and the check goes on with the next one. While `disk_full`, a repair waits for a later call and the
+    /// steps go on without it.
+    ///
+    /// `Err`: a repair met a busy file or a full disk. The caller ends the job, as when a step of it meets them, and the
+    /// next call tries again, [`TRIES`] times: the steps wait for the repair, since a rollup written before it stays
+    /// without the blocks it gives back.
     pub(crate) fn run(
         &mut self,
         conn: &Connection,
         day: i64,
         compared: Compared,
+        disk_full: bool,
         deadline: &Deadline,
         report: &mut KeyRepairs,
-    ) -> bool {
+    ) -> rusqlite::Result<bool> {
         if self.day != Some(day) {
             *self = KeyCheck {
+                stopping: Arc::clone(&self.stopping),
                 day: Some(day),
                 ..KeyCheck::default()
             };
         }
         while let Some(table) = TABLES.get(self.table).copied() {
-            let walked = Catalogue::load(conn)
-                .and_then(|catalogue| self.walk(conn, table, &catalogue, compared, deadline));
-            let outcome = match walked {
-                // An entry that does not read: the walk ends there.
-                Err(e) if is_corrupt(&e) => repair(conn, table),
-                Ok(Walk::Stopped) => return false,
-                Ok(Walk::Sound) => Ok(None),
-                Ok(Walk::Damaged) => repair(conn, table),
-                Err(e) => Err(e),
-            };
-            match outcome {
-                Ok(None) => {}
-                Ok(Some(Outcome::Repaired(r))) => {
-                    deadline.worked();
-                    report.repaired.push(r);
+            if self.whole.is_none() {
+                // A catalogue that does not read: every entry is compared with its record.
+                let catalogue = Catalogue::load(conn).unwrap_or_default();
+                match self.walk(conn, table, &catalogue, compared, deadline) {
+                    Ok(Walk::Stopped) => return Ok(false),
+                    Ok(Walk::Sound) => {}
+                    Ok(Walk::Damaged) => {
+                        self.unsound.push(table.name);
+                        if !rests(conn, table, day) {
+                            self.whole = Some(Whole::new());
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        self.unsound.push(table.name);
+                        report.unchecked.push((table.name, e.to_string()));
+                    }
                 }
-                Ok(Some(Outcome::Undecided(why))) => {
-                    report.refused.push((table.name, why.to_owned()));
+            } else if disk_full {
+                return Ok(true);
+            } else {
+                let mut refuse = |why: String, days: i64| {
+                    if days == REST_DAYS {
+                        // Best effort: without the mark, the table is compared again on the next UTC day.
+                        let until = day.saturating_add(REST_DAYS * DAY_US);
+                        let _ = set_mark(conn, &rest_key(table), Timestamp::from_micros(until));
+                    }
+                    report.refused.push(Refused {
+                        table: table.name,
+                        why,
+                        days,
+                    });
+                };
+                match self.repair(conn, table, deadline) {
+                    Ok(Repair::Stopped) => return Ok(false),
+                    Ok(Repair::Sound) => self.unsound.retain(|name| *name != table.name),
+                    Ok(Repair::Done(repaired)) => {
+                        self.unsound.retain(|name| *name != table.name);
+                        report.repaired.push(repaired);
+                        deadline.worked();
+                    }
+                    Ok(Repair::Undecided(why)) => refuse(why, REST_DAYS),
+                    Ok(Repair::Changed) if self.tries < TRIES => {
+                        self.tries += 1;
+                        self.whole = Some(Whole::new());
+                        continue;
+                    }
+                    Ok(Repair::Changed) => {
+                        refuse("its rows changed during each comparison".to_owned(), 1);
+                    }
+                    Err(e) if is_transient(&e) && self.tries < TRIES => {
+                        self.tries += 1;
+                        return Err(e);
+                    }
+                    Err(e) if is_transient(&e) => refuse(e.to_string(), 1),
+                    Err(e) => refuse(e.to_string(), REST_DAYS),
                 }
-                Err(e) => report.refused.push((table.name, e.to_string())),
             }
-            self.table += 1;
-            self.after = None;
+            *self = KeyCheck {
+                stopping: Arc::clone(&self.stopping),
+                day: self.day,
+                table: self.table + 1,
+                unsound: std::mem::take(&mut self.unsound),
+                searched: self.searched,
+                ..KeyCheck::default()
+            };
         }
-        true
+        Ok(true)
     }
 
+    /// Walks the unique index of `table` in its order, from the last entry seen. An entry that no block of `catalogue`
+    /// can have, and those that `compared` names, are compared with their records.
     fn walk(
         &mut self,
         conn: &Connection,
@@ -329,48 +483,111 @@ impl KeyCheck {
         compared: Compared,
         deadline: &Deadline,
     ) -> rusqlite::Result<Walk> {
-        let mut record = conn.prepare(&table.record())?;
-        let mut st = conn.prepare(&match self.after {
-            None => table.walk(),
-            Some(_) => table.walk_from(),
-        })?;
-        let mut rows = match self.after {
-            None => st.query([])?,
-            Some(after) => st.query(after)?,
-        };
-        let mut steps = 0u32;
-        while let Some(r) = rows.next()? {
-            let Some(key) = key_at(r, 1)?.filter(|k| catalogue.possible(table, *k)) else {
-                return Ok(Walk::Damaged);
-            };
-            if self.after.is_some_and(|last| key <= last) {
-                return Ok(Walk::Damaged);
-            }
-            if compared.holds(key.1, self.day.unwrap_or(0))
-                && record_key(&mut record, r.get(0)?)? != Record::Key(key)
-            {
-                return Ok(Walk::Damaged);
-            }
-            self.after = Some(key);
-            steps += 1;
-            if steps == WALK_STEP {
-                steps = 0;
-                deadline.worked();
-                if deadline.stop() {
-                    return Ok(Walk::Stopped);
+        let mut walk = || -> rusqlite::Result<Walk> {
+            let mut record = conn.prepare(&table.record())?;
+            let mut st = conn.prepare(&table.entries())?;
+            let mut rows = st.query((-1, self.seen.saturating_sub(1).max(0)))?;
+            if self.seen > 0 {
+                // The last entry seen is in its place still; else (rows sealed in between) the comparison looks at all.
+                let found = rows.next()?.map(|r| key_at(r, 1)).transpose()?;
+                if found.flatten() != self.last {
+                    return Ok(Walk::Damaged);
                 }
             }
+            let mut steps = 0;
+            while let Some(r) = rows.next()? {
+                let key = key_at(r, 1)?;
+                let Some(at) = key.filter(|_| key > self.last) else {
+                    return Ok(Walk::Damaged);
+                };
+                let compare =
+                    compared.holds(at.1, self.day.unwrap_or(0)) || !catalogue.possible(table, at);
+                if compare && record_key(&mut record, r.get(0)?)? != Record::Key(at) {
+                    return Ok(Walk::Damaged);
+                }
+                self.last = key;
+                self.seen = self.seen.saturating_add(1);
+                steps += 1;
+                if steps % LOOK == 0 {
+                    deadline.worked();
+                    if deadline.stop() {
+                        return Ok(Walk::Stopped);
+                    }
+                }
+            }
+            Ok(Walk::Sound)
+        };
+        match walk() {
+            Err(e) if is_corrupt(&e) => Ok(Walk::Damaged),
+            walked => walked,
         }
-        Ok(Walk::Sound)
+    }
+
+    /// Goes on with the comparison of `table` until `deadline`, then decides and writes the repair.
+    fn repair(
+        &mut self,
+        conn: &Connection,
+        table: Table,
+        deadline: &Deadline,
+    ) -> rusqlite::Result<Repair> {
+        let undecided = |why: &str| Ok(Repair::Undecided(why.to_owned()));
+        let Some(whole) = &mut self.whole else {
+            return Ok(Repair::Changed);
+        };
+        let read = whole.read(conn, table, deadline)?;
+        if matches!(read, Read::Stopped) {
+            return Ok(Repair::Stopped);
+        }
+        if table.newest(conn)? != whole.newest {
+            return Ok(Repair::Changed);
+        }
+        if let Read::Refused(why) = read {
+            return undecided(why);
+        }
+        #[cfg(test)]
+        let limit = LIMIT.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let limit = WRITE_MAX;
+        let repaired = limited(conn, limit, &self.stopping, |check| {
+            let (decided, expected) = match whole.decide(conn, table, check)? {
+                Ok(decided) => decided,
+                Err(why) => return undecided(why),
+            };
+            if decided.is_empty() && whole.is_sound() {
+                return Ok(Repair::Sound);
+            }
+            // The entries make room for the rebuild.
+            *whole = Whole::new();
+            write(conn, table, &decided, &expected)
+        });
+        // SQLite does not end a transaction whose ROLLBACK was interrupted too.
+        if !conn.is_autocommit() {
+            conn.execute_batch("ROLLBACK")?;
+        }
+        match repaired {
+            Err(e) if is_interrupt(&e) && self.stopping.load(Ordering::SeqCst) => {
+                Ok(Repair::Stopped)
+            }
+            Err(e) if is_interrupt(&e) => Ok(Repair::Undecided(format!(
+                "the repair did not end within {} s",
+                WRITE_MAX.as_secs()
+            ))),
+            repaired => repaired,
+        }
     }
 }
 
-/// How the walk of one table ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Walk {
-    Sound,
-    Damaged,
-    Stopped,
+/// The mark until which `table` is not compared whole again.
+fn rest_key(table: Table) -> String {
+    format!("keys/rest/{}", table.name)
+}
+
+/// Whether `table` is not compared whole on the UTC day `day`. A mark further away than a check sets it is a damaged one.
+fn rests(conn: &Connection, table: Table, day: i64) -> bool {
+    let until = mark(conn, &rest_key(table)).ok().flatten();
+    until.is_some_and(|until| {
+        (day.saturating_add(1)..=day.saturating_add(REST_DAYS * DAY_US)).contains(&until.micros())
+    })
 }
 
 /// The key in a row's record.
@@ -381,6 +598,15 @@ enum Record {
     /// The record holds no pair of integers, or does not read.
     Broken,
     Key(Key),
+}
+
+impl Record {
+    fn key(self) -> Option<Key> {
+        match self {
+            Record::Key(key) => Some(key),
+            Record::Missing | Record::Broken => None,
+        }
+    }
 }
 
 fn record_key(record: &mut rusqlite::Statement<'_>, id: i64) -> rusqlite::Result<Record> {
@@ -395,290 +621,359 @@ fn record_key(record: &mut rusqlite::Statement<'_>, id: i64) -> rusqlite::Result
 
 /// True when SQLite found an entry, a record or a page that does not read (SQLITE_CORRUPT).
 fn is_corrupt(e: &rusqlite::Error) -> bool {
-    e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+    e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)
 }
 
-/// How a repair ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Outcome {
-    Repaired(Repaired),
-    /// Nothing was changed, for this reason.
-    Undecided(&'static str),
+/// True for an error that a later try may not meet: a busy file, a full disk.
+fn is_transient(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::DiskFull)
+    )
 }
 
-/// An entry that does not equal its record, with the nearest sound keys before and after it in the index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Different {
-    /// The row: the entry's row id, or, when that is damaged or the entry does not read, the one row without an entry.
+/// An entry of a unique index: its row id and its key (`None`: not a pair of integers).
+#[derive(Debug, Clone, Copy)]
+struct Entry {
     id: i64,
-    entry: Option<Key>,
-    record: Record,
-    before: Option<Key>,
-    after: Option<Key>,
+    key: Option<Key>,
 }
 
-/// The copy that is right.
+/// A row whose entry does not equal its record.
+#[derive(Debug, Clone, Copy)]
+struct Different {
+    id: i64,
+    /// The place of its entry in the index, with the entry's key; `None`: no entry names the row.
+    entry: Option<(usize, Option<Key>)>,
+    record: Record,
+}
+
+/// The copy of a row's key that is right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Right {
-    /// The entry's key: the record was damaged.
-    Entry(Key),
+    /// The entry's key: the record was damaged, and held this key.
+    Entry(Key, Record),
     /// The record's key: the entry was damaged (its key, its row id, or all of it).
     Record(Key),
 }
 
-/// The entries of a table that equal their records, as a count and a sum of hashes of (id, key): two walks that give the
-/// same one held the same entries.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Sound {
-    count: u64,
-    sum: (u64, u64),
-}
+/// A row that differs, by id, with its right key.
+type Decided = (i64, Right);
 
-impl Sound {
-    fn add(&mut self, id: i64, key: Key) {
-        use std::hash::{Hash, Hasher};
-        // `DefaultHasher::new` has fixed keys: the same in both walks.
-        let mut h = std::hash::DefaultHasher::new();
-        (id, key).hash(&mut h);
-        let a = h.finish();
-        1u8.hash(&mut h);
-        self.count += 1;
-        self.sum.0 = self.sum.0.wrapping_add(a);
-        self.sum.1 = self.sum.1.wrapping_add(h.finish());
-    }
-}
+/// The keys and row ids that the repaired index has to hold, in its order.
+type Expected = Vec<(Key, i64)>;
 
-/// Row ids, as their count and their sum (wrapping): the one id that the entries of a table lack is the difference.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Ids {
-    count: u64,
-    sum: i64,
-}
-
-impl Ids {
-    fn add(&mut self, id: i64) {
-        self.count += 1;
-        self.sum = self.sum.wrapping_add(id);
-    }
-}
-
-/// What a comparison of a table's entries with its records found ([`compare`]).
-#[derive(Debug, Default)]
-struct Comparison {
-    sound: Sound,
-    /// The row ids of the sound entries.
-    ids: Ids,
-    different: Vec<Different>,
-}
-
-/// Compares every entry of `table` with its record: the sound ones and those that differ. `Err` of the reason when the
-/// sound entries are not in order, there are more than the bounds, or the entries do not account for every row.
-///
-/// One entry may not read at all, or give a row id that is not its row's (of no row, or of a row that has its own entry):
-/// the entries after it are then read from the last one back, and its row is the one that no other entry names.
-fn compare(
-    conn: &Connection,
-    table: Table,
-) -> rusqlite::Result<Result<(Sound, Vec<Different>), &'static str>> {
-    let mut found = Comparison::default();
-    let unread = match walk_entries(conn, table, &mut found, false)? {
-        Walked::Refused(why) => return Ok(Err(why)),
-        Walked::All => false,
-        Walked::Unread(before) => {
-            if !found.different.is_empty() {
-                return Ok(Err(
-                    "an entry of its index does not read, and other keys are damaged",
-                ));
-            }
-            let Walked::Unread(after) = walk_entries(conn, table, &mut found, true)? else {
-                return Ok(Err("its index does not read"));
-            };
-            if !found.different.is_empty() {
-                return Ok(Err(
-                    "an entry of its index does not read, and other keys are damaged",
-                ));
-            }
-            found.different.push(Different {
-                id: 0,
-                entry: None,
-                record: Record::Missing,
-                before,
-                after,
-            });
-            true
-        }
-    };
-    let mut stored = Ids::default();
-    {
-        let mut st = conn.prepare(&table.ids())?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            stored.add(r.get(0)?);
-        }
-    }
-    let mut named = found.ids;
-    let mut unnamed: Vec<usize> = Vec::new();
-    for (n, d) in found.different.iter().enumerate() {
-        let another = match d.record {
-            Record::Missing => true,
-            Record::Key(key) => own_entry(conn, table, d.id, key)?,
-            Record::Broken => false,
-        };
-        if unread || another {
-            unnamed.push(n);
-        } else {
-            named.add(d.id);
-        }
-    }
-    const NOT_ONE_EACH: &str = "its index does not hold one entry per row";
-    match (unnamed.as_slice(), stored.count.checked_sub(named.count)) {
-        ([], Some(0)) if stored.sum == named.sum => {}
-        ([n], Some(1)) => {
-            let id = stored.sum.wrapping_sub(named.sum);
-            let record = record_key(&mut conn.prepare(&table.record())?, id)?;
-            if record == Record::Missing {
-                return Ok(Err(NOT_ONE_EACH));
-            }
-            let d = &mut found.different[*n];
-            (d.id, d.record) = (id, record);
-        }
-        _ => return Ok(Err(NOT_ONE_EACH)),
-    }
-    Ok(Ok((found.sound, found.different)))
-}
-
-/// How [`walk_entries`] ended.
-enum Walked {
+/// How one call of [`Whole::read`] ended.
+enum Read {
     All,
-    /// An entry does not read: the last sound key before it, in the direction of the walk.
-    Unread(Option<Key>),
+    Stopped,
+    /// The table is not repaired, for this reason.
     Refused(&'static str),
 }
 
-/// Adds the entries of `table` to `found`, in the order of the index or, `back`, from the last one.
-fn walk_entries(
-    conn: &Connection,
-    table: Table,
-    found: &mut Comparison,
-    back: bool,
-) -> rusqlite::Result<Walked> {
-    let mut record = conn.prepare(&table.record())?;
-    let mut st = conn.prepare(&if back {
-        table.walk_back()
-    } else {
-        table.walk()
-    })?;
-    let mut rows = st.query([])?;
-    let mut last: Option<Key> = None;
-    // The differing entries before this one still wait for the next sound key.
-    let mut waiting = 0;
-    loop {
-        let r = match rows.next() {
-            Ok(Some(r)) => r,
-            Ok(None) => return Ok(Walked::All),
-            Err(e) if is_corrupt(&e) => return Ok(Walked::Unread(last)),
-            Err(e) => return Err(e),
-        };
-        if found.sound.count >= REPAIR_ROWS_MAX {
-            return Ok(Walked::Refused(
-                "the table has more rows than a repair takes",
-            ));
+/// Every entry of a table's unique index compared with its record.
+#[derive(Debug, Clone)]
+struct Whole {
+    /// The newest row id when the comparison began ([`Table::newest`]).
+    newest: Option<i64>,
+    /// The entries, in the order of the index. BOUND: [`ROWS_MAX`] of 32 bytes.
+    entries: Vec<Entry>,
+    /// The row ids of the entries with their places, by id, once every entry is read; those before `next` are compared.
+    by_id: Option<Vec<(i64, usize)>>,
+    next: usize,
+    /// The next row id of the table; `None`: every row is compared.
+    next_row: Option<i64>,
+    different: Vec<Different>,
+    /// The places of the entries that name no row, or a row that has its own entry.
+    strays: Vec<usize>,
+}
+
+const NOT_ONE_EACH: &str = "its index does not hold one entry per row";
+const NOT_PROVEN: &str = "which copy of a key is right is not proven";
+
+impl Whole {
+    fn new() -> Whole {
+        Whole {
+            newest: None,
+            entries: Vec::new(),
+            by_id: None,
+            next: 0,
+            next_row: Some(i64::MIN),
+            different: Vec::new(),
+            strays: Vec::new(),
         }
-        let id: i64 = r.get(0)?;
-        let entry = key_at(r, 1)?;
-        let stored = record_key(&mut record, id)?;
-        match (entry, stored) {
-            (Some(key), Record::Key(stored)) if key == stored => {
-                if last.is_some_and(|last| if back { key >= last } else { key <= last }) {
-                    return Ok(Walked::Refused(
-                        "its index is out of order at a row whose copies agree",
-                    ));
-                }
-                for d in &mut found.different[waiting..] {
-                    d.after = Some(key);
-                }
-                waiting = found.different.len();
-                last = Some(key);
-                found.sound.add(id, key);
-                found.ids.add(id);
+    }
+
+    /// Reads the entries, then the rows, until `deadline`.
+    fn read(
+        &mut self,
+        conn: &Connection,
+        table: Table,
+        deadline: &Deadline,
+    ) -> rusqlite::Result<Read> {
+        if self.entries.is_empty() {
+            self.newest = table.newest(conn)?;
+        }
+        while self.by_id.is_none() {
+            if let Some(why) = self.read_entries(conn, table)? {
+                return Ok(Read::Refused(why));
             }
-            _ => {
-                if found.different.len() == DIFFERENT_MAX {
-                    return Ok(Walked::Refused("too many keys are damaged"));
+            deadline.worked();
+            if deadline.stop() {
+                return Ok(Read::Stopped);
+            }
+        }
+        self.read_rows(conn, table, deadline)
+    }
+
+    /// Reads the next [`ENTRIES`] entries; the reason when the table is not repaired. An entry that does not read may stand
+    /// for a damaged cell of the index page, by which a rebuild, which frees the pages of the old index, would free a page
+    /// of another table.
+    fn read_entries(
+        &mut self,
+        conn: &Connection,
+        table: Table,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        let from = self.entries.len();
+        let mut st = conn.prepare(&table.entries())?;
+        let mut rows = st.query((ENTRIES as i64, from as i64))?;
+        loop {
+            match rows.next() {
+                Ok(Some(r)) => self.entries.push(Entry {
+                    id: r.get(0)?,
+                    key: key_at(r, 1)?,
+                }),
+                Ok(None) => break,
+                Err(e) if is_corrupt(&e) => return Ok(Some("an entry of its index does not read")),
+                Err(e) => return Err(e),
+            }
+        }
+        if self.entries.len() > ROWS_MAX {
+            return Ok(Some("the table has more rows than a repair takes"));
+        }
+        if self.entries.len() - from < ENTRIES {
+            let entries = self.entries.iter().enumerate();
+            let mut by_id: Vec<_> = entries.map(|(at, e)| (e.id, at)).collect();
+            by_id.sort_unstable();
+            self.by_id = Some(by_id);
+        }
+        Ok(None)
+    }
+
+    /// Compares the rows with the entries that name them, in the order of the ids.
+    fn read_rows(
+        &mut self,
+        conn: &Connection,
+        table: Table,
+        deadline: &Deadline,
+    ) -> rusqlite::Result<Read> {
+        let Some(next_row) = self.next_row else {
+            return Ok(Read::All);
+        };
+        let by_id = self.by_id.as_deref().unwrap_or_default();
+        let mut record = conn.prepare(&table.record())?;
+        let mut st = conn.prepare(&table.ids())?;
+        let mut rows = st.query([next_row])?;
+        let mut steps = 0;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if self.next_row.is_none_or(|next| id < next) {
+                return Ok(Read::Refused("its rows are out of order"));
+            }
+            let record = record_key(&mut record, id)?;
+            // Of the entries that name the row, the one that equals its record is its own.
+            let mut own: Option<(usize, Option<Key>)> = None;
+            while let Some((named, at)) = by_id.get(self.next).copied()
+                && named <= id
+            {
+                self.next += 1;
+                let key = self.entries.get(at).and_then(|e| e.key);
+                if named < id {
+                    self.strays.push(at);
+                } else if own.is_none() {
+                    own = Some((at, key));
+                } else if key.is_some() && key == record.key() {
+                    self.strays.extend(own.replace((at, key)).map(|(at, _)| at));
+                } else {
+                    self.strays.push(at);
                 }
-                found.different.push(Different {
+            }
+            if own.is_none_or(|(_, key)| key.is_none() || key != record.key()) {
+                self.different.push(Different {
                     id,
-                    entry,
-                    record: stored,
-                    before: last,
-                    after: None,
+                    entry: own,
+                    record,
                 });
             }
+            if self.different.len() + self.strays.len() > DIFFERENT_MAX {
+                return Ok(Read::Refused("too many keys are damaged"));
+            }
+            self.next_row = id.checked_add(1);
+            steps += 1;
+            if steps % LOOK == 0 {
+                deadline.worked();
+                if deadline.stop() {
+                    return Ok(Read::Stopped);
+                }
+            }
         }
+        self.next_row = None;
+        let rest = by_id.get(self.next..).unwrap_or_default();
+        if self.different.len() + self.strays.len() + rest.len() > DIFFERENT_MAX {
+            return Ok(Read::Refused("too many keys are damaged"));
+        }
+        self.strays.extend(rest.iter().map(|(_, at)| at));
+        Ok(Read::All)
+    }
+
+    /// The places of the entries that do not equal the record of their row.
+    fn apart(&self) -> HashSet<usize> {
+        let different = self.different.iter().filter_map(|d| d.entry);
+        different
+            .map(|(at, _)| at)
+            .chain(self.strays.iter().copied())
+            .collect()
+    }
+
+    /// The entries that equal their records, in the order of the index.
+    fn sound<'a>(&'a self, apart: &'a HashSet<usize>) -> impl Iterator<Item = (Key, i64)> + 'a {
+        let entries = self.entries.iter().enumerate();
+        entries
+            .filter(|(at, _)| !apart.contains(at))
+            .filter_map(|(_, e)| Some((e.key?, e.id)))
+    }
+
+    /// Whether every entry equals its record, in order.
+    fn is_sound(&self) -> bool {
+        self.different.is_empty()
+            && self.strays.is_empty()
+            && self.entries.is_sorted_by(|a, b| a.key < b.key)
+    }
+
+    /// The right key of each row that differs, and every key with its row id as the repaired index will hold them; `Err`
+    /// of the reason when one is not proven.
+    ///
+    /// A copy is the damaged one when no block can have its key ([`Catalogue::possible`]), or when a row whose two copies
+    /// agree has it. The entry is it too when it does not lie between its two neighbours, provided that every entry of a
+    /// sound row is in its place and both neighbours are such entries. A record's key says nothing by its place: the
+    /// blocks sealed after a damage of the entry are inserted by the damaged key. When neither copy fails, the rows beside
+    /// the block decide ([`beside`]). A record is taken as damaged only when the rest of it reads as a block of the right
+    /// key ([`whole_block`]): a changed serial type shifts the values after it.
+    ///
+    /// An entry that names no row, or a row that has its own entry, is the one of a row without an entry whose record holds
+    /// the same key: the row id was the damaged value.
+    fn decide(
+        &self,
+        conn: &Connection,
+        table: Table,
+        check: &dyn Fn() -> rusqlite::Result<()>,
+    ) -> rusqlite::Result<Result<(Vec<Decided>, Expected), &'static str>> {
+        let catalogue = match Catalogue::load(conn) {
+            Err(e) if is_corrupt(&e) => {
+                return Ok(Err("the tables sample_group and series do not read"));
+            }
+            catalogue => catalogue?,
+        };
+        let lost: HashSet<Key> = self
+            .different
+            .iter()
+            .filter(|d| d.entry.is_none())
+            .filter_map(|d| d.record.key())
+            .collect();
+        let key_of = |at: usize| self.entries.get(at).and_then(|e| e.key);
+        let strays: HashSet<Key> = self.strays.iter().filter_map(|at| key_of(*at)).collect();
+        let rows_lost = self.different.iter().filter(|d| d.entry.is_none()).count();
+        if strays != lost || strays.len() != self.strays.len() || lost.len() != rows_lost {
+            return Ok(Err(NOT_ONE_EACH));
+        }
+        let apart = self.apart();
+        let placed = self.sound(&apart).is_sorted_by(|a, b| a.0 < b.0);
+        let copies = |d: &Different| (d.entry.and_then(|(_, key)| key), d.record.key());
+        let keys: HashSet<Key> = self
+            .different
+            .iter()
+            .flat_map(|d| <[Option<Key>; 2]>::from(copies(d)))
+            .flatten()
+            .collect();
+        let taken: HashSet<Key> = self
+            .sound(&apart)
+            .map(|(key, _)| key)
+            .filter(|key| keys.contains(key))
+            .collect();
+        let moved = moved_starts(conn, &keys)?;
+        let out_of_place = |at: usize, key: Key| {
+            let before = at.checked_sub(1);
+            let after = Some(at + 1).filter(|at| *at < self.entries.len());
+            placed
+                && [before, after]
+                    .iter()
+                    .flatten()
+                    .all(|at| !apart.contains(at))
+                && !(before.is_none_or(|at| key_of(at) < Some(key))
+                    && after.is_none_or(|at| Some(key) < key_of(at)))
+        };
+        let usable = |key: &Key| catalogue.possible(table, *key) && !taken.contains(key);
+        let mut decided = Vec::with_capacity(self.different.len());
+        for d in &self.different {
+            check()?;
+            let (entry, record) = copies(d);
+            let place = d.entry.map(|(at, _)| at);
+            let right = match (entry.filter(usable), record.filter(usable)) {
+                (Some(e), None) => Some(Right::Entry(e, d.record)),
+                (None, Some(r)) => Some(Right::Record(r)),
+                (None, None) => None,
+                (Some(e), Some(r)) if place.is_some_and(|at| out_of_place(at, e)) => {
+                    Some(Right::Record(r))
+                }
+                (Some(e), Some(r)) => {
+                    let beside = |key: Key| beside(conn, table, &catalogue, &moved, key);
+                    match (beside(e)?, beside(r)?) {
+                        (Some(true), Some(false)) => Some(Right::Entry(e, d.record)),
+                        (Some(false), Some(true)) => Some(Right::Record(r)),
+                        _ => None,
+                    }
+                }
+            };
+            match right {
+                Some(Right::Entry(e, _)) if !whole_block(conn, table, d.id, e)? => {
+                    return Ok(Err(NOT_PROVEN));
+                }
+                Some(right) => decided.push((d.id, right)),
+                None => return Ok(Err(NOT_PROVEN)),
+            }
+        }
+        let right_keys = decided.iter().map(|(id, right)| match right {
+            Right::Entry(key, _) | Right::Record(key) => (*key, *id),
+        });
+        let mut expected: Expected = self.sound(&apart).chain(right_keys).collect();
+        expected.sort_unstable();
+        // Two rows with one key.
+        if !expected.is_sorted_by(|a, b| a.0 < b.0) {
+            return Ok(Err(NOT_PROVEN));
+        }
+        Ok(Ok((decided, expected)))
     }
 }
 
-/// The copy of `d` that is right, when that is proven; `None` when both stay possible, or neither is.
-///
-/// The right key passes each of these, whichever copy was damaged:
-/// - a block can have it ([`Catalogue::possible`]);
-/// - it lies strictly between the nearest sound keys of the index on both sides of the entry: an entry stays where it was
-///   when a bit of it, or of its record, changes. So no other row whose two copies agree has the key either.
-///
-/// So a copy that fails one of them is the damaged one. When both pass, the rows beside it decide: the ticks of a chunk's
-/// or a process block's group at that start, or the chunks of a ticks row's group, exist for one of the two only
-/// ([`beside`]). A record is taken as damaged only when the rest of it reads as a block of the right key
-/// ([`whole_block`]): a changed serial type shifts the values after it.
-fn decide(
-    conn: &Connection,
-    table: Table,
-    catalogue: &Catalogue,
-    d: &Different,
-) -> rusqlite::Result<Option<Right>> {
-    let passes = |key: Key| {
-        catalogue.possible(table, key)
-            && d.before.is_none_or(|b| b < key)
-            && d.after.is_none_or(|a| key < a)
-    };
-    let entry = match d.entry {
-        Some(key) if passes(key) => Some(key),
-        _ => None,
-    };
-    let record = match d.record {
-        Record::Key(key) if passes(key) => Some(key),
-        Record::Key(_) | Record::Broken | Record::Missing => None,
-    };
-    let right = match (entry, record) {
-        (Some(e), None) => Right::Entry(e),
-        (None, Some(r)) => Right::Record(r),
-        (None, None) => return Ok(None),
-        // The row id of the entry alone was damaged.
-        (Some(e), Some(r)) if e == r => Right::Record(r),
-        (Some(e), Some(r)) => match (
-            beside(conn, table, catalogue, e)?,
-            beside(conn, table, catalogue, r)?,
-        ) {
-            (Some(true), Some(false)) => Right::Entry(e),
-            (Some(false), Some(true)) => Right::Record(r),
-            _ => return Ok(None),
-        },
-    };
-    Ok(match right {
-        Right::Entry(e) if !whole_block(conn, table, d.id, e)? => None,
-        right => Some(right),
-    })
-}
-
-/// Whether the index finds row `id` by `key`, its record's: the entry that differs from it is then another one.
-fn own_entry(conn: &Connection, table: Table, id: i64, key: Key) -> rusqlite::Result<bool> {
-    let mut find = conn.prepare(&table.by_key())?;
-    let mut rows = find.query(key)?;
+/// The starts of `keys` at which a raw row was moved to quarantine, in one read of that table.
+fn moved_starts(conn: &Connection, keys: &HashSet<Key>) -> rusqlite::Result<HashSet<i64>> {
+    let mut moved = HashSet::new();
+    if keys.is_empty() {
+        return Ok(moved);
+    }
+    let starts: HashSet<i64> = keys.iter().map(|(_, start)| *start).collect();
+    let mut st = conn.prepare(concat!(
+        "SELECT ",
+        column_data!("ts"),
+        " FROM quarantine WHERE ",
+        column_data!("origin"),
+        " IN ('raw_ticks', 'raw_chunk')"
+    ))?;
+    let mut rows = st.query([])?;
     while let Some(r) = rows.next()? {
-        if r.get::<_, i64>(0)? == id {
-            return Ok(true);
-        }
+        moved.extend(integer_at(r, 0)?.filter(|start| starts.contains(start)));
     }
-    Ok(false)
+    Ok(moved)
 }
 
 /// Whether the rows that a seal writes beside a block of `key` are stored: the ticks of the group for a chunk and a
@@ -688,11 +983,10 @@ fn beside(
     conn: &Connection,
     table: Table,
     catalogue: &Catalogue,
+    moved: &HashSet<i64>,
     key: Key,
 ) -> rusqlite::Result<Option<bool>> {
-    let start = Timestamp::from_micros(key.1);
-    let next = Timestamp::from_micros(key.1.saturating_add(1));
-    if crate::quarantine::holds_sealed_rows(conn, start, next)? {
+    if moved.contains(&key.1) {
         return Ok(None);
     }
     let Some(group) = catalogue.group(table, key.0) else {
@@ -758,121 +1052,88 @@ fn whole_block(conn: &Connection, table: Table, id: i64, key: Key) -> rusqlite::
     }
 }
 
-/// Repairs the keys of `table` (module doc). `None`: every entry equals its record, in order.
-fn repair(conn: &Connection, table: Table) -> rusqlite::Result<Option<Outcome>> {
-    let undecided = |why| Ok(Some(Outcome::Undecided(why)));
-    // Compared and decided before the transaction: SQLite refuses every write of a transaction in which a read met an
-    // entry that does not read. This connection is the store's only writer; a commit by another program in between
-    // changes `data_version`.
-    let version = |conn: &Connection| -> rusqlite::Result<i64> {
-        conn.pragma_query_value(None, "data_version", |r| r.get(0))
-    };
-    let compared_at = version(conn)?;
-    let catalogue = Catalogue::load(conn)?;
-    let (sound, different) = match compare(conn, table)? {
-        Ok(compared) => compared,
-        Err(why) => return undecided(why),
-    };
-    if different.is_empty() {
-        return Ok(None);
-    }
-    let mut right = Vec::with_capacity(different.len());
-    for d in &different {
-        match decide(conn, table, &catalogue, d)? {
-            Some(r) => right.push((d.id, r)),
-            None => return undecided("which copy of a key is right is not proven"),
-        }
-    }
+/// Writes the `decided` keys of `table` and rebuilds its index, in one transaction that commits only when the index then
+/// holds the `expected` keys and row ids and nothing else ([`Repair::Changed`] otherwise).
+fn write(
+    conn: &Connection,
+    table: Table,
+    decided: &[Decided],
+    expected: &[(Key, i64)],
+) -> rusqlite::Result<Repair> {
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if version(&tx)? != compared_at {
-        return undecided("another program changed the file meanwhile");
-    }
     let Table { name, owner } = table;
-    // A damaged record that holds the key of another row: the index could not be built with both. The other row waits
-    // at a start that no block has.
     let mut set = tx.prepare(&format!(
         "UPDATE {name} SET {owner} = ?2, block_start = ?3 WHERE id = ?1"
     ))?;
+    // A damaged record that holds the key of another row: the index could not be built with both. The other row waits
+    // at a start that no block has.
     let mut parked: Vec<(i64, Key)> = Vec::new();
-    for (d, (_, r)) in different.iter().zip(&right) {
-        if let (Right::Entry(_), Record::Key(held)) = (r, d.record) {
-            let other = tx
-                .query_row(&table.by_key(), held, |r| r.get::<_, i64>(0))
-                .optional()?;
-            if let Some(other) = other.filter(|other| *other != d.id) {
-                let free = i64::MIN + 1 + parked.len() as i64;
-                if set.execute((other, held.0, free))? != 1 {
-                    return undecided("a row was not found again");
-                }
-                parked.push((other, held));
+    for (_, right) in decided {
+        if let Right::Entry(_, Record::Key(held)) = right
+            && let Ok(at) = expected.binary_search_by_key(held, |(key, _)| *key)
+            && let Some((_, other)) = expected.get(at)
+        {
+            let free = i64::MIN.saturating_add(1 + parked.len() as i64);
+            if set.execute((other, held.0, free))? != 1 {
+                return Ok(Repair::Changed);
             }
+            parked.push((*other, *held));
         }
     }
     // `name` is one of this module's table names, never a stored value.
     tx.execute_batch(&format!("REINDEX {name}"))?;
     crate::failpoint::hit(crate::failpoint::KEY_REPAIR_MID);
     #[cfg(test)]
-    if let Some(code) = FAIL_MID.with(std::cell::Cell::get) {
-        let error = rusqlite::ffi::Error::new(code);
-        return Err(rusqlite::Error::SqliteFailure(error, None));
+    match MID.with(std::cell::Cell::get) {
+        Mid::Nothing => {}
+        Mid::Fail(code) => {
+            let error = rusqlite::ffi::Error::new(code);
+            return Err(rusqlite::Error::SqliteFailure(error, None));
+        }
+        Mid::Endless => tx.query_row(
+            "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c) SELECT count(*) FROM c",
+            [],
+            |_| Ok(()),
+        )?,
     }
     let mut done = Repaired {
         table: name,
         entries: Vec::new(),
         records: Vec::new(),
     };
-    for (id, r) in &right {
-        match r {
-            Right::Entry(key) => {
-                if set.execute((id, key.0, key.1))? != 1 {
-                    return undecided("a row was not found again");
-                }
+    for (id, right) in decided {
+        match right {
+            Right::Entry(key, _) => {
+                parked.push((*id, *key));
                 done.records.push(*id);
             }
             Right::Record(_) => done.entries.push(*id),
         }
     }
-    for (id, key) in parked {
+    // The damaged records first: they give the keys of the parked rows free.
+    for (id, key) in parked.iter().rev() {
         if set.execute((id, key.0, key.1))? != 1 {
-            return undecided("a row was not found again");
+            return Ok(Repair::Changed);
         }
     }
-    if !proven(&tx, table, sound, &right)? {
-        return undecided("the repaired index did not hold every key found before");
+    drop(set);
+    {
+        let mut st = tx.prepare(&table.walk())?;
+        let mut rows = st.query([])?;
+        let mut expected = expected.iter();
+        while let Some(r) = rows.next()? {
+            if expected.next().copied() != key_at(r, 1)?.zip(Some(r.get(0)?)) {
+                return Ok(Repair::Changed);
+            }
+        }
+        if expected.next().is_some() {
+            return Ok(Repair::Changed);
+        }
     }
     let repairs = repairs(&tx)?.unwrap_or(0).saturating_add(1);
     set_mark(&tx, REPAIRS_KEY, Timestamp::from_micros(repairs))?;
-    drop(set);
     tx.commit()?;
-    Ok(Some(Outcome::Repaired(done)))
-}
-
-/// Whether, in the repair's transaction, every entry equals its record, in order, with one entry per row; each decided
-/// row is found by its right key; and the others are the `sound` ones, unchanged.
-fn proven(
-    tx: &Connection,
-    table: Table,
-    sound: Sound,
-    right: &[(i64, Right)],
-) -> rusqlite::Result<bool> {
-    let mut rest = match compare(tx, table)? {
-        Ok((all, different)) if different.is_empty() => all,
-        _ => return Ok(false),
-    };
-    let mut find = tx.prepare(&table.by_key())?;
-    for (id, r) in right {
-        let (Right::Entry(key) | Right::Record(key)) = *r;
-        let found = find.query_row(key, |r| r.get::<_, i64>(0)).optional()?;
-        if found != Some(*id) {
-            return Ok(false);
-        }
-        let mut one = Sound::default();
-        one.add(*id, key);
-        rest.count = rest.count.wrapping_sub(1);
-        rest.sum.0 = rest.sum.0.wrapping_sub(one.sum.0);
-        rest.sum.1 = rest.sum.1.wrapping_sub(one.sum.1);
-    }
-    Ok(rest == sound)
+    Ok(Repair::Done(done))
 }
 
 #[cfg(test)]

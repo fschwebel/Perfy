@@ -24,7 +24,7 @@
 //! every block that ended before the day it runs on first ([`crate::writer::Writer::run_daily`] does).
 
 use crate::compact::{self, CompactReport};
-use crate::damaged_key::{LeftRows, delete_rows, whole_or_by_row};
+use crate::damaged_key::{LeftRows, whole_or_by_row};
 use crate::failpoint;
 use crate::key_repair::{Compared, KeyCheck, KeyRepairs};
 use crate::proc_jobs::{self, ProcJobReport};
@@ -230,13 +230,8 @@ pub struct JobReport {
     /// Sealed rows that failed to decode while rolling up or compacting (their blocks are missing from the
     /// rollups; their group-days are not compacted).
     pub corrupt: Vec<CorruptRow>,
-    /// The rows of `corrupt` that the writer could not move to quarantine (item 635, BC-3930): they stay in their
-    /// tables, and the next daily pass that reports them tries again. Set by `Writer::run_daily`.
-    pub unmoved: Vec<(crate::quarantine::Origin, i64)>,
-    /// The first error of the moves of `unmoved`.
-    pub quarantine_error: Option<String>,
-    /// The rows that a damaged key kept in place in this run (item 635, BC-3931, [`crate::damaged_key`]): a move, a
-    /// compaction or a delete met an index entry that does not match its row.
+    /// The rows that damage in the store kept in place in this run, with the reason, and what the maintenance did not do
+    /// because of it (item 635, BC-3930, BC-3931, [`crate::damaged_key`]).
     pub left: LeftRows,
     /// What the check of the block tables' keys repaired, or could not (item 635, [`crate::key_repair`]).
     pub keys: KeyRepairs,
@@ -249,16 +244,17 @@ pub struct JobReport {
     pub pending: bool,
 }
 
-/// A `job_state` mark. Item 635 (BC-3804): a mark stored as a real is taken at its floor, and a mark of another type
-/// (a text, a blob, NULL: only a damaged file holds one) as no mark, so that its step starts again from the data (the
-/// rollup from the first raw day, the retention from the oldest row) and sets the mark anew. Read with `get::<i64>`,
-/// such a mark failed every daily run before any step (`is_due`, `retain`), and the raw retention stopped for good.
+/// A `job_state` mark. Item 635 (BC-3804): a mark that is not an integer (only a damaged file holds one) is no mark, so
+/// that its step starts again from the data (the rollup from the first raw day, the retention from the oldest row) and
+/// sets the mark anew. Read with `get::<i64>`, such a mark failed every daily run before any step (`is_due`, `retain`),
+/// and the raw retention stopped for good. A step that goes over days it did before does not replace a stored row by one
+/// computed from fewer rows (`label_rollup::write_day`, `proc_jobs::aggregate_days_within`, `rollup::store`).
 pub fn mark(conn: &Connection, key: &str) -> rusqlite::Result<Option<Timestamp>> {
     Ok(conn
         .query_row(
             "SELECT done_until FROM job_state WHERE name = ?1",
             [key],
-            |r| crate::typed::time_at(r, 0),
+            |r| crate::typed::integer_at(r, 0),
         )
         .optional()?
         .flatten()
@@ -288,11 +284,14 @@ pub(crate) fn next_raw_day(
     conn: &Connection,
     from: Option<Timestamp>,
 ) -> rusqlite::Result<Option<Timestamp>> {
-    // Item 635 (BC-3804): a block start stored as a real at its floor, so that the raw retention deletes its day.
+    // Item 635 (BC-3804): a block start that is not an integer names no day (`quarantine::stray_rows` finds its row).
     let first = conn.query_row(
-        "SELECT min(block_start) FROM raw_ticks WHERE block_start >= ?1",
+        concat!(
+            "SELECT min(block_start) FROM raw_ticks WHERE block_start >= ?1 AND ",
+            crate::typed::is_time!("block_start")
+        ),
         [from.map_or(i64::MIN, Timestamp::micros)],
-        |r| crate::typed::time_at(r, 0),
+        |r| crate::typed::integer_at(r, 0),
     )?;
     Ok(first.map(|t| day_start(Timestamp::from_micros(t))))
 }
@@ -344,7 +343,7 @@ pub fn run_daily_into(
     report: &mut JobReport,
 ) -> Result<(), JobError> {
     let deadline = Deadline::after(policy.pass_budget);
-    if !steps(conn, now, policy, keep, keys, report, &deadline)? {
+    if !steps(conn, now, policy, keep, disk_full, keys, report, &deadline)? {
         report.pending = true;
         return Ok(());
     }
@@ -367,11 +366,13 @@ pub fn run_daily_into(
 /// marks bound its cutoffs), so the job goes on with the next step, and the first error is returned once every
 /// step ran (the `daily` mark stays unset, so the next pass retries the failed step). A step that stops at the
 /// deadline stops the call.
+#[allow(clippy::too_many_arguments)]
 fn steps(
     conn: &Connection,
     now: Timestamp,
     policy: &JobPolicy,
     keep: &Keep,
+    disk_full: bool,
     keys: &mut KeyCheck,
     report: &mut JobReport,
     deadline: &Deadline,
@@ -382,40 +383,54 @@ fn steps(
     // Before every search of the steps (item 635, BC-3931): the damaged keys whose right value is proven are repaired, so
     // that the rollups, the compaction and the retention find every intact row. The others stay, and the steps go past
     // them.
-    let from = mark(conn, ROLLUP_KEY)?
-        .zip(mark(conn, compact::COMPACT_KEY)?)
-        .map_or(i64::MIN, |(rolled, compacted)| {
-            rolled.min(compacted).micros()
-        });
+    // A mark that does not read fails its own step, not the others: here it is none, and every key is compared.
+    let done_until = |key| {
+        let mark = mark(conn, key).ok().flatten();
+        mark.map_or(i64::MIN, Timestamp::micros)
+    };
     let compared = Compared {
-        from,
+        from: done_until(ROLLUP_KEY).min(done_until(compact::COMPACT_KEY)),
         until: oldest.micros(),
     };
-    if !keys.run(conn, today.micros(), compared, deadline, &mut report.keys) {
+    if !keys.run(
+        conn,
+        today.micros(),
+        compared,
+        disk_full,
+        deadline,
+        &mut report.keys,
+    )? {
         return Ok(false);
     }
-    // Then, so that the rows no step meets are reported before the steps run (BC-3807): a row whose real start is in
-    // a day the raw retention deletes in this run would be gone before the writer moves it.
-    settle(
-        crate::quarantine::stray_rows(conn)
-            .map(|rows| {
-                report.corrupt.extend(rows);
-                true
-            })
-            .map_err(JobError::from),
-        &mut failed,
-    );
+    // Then, once per UTC day, so that the rows no step meets are reported before the steps run (BC-3807): a row whose
+    // start is not an integer is in no day's range. An index that does not read does not fail the job.
+    if keys.first_search() {
+        match crate::quarantine::stray_rows(conn) {
+            Ok(rows) => report.corrupt.extend(rows),
+            Err(e) => report.left.note(&format!(
+                "the search for rows whose key is not an integer failed ({e})"
+            )),
+        }
+    }
     let done = settle(roll_up(conn, now, policy, report, deadline), &mut failed)
         && {
-            // Into the job's report, also when it fails: the days before the failure are past the `compact`
-            // mark, with their corrupt rows (BC-2509).
-            let compacted =
-                compact::compact_days_within(conn, today, oldest, deadline, &mut report.compact);
-            report.corrupt.append(&mut report.compact.corrupt);
-            report
-                .left
-                .append(&std::mem::take(&mut report.compact.left));
-            settle(compacted.map_err(JobError::from), &mut failed)
+            if keys.compacts() {
+                // Into the job's report, also when it fails: the days before the failure are past the `compact`
+                // mark, with their corrupt rows (BC-2509).
+                let compacted = compact::compact_days_within(
+                    conn,
+                    today,
+                    oldest,
+                    deadline,
+                    &mut report.compact,
+                );
+                report.corrupt.append(&mut report.compact.corrupt);
+                settle(compacted.map_err(JobError::from), &mut failed)
+            } else {
+                // The `compact` mark stays: the days are compacted once the keys are repaired.
+                report.left.note(compact::NOT_COMPACTED);
+                true
+            }
         }
         && settle(
             proc_jobs::aggregate_days_within(
@@ -654,46 +669,39 @@ fn retain(
             return Ok(false);
         }
         let end = day.micros() + DAY_US;
-        // Item 635 (review delete-1, BC-3931): a row whose key differs between its table record and an index entry
-        // fails its delete with SQLITE_CORRUPT_INDEX, and the retention stopped at its day for good. The day's other
-        // rows are now deleted, the row stays and is reported, and the mark passes the day: the row's samples are
-        // older than the raw retention, which the queries read from the mark, so nothing reads them. Each attempt
-        // counts into its own report, so a rolled back one counts nothing.
-        let (rows, procs, left) = whole_or_by_row(|by_row| {
+        // Item 635 (BC-3931): a row whose key differs between its table record and an index entry fails its delete with
+        // SQLITE_CORRUPT_INDEX, and the retention stopped at its day for good. The day's other rows are now deleted,
+        // the row stays and is reported, and the mark passes the day.
+        let ((rows, procs), left, done) = whole_or_by_row(deadline, |pass| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let mut left = LeftRows::default();
+            let bind = |st: &mut rusqlite::Statement<'_>| {
+                st.raw_bind_parameter(1, day.micros())?;
+                st.raw_bind_parameter(2, end)
+            };
             let mut rows = 0u64;
             for sql in [
                 "DELETE FROM raw_chunk WHERE series IN (SELECT id FROM series) AND block_start >= ?1 AND block_start < ?2",
                 "DELETE FROM raw_ticks WHERE block_start >= ?1 AND block_start < ?2",
             ] {
-                let bind = |st: &mut rusqlite::Statement<'_>| {
-                    st.raw_bind_parameter(1, day.micros())?;
-                    st.raw_bind_parameter(2, end)
-                };
-                rows = rows.saturating_add(delete_rows(&tx, sql, bind, by_row, &mut left)?);
+                rows = rows.saturating_add(pass.delete(&tx, sql, bind)?);
             }
             let mut procs = ProcJobReport::default();
-            let instances = &keep.instances;
-            proc_jobs::delete_day(
-                &tx,
-                day.micros(),
-                end,
-                instances,
-                by_row,
-                &mut procs,
-                &mut left,
-            )?;
-            set_mark(&tx, RETENTION_RAW_KEY, Timestamp::from_micros(end))?;
+            proc_jobs::delete_day(&tx, day.micros(), end, &keep.instances, pass, &mut procs)?;
+            if !pass.stopped() {
+                set_mark(&tx, RETENTION_RAW_KEY, Timestamp::from_micros(end))?;
+            }
             failpoint::hit(failpoint::RETENTION_MID);
             tx.commit()?;
-            Ok((rows, procs, left))
+            Ok((rows, procs))
         })?;
         report.left.append(&left);
         report.procs.blocks_deleted += procs.blocks_deleted;
         report.procs.instances_deleted += procs.instances_deleted;
-        report.raw_days_deleted += 1;
         report.raw_rows_deleted += rows;
+        if !done {
+            return Ok(false);
+        }
+        report.raw_days_deleted += 1;
         deadline.worked();
     }
     // L1 rollups: one transaction per day, only before the day the rollup works on (its mark, or the first raw
@@ -707,9 +715,12 @@ fn retain(
     loop {
         let from = mark(conn, RETENTION_L1_KEY)?.map_or(i64::MIN, Timestamp::micros);
         let first = conn.query_row(
-            "SELECT min(day) FROM rollup WHERE level = ?1 AND day >= ?2",
+            concat!(
+                "SELECT min(day) FROM rollup WHERE level = ?1 AND day >= ?2 AND ",
+                crate::typed::is_time!("day")
+            ),
             (Level::L1.seconds(), from),
-            |r| crate::typed::time_at(r, 0),
+            |r| crate::typed::integer_at(r, 0),
         )?;
         let Some(first) = first.filter(|d| *d < l1_cutoff) else {
             break;
@@ -723,10 +734,9 @@ fn retain(
             return Ok(false);
         }
         // Item 635 (BC-3931): as the raw days above.
-        let (n, left) = whole_or_by_row(|by_row| {
+        let (n, left, done) = whole_or_by_row(deadline, |pass| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let mut left = LeftRows::default();
-            let n = delete_rows(
+            let n = pass.delete(
                 &tx,
                 "DELETE FROM rollup WHERE level = ?1 AND day >= ?2 AND day < ?3",
                 |st| {
@@ -734,16 +744,19 @@ fn retain(
                     st.raw_bind_parameter(2, day)?;
                     st.raw_bind_parameter(3, end)
                 },
-                by_row,
-                &mut left,
             )?;
-            set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(end))?;
+            if !pass.stopped() {
+                set_mark(&tx, RETENTION_L1_KEY, Timestamp::from_micros(end))?;
+            }
             failpoint::hit(failpoint::RETENTION_MID);
             tx.commit()?;
-            Ok((n, left))
+            Ok(n)
         })?;
         report.left.append(&left);
         report.l1_rows_deleted += n;
+        if !done {
+            return Ok(false);
+        }
         deadline.worked();
     }
     // The history tier (#87): only when it is bounded, and only days that are rolled up, aggregated and labelled

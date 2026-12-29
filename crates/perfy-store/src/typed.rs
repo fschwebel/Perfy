@@ -21,23 +21,6 @@ pub(crate) fn integer_at(r: &Row<'_>, i: usize) -> rusqlite::Result<Option<i64>>
     })
 }
 
-/// A stored time (µs) or mark as the statements that compare it take it: an integer as it is, a finite real at its
-/// floor (SQLite compares a real with the integers as a number, so the delete of the day that holds the floor removes
-/// the row); `None` for an infinite real, a text, a blob or NULL.
-pub(crate) fn time_of(v: ValueRef<'_>) -> Option<i64> {
-    match v {
-        ValueRef::Integer(t) => Some(t),
-        // Saturating: a real past the range of `i64` gives its end.
-        ValueRef::Real(f) if f.is_finite() => Some(f.floor() as i64),
-        ValueRef::Real(_) | ValueRef::Null | ValueRef::Text(_) | ValueRef::Blob(_) => None,
-    }
-}
-
-/// Column `i` read by [`time_of`].
-pub(crate) fn time_at(r: &Row<'_>, i: usize) -> rusqlite::Result<Option<i64>> {
-    Ok(time_of(r.get_ref(i)?))
-}
-
 /// Column `i` as a text decoded lossily (a TEXT or a BLOB; empty for a value of another type, which only a damaged
 /// file holds): bytes that are not UTF-8 become U+FFFD instead of failing the read. No length bound holds for a
 /// damaged or crafted file: the schema sets none on the names and keys read this way, and SQLite's value limit is
@@ -54,7 +37,7 @@ pub(crate) fn text_at(r: &Row<'_>, i: usize) -> rusqlite::Result<String> {
 
 /// The corrupt row of a raw or process row (`id`, of `origin`) whose group or block start is not an integer:
 /// the read leaves it out, and the daily job moves it to quarantine with its other corrupt rows. `start` is the stored
-/// start as [`time_of`] takes it, else `fallback` (the start of the range read).
+/// start when it is an integer, else `fallback` (the start of the range read).
 pub(crate) fn not_integer(
     origin: Origin,
     id: i64,
@@ -69,51 +52,35 @@ pub(crate) fn not_integer(
     }
 }
 
-/// The reason of [`not_integer`]'s rows (`quarantine::still_corrupt` checks the row's record for it).
+/// The reason of [`not_integer`]'s rows (`quarantine::stays` checks the row's record for it).
 pub(crate) const NOT_INTEGER: &str = "a group or a block start that is not an integer";
 
-/// The SQL expression of the stored time `$col` as [`time_of`] takes it (review 633-correctness-1, BC-3812): an
-/// integer as it is, a finite real as it is (SQLite compares it with the integers as a number; [`time_of`] floors it
-/// when it is read), NULL for an infinite real, a text, a blob or NULL. `typeof` takes the type from the record
-/// header, so a text or a blob, which STRICT lets a damaged file hold (it checks the types on write only), is not
-/// read; a CASE evaluates in order, so only a real meets the comparisons with the infinities (`9e999` is infinite in
-/// SQLite). For an aggregate or a comparison over a column that no index orders.
+/// The SQL expression of the stored time `$col` when it is an integer, else NULL (review 633-correctness-1, BC-3812):
+/// a value of another type, which only a damaged file holds (one flipped bit of the serial type makes a time a real of
+/// about 8.8e-309), names no time. Taken at its floor, such a real is 1970-01-01, and a step that went to that day wrote
+/// rows for it. `typeof` takes the type from the record header, so a text or a blob, which STRICT lets a damaged file
+/// hold (it checks the types on write only), is not read. For an aggregate or a comparison over a column that no index
+/// orders.
 macro_rules! time_data {
     ($col:literal) => {
         concat!(
-            "CASE typeof(",
+            "CASE WHEN typeof(",
             $col,
-            ") WHEN 'integer' THEN ",
+            ") = 'integer' THEN ",
             $col,
-            " WHEN 'real' THEN CASE WHEN ",
-            $col,
-            " > -9e999 AND ",
-            $col,
-            " < 9e999 THEN ",
-            $col,
-            " END END"
+            " END"
         )
     };
 }
 pub(crate) use time_data;
 
-/// The SQL condition that the stored time `$col` is one [`time_data!`] gives as it is (an integer or a finite real),
-/// for a `min()` over a column that an index orders: SQLite then still walks the index from its first entry and
-/// stops at the first row that meets the condition (an expression in the `min()` makes it read every entry), and as
-/// it ranks every number below every text, it reaches a text only when no number is stored.
+/// The SQL condition that the stored time `$col` is an integer ([`time_data!`]), for a `min()` over a column that an index
+/// orders: SQLite then still walks the index from its first entry and stops at the first row that meets the condition (an
+/// expression in the `min()` makes it read every entry), and as it ranks every number below every text, it reaches a text
+/// only when no integer is stored.
 macro_rules! is_time {
     ($col:literal) => {
-        concat!(
-            "(typeof(",
-            $col,
-            ") = 'integer' OR typeof(",
-            $col,
-            ") = 'real' AND ",
-            $col,
-            " > -9e999 AND ",
-            $col,
-            " < 9e999)"
-        )
+        concat!("typeof(", $col, ") = 'integer'")
     };
 }
 pub(crate) use is_time;

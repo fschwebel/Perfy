@@ -414,11 +414,12 @@ fn planner_statistics_are_reported_once_per_day_and_left_in_the_store() {
     );
 }
 
-/// Item 635 (review 635-tests-2, BC-3930): a corrupt row that cannot be moved (a chunk row whose block start is a real,
-/// found by the search by type, with its record made unreadable) shows in the status's last error, which the Health
-/// page reads as "Writes failed", while the daily job itself is done.
+/// Item 635 (findings 635-tests-2 and damage-7, BC-3930): a corrupt row that cannot be moved (a chunk row whose block start
+/// is a real, found by the search by type, with its record made unreadable) is named in the status with the day and the
+/// reason, and the daily job is done. No write of a reading failed, so the last error, which the Health page reads as
+/// "Writes failed", stays clear.
 #[test]
-fn a_corrupt_row_that_cannot_be_moved_shows_in_the_last_error() {
+fn a_corrupt_row_that_cannot_be_moved_is_named_and_is_no_failed_write() {
     let dir = TestDir::new("thread-quarantine-unmoved");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
     no_flush(&w);
@@ -469,13 +470,16 @@ fn a_corrupt_row_that_cannot_be_moved_shows_in_the_last_error() {
     let daily = handle.maintain().map(|m| m.daily.is_some());
     let status = handle.status(STATUS_WAIT).expect("status");
     handle.shutdown().expect("shutdown");
-    let reported = status.last_error.as_deref().is_some_and(|e| {
-        e.starts_with("maintenance: quarantine: 1 corrupt row(s) could not be moved")
+    let named = status.rows_left.as_ref().is_some_and(|(day, line)| {
+        *day == BASE + 2 * DAY
+            && line.contains(&format!(
+                "their move to quarantine failed: raw_chunk {chunk}"
+            ))
     });
     assert_eq!(
-        (daily, status.daily_done, reported),
-        (Ok(true), Some(ts(BASE + 2 * DAY)), true),
+        (daily, status.daily_done, named, status.last_error),
+        (Ok(true), Some(ts(BASE + 2 * DAY)), true, None),
         "{:?}",
-        status.last_error
+        status.rows_left
     );
 }

@@ -12,7 +12,7 @@
 //! the parent PID; the link becomes NULL), except the instances the writer still holds rows of. Image names
 //! are kept (a few kilobytes; `proc_day` names them).
 
-use crate::damaged_key::{LeftRows, change_row, delete_rows};
+use crate::damaged_key::Pass;
 use crate::failpoint;
 use crate::jobs::{mark, set_mark};
 use crate::proc_query::{for_each_sealed, instance_images};
@@ -45,9 +45,12 @@ fn next_proc_day(
     from: Option<Timestamp>,
 ) -> rusqlite::Result<Option<Timestamp>> {
     let first = conn.query_row(
-        "SELECT min(block_start) FROM proc_block WHERE block_start >= ?1",
+        concat!(
+            "SELECT min(block_start) FROM proc_block WHERE block_start >= ?1 AND ",
+            crate::typed::is_time!("block_start")
+        ),
         [from.map_or(i64::MIN, Timestamp::micros)],
-        |r| crate::typed::time_at(r, 0),
+        |r| crate::typed::integer_at(r, 0),
     )?;
     Ok(first.map(|t| day_start(Timestamp::from_micros(t))))
 }
@@ -167,9 +170,22 @@ pub(crate) fn aggregate_days_within(
             return Ok(false);
         }
         let (aggregates, mut bad) = aggregate_day(conn, day)?;
-        corrupt.append(&mut bad);
+        let following = Timestamp::from_micros(day.micros() + DAY_US);
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        {
+        // Item 635 (review damage-3): a day that has its aggregates already (the mark was lost) keeps them unless every
+        // block of the day is still there: fewer blocks give smaller sums.
+        let kept = (!bad.is_empty()
+            || crate::quarantine::starts_in(
+                &tx,
+                crate::quarantine::Origin::ProcBlock,
+                day,
+                following,
+            )?)
+            && tx
+                .prepare("SELECT 1 FROM proc_day WHERE day = ?1")?
+                .exists([day.micros()])?;
+        corrupt.append(&mut bad);
+        if !kept {
             // Item 635: `proc_day.image` is written from the image id, which `instance_images` took from a stored
             // `proc_image` row, so each aggregate writes its row (the name is for display only).
             let mut upsert = tx.prepare(
@@ -194,7 +210,6 @@ pub(crate) fn aggregate_days_within(
                 ))? as u64;
             }
         }
-        let following = Timestamp::from_micros(day.micros() + DAY_US);
         let target = next_proc_day(&tx, Some(following))?.map_or(today, |d| d.min(today));
         set_mark(&tx, PROC_DAY_KEY, target.max(following))?;
         failpoint::hit(failpoint::PROC_DAY_MID);
@@ -215,27 +230,27 @@ pub fn aggregated_until(conn: &Connection, today: Timestamp) -> rusqlite::Result
 }
 
 /// Deletes, inside the caller's retention transaction of the day `[day, end)`, the process blobs of the day
-/// and the instances whose last row is before `end`, except `keep`; `by_row`: a row whose delete meets an index entry
-/// that does not match it stays and goes to `left` (item 635, BC-3931, [`crate::damaged_key`]).
+/// and the instances whose last row is before `end`, except `keep`; a row whose delete meets an index entry that does not
+/// match it stays when `pass` goes row by row (item 635, BC-3931, [`crate::damaged_key`]).
 pub(crate) fn delete_day(
     conn: &Connection,
     day: i64,
     end: i64,
     keep: &BTreeSet<i64>,
-    by_row: bool,
+    pass: &mut Pass<'_>,
     report: &mut ProcJobReport,
-    left: &mut LeftRows,
 ) -> rusqlite::Result<()> {
-    report.blocks_deleted += delete_rows(
+    report.blocks_deleted += pass.delete(
         conn,
         "DELETE FROM proc_block WHERE block_start >= ?1 AND block_start < ?2",
         |st| {
             st.raw_bind_parameter(1, day)?;
             st.raw_bind_parameter(2, end)
         },
-        by_row,
-        left,
     )?;
+    if pass.stopped() {
+        return Ok(());
+    }
     let old: Vec<i64> = {
         let mut st = conn.prepare("SELECT id FROM proc_instance WHERE last_ts < ?1")?;
         st.query_map([end], |r| r.get(0))?
@@ -243,15 +258,7 @@ pub(crate) fn delete_day(
     };
     let mut delete = conn.prepare("DELETE FROM proc_instance WHERE id = ?1")?;
     for id in old.into_iter().filter(|id| !keep.contains(id)) {
-        let deleted = if by_row {
-            change_row(conn, &mut delete, [id])?
-        } else {
-            Some(delete.execute([id])?)
-        };
-        match deleted {
-            Some(n) => report.instances_deleted += n as u64,
-            None => left.add("proc_instance", id),
-        }
+        report.instances_deleted += pass.delete_id(conn, "proc_instance", &mut delete, id)?;
     }
     Ok(())
 }

@@ -175,9 +175,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   (review 633-robustness-1); the sealed-rows test and the history retention pass read the quarantine's origin and
   time the same way, and the totals' sums and day counts read an INTEGER column only where `typeof` says integer,
   summed with `total()` and capped, as `sum()` failed past `i64` (item 633). The history span (`stats::tier_span`)
-  reads every time as the retention compares it (`typed::time_data!`, review 633-correctness-1): an integer as it
-  is, a finite real at its floor (the day the retention deletes it with), and an infinite real, a text or a blob,
-  which no retention pass lists, not at all; a column no index orders (the session end, the quarantine time, the
+  reads every time as the retention lists its days (`typed::time_data!`, review 633-correctness-1): an integer as it
+  is, and a real, a text or a blob, which only a damaged or tampered file holds there and which no retention pass
+  lists, not at all; a column no index orders (the session end, the quarantine time, the
   raw block starts, the rollup days of a level) is read through that expression, unread when it holds a text, and a
   column an index orders keeps the index walk with the same test as its condition. The history pass reads the
   session end the same way. The span's history tier takes every table the history pass deletes by time, the
@@ -419,8 +419,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
    is written only if it costs fewer bytes, counting its blobs plus 48 B of SQLite overhead per row (measured with the
    bundled SQLite: 53 B per `raw_chunk` row with its index) against the same for the 4 h rows: FOR64 frames make a day's blobs
    about as large as its blocks', so the saved rows decide, and long gaps inside a day can make the day's ticks
-   larger. Never above 2^20 ticks; a group-day with a row that fails to decode, or whose stored key differs from its
-   index entry's (item 635, §10), is left as it is and reported.
+   larger. Never above 2^20 ticks; a group-day with a row that fails to decode is left as it is and reported, and no day
+   is compacted while the daily check finds a damaged key in the raw tables (item 635, §10).
    A group-day already held in one midnight block is recognised, so compaction is idempotent even without its
    mark (`compact`). Failpoint `compact.before_commit`. The raw reader looks up blocks from the UTC day of the
    range start, so day blocks and 4 h blocks read alike.
@@ -1121,22 +1121,29 @@ Resolution = max(sensor LSB, analysis step):
   them until retention deleted their day). Damaged rows (item 635, BC-3804, BC-3747): SQLite checks the types of a
   STRICT table on write only and never checks UTF-8, so a damaged file can hold a real or a text in an INTEGER column
   and bytes that are not UTF-8 in a TEXT column. A raw or process row whose group or block start is not an
-  integer is a corrupt row of the step that reads it (left out, then moved to quarantine; a raw row moved with a start
-  that is not an integer keeps the end of its start's UTC day as its block end, the day of its first tick for a ticks
-  row whose blob decodes, where the search of the next block found the row itself and stored its start plus 1 µs); a tick or
+  integer is a corrupt row of the step that reads it (left out, then moved to quarantine, a ticks row whose blob decodes
+  at its first tick with the end of that tick's UTC day as its block end, another at 0 without an end, where no read
+  range meets it); a tick or
   row count that is not an integer checks nothing, and the row is read (its blob holds the ticks). The
   steps select by range, and one flipped serial-type bit (6 to 7) turns a block start into a real of about 8.8e-309,
-  below every range and the retention's mark: each daily pass therefore first searches `raw_ticks`, `raw_chunk` and
+  below every range and the retention's mark: once per UTC day, before its steps, the daily job therefore searches
+  `raw_ticks`, `raw_chunk` and
   `proc_block` by type for rows whose block start or group (a chunk's series) is not an integer
-  (`quarantine::stray_rows`, at most 256 per table and pass, through each table's unique index: 5.6 ms for 54 000 chunk
-  rows of a 107 MiB table, SQLite 3.50.4, file in the OS cache, 2026-12-29) and reports them corrupt, a ticks row at its
-  first tick, another at 0 when its start gives no time (no read range meets it); before, nothing reported such a row,
-  its samples were missing from every read without a report and it stayed for good (review 635-robustness-1, BC-3807). A
-  stored time or mark that is a real is taken at its floor and a mark of another type as no mark (its step starts again
-  from the data), and the names the steps read (label metric names and entity keys, the image names of
-  `proc_query::instances`) are decoded lossily, each up to three times its stored bytes (U+FFFD takes 3 bytes for each
-  invalid byte) besides SQLite's copy, with no length cap yet (item 630); read with `get::<i64>` or as a Rust `String`,
-  each failed its step on every run. The process aggregates key an image by its id (`proc_image.id`) and read an
+  (`quarantine::stray_rows`, at most 256 per table, through each table's unique index: 5.6 ms for 54 000 chunk
+  rows of a 107 MiB table, SQLite 3.50.4, file in the OS cache, 2026-12-29) and reports them corrupt; before, nothing
+  reported such a row, its samples were missing from every read without a report and it stayed for good (review
+  635-robustness-1, BC-3807). A search that fails (a page of an index that does not read) is named in the day's line of
+  the rows left (below) and fails neither the steps nor the job. A stored time that is not an integer names no time, and
+  a mark that is not one is no mark: its step starts again from the data. A step that so goes over days it did before
+  keeps the rows a day has already, unless every raw row of the day still decodes and none was moved to quarantine: the
+  rows computed again would hold less (label rollups, process aggregates; review damage-3). A `rollup` or `compact` mark
+  whose record does not read fails its own step at every run, as before item 635, and not the job. The image names of
+  `proc_query::instances` are decoded lossily, up to three times their stored bytes (U+FFFD takes 3 bytes for each
+  invalid byte) besides SQLite's copy, with no length cap yet (item 630). The label series are read by the indexes of
+  `metric` and `series` and by their records, so that a name damaged in one copy is taken from the other; when neither
+  is UTF-8, the label step fails, no day is written without the series and its mark stays
+  (`label_rollup::label_series_rows`, review normal-2). The process aggregates key an image by its id (`proc_image.id`)
+  and read an
   instance for its image only, so an image name that is not UTF-8, or a damaged pid, creation time or time of an
   instance, leaves the day's `proc_day` rows whole (keyed by the lossy name, or without the instance, they were not
   written while the mark moved past the day and the raw retention then deleted the process blocks). The writer's start
@@ -1144,8 +1151,8 @@ Resolution = max(sensor LSB, analysis step):
   the block that holds the last tick of its latest raw ticks row (a compacted day included; the end of the block of that
   row's start when its ticks do not decode; a mark of 0 would make the start and the readers replay the sealed ticks
   that the stage rows still hold), a `series.first_ts` or `last_ts` that is not an integer is derived from the series'
-  stored rows, the start of its earliest or latest raw chunk or rollup day, at or before the true time (the floor of
-  such a real is 0, which `min` then kept for good as the series' first time, review 635-correctness-1), and the next
+  stored rows, the start of its earliest or latest raw chunk or rollup day, at or before the true time (a time of 0 would
+  be kept by `min` for good as the series' first time, review 635-correctness-1), and the next
   commit writes them back as integers. A derived `last_ts` is earlier than the last committed tick by less than one
   block span, or, when the series' latest ticks are only in stage rows, by up to the span plus the stage rows' time:
   for a group sealed once a day (a period above 1.4 s) the start of the previous day, up to about two days early, until
@@ -1153,7 +1160,7 @@ Resolution = max(sensor LSB, analysis step):
   is not an integer is replaced, and a stage row whose `t0` is not an integer or whose data is no blob is moved to
   quarantine as a row that does not replay is (the readers' rebuild of the open block counts it as skipped); each kept
   the service from starting. The writer's lookup of a process instance (`ProcCatalogue::intern`, after each start and
-  each daily run) takes a `last_ts` that is a real at its floor and one of another type as no committed time; read with
+  each daily run) takes a `last_ts` that is not an integer as no committed time; read with
   `get::<i64>`, it failed every group-1 frame, samples included, whose process section listed the instance, until the
   raw retention deleted the instance (about a day; with no raw retention, as long as the process ran; review intern-1
   of item 635); that path now reads only row ids with a typed read (`proc_instance.id`, `proc_image.id`, always
@@ -1192,36 +1199,33 @@ Resolution = max(sensor LSB, analysis step):
   adoption changes the other children; the moves and the blob rewrite go on with the next row. A raw row that the
   retention leaves is older than the raw tier's mark, which the queries respect, so nothing reads it.
 
-  The rows left are in the daily job's report (`JobReport::left`) and in the writer's status, at most 32 by table and
-  row id (`damaged_key::LEFT_ROWS_MAX`) and the number of the others. The service logs them at Warn at most once per UTC
-  day (`<n> stored row(s) stay in place, not moved, compacted or deleted, because the store file is damaged: ...`) and
-  the Health page shows "Writes failed" until the service restarts, as for a failed step of the daily job. A
-  move that fails for another reason leaves its row too, without stopping the others: the job is done for the day, its
-  report lists the rows not moved, the service logs `maintenance: quarantine: <n> corrupt row(s) could not be moved`, and
-  the next daily pass that reports the row tries again.
+  The rows left are in the daily job's report (`JobReport::left`) and in the writer's status, by reason, table and row id:
+  at most 32 (`damaged_key::LEFT_ROWS_MAX`), the others counted. The reasons are a key that differs from the one in its
+  index, a row that only a damaged entry made look corrupt and whose record is whole, one whose record could not be
+  checked within the bound below, and a move to quarantine that failed for another reason, which a note gives. The
+  service logs them in one line at Warn per UTC day (`the store file is damaged, and the maintenance goes on past it:
+  <n> stored row(s) stay in place because ...`); rows met later on a day are in the next day's line. No write of a reading
+  failed, so the line does not set the writer's last error, by which the Health page shows "Writes failed". The job is
+  done for the day, and the next daily job that meets such a row tries its move again.
 
   `REINDEX` is not used as an answer to the failure: it copies the record's key to the index, and when the record is the
   damaged copy, a row that every read found is found by none. The keys are repaired only where the right copy is proven
   (below), before the steps; what follows is what the steps do with a key that is not repaired.
 
-  The day compaction takes each row's group or series and start from the index, so a damaged entry could put a chunk's
-  samples in its neighbour series' column, or make a search pass over intact chunks, whose samples the day block then
-  lacked. It now reads each row by its id and compares its record with its entry; when they differ, or a row of the day
-  block is not stored, it writes nothing, the group-day stays in its blocks and the other groups and days are compacted.
-  An entry out of order misleads the searches near it, and which rows they pass over depends on where the index pages
-  stand, so every delete and insert can change it. The compaction therefore first walks the unique indexes of `raw_ticks`
-  and `raw_chunk` in their order (0.13 s for 1,000,000 chunks, test build, file in the OS cache, 2026-12-29; once in each
-  call that has a day to compact). When one is out of order, it finds the day's rows by a walk of the whole index instead of a search, and
-  commits a group-day only when the day block is found by its key and the search by key finds no fewer of the stored rows
-  than before. When an entry or a page of the index does not read, the compaction goes on as long as every row that reads
-  is found by its key (the damaged page holds other days or series, and no search needs it); otherwise it waits for the
-  next UTC day's job, since its effect on the other rows cannot be checked before the commit (SQLite refuses every write
-  of a transaction in which a read met such an entry).
+  The day compaction runs only while the daily check below finds no damaged key in `raw_ticks` and `raw_chunk`. An entry
+  out of order misleads the searches near it, and which rows they pass over depends on where the index pages stand, so
+  that the deletes and inserts of a compaction, of any group and day, could hide rows that the reads find. A record that
+  holds the key of another row makes the delete of its own row remove that other row's entry, without an error: SQLite
+  looks for the key alone, without the row id, in a unique index of NOT NULL columns. While a key stays damaged, no day is
+  compacted, the line of the rows left says so, and the `compact` mark stays: the 4 h blocks take more space (about 53 B
+  for each row that a day block would save).
 
-  A move to quarantine asks the records first, read without the indexes (`quarantine::still_corrupt`). A row reported not
+  A move to quarantine asks the records first, read without the indexes (`quarantine::stays`). A row reported not
   an integer is moved when its record holds such a value. A chunk reported without ticks, or with a sample count that
-  does not match them, is moved unless its record decodes to as many samples as the ticks record of its group and block
-  start holds ticks; an intact chunk stays, also when the damaged entry is the ticks row's. A row reported for its blob
+  does not match them, is moved unless its record decodes to as many samples as the ticks record of a group at its block
+  start holds ticks; an intact chunk stays, also when the damaged entry is the ticks row's, or when the damaged value is
+  the group in the series' own record, by which every chunk of the series is reported (review damage-6). A row reported
+  for its blob
   is moved. The quarantine row takes its time from the record when that holds an integer. The search of a chunk's ticks
   among the records reads at most 524,288 of them for all the moves of one job; past that bound, which only a damaged or
   crafted file reaches, the chunk stays.
@@ -1234,52 +1238,89 @@ Resolution = max(sensor LSB, analysis step):
   walks the unique indexes of `raw_ticks`, `raw_chunk` and `proc_block` in their order, until the job's deadline, and goes
   on in the next pass (the steps wait for it). A sound store pays that walk, which reads the index and, for the entries of
   the days that a step still works on (not rolled up or compacted yet, or past the raw retention) and of a tenth of the
-  other days, another tenth each day, their records. A table is repaired when an entry is out of its place, does not
-  read, has a key that no block can have, or differs from its record:
+  other days, another tenth each day, their records. An entry whose key no block of the catalogue can have is compared
+  with its record too; when they agree, the catalogue is the damaged part and nothing is done.
 
-  - Every entry is compared with its record. For each that differs, the right copy is taken only from proof. The right key
-    is one that a block can have (its group or series is in the catalogue, its start is a multiple of 4 h, or a midnight
-    for a group sealed once a day; one flipped bit never turns such a start into another) and lies strictly between the
-    keys of the nearest sound entries on both sides, since a flipped bit does not move an entry in its index. When both
-    copies pass, the rows that a seal writes together decide: the ticks of a chunk's or a process block's group at that
-    start, or the chunks of a ticks row's group, exist for one of the two only (not asked when a raw row of that start
-    was moved to quarantine). A record is taken as the damaged copy only when its blob decodes with the row's count and,
-    for ticks and processes, starts in the block. One entry may not read, or name another row: its row is then the one
-    that no other entry names.
-  - One key not proven leaves the whole table as it is: rebuilding the index would settle it by its record.
-  - Otherwise, in one transaction, the index is rebuilt from the records (`REINDEX`; a sound row whose key a damaged
-    record took waits meanwhile at a start that no block has), and the right key is written to each record that was the
-    damaged copy. Before the COMMIT every entry must equal its record, in order, one per row; each repaired row must be
-    found by its right key; and a hash of all the other entries must be the one from before. If not, or on any error (a
-    full disk, a stop), it rolls back and nothing has changed.
-  - Nothing read before a repair is written after it: the steps read the store after it, and a relabel planned before it
-    is refused as `Stale` (`relabel::Rewrite::repairs`, against the `job_state` mark `keys/repairs`).
+  When an entry is out of its order, does not read or differs from its record, every entry of the table is compared with
+  its record, within the job's deadline as well. The entries are held in memory and the rows read in the order of their
+  ids, so that a file on a disk is read from its start to its end. For each row that differs, the right copy is taken
+  only from proof:
 
-  The service logs each table repaired, or not and why, at Warn; a table not repaired is tried again the next UTC day. A
-  repair runs whole on the writer thread, whose queue holds 2 to 3 minutes of frames; a table of more than 4,000,000 rows
-  (about 8 s, estimated from the measurement) is not repaired. Cost on 1,000,000 chunks, test build, on a file in the OS
-  cache, 2026-12-29: 0.24 s for the walk alone, 0.55 s with every entry compared with its record, 2.1 s for a repair;
-  reads of a file that is not cached were not measured.
+  - A copy is the damaged one when no block can have its key (its group or series is not in the catalogue, or its start is
+    no multiple of 4 h, or no midnight for a group sealed once a day; one flipped bit never turns such a start into
+    another), or when a row whose two copies agree has that key.
+  - The entry is the damaged one also when it stands out of its place, provided that the entries of all the rows whose
+    copies agree are in their order and that both its neighbours are such entries. The place says nothing against a
+    record: the blocks sealed after the damage are inserted beside the damaged entry, by its key, and the right key of
+    the record is then out of its place.
+  - When both copies stay possible, the rows that a seal writes together decide: the ticks of a chunk's or a process
+    block's group at that start, or the chunks of a ticks row's group, exist for one of the two only (not asked when a raw
+    row of that start was moved to quarantine).
+  - A record is taken as the damaged copy only when its blob decodes with the row's count and, for ticks and processes,
+    starts in the block. An entry that names no row, or a row that has its own entry, belongs to the row that no entry
+    names and whose record holds the entry's key.
+  - One row not decided leaves the whole table as it is: rebuilding the index would settle it by its record. So does an
+    entry that does not read: it may be a damaged cell of an index page, and a rebuild, which frees the pages of the old
+    index, could then free a page of another table.
 
-  Left as they are: a key for which both copies stay possible and nothing beside them decides (a series changed to another
-  one of its group that has no chunk at that start, at the end of its entries in the index); a record whose serial type
-  was damaged, which shifts every value after it, its blob included; two damages in one table of which one is not proven;
-  a damaged row id in the entry of a day that no step works on, for up to ten days. The rollups and day blocks written
-  while an entry misled the reads are not computed again.
+  Otherwise, in one transaction, the index is rebuilt from the records (`REINDEX`; a sound row whose key a damaged record
+  took waits meanwhile at a start that no block has), and the right key is written to each record that was the damaged
+  copy. The transaction commits only when the index then holds, entry by entry, the keys and row ids expected: those of
+  the sound rows and those decided. Rows sealed or rewritten since the comparison therefore roll it back, and the table is
+  compared again. Nothing read before a repair is written after it: the steps read the store after it, and a relabel
+  planned before it is refused as `Stale` (`relabel::Rewrite::repairs`, against the `job_state` mark `keys/repairs`).
 
-  Measured (`key_damage_tests`): every single bit of both copies of the keys of one ticks row, one chunk and one process
-  block (serial type and value of the group or series and of the start, and the low byte of the row id in the entry;
-  1,104 damages, on a day not compacted and on a compacted one), each run through the daily jobs of the next two days,
-  against commit cf1b17cc6.
-  Before, 547 of the damages cost a read, a rollup count or a process row; now 94 do, and none costs more than before.
-  78 of the 94 are bits of a serial type in a record, 16 a row id in the entry of a day already compacted, which the
-  check finds within ten days. Without the check, 546 cost something, 78 of them less than before, and 9 more: up to 540
-  of 2,520 raw samples more are not found (none is deleted or moved), as the deletes and inserts of the compactions leave
-  an entry out of order in another place among the index pages. The same comparison for every bit of the type and of the
-  last 8 bytes of each other column of those rows, and of one row each of `series`, `sample_group`, `metric`, `entity`,
-  `proc_instance`, `proc_image` and `rollup` with their indexes (7,200 damages): none costs more than before. With
-  two random damages in the keys of the block tables (9,600 pairs, 8,157 tables repaired, 2,758 left), nothing that read
-  before the check failed to read after it (`key_repair::tests`, 1,000 pairs in the slow tier).
+  What holds the writer thread, whose queue takes 2 to 3 minutes of frames: a pass of the walk or of the comparison ends
+  at the job's budget of 200 ms, looked at every 256 rows. The decisions and the transaction end after 5 s at most, and
+  within 20 ms at a stop of the service, by an interrupt of the running statement (`interrupt::limited`), with nothing
+  changed. A table that stays as it is, for that or another reason, is not compared again for ten days, also after a
+  restart (mark `keys/rest/<table>`), so that rows that cannot be decided do not cost the comparison each day; its index
+  is still walked each day, for the compaction. A file that another program holds, or a full disk, ends the job's pass and
+  the next pass tries again, five times, before the steps go on without the repair until the next UTC day; while the
+  writer knows the disk to be full, no repair is tried. A table of more than 500,000 rows (about three years of 470 series
+  with every raw day kept) is not repaired, for the memory (DEC-81) and the limit of 5 s.
+
+  Cost, test build, 2026-12-29, on 500 series with one row per series and day, in the order the compactions write them,
+  two rows to a page of the table, with the file in Windows' cache and outside it (opened unbuffered in between):
+
+  | Chunks | Walk, a tenth compared | Every record compared | Repair of one key, in all | Longest pass of the repair |
+  |---|---|---|---|---|
+  | 15,035 (117 MiB, 30 days), cached | 6 ms | 46 ms | 86 ms | 86 ms |
+  | the same, not cached | 0.10 s | 1.2 s | 0.82 s | 0.21 s |
+  | 100,035 (785 MiB, 200 days), cached | 41 ms | 0.34 s | 0.61 s | 0.41 s |
+  | the same, not cached | 3.0 s | 9.9 s | 10.6 s | 0.51 s |
+
+  A repair takes at most 48 MB more private bytes than the walk at 495,000 rows (entries, expected keys and SQLite's sort
+  of the index in memory).
+
+  The service logs at Warn, once per UTC day, each table repaired, each table that holds damaged keys and was left, with
+  the reason and the days until the next check, and each table whose check met an error that says nothing of its keys.
+
+  Left as they are: a key for which both copies stay possible and nothing beside them decides (the series changed to one
+  of a group that has ticks at that start, but no chunk of its own, with the entry in its place); a record whose serial
+  type was damaged, which shifts every value after it, its blob included; an entry that does not read; two damages in one
+  table of which one is not decided; a damaged row id in the entry of a day that no step works on, for up to ten days. The
+  rollups and day blocks written while an entry misled the reads are not computed again.
+
+  Measured (`key_damage_tests`, slow tier) against what commit cf1b17cc6, the build before item 635, kept
+  (`tests/golden/one-damaged-bit-cf1b17cc6.txt`): the samples, label samples and process rows read, the samples of the
+  minute rollups, the seconds of the label rollups, the rows of the process aggregates and the jobs that end without an
+  error, after the daily jobs of the next two days and one past the raw retention, on a store of three days not compacted
+  and on one whose first day is. None of the damages below keeps less than before.
+
+  | Damaged bits, one at a time | Damages | Cost something before | Now |
+  |---|---|---|---|
+  | keys of eight block rows, the newest ones among them: every bit of the group or series and of the start in the record and in the index entry, 8 bits of the row id in the entry; nothing sealed after the damage | 2,808 | 2,646 | 355 |
+  | the same, one block sealed between the damage and the first job | 2,808 | 2,646 | 355 |
+  | the same, three blocks sealed | 2,808 | 2,646 | 356 |
+  | other columns of three of those rows; rows of `series`, `metric`, `entity`, `sample_group`, `proc_instance`, `proc_image`, `rollup` and `label_rollup` with their index entries; the marks of the daily steps and of the seals | 6,144 | 3,054 | 2,211 |
+
+  Of the 355 with one block sealed, 216 are bits of a serial type in a record, 121 bits of a serial type in an entry (which
+  then does not read), 16 a row id in the entry of a day already compacted, which the check finds within ten days, and
+  2 the case above for which nothing decides. Without the check, the daily jobs leave readable every sample and process row
+  that read before them (`slow_the_jobs_hide_nothing_that_reads_beside_a_key_not_repaired`, the same 8,424 damages of keys).
+  With two random damages in the keys, and none, one or three blocks sealed after them (10,000 pairs, 6,092 tables repaired,
+  3,287 left), nothing that read before the check failed to read after it (`key_repair::tests`, 1,500 pairs in the slow tier).
 
   Residual: a damaged entry that is not repaired misleads the reads and the rollups of its day. With one of `raw_chunk` out of order, the
   retention's delete through that index can pass over intact rows of the day without an error (measured on SQLite

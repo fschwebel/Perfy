@@ -687,42 +687,53 @@ fn moved_rows_past_the_bound_leave_the_rest_of_the_day_unknown() {
     );
 }
 
-/// Item 635 (BC-3747): a role series whose metric name and entity key hold bytes that are not UTF-8 (one flipped bit
-/// of a damaged file; SQLite does not check TEXT) is read with both decoded lossily. Read as Rust `String`s,
-/// `read_inputs`, the first read of every label rollup day, failed on every daily run, and the raw retention, which
-/// waits for the label rollup mark, kept every raw day from then on.
+/// Item 635 (BC-3747, finding normal-2): one flipped bit makes the name of the memory role's metric no UTF-8 in its record
+/// or in its index entry, or makes the entry name another metric's row: the inputs are read whole from the other copy.
+/// With both copies damaged, the read fails, so that no day is written without the series.
 #[test]
-fn label_names_that_are_not_utf8_are_read_lossily() {
+fn a_label_name_damaged_in_one_copy_is_read_from_the_other() {
+    use crate::testutil::{KeyPart, flip_key_bit};
     let dir = TestDir::new("label-rollup-635-names");
     let (mut w, _) = fixture(dir.path(), StagePolicy::default());
     no_flush(&w);
     label_series(&mut w);
-    drop(w);
-    let path = dir.join("perfy.db");
-    let resources = |path: &std::path::Path| {
-        let conn = crate::db::open(path, crate::db::Access::ReadWrite).expect("open");
-        read_inputs(&conn)
-            .map(|i| i.resources)
-            .map_err(|e| e.to_string())
-    };
-    let before = resources(&path).expect("resources");
-    rusqlite::Connection::open(&path)
-        .expect("raw")
-        .execute_batch(
-            "UPDATE entity SET stable_key = CAST(x'ff' AS TEXT) || stable_key WHERE id = (SELECT s.entity \
-             FROM series s JOIN metric m ON m.id = s.metric WHERE m.name = 'label.role.mem');
-             UPDATE metric SET name = 'label.role.m' || CAST(x'ff' AS TEXT) WHERE name = 'label.role.mem';",
+    let metric: i64 = w
+        .connection()
+        .query_row(
+            "SELECT id FROM metric WHERE name = 'label.role.mem'",
+            [],
+            |r| r.get(0),
         )
-        .expect("damage");
-    let expected: Vec<(String, String)> = before
-        .into_iter()
-        // The fixture's series share one entity, so every role reads the damaged key.
-        .map(|(resource, entity)| match resource.as_str() {
-            "mem" => ("m\u{FFFD}".to_owned(), format!("\u{FFFD}{entity}")),
-            _ => (resource, format!("\u{FFFD}{entity}")),
-        })
-        .collect();
-    assert_eq!(resources(&path), Ok(expected));
+        .expect("metric");
+    drop(w);
+    let copies = [
+        ("metric", 1, 7),
+        ("sqlite_autoindex_metric_1", 0, 7),
+        ("sqlite_autoindex_metric_1", 1, 0),
+    ];
+    let resources = |damaged: &[(&str, usize, u32)]| {
+        let copy = TestDir::new("label-rollup-635-names-copy");
+        let path = copy.join("perfy.db");
+        std::fs::copy(dir.join("perfy.db"), &path).expect("copy");
+        for (btree, column, bit) in damaged {
+            assert!(flip_key_bit(
+                &path,
+                btree,
+                metric,
+                *column,
+                KeyPart::Value,
+                *bit
+            ));
+        }
+        let conn = crate::db::open(&path, crate::db::Access::ReadWrite).expect("open");
+        read_inputs(&conn).map(|i| i.resources).ok()
+    };
+    let whole = resources(&[]);
+    let read = copies.each_ref().map(|copy| resources(&[*copy]));
+    assert_eq!(
+        (whole.is_some(), read, resources(&copies[..2])),
+        (true, [whole.clone(), whole.clone(), whole], None)
+    );
 }
 
 /// The corrupt rows of a read as a set: the earlier implementation reported a ticks row once per series that read

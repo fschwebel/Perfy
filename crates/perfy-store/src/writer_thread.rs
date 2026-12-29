@@ -30,6 +30,7 @@ use perfy_model::inventory::Snapshot;
 use perfy_model::process::ProcessSection;
 use perfy_model::time::{Clock, Timestamp};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -198,12 +199,13 @@ pub struct WriterStatus {
     /// Where the one-time repair of the stored Ryzen Master records stands (item 301; `None`: done before the
     /// thread started, or no maintenance pass yet).
     pub repair: Option<crate::rmsdk_repair::Progress>,
-    /// Item 635 (BC-3931): the stored rows that a damaged key keeps in place, as the log line of the last daily job that
-    /// met some and the start (µs) of its UTC day (`Writer::rows_left`): the host logs each new one at Warn.
+    /// Item 635 (BC-3931): the stored rows that damage in the store keeps in place, as the log line of the last daily job
+    /// that met some and the start (µs) of its UTC day (`Writer::rows_left`): the host logs each new one at Warn. No
+    /// write failed, so it stays out of `last_error`, which the Health page reads as "Writes failed" (BC-2988).
     pub rows_left: Option<(i64, String)>,
     /// Item 635: the log line on the damaged keys that the last check met, repaired or not (`Writer::key_repairs`); the
     /// host logs each new one at Warn.
-    pub keys_repaired: Option<String>,
+    pub keys_repaired: Option<(i64, String)>,
     /// Item 632 (BC-3800): the log line on SQLite's planner statistics that the store holds, and the start (µs) of the UTC
     /// day whose first maintenance pass found them; the host logs each new one at Warn.
     pub statistics: Option<(i64, String)>,
@@ -242,12 +244,6 @@ fn statistics_line(tables: &[&str]) -> String {
          it; Perfy leaves them there and records and reads as usual, but some reads may take longer",
         tables.join(", ")
     )
-}
-
-/// The [`WriterStatus::last_error`] of a daily job that left the rows of `line` in place
-/// ([`WriterStatus::rows_left`]).
-pub fn rows_left_error(line: &str) -> String {
-    format!("maintenance: {line}")
 }
 
 impl State {
@@ -439,14 +435,7 @@ impl State {
                 pass_budget: daily_budget,
                 ..retention::policy_in_force(&self.jobs, self.grace.as_ref(), now)
             };
-            let left = self.writer.rows_left().map(|(day, _)| *day);
             let report = self.writer.run_daily(now, &policy)?;
-            if let Some((day, line)) = self.writer.rows_left()
-                && left != Some(*day)
-            {
-                // Item 635 (BC-3931): reported as a failed step is; the other rows were maintained.
-                self.last_error = Some(rows_left_error(line));
-            }
             if !report.pending && self.grace.is_some_and(|g| !g.holds_at(now)) {
                 // This run applied the new policy alone: the grace is over.
                 self.grace = None;
@@ -454,14 +443,6 @@ impl State {
             if let Some(e) = &report.vacuum_error {
                 // Best effort (T4-F04): reported, and the job is done for the day.
                 self.last_error = Some(format!("maintenance: vacuum: {e}"));
-            }
-            if let Some(e) = &report.quarantine_error {
-                // Item 635 (BC-3930): the rows stay in their tables, the job is done for the day, and the next daily
-                // job that reports them tries again.
-                self.last_error = Some(format!(
-                    "maintenance: quarantine: {} corrupt row(s) could not be moved: {e}",
-                    report.unmoved.len()
-                ));
             }
             return Ok((Some(report), 0));
         }
@@ -506,9 +487,7 @@ impl State {
             processes: self.writer.proc_stats(),
             repair: self.writer.repair_progress(),
             rows_left: self.writer.rows_left().cloned(),
-            keys_repaired: Some(self.writer.key_repairs())
-                .filter(|k| !k.is_empty())
-                .map(ToString::to_string),
+            keys_repaired: self.writer.key_repairs(),
             statistics: self.statistics.clone(),
         }
     }
@@ -890,6 +869,8 @@ impl FrameSender {
 /// The controlling side of a running writer thread.
 pub struct WriterHandle {
     sender: mpsc::SyncSender<Command>,
+    /// Ends a repair of damaged keys at a shutdown ([`Writer::stopping`]).
+    stopping: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -898,12 +879,14 @@ pub struct WriterHandle {
 pub fn spawn(writer: Writer, config: ThreadConfig) -> std::io::Result<WriterHandle> {
     let (sender, receiver) = mpsc::sync_channel::<Command>(config.capacity);
     let every = config.maintenance_every;
+    let stopping = writer.stopping();
     let state = State::new(writer, config);
     let thread = std::thread::Builder::new()
         .name("perfy-writer".to_owned())
         .spawn(move || state.run(receiver, every))?;
     Ok(WriterHandle {
         sender,
+        stopping,
         thread: Some(thread),
     })
 }
@@ -1021,6 +1004,7 @@ impl WriterHandle {
 
     /// Commits everything pending and stops the thread.
     pub fn shutdown(mut self) -> Result<FlushReport, String> {
+        self.stopping.store(true, Ordering::SeqCst);
         let report = self
             .request(Command::Shutdown)?
             .recv()

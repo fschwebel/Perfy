@@ -833,9 +833,9 @@ fn the_daily_job_on_a_full_disk_leaves_the_vacuum_pending() {
 
 /// P-F19 of the 0.2.4 audit: a daily job with a time budget stops between two transactions and goes on at the
 /// next call. Five days of sealed random data with process rows and label series, under a policy that deletes in
-/// every tier. With a budget of zero each call does one unit of work of the first step that is not done; the
-/// `daily` mark is set by the last call only; and the calls together do what one call without a budget does:
-/// the same series-days and raw days, the same rows.
+/// every tier. With a budget of zero each call does one unit of work of the first step that is not done (the check of
+/// the keys, whose state the caller keeps as the writer does, before them); the `daily` mark is set by the last call
+/// only; and the calls together do what one call without a budget does: the same series-days and raw days, the same rows.
 #[test]
 fn a_daily_job_with_a_budget_goes_on_from_call_to_call() {
     let now = BASE + 5 * DAY + 5 * MINUTE;
@@ -870,8 +870,20 @@ fn a_daily_job_with_a_budget_goes_on_from_call_to_call() {
         ..policy
     };
     let (mut calls, mut series_days, mut raw_days) = (0u32, 0u64, 0u64);
+    let mut keys = KeyCheck::default();
     loop {
-        let report = run_daily(&conn, ts(now), &budgeted).expect("pass");
+        let mut report = JobReport::default();
+        let keep = Keep::default();
+        run_daily_into(
+            &conn,
+            ts(now),
+            &budgeted,
+            &keep,
+            false,
+            &mut keys,
+            &mut report,
+        )
+        .expect("pass");
         calls += 1;
         series_days += report.series_days;
         raw_days += report.raw_days_deleted;
@@ -1260,7 +1272,7 @@ fn damaged_writer(name: &str, marked: bool, damage: &[Damage<'_>]) -> (TestDir, 
 /// these rows by range and the retention starts from its mark, so no step met them: they were never reported corrupt
 /// nor moved, their samples were missing from every read, and they stayed for good. The daily job now finds them by
 /// type and moves them to quarantine: the ticks row at its first tick with the end of that tick's day, the others at 0
-/// (no read range meets that time).
+/// without an end (no read range meets that time).
 #[test]
 fn rows_whose_start_no_range_meets_are_found_and_quarantined_by_the_daily_job() {
     let flipped = "8.84e-309";
@@ -1310,7 +1322,7 @@ fn rows_whose_start_no_range_meets_are_found_and_quarantined_by_the_daily_job() 
         (
             vec![
                 ("proc_block".to_owned(), 0, None),
-                ("raw_chunk".to_owned(), 0, Some(DAY)),
+                ("raw_chunk".to_owned(), 0, None),
                 ("raw_ticks".to_owned(), start, Some(BASE + DAY)),
             ],
             0
@@ -1464,25 +1476,78 @@ fn a_process_block_whose_group_is_not_an_integer_is_reported_corrupt() {
     assert_eq!(damaged, without);
 }
 
-/// Item 635 (BC-3804): the `rollup` mark stored as a real and the `daily` mark as a text. Read with `get::<i64>` by
-/// `jobs::mark`, either failed every daily run before any step (`is_due`, `retain`), and the raw retention stopped
-/// for good; a real is now taken at its floor and a text as no mark.
-#[test]
-fn damaged_marks_leave_the_daily_job_and_the_raw_retention_going() {
-    let strict = ("name TEXT PRIMARY KEY", "name TEXT PRIMARY KEY");
-    let real =
-        format!("UPDATE job_state SET done_until = done_until + 0.5 WHERE name = '{ROLLUP_KEY}'");
-    let text = format!("UPDATE job_state SET done_until = 'damaged' WHERE name = '{DAILY_KEY}'");
-    let raw = damaged_daily_job(
-        "jobs-635-marks",
-        true,
-        &[
-            ("job_state", Some(strict), real),
-            ("job_state", Some(strict), text),
-        ],
+/// The marks of the daily job, with the raw retention's.
+const MARKS: [&str; 6] = [
+    ROLLUP_KEY,
+    crate::compact::COMPACT_KEY,
+    crate::proc_jobs::PROC_DAY_KEY,
+    crate::label_rollup::LABEL_ROLLUP_KEY,
+    RETENTION_RAW_KEY,
+    DAILY_KEY,
+];
+
+/// The store of [`damaged_writer`] after its first daily job, bit `bit` of the serial type of each mark of `names` changed,
+/// then a job 40 days later: whether it ended without an error, and the marks that it moved.
+fn job_after_damaged_marks(names: &[&str], bit: u32) -> (bool, Vec<&'static str>) {
+    use crate::testutil::{KeyPart, flip_mark_bit};
+    let (dir, w) = damaged_writer("jobs-635-marks", true, &[]);
+    drop(w);
+    let path = dir.join("perfy.db");
+    for name in names {
+        assert!(flip_mark_bit(&path, name, KeyPart::Type, bit), "{name}");
+    }
+    let mut w = Writer::resume(
+        open(&path, Access::ReadWrite).expect("open"),
+        StagePolicy::default(),
     )
-    .map(|(_, _, _, raw)| raw);
-    assert_eq!(raw, Ok(1));
+    .expect("writer");
+    no_flush(&w);
+    let done = w
+        .run_daily(ts(BASE + 40 * DAY + 10 * MINUTE), &JobPolicy::default())
+        .is_ok();
+    let moved = |name: &&str| {
+        let mark = mark(w.connection(), name).ok().flatten();
+        // The raw retention has no mark before it deletes the only day of the store.
+        let from = if *name == RETENTION_RAW_KEY { 1 } else { 2 };
+        mark.is_some_and(|m| m >= ts(BASE + from * DAY))
+    };
+    (done, MARKS.into_iter().filter(moved).collect())
+}
+
+/// Item 635 (BC-3804): one flipped bit of the serial type makes each mark of the daily job a real. Read with `get::<i64>`,
+/// it failed its step, or the whole job, at every run; it is now no mark, so that its step starts again from the data and
+/// sets it anew.
+#[test]
+fn marks_that_became_reals_are_set_anew() {
+    let written: Vec<&str> = MARKS
+        .into_iter()
+        .filter(|name| *name != RETENTION_RAW_KEY)
+        .collect();
+    assert_eq!(job_after_damaged_marks(&written, 0), (true, MARKS.to_vec()));
+}
+
+/// Finding operation-1 (BC-3966): another flipped bit makes the record of the `rollup` or of the `compact` mark unreadable:
+/// the step that owns it fails, as before item 635, and with the rollups the raw retention, which waits for them; every
+/// other step does its work.
+#[test]
+fn a_mark_that_does_not_read_stops_its_own_step_only() {
+    let compact = crate::compact::COMPACT_KEY;
+    let others = |left_out: &[&str]| -> Vec<&'static str> {
+        MARKS
+            .into_iter()
+            .filter(|name| !left_out.contains(name) && *name != DAILY_KEY)
+            .collect()
+    };
+    assert_eq!(
+        [
+            job_after_damaged_marks(&[ROLLUP_KEY], 2),
+            job_after_damaged_marks(&[compact], 2)
+        ],
+        [
+            (false, others(&[ROLLUP_KEY, RETENTION_RAW_KEY])),
+            (false, others(&[compact]))
+        ]
+    );
 }
 
 /// One integer of a test query.
@@ -1526,7 +1591,9 @@ fn retention_of_one_copy(
     let report = w
         .run_daily(now, &JobPolicy::default())
         .map_err(|e| e.to_string())?;
-    let left = report.left.rows().collect();
+    // A row may stay for two reasons: its key keeps it from being deleted, and its index entry made it look corrupt.
+    let left: BTreeSet<_> = report.left.rows().collect();
+    let left = left.into_iter().collect();
     let passed = mark(w.connection(), RETENTION_RAW_KEY)
         .expect("mark")
         .is_some_and(|m| m >= ts(BASE + DAY));
@@ -1768,16 +1835,16 @@ fn unmovable_writer(name: &str) -> (TestDir, Writer, i64, i64) {
 }
 
 /// Review 635-tests-2 (BC-3930): a daily job whose corrupt rows include one that cannot be moved moves the others,
-/// reports the unmoved row and its error, and still succeeds (its vacuum and grace updates run); a failed move failed
-/// the job.
+/// reports the row left with its reason and the error, and still succeeds (its vacuum and grace updates run); a failed
+/// move failed the job.
 #[test]
 fn a_daily_job_with_a_row_that_cannot_be_moved_reports_it_and_succeeds() {
     let (_dir, mut w, movable, unmovable) = unmovable_writer("jobs-635-daily-unmoved");
     let report = w.run_daily(ts(BASE + 2 * DAY + 10 * MINUTE), &JobPolicy::default());
     let reported = report.map(|r| {
         (
-            r.unmoved,
-            r.quarantine_error.is_some(),
+            r.left.rows().collect::<Vec<_>>(),
+            r.left.to_string().contains("a move to quarantine failed ("),
             r.corrupt.iter().any(|c| c.id == movable),
         )
     });
@@ -1787,14 +1854,7 @@ fn a_daily_job_with_a_row_that_cannot_be_moved_reports_it_and_succeeds() {
     );
     assert_eq!(
         (reported.map_err(|e| e.to_string()), moved),
-        (
-            Ok((
-                vec![(crate::quarantine::Origin::RawChunk, unmovable)],
-                true,
-                true
-            )),
-            movable
-        )
+        (Ok((vec![("raw_chunk", unmovable)], true, true)), movable)
     );
 }
 
@@ -1802,12 +1862,12 @@ fn a_daily_job_with_a_row_that_cannot_be_moved_reports_it_and_succeeds() {
 const GROUP_1_CHUNKS: &str =
     "SELECT count(*) FROM raw_chunk c JOIN series s ON s.id = c.series WHERE s.sample_group = 1";
 
-/// Review 635-correctness-2 (BC-3931): the block start of a chunk row of an uncompacted day is a real in the table's
-/// record only. The compaction read it through the index as whole, and its delete of the group-day failed with
-/// SQLITE_CORRUPT_INDEX: the daily job failed at that day on every run, and the days after it stayed uncompacted. Group
-/// 1's day now stays in its blocks and the job goes on past it.
+/// Review 635-correctness-2 (BC-3931): the block start of a chunk row of an uncompacted day is a real in the table's record
+/// only, and the daily check could not repair it. The compaction's delete of the group-day failed with
+/// SQLITE_CORRUPT_INDEX, and with it the daily job on every run. Nothing is compacted now, the note says so, and the job
+/// is done.
 #[test]
-fn a_chunk_row_whose_record_alone_is_damaged_leaves_the_compaction_going() {
+fn a_chunk_row_whose_damaged_key_stays_keeps_the_days_in_their_blocks_and_ends_no_job() {
     let (dir, w) = damaged_writer("jobs-635-compact-record", false, &[]);
     let chunk = one_id(
         w.connection(),
@@ -1823,19 +1883,17 @@ fn a_chunk_row_whose_record_alone_is_damaged_leaves_the_compaction_going() {
     )
     .expect("writer");
     no_flush(&w);
-    w.without_key_check(ts(BASE + DAY));
-    let left = w
-        .run_daily(ts(BASE + DAY + HOUR), &JobPolicy::default())
-        .map(|r| r.left.rows().collect::<Vec<_>>())
+    let now = ts(BASE + DAY + HOUR);
+    w.without_key_check(now);
+    let noted = w
+        .run_daily(now, &JobPolicy::default())
+        .map(|r| r.left.to_string().contains(crate::compact::NOT_COMPACTED))
         .map_err(|e| e.to_string());
     let conn = w.connection();
-    let passed = mark(conn, crate::compact::COMPACT_KEY)
-        .expect("mark")
-        .is_some_and(|m| m >= ts(BASE + DAY));
-    let kept = one_id(conn, GROUP_1_CHUNKS);
+    let compacted = mark(conn, crate::compact::COMPACT_KEY).expect("mark");
     assert_eq!(
-        (left, passed, kept),
-        (Ok(vec![("raw_chunk", chunk)]), true, chunks)
+        (noted, compacted, one_id(conn, GROUP_1_CHUNKS)),
+        (Ok(true), None, chunks)
     );
 }
 
