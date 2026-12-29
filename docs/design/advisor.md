@@ -3350,17 +3350,19 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       extents. A merged gap's seconds were read: they are recorded and left out of the series' seconds, so a series
       still counts the seconds of its spans and keeps its own cause; a window that meets only a merged gap reads as
       meeting a span (the SoC voltage's recent peak is then unknown, as next to a span). Three residuals remain past the
-      bound: a span added later inside a merged gap is taken as counted already; the Inputs line's union of every
-      series leaves a merged gap out also where another series' span covers it (never fewer seconds than the series
-      with the most, never more than the union of the extents); and a holder absorbed into another (a drive's into the
-      holder of every drive, `advice_drive`) adds its merged gaps only down to the larger of the two series' counts, so
-      the series counts between that count and the union of its extents (item 644, 2026-12-29, BC-3770: two identical
-      holders past the bound gave 16,760 s for 27,000 s of spans, and more holders down to 0 s, which the rules read as
-      a read error). A series that holds an extent counts at least 1 s. So an evaluation holds at most 85 holders of
-      4,096 extents, or one per series, 16 bytes each plus the set's nodes; a span's cause is shared (`Arc<str>`) by the
-      spans of one row of a read and by every copy of a span; and the readers that gathered the spans of many reads
-      before adding them (the RAM's days, a drive's reads, the VRAM history's GPUs, and H1-01's days, an AI session's
-      GPUs and an NVMe episode's drives) add each read's spans to a holder as they read. Outside the holders, the two
+      bound: a span added later inside a merged gap is taken as counted already; the Inputs line's union of every series
+      leaves a merged gap out also where another series' span covers it (never fewer seconds than the series with the
+      most, never more than the union of the extents); and a holder absorbed into another (a drive's into the holder of
+      every drive, `advice_drive`) adds its merged gaps only down to the larger of the two series' counts, so the series
+      counts between that count and the union of its extents (item 644, 2026-12-29, BC-3770: two identical holders past
+      the bound gave 16,760 s for 27,000 s of spans, a third 6,520 s and a fourth 0 s, which the rules read as a read
+      error; tests `eval_spans_tests::absorbing_two_identical_holders_past_the_bound_keeps_the_seconds_of_their_spans`
+      and `absorbing_four_identical_holders_past_the_bound_reads_as_no_read_error`). A series that holds an extent
+      counts at least 1 s. So an evaluation holds at most 85 holders of 4,096 extents, or one per series, 16 bytes each
+      plus the set's nodes; a span's cause is shared (`Arc<str>`) by the spans of one row of a read and by every copy of
+      a span; and the readers that gathered the spans of many reads before adding them (the RAM's days, a drive's reads,
+      the VRAM history's GPUs, and H1-01's days, an AI session's GPUs and an NVMe episode's drives) add each read's
+      spans to a holder as they read. Outside the holders, the two
       readers of the CPU series keep no list of spans either (item 637, 2026-12-29, BC-3771): the cross scan's clock
       read of a block (`workload_cmd::ClockSeries::read`, its 4 h 15 min range) stops at the first series whose read
       gives a span, whose cause names the block's clock read error, so it holds at most one read's spans; and

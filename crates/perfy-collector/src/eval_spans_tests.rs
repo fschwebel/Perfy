@@ -227,7 +227,8 @@ fn absorbed_holders_stay_within_the_bound() {
 
 /// Item 644 (BC-3770, finding spans-2): two identical holders past the bound absorbed into one (two drives of one
 /// model in `advice_drive`) give their series the seconds of its spans, in its entry and on the Inputs line; before,
-/// the second holder's merged gaps were subtracted again and both gave 0 s, which reads as a read error.
+/// the second holder's merged gaps were subtracted again: 16,760 s for 27,000 s of spans (measured), and 0 s, a read
+/// error, from the fourth such holder on (the next test).
 #[test]
 fn absorbing_two_identical_holders_past_the_bound_keeps_the_seconds_of_their_spans() {
     let mut own = NotReadSeries::default();
@@ -245,6 +246,31 @@ fn absorbing_two_identical_holders_past_the_bound_keeps_the_seconds_of_their_spa
             all.seconds().seconds,
         ),
         (vec![5_400 * 5], 5_400 * 5)
+    );
+}
+
+/// Review 644-tests-1: four identical holders past the bound absorbed into one keep the 27,000 s of their spans and read
+/// as no read error; before, each absorb after the first subtracted the holder's 10,240 merged seconds again (measured:
+/// 16,760 s, then 6,520 s, then 0 s, which `is_read_error` takes as a failed read, so D11 and D17 worded an unknown as
+/// one).
+#[test]
+fn absorbing_four_identical_holders_past_the_bound_reads_as_no_read_error() {
+    let mut own = NotReadSeries::default();
+    own.add(
+        "disk.write.bytes",
+        "SSD",
+        &spans(0, 5_400, "disk.write.bytes: the block"),
+    );
+    let mut all = NotReadSeries::default();
+    for _ in 0..4 {
+        all.absorb(&own);
+    }
+    assert_eq!(
+        all.entries()
+            .iter()
+            .map(|n| (n.seconds, n.is_read_error()))
+            .collect::<Vec<_>>(),
+        vec![(5_400 * 5, false)]
     );
 }
 
