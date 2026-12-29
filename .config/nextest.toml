@@ -162,8 +162,8 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 63 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 63 times their limit: 60 s each (63 min) instead of the default 120 s (126 min). Their longest took 7.5 s in a gate
+# BC-3451: the 65 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# 65 times their limit: 60 s each (65 min) instead of the default 120 s (130 min). Their longest took 7.5 s in a gate
 # that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
 slow-timeout = { period = "30s", terminate-after = 2 }
 

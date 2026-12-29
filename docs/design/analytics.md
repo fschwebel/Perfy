@@ -894,11 +894,18 @@ before it runs as a service (AGENTS.md §6).
   engine restart of the stored runs while it stayed open, so the plans joined rows across crashes and restarts and
   stored a restart's part twice where it lay in a current block (item 626's fourth review, BC-3861; tests
   `an_open_row_that_starts_at_or_before_the_stored_data_does_not_count` and
-  `a_row_held_open_from_before_the_stored_data_does_not_keep_the_block_pending`). A row open on the stored timeline
-  starts at a tick of this process that the writer accepted, so after the floor. On the service the case arises
-  under a session that does not pause the relabel (VM, MEDIA, AI or BUILD; a GAME or VR second pauses it for 70 s);
-  its tests drive the plan directly, with a GAME session from the F10d fixture, the rule being the same for every
-  workload: `a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait` (before the fix the session open
+  `a_row_held_open_from_before_the_stored_data_does_not_keep_the_block_pending`). The analytics thread gives every
+  open episode start and the floor applies before the earliest is taken (`LiveLoad::note_open_starts`), so an episode
+  held open from before the stored data does not hide one opened after the floor on stored ticks (item 626's fifth
+  review, BC-3862: the earliest of all was taken first, fell at or before the floor, and no episode counted while the
+  early one stayed open; test `an_episode_held_from_before_the_stored_data_does_not_hide_one_opened_after_it`). The
+  floor is the open block's last tick after a crash, whose staged ticks are replayed into the open block, and the
+  latest time when the sealed-until mark cannot be read, so that no open row counts (test
+  `the_floor_is_the_open_blocks_last_tick_or_the_latest_time_when_the_seal_mark_cannot_be_read`). A row open on the
+  stored timeline starts at a tick of this process that the writer accepted, so after the floor. On the service the
+  case arises under a session that does not pause the relabel (VM, MEDIA, AI or BUILD; a GAME or VR second pauses it
+  for 70 s); its tests drive the plan directly, with a GAME session from the F10d fixture, the rule being the same for
+  every workload: `a_session_held_open_across_a_crash_tails_gap_makes_the_plan_wait` (before the fix the session open
   across two dropped seconds and a stall of the ticks past the block was cut at the gap and the plan completed, so the
   live row written when it ended was deleted by the rewrite or stored beside the cut row, where the plan now waits for
   it), `a_row_held_open_since_the_last_second_before_the_gap_is_across_it`,

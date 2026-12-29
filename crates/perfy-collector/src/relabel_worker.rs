@@ -177,6 +177,22 @@ impl LiveLoad {
         }
     }
 
+    /// Notes the starts of the rows the online classifier holds open (the analytics thread, as [`LiveLoad::note_open`]):
+    /// the earliest of `episodes` that starts after the floor ([`LiveLoad::with_floor`]), and `session` when it does.
+    /// The floor is applied before the earliest is taken: an episode held open from before the stored data does not
+    /// hide one opened after it on ticks the writer stored (item 626's fifth review, 626-robustness-1, BC-3861).
+    pub fn note_open_starts(
+        &self,
+        episodes: impl IntoIterator<Item = Timestamp>,
+        session: Option<Timestamp>,
+    ) {
+        let after = |s: &Timestamp| s.micros() > self.floor;
+        self.note_open(OpenRows {
+            episode: episodes.into_iter().filter(after).min(),
+            session: session.filter(after),
+        });
+    }
+
     /// The rows the online classifier held open at its latest note ([`LiveLoad::note_open`]; none before the first),
     /// those that start after the floor ([`LiveLoad::with_floor`]) only: a row that starts at or before the stored data
     /// the process started with is in no stored second, and counted across every gap after its start it hid the

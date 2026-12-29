@@ -1310,6 +1310,133 @@ fn a_row_held_open_from_before_the_stored_data_does_not_keep_the_block_pending()
     );
 }
 
+/// Item 626's fifth review (626-robustness-1, BC-3861, BC-3862): the analytics thread gives every open episode start,
+/// and the floor applies before the earliest is taken. An episode held open from before the stored data (the wall
+/// clock behind the stored records at the start) does not hide the episodes opened after the floor on ticks the
+/// writer stored: the earliest of those is noted. Before, the earliest of all was taken first, fell at or before the
+/// floor, and no episode counted while the early one stayed open.
+#[test]
+fn an_episode_held_from_before_the_stored_data_does_not_hide_one_opened_after_it() {
+    let floor = Timestamp::from_secs(T0 + 3600);
+    let live = LiveLoad::default().with_floor(floor);
+    live.note_open_starts(
+        [3660, 3540, 3720].map(|s| Timestamp::from_secs(T0 + s)),
+        Some(Timestamp::from_secs(T0 + 3590)),
+    );
+    assert_eq!(
+        live.open_rows(),
+        crate::relabel::OpenRows {
+            episode: Some(Timestamp::from_secs(T0 + 3660)),
+            session: None,
+        },
+        "episodes open from 1 min before the floor, 1 min and 2 min after it; a session from 10 s before it"
+    );
+}
+
+/// Item 626's fifth review (626-tests-1, BC-2203): the relabel's full-disk check and its series registration on the
+/// writer thread's sender do not wait for room in a full queue: they ask again while it is full and end once the
+/// relabel stops, the check answering "not full" and the registration an error. A blocking send there (the code before
+/// c61b8e395) held the read turn with no time limit; here it never returns while the queue stays full.
+#[test]
+fn the_full_disk_check_and_a_registration_end_on_a_stop_while_the_writers_queue_is_full() {
+    let (sender, queue) = writer_thread::unread(1);
+    sender
+        .try_event(perfy_store::event::Event::Suspend {
+            ts: Timestamp::from_secs(T0),
+        })
+        .expect("the queue is filled");
+    let desc = SeriesDesc {
+        key: perfy_model::identity::SeriesKey {
+            metric: perfy_model::identity::MetricName::new("label.test").expect("metric"),
+            entity: EntityKey::system(),
+            source: perfy_model::identity::SourceName::new("synthetic").expect("source"),
+        },
+        unit: perfy_model::units::Unit::Count,
+        kind: perfy_model::identity::SeriesKind::Gauge,
+        resolution: perfy_model::units::Resolution::new(1.0).expect("lsb"),
+        counter_bits: None,
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let asking = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            let full = Committer::disk_full(&sender, &stop);
+            let registered = Committer::register(&sender, &desc, &stop);
+            let _ = done_tx.send((full, registered.is_err()));
+        })
+    };
+    // Both requests are still asking while the queue stays full (a stop ends them, not an answer).
+    let early = done_rx.recv_timeout(Duration::from_millis(300)).ok();
+    stop.store(true, Ordering::Release);
+    let answered = done_rx.recv_timeout(Duration::from_secs(5)).ok();
+    drop(queue);
+    let _ = asking.join();
+    assert_eq!(
+        (early, answered),
+        (None, Some((false, true))),
+        "(an answer within 300 ms of a full queue, the answers within 5 s of the stop: (disk full, registration failed))"
+    );
+}
+
+/// Item 626's fifth review (626-tests-2, BC-3861): the floor read from the writer as the process starts
+/// (`stored_floor`) is the analysed group's last tick in the open block when that tick is after its sealed-until mark,
+/// as after a crash (the staged ticks replayed into the open block), and the latest time when the mark cannot be read
+/// (no open row counts). An open row that starts between the sealed mark and the open block's last tick does not
+/// count; one after that tick does.
+#[test]
+fn the_floor_is_the_open_blocks_last_tick_or_the_latest_time_when_the_seal_mark_cannot_be_read() {
+    let mut h = crate::analytics::tests::Harness::new("relabel-worker-floor-open-block", true);
+    for t in 0..30 {
+        h.feed(&crate::analytics::tests::second(t, 1000));
+    }
+    h.stop();
+    // keeps FULL: the writer only reads the floor as host.rs does, and its store is dropped with the test.
+    let writer = Writer::resume(
+        perfy_store::db::open(&h.dir.join("perfy.db"), perfy_store::db::Access::ReadWrite)
+            .expect("open"),
+        perfy_store::writer::StagePolicy::default(),
+    )
+    .expect("writer");
+    let unsealed = stored_floor(&writer);
+    writer
+        .connection()
+        .execute(
+            "INSERT OR REPLACE INTO job_state (name, done_until) VALUES (?1, ?2)",
+            (
+                perfy_store::seal::sealed_until_key(crate::analytics::ANALYSED_GROUP),
+                Timestamp::from_secs(T0 + 10).micros(),
+            ),
+        )
+        .expect("seal mark");
+    let behind_seal = stored_floor(&writer);
+    let live = LiveLoad::default().with_floor(behind_seal);
+    live.note_open_starts(
+        [Timestamp::from_secs(T0 + 20)],
+        Some(Timestamp::from_secs(T0 + 30)),
+    );
+    let open = live.open_rows();
+    writer
+        .connection()
+        .execute("DROP TABLE job_state", [])
+        .expect("drop the marks");
+    let unreadable = stored_floor(&writer);
+    let last = Timestamp::from_secs(T0 + 29);
+    assert_eq!(
+        (unsealed, behind_seal, open, unreadable),
+        (
+            last,
+            last,
+            crate::relabel::OpenRows {
+                episode: None,
+                session: Some(Timestamp::from_secs(T0 + 30)),
+            },
+            Timestamp::from_micros(i64::MAX),
+        ),
+        "(no seal mark, a seal mark at 10 s, the rows open from 20 s and 30 s, an unreadable mark) over ticks 0 to 29 s"
+    );
+}
+
 /// Sets one row of the label block at `start` to `bytes` zero bytes, as a damaged or tampered store holds it: the ticks
 /// row (`metric` `None`) or the chunk of the label series `metric`.
 fn oversize_label_row(db: &Path, start: Timestamp, metric: Option<&str>, bytes: usize) {
