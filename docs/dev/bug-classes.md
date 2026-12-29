@@ -1722,6 +1722,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (feature `rmsdk`, run by hand with `PERFY_RMSDK_DIR`; passed 2026-10-04 with the release build).
 - **Instances**:
   - SG3B-F02 2026-10-04: the rmsdk broker.
+  - Open (next step 682), from item 599's review, 2026-12-29: the Regression test above runs only by hand, and from item
+    446 (2026-12-09) it could not pass, unseen for 20 days: its fixed 10 s sleep ended before the refusal, which the
+    broker's first settle wait (DEC-259, at least 10 s) delays; item 599 (b8f53a89, 5aaba691) made it wait for the
+    refusal, and no automated step builds the feature's six tests.
 
 ### BC-79 Process mitigation assumed to stay in the process that set it
 
@@ -1874,6 +1878,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     at 100 ms, and `live_answer` let its time leave the live window; under 64 busy processes on 32 logical processors
     the two-readers test failed 20 of 20 runs and the module 15 of 20 before, none of 20 after. Its review (a862db42)
     brought the new cap from 120 s, the hang limit, to 60 s (BC-3668, BC-3669).
+  - item 639 (4373affe), 2026-12-29: perfy-store `shared_open::tests::four_readers_and_the_writer_at_the_same_time`
+    expected a read between two of the writer's commits (`stats.extended > 0`) and left it to the scheduler; it failed
+    in two gates (2026-12-28 and 2026-12-29). The writer now waits, every 100 ticks, for a read of its last commit (cap
+    60 s). With each reader's first read delayed by 5 s in a scratch edit, 4 of 4 runs failed before and none of 4
+    after.
+  - item 605 (d1cca843), 2026-12-29: perfy-agent `tests/agent.rs` `os_the_supervisor_restarts_a_killed_worker` capped
+    the supervisor's 1 s backoff, a process start and a connection at 5 s (6.67 s in a gate on 2026-12-22). It now waits
+    SG2-55's 2 minutes, with a nextest limit of 300 s, and the file's shared cap on steps that hold a process start went
+    from 10 s to 60 s. With each worker starting 6 s late in a scratch edit, 4 of 4 runs failed before and none of 4
+    after; with 11 s, 9 of the file's 10 tests before and none after.
 
 ### BC-91 Retry without backoff on a condition that can persist
 
@@ -11516,6 +11530,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   margin over the work it bounds? Kept by item 561: `os_subscribe_continues_without_hole_or_duplicate` (its 3 s sleeps
   are the test's subject, BC-2510), the negative waits that pass vacuously under load (`link.rs` 300 ms and 1,500 ms,
   `advice_bg.rs` 100-300 ms, `frametiming_child.rs` 300 ms) and the poll loops that have a cap.
+  Item 600, 2026-12-29: no other wait of `frametiming_child.rs` gives the output reader a fixed window to read rows
+  before a take that reads and removes them; its other fixed sleeps (three of 300 ms, one of 150 ms) wait for something
+  that must not happen, and the rest sit in loops with caps.
 - **Prevention**: wait for the event (the scan's end `StoredTotals::wait_idle`, a job's start signal, a count) with a
   long cap instead of a fixed window; keep a bound test's relation by seconds, not milliseconds.
 - **Regression test**: the fixed tests, run 5 times at `NEXTEST_TEST_THREADS=32`:
@@ -11542,14 +11559,21 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     commit in tick order; the first fix stopped at the first non-empty reply, which could cover only part of the range,
     corrected in 7f3373cd); perfy-collect `frametiming_child.rs` `a_reused_pid_of_session_0_is_never_launched` gave the
     supervisor an 800 ms window (fixed: 20 s with an asserted end).
-  - item 561, 2026-12-23, not fixed: perfy-broker `tests/console.rs`
-    `the_rmsdk_broker_starts_a_helper_that_refuses_an_unverified_folder` sleeps a fixed 10 s before it reads the
-    helper's refusal; it builds only with the `rmsdk` feature, which the gate never builds (proposed: read the child's
-    output on a thread and poll for the refusal text up to 60 s). Open (next step 599).
-  - item 561, 2026-12-23, not fixed: perfy-collect `frametiming_child.rs`
-    `a_reused_pid_while_running_stops_the_child_and_drops_its_rows` sleeps 200 ms after it changes the process table; a
-    poll would take the rows before the supervisor drops them, so the fix needs a hook on the supervisor. Open (next
-    step 600).
+  - item 561, 2026-12-23, fixed by item 599 (b8f53a89, 5aaba691), 2026-12-29: perfy-broker `tests/console.rs`
+    `the_rmsdk_broker_starts_a_helper_that_refuses_an_unverified_folder` slept a fixed 10 s before it read the helper's
+    refusal, which comes only after the broker's first settle wait (`Timings::PRODUCTION`: the services unchanged for
+    `first_quiet`, 10 s, within `settle_cap`, 30 s; DEC-259), so from item 446 on the test could not pass (the refusal
+    came 10.73-10.76 s after the start, after the sleep had ended, in every measured run): a designed wait, not load,
+    unseen because the test builds only with the `rmsdk` feature, which the gate never builds (next step
+    next step 682). Now `OutputTap` reads the child's output on threads and the test polls stdout for the refusal
+    up to `REFUSAL_CAP`, 60 s (`settle_cap` plus 30 s); 5 focused runs with the feature passed (10.89-10.90 s).
+  - item 561, 2026-12-23, fixed by item 600 (5a658da5), 2026-12-29: perfy-collect `frametiming_child.rs`
+    `a_reused_pid_while_running_stops_the_child_and_drops_its_rows` slept 200 ms after it changed the process table, so
+    that the output reader had read rows before the take whose target check drops them (the check runs in
+    `FrameTiming::take`, on the test's thread). Now `FrameTiming::start_with_rows_hook` gives a `RowsHook` that the
+    output reader calls, with the shared state locked, after each read that brought rows of the target while the pending
+    second holds rows; the test drains the earlier signals and waits up to 30 s for the next one. Shown with a local 1 s
+    delay per read: the 200 ms version failed 4 runs of 4, the new one passed 4 of 4.
   - review of item 588 (da7d202b), 2026-12-23: perfy-collector
     `host::tests::the_host_samples_providers_into_the_store_and_stops_cleanly` required the status line of uptime
     00:00:01 within the run (fixed: any status line of the run's first 10 s, or the line written when the writer did not
@@ -14189,6 +14213,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     because they were taken from the first pass that laid every card out, whose grids egui sizes from their previous
     pass: over the live span the board card stayed 4 points short (fixed: cards placed only from two passes in a row at
     the same shape, `now::CardsLaidOut::settled`; BC-3516).
+  - Open (read in the code, not reproduced; next step 683), from item 598's report, 2026-12-29: Measurements' CPU chart
+    keeps its `Derived` (perfy `ui/pages/history/cpu.rs` `CpuChart::derived`) in egui's memory under `data.request`
+    alone, while `Derived::of` also reads the chart's logical processors, its `Topology` (with the model's CPU facts)
+    and the renderer's largest texture side; it is kept outside `ui::kept`, so no debug comparison checks its key.
 
 ### BC-2977 A kept answer refused while the back-off of its refresh runs
 
@@ -21478,11 +21506,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   tier). It refuses a Search field that passes `rg` a glob naming "test" that does not start with `!`, unless the field,
   outside its globs, names both the `tests/` folders and the `#[cfg(test)]` modules. It reads `--glob`, `--iglob` and
   `-g` with a space, a line break, `=` or nothing before the glob, quoted or not (`rg_glob_spans`). Its crafted text
-  holds one class per spelling and per scope; eight mutations of the check (no `-g`, no `--iglob`, no continuation join,
-  no `=` handling, quoted globs only, the first version's exemption, BC-3064 left out of the list, a stale entry) each
-  make it fail. It carries a list of six classes not widened yet, `SEARCHES_STILL_BY_FILE_NAME` (BC-2503, BC-2504,
-  BC-2510, BC-3064, BC-3413, BC-3463), and fails while a listed class is no longer flagged: take a class out of the list
-  when its line is widened.
+  holds one class per spelling and per scope; six mutations of the check (no `-g`, no `--iglob`, no continuation join,
+  no `=` handling, quoted globs only, the first version's exemption) each make it fail. No Search line is exempt:
+  item 598 widened the six lines that item 561's list `SEARCHES_STILL_BY_FILE_NAME` let pass (BC-2503, BC-2504, BC-2510,
+  BC-3064, BC-3413, BC-3463) and removed the list, with its two mutations (BC-3064 left out of the list, a stale entry),
+  so the test fails at any flagged line.
 - **Instances**:
   - item 523's review (523-tests-2) of 9d141ad6, 2026-12-21 (fa78fa86): BC-3334's Search line, extended in its entry.
   - Found by the search, 2026-12-21: the Search lines of BC-98, BC-2502, BC-3333 (two searches) and BC-3405 (the glob as
@@ -21503,8 +21531,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     only scope for test code; that glob selects none of the 410 files under the `tests/` folders of `crates` (at
     47e43d76). BC-3064 (`nt::processes\(\)`) adds `crates/*/tests/` but misses the `#[cfg(test)]` modules of other
     files: `crates/perfy/src/ui/local.rs` and `crates/perfy-collect/src/frametiming/check.rs` hold hits outside its
-    scope, neither an instance. These six searches are not run again yet: widen and run them, then take each class out
-    of the check's list. Open (next step 598).
+    scope, neither an instance. Item 598 widened and ran these six searches (its instance below).
+  - item 598 (938785ed, d2839499), 2026-12-29: the six searches above were widened to all of `crates` and run (BC-2503,
+    BC-2504, BC-2510, BC-3064 and BC-3463 kept to test code: no instance; BC-3413's first run, on test names, missed the
+    kept inventory reply's test, so its line now finds the caches in the shipped code by their types and fields and
+    reads their tests: three key conditions that no test proved, each now tested, BC-3413's instances); the check's list
+    `SEARCHES_STILL_BY_FILE_NAME` was removed, so the check refuses every flagged line.
 
 ### BC-3450 A nextest override that lists its tests by name, so a new or renamed test runs without its setting
 
@@ -25639,3 +25671,49 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   - item 647 (74eff604), 2026-12-29, fixed: `provider::Unstarted`, which covers the broker's unstarted sources, a
     console host without `--broker-pipe`, and the factory failures of perfy-collector `runtime.rs`, `main.rs` and
     `service.rs`.
+
+### BC-3940 A word merge of a long table row at an integration that misplaces or duplicates words
+
+- **Class**: the integrations merge the threat model's long rows (TM-91 and TM-93, one line of more than 30,000
+  characters each) word by word when a pick conflicts on them. A three-way merge of word lists can align common
+  words ("the", "a", "of") of a long insertion on one side with words near a change on the other, so it conflicts
+  where the changes do not overlap or applies a change at another place; a fallback that keeps both sides of a
+  conflict, or that selects the row by a pattern another line also holds, writes words or a whole line into the row.
+- **Seen in**: the integration of item 646 (b8207e65, 2026-12-29) appended the audits table's line "| Freeze branch
+  `wt/n1-f3` (2026-10-13) | ... | TM-91 | ..." to the TM-91 row and dropped a "the"; the integration branch of items
+  632 to 635 got a second copy and a sentence cut in two the same day, repaired on that branch.
+- **Search**: for each commit on main that changed `docs/security/threat-model.md` and was picked from another branch
+  (same author date and subject), compare the word changes of each row with those of the commit it was picked from;
+  on 2026-12-29 this checked the 104 such commits of the last 600 commits.
+- **Prevention**: select a row by its first cell only; align the words with git's histogram algorithm (`git
+  merge-file --diff-algorithm=histogram`); check that the merged row holds exactly the word changes of the picked
+  commit; on a conflict or a failed check, merge the row by hand.
+- **Regression test**: a process error with no test in the repository: the check above runs at each integration that
+  merges a row.
+- **Instances**:
+  - b8207e65, 2026-12-29: repaired by 3eb23211 (the copied line, the article); the check found no other on main.
+
+### BC-3950 A cancel request made on the thread it is to protect
+
+- **Class**: a thread that must not be held gives a hung operation a deadline and then asks the OS to cancel it, on
+  the assumption that the request returns at once. The request can block together with the operation, so the thread is
+  held by the very call meant to free it.
+- **Seen in**: item 265 (next step 684), 2026-12-29: `disk_health.rs` called `CancelSynchronousIo` on its
+  provider lane. On a synchronous named-pipe read, 18 of 8,341 runs had a request, made as the read started, that did
+  not return; none of 3,532 with the first request at least 20 ms later. Not seen on a disk.
+- **Search**: `rg -n "cancel_synchronous_io|CancelSynchronousIo|CancelIoEx|GetOverlappedResult" crates`, and each
+  bounded wait followed by an unbounded `join()`. For each, ask which thread makes the call and what it serves.
+- **Prevention**: the request runs on a thread that may be lost, one at a time per operation, sharing the ownership of
+  the target's handle and counted in the bound of the outstanding operations. A test of a cancel makes the request from
+  another thread than the one that asserts.
+- **Regression test**: default tier, perfy-collect `providers::disk_health::tests::`
+  `a_cancel_request_that_never_returns_leaves_the_other_disk_read`,
+  `no_other_cancel_request_is_made_while_one_is_out`,
+  `a_disk_is_read_again_only_once_its_cancel_request_has_returned`; perfy-win
+  `device::tests::os_a_synchronous_read_that_waits_is_given_up`.
+- **Instances**:
+  - item 265 (6f47c87c), 2026-12-29, fixed: `Pending::returned` and `Access::timed_read` of `disk_health.rs`; the
+    perfy-win test, which made the request on its asserting thread.
+  - Checked and left: `pipe.rs` `Op::cancel` (1,465,373 cancelled overlapped reads, worst 0.27 ms); `hid.rs`
+    `transfer` (on the source's own watched agent thread, not measured on a device).
+  - Open (next step 685): `frametiming/supervisor.rs` `stop_child` joins its readers without a limit.
