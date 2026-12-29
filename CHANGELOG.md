@@ -3,6 +3,30 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.3.485 - 2026-12-29
+
+- Time whose stored readings are damaged is shown as "Not read" on Bottlenecks and Measurements, with the cause, instead
+  of as time without data; Advice, Compare and Explain name what they could not read and leave it out.
+- One damaged value among the stored readings no longer stops the daily maintenance, or Perfy's service at its start.
+  A daily check repairs a damaged index when it can prove which copy is right; what it leaves is named in its log.
+- `perfy export` of a full day takes about 8 seconds instead of about 30, Bottlenecks over a month is read about 13
+  times faster by the service, and the window's requests no longer get slower as the day goes on.
+- Advice is worked out in less than half the time (on copies of 14 days of history: 2.5 to 1.4 s, then 1.0 to 0.7 s with
+  a second change), and after the PC wakes it is brought up to date at once instead of up to 10 minutes later.
+- The window uses less processor time: in measurements with simulated data, drawing Now takes 38 to 58 % less,
+  Components 50 to 72 % less and Bottlenecks 60 % less.
+- A gap in the history is divided by cause: only the time the PC slept reads as sleep, where one short sleep gave its
+  name to hours without data. The last seconds of a live range read "Not stored yet" instead of "Not recorded".
+- Explain names the sources that gave no reading at that second and has a key for the notation of its details;
+  "Refresh" and a new connection ask again for the explanation, the score lanes and the whole-history overview.
+- When the window cannot open or stops, a message box says why and what to do, where nothing appeared before: for
+  missing graphics (OpenGL), how to get them, also in a virtual machine, and how to write a report meanwhile.
+- Clearer texts: every list of shares adds up to 100 %, a "Not checked" row on Components says why, Now's Power tile
+  says why there is no estimate, and a nearly flat line no longer has repeated axis marks.
+- Storage: the history gains fields that earlier versions cannot open: if this upgrade is rolled back, or Windows
+  returns to a restore point from before it, the earlier version records nothing (no data is lost) until this package
+  is installed again.
+
 ## 0.3.135 - 2026-12-09
 
 - After a boot, the hardware sensors service starts PawnIO and the Ryzen Master SDK once Windows has installed no
