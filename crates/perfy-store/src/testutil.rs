@@ -1232,7 +1232,11 @@ pub fn flip_key_bit(path: &Path, btree: &str, rowid: i64, column: usize, part: K
 
 /// The bytes of the closed store at `path` after a checkpoint of its log, its page size and the root page of `btree`.
 fn file_and_root(path: &Path, btree: &str) -> (Vec<u8>, usize, u32) {
-    let root: u32 = {
+    let root: u32 = if btree == "sqlite_schema" {
+        // The schema's own table, which has no row for itself; no connection, which would read a schema that an earlier
+        // damage may have broken.
+        1
+    } else {
         let conn = Connection::open(path).expect("open");
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
             .expect("checkpoint");

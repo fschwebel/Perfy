@@ -46,153 +46,23 @@ over the UI pipe), [analytics.md](analytics.md) (per-second records, label rollu
 - Settings on every connection: `journal_mode=WAL`, `synchronous=FULL`, `trusted_schema=OFF`, `cell_size_check=ON`,
   `SQLITE_DBCONFIG_DEFENSIVE`. The writer asserts `journal_mode=wal` and `synchronous=2` when it opens the database
   (tested).
-- No planner statistics (item 632, BC-3800). The store never runs `ANALYZE` or `PRAGMA optimize`, and the costs stated
-  for its statements (analytics.md §11.3, §11 here, the threat model) assume the plans SQLite makes without
-  statistics: each statement on its index, in its order. The bundled build (STAT4) loads `sqlite_stat1` and
-  `sqlite_stat4` with the schema on every connection, read-only ones included, so a statistic planted in the file
-  could move any statement to another index, a scan or a sort: a `sqlite_stat1` row that marked `episode_end`
-  unordered turned each batch of the relabel's delete into a scan and a sort of the table (16,608 full-scan steps and
-  64 sorts for 2,000 rows in batches of 64, none without it). A writing open (`db::open`, and `db::open_older` for the
-  migration) of a Perfy file whose schema is otherwise exact therefore drops `sqlite_stat1` and `sqlite_stat4`
-  (`db::PLANNER_STATISTICS`) and goes on with a new connection (the connection that drops them keeps what it loaded);
-  a read-only open refuses a file that holds them (`DbError::PlannerStatistics`, which says that the running Perfy
-  service will try to remove them from its store within about a minute, or an hour after a failed try, that its log
-  says why a try failed, and what to do when `PRAGMA quick_check` finds the file damaged;
-  `DbError::DamagedStatistics` below). A table under one of
-  those names counts as planner statistics only when its drop removes its row and frees its own pages alone (BC-3808,
-  `db::planner_statistics`): its row's type is `table`, its name and table name equal the lowercase name exactly, its
-  SQL text equals byte for byte the text this build's `ANALYZE` stores (`CREATE TABLE sqlite_stat1(tbl,idx,stat)`,
-  `CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)`; `openStatTable` in the bundled `sqlite3.c`, pinned by
-  `db::tests::the_accepted_statistics_texts_are_those_analyze_stores`), it is the only row of `sqlite_schema` that
-  names it (no index, trigger or automatic index of its own), and its root page is above 1 and no other row's. Since
-  review plannerstats-1 and plannerstats-2 (2026-12-29) the text must be exact: a table name or a name in the text in
-  capitals loaded (SQLite compares them without case), but the drop deletes the rows of the name in the text with
-  exact case, so the row stayed while the page was freed and the writer then reused that page; a foreign-key clause,
-  or a table without a `tbl` column, made the drop fail while the read-only opens promised the removal.
-  `sqlite_stat2` and `sqlite_stat3`, which this SQLite neither writes nor reads, are foreign objects like any other.
-  Inside its transaction the drop checks the rows again and, after the `DROP TABLE` statements, that no row of
-  `sqlite_schema` is left under a name that starts with `sqlite_stat`, or it rolls back with a schema mismatch.
-  Anything else under those names is a foreign object: every open refuses the file as a
-  schema mismatch and leaves it unchanged, so the service stops at start with its log line ("cannot open the
-  database: schema differs from this build at sqlite_stat1") and service-specific exit code 1, the failure actions
-  start it again after 5 s, 30 s and 60 s (architecture.md) with the same outcome, and the window shows no
-  connection, as for any other foreign object (TM-91). Before, the drop of a planted virtual table failed (no such
-  module) at every start while the read-only opens promised its removal, and the drop of a table planted on another
-  table's root page freed that table's pages. The rows of `sqlite_schema` do not show what the root page is, so the
-  drop runs in one transaction after a `PRAGMA quick_check` of the file (`db::drop_statistics`, BC-3808): an answer
-  other than `ok` rolls back and keeps the statistics, the file unchanged. That covers a table planted on a free page
-  (the drop freed it a second time, and `integrity_check` failed), on a pointer-map page of the incremental
-  auto-vacuum (page 2: the drop failed with "database disk image is malformed") or on a page inside another B-tree
-  (the drop freed a page that tree still uses), and any other damage in a file that holds statistics: no page is
-  freed in a file whose page accounting may already be wrong. Since review plannerstats-4 (2026-12-29, BC-3934,
-  DEC-261) the writing open then goes on with the statistics: the writer records into the file and plans with them
-  until the service stops, the host logs at Warn, once, that the store keeps them with the check's first message (cut
-  at 240 bytes, `db::CHECK_MESSAGE_MAX`), and every read-only open of the service refuses the store with
-  `DbError::DamagedStatistics`, which says what to do, then names the damage and gives the check's message: in a
-  terminal opened as administrator, stop Perfy, move `perfy.db`, `perfy.db-wal` and `perfy.db-shm` out of their folder,
-  copy any backup in as `perfy.db`, and start Perfy, which will create a new, empty store when there is no backup
-  (`db::STORE_STEPS`). The log line gives the commands (`db::store_commands`), for PowerShell opened as administrator:
-
-  ```powershell
-  & {
-      $ErrorActionPreference = 'Stop'
-      Stop-Service Perfy
-      $d = "$env:ProgramData\Perfy\data"
-      $to = "$env:ProgramData\Perfy\damaged-$(Get-Date -Format yyyyMMdd-HHmmss)"
-      $null = New-Item -ItemType Directory $to
-      $null = icacls $to /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
-      if ($LASTEXITCODE) { throw 'icacls failed' }
-      $f = 'perfy.db', 'perfy.db-wal', 'perfy.db-shm' | where { Test-Path "$d\$_" }
-      try { $f | foreach { Move-Item "$d\$_" $to } }
-      catch { $f | where { Test-Path "$to\$_" } | foreach { Move-Item "$to\$_" $d }; throw }
-      Copy-Item '<backup file>' "$d\perfy.db"   # only with a backup
-      Start-Service Perfy
-  }
-  ```
-
-  The block stops at the first step that fails (security review 632f-steps-1): when one of the three files does not move,
-  those already moved go back and Perfy is not started, since a `perfy.db` without its log lacks the commits that only
-  the log holds. The files go to a new folder in `C:\ProgramData\Perfy`, which administrators and the system alone can open
-  (632f-steps-2; in a folder under `C:\` every signed-in user could replace them); the service and the setup check that
-  folder itself, `data`, `logs` and `config.toml` only, so another folder beside them does not stop the start
-  (`programdata::verify`, the setup's `tree::classify`), and the removal of the recorded data at an uninstall takes it
-  too. Run on a scratch folder in Windows PowerShell 5.1 and PowerShell 7, one of the files held open included
-  (`writer_thread::tests::the_commands_for_a_damaged_store_stop_at_the_first_step_that_fails`).
-
-  Not in File Explorer (security review 632e-steps-1): the folder is open to administrators only, and "Continue" at
-  Explorer's access prompt adds an entry for the account to the permissions of `%ProgramData%\Perfy` and `data`; the
-  service compares them exactly at start (`programdata::verify`) and then refuses to start. The backup must be named
-  `perfy.db`: Perfy ignores one of another name and creates an empty store. The refusals name no folder, since an
-  administrator command prints them for any `--data-dir`, and the log line names the service's folder and service only
-  for the service's store (632e-steps-2). The log and the shared-memory file go out with the damaged file (review
-  632-text-2, BC-3944): SQLite pairs a `perfy.db-wal` with whatever file is named `perfy.db`, so a backup put next to
-  a log the stopped service left got that log's frames at the next open, and a new store made SQLite delete the log
-  of the file moved out; a backup is copied in, not moved, so that it takes the folder's permissions. The window shows
-  that refusal on each page that reads the store, after "the service cannot answer now: the store <data>\perfy.db
-  cannot be read: ", within 256 bytes (the wire's cap, then the window's); the steps therefore come first and reach the
-  window whole up to "start Perfy", the check's message last and cut (review 632-text-1, BC-3945,
-  perfy-collector `ipc::handlers::tests::the_kept_statistics_refusal_reaches_the_window_with_its_steps`; the steps
-  came after the message, which the window's text ended inside). A replay host stops at its check of such a store with
-  the same reason. The administrator commands run in their own process, which does not know the service's
-  verdict (`db::kept_statistics` remembers it per process, at most 8 store files): `doctor`, `query`, `diagnostics` and
-  `migrate` give `DbError::PlannerStatistics`, whose text states the damaged case and the same steps. A writing open that refused
-  such a file would stop the service at every start on a store with damage that its statements never reach, once it also
-  holds statistics, while the same store without statistics starts and records. The check
-  reads the whole file, about 2 ms per MiB with the file in the OS cache (204 to 212 ms for 107 MiB, SQLite 3.50.4,
-  2026-12-29; estimated from it, about 10 s for 5 GB, more when the file is not cached), and runs only when the
-  file holds statistics: at each writing open, and in the writer thread's maintenance passes until a refusal, during
-  which the writer thread handles no frame. A refused removal (the check's damage, or the check of the schema) is
-  remembered with `PRAGMA data_version` of the writer's connection, which changes only when another connection
-  commits to the file, and no pass checks again until it changes (review plannerstats-3, BC-3933,
-  `writer_thread_tests::a_refused_removal_is_not_checked_again_until_the_file_changes`): before, every pass repeated
-  the whole check, a minute apart, and reported nothing. Only a check that completed is remembered (review
-  632-memory-1, BC-3933): a SQLite error (a lock, a full disk, an I/O error, a `PRAGMA quick_check` that could not
-  read a page, a `DROP` or a `COMMIT` that failed after a sound check) is tried again, and at a writing open it keeps
-  the statistics, so that the read-only opens say the service will try to remove them and its first pass does
-  (`db::tests::a_check_that_could_not_read_a_page_is_tried_again_and_not_damage`); such an error was
-  remembered as damage until another program committed, for the whole run at a writing open. An error that lasts is
-  reported and backed off (security review 632e-lasting-1, 2026-12-29,
-  `writer_thread_tests::a_removal_that_keeps_failing_is_reported_and_tried_again_with_a_back_off`): the status carries
-  "the removal of the SQLite planner statistics in the store failed (<error>); it will be tried again within about an
-  hour ...", from the writer thread's start for an error of the writing open, and the host logs each distinct line once
-  at Warn until the statistics are gone; the next try waits 1, 2, 4 ... minutes, at most an hour
-  (`writer_thread::REMOVAL_DELAY_MAX`), or for a commit of another program. A lock or a full disk is tried again at each
-  pass and reported from its second pass in a row on. Before, the error was dropped, so an unreadable page repeated the
-  whole check at each pass, and neither the log nor the window gave the cause while the readers were promised the
-  removal. A pointer-map entry that `quick_check` could not read ("Failed to read ptrmap key=N", without a code) is
-  damage when N is itself a pointer-map page, and is tried again otherwise (632e-ptrmap-1): SQLite gives the same text
-  for a page that did not read and for an entry of an unknown type, so such damage is reported and checked again at
-  most hourly instead of being remembered. The damage a writing open keeps is remembered with the `data_version` read
-  inside the transaction of its check (review 632-memory-2, BC-3946,
-  `writer_thread_tests::a_change_between_the_writing_open_and_the_thread_start_is_checked`): it was read when the
-  writer thread started, after the rest of the host's start, so a commit by another program in between was taken as
-  checked. The refusal reaches the host through `WriterStatus::statistics_kept` and stays out of `last_error`,
-  which the Health page reads as "Writes failed". The service's writer opens the store before its readers, the replay
-  host's check of the store included, so they meet only statistics written while the service runs: an
-  administrator's `ANALYZE`, or a SQLite tool that runs `PRAGMA optimize` when it closes (as SQLite advises
-  applications to do). SQLite then gives them to every connection that loads the schema: each read-only open refuses
-  the store, and the writer's connection, which loads its schema again after another connection changed it, plans
-  with them. Each maintenance pass of the writer thread (`store_thread::MAINTENANCE_EVERY`, a minute after the
-  previous pass started, once the writer has handled the commands queued meanwhile) therefore
-  first looks for a table under those names on the writer's connection; when it finds one, a second connection
-  checks the store as a writing open does and drops the statistics (`db::remove_new_statistics`), which makes the
-  writer's connection load its schema again, without them, at its next statement. Until that pass (about a minute:
-  longer while the writer handles a long command, such as a relabel's rewrite or an export, queued before it; until
-  the next start for a replay at maximum speed, whose writer runs its maintenance at start only), the
-  readers refuse the store and the writer plans with the statistics. When the removal is refused (the file damaged,
-  or a foreign object beside the statistics), the writer plans with them until the service stops, and the readers
-  refuse the store until then (review plannerstats-5); the next start keeps them in a damaged file as above, or
-  refuses a file with a foreign object. The administrator commands that open the store
-  read-only refuse such a file until the service has removed them: `doctor`, `query`, `diagnostics` and `migrate`
-  (its plan opens read-only first, with or without `--dry-run`). A file refused for another reason keeps them.
-  Residual: SQLite reads all of `sqlite_stat4` into memory when it loads the schema, the first statement of every
-  connection and before the schema check can see the table, and does not cap its samples per index; memory at the
-  open that drops (or refuses) a planted table grows with its size (`loadStatTbl` in the bundled `sqlite3.c` sizes
-  its allocation from the table's row count), and a table of several GB makes that open fail out of memory.
-  Only a writer of the protected data folder can plant one (damage cannot build a valid statistics table), each such
-  open loaded it before item 632 as well, and once the writer has dropped it no later open pays it. The schema check
-  compares every object whose name starts with `sqlite_` except the automatic indexes without SQL text (BC-3801): an
-  index planted under such a name with `writable_schema` was left out of the check and planned with.
+- Planner statistics (item 632, BC-3800, DEC-261). The store never runs `ANALYZE` or `PRAGMA optimize`, and the costs
+  stated for its statements (analytics.md §11.3, §11 here, the threat model) assume the plans SQLite makes without
+  statistics: each statement on its index, in its order. Another program can write them into the file (an
+  administrator's `ANALYZE`, or an SQLite tool that runs `PRAGMA optimize` when it closes). SQLite then loads
+  `sqlite_stat1` and `sqlite_stat4` with the schema on every connection, and a statement may take another index, a scan
+  or a sort: with a `sqlite_stat1` row that marked `episode_end` unordered, the relabel's delete of 2,000 rows in batches
+  of 64 ran 16,608 full-scan steps and 64 sorts, none without it. Perfy leaves them where they are: every open, read and
+  write goes on. The writer thread looks for them in its first maintenance pass of each UTC day (`db::planner_statistics`,
+  one search of the schema) and the host logs one Warn line that names the tables and says that reads may take longer.
+  They are not removed, since a sound removal needs a check of the whole file first (`PRAGMA quick_check`, about 2 ms per
+  MiB with the file in the OS cache) on the thread that records: a damaged or planted row of `sqlite_schema` can give
+  such a table a root page of another table, whose pages the `DROP TABLE` would free.
+- The schema check (`db::schema_objects`) compares the type, the name and the SQL text of every object but SQLite's own
+  (names that start with `sqlite_`), and refuses an index with an SQL text under such a name, which SQLite never creates
+  and which would serve the store's reads (item 632, BC-3801). It reads nothing else of SQLite's own rows, so no
+  damaged bit in the type or the table name of an automatic index's row fails an open
+  (`db::tests::a_damaged_bit_in_the_schema_row_of_an_automatic_index_fails_no_open`).
 - Settings proposed by the storage research, adopted at M1a unless the benchmarks object: `page_size=4096`,
   `wal_autocheckpoint=1000` (pages), `journal_size_limit` 64 MiB (the soak test requires a WAL ≤ 64 MB),
   `temp_store=MEMORY`, `cache_size=-8192` (8 MiB). As built: `page_size` 4096 and `wal_autocheckpoint` 1000 are the

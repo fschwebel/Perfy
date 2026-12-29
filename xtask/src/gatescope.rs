@@ -512,7 +512,7 @@ mod tests {
 
     /// Test files that call `read_dir` on something other than a folder of the repository that another package owns
     /// (`every_folder_walking_test_is_listed`), with the reason.
-    const NOT_WALKERS: [(&str, &str); 14] = [
+    const NOT_WALKERS: [(&str, &str); 13] = [
         (
             "crates/perfy-broker/src/broker/helper_image_tests.rs",
             "a test folder",
@@ -543,10 +543,6 @@ mod tests {
         (
             "crates/perfy-store/src/labels_tests.rs",
             "its own package's sources",
-        ),
-        (
-            "crates/perfy-store/src/writer_thread_tests.rs",
-            "a test folder",
         ),
         (
             "crates/perfy/src/ui/learn/lessons_tests.rs",

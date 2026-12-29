@@ -764,16 +764,12 @@ fn key_bytes(values: &[rusqlite::types::ValueRef<'_>]) -> Vec<u8> {
 }
 
 /// What [`delete_replaced_rows`] did: the rows it deleted, the rows its searches read (each stored row that ends
-/// after the first run's start, once per table), the most ids of rows to delete it held at once, and the steps of a
-/// full table scan and the sorts its searches ran (SQLite's statement counters; both 0 while the searches use the end
-/// index in its order, item 632).
+/// after the first run's start, once per table), and the most ids of rows to delete it held at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct ReplacedRows {
     deleted: usize,
     read: usize,
     most_held: usize,
-    scan_steps: u64,
-    sorts: u64,
 }
 
 /// The rows of one batch of [`delete_replaced_rows`]: it reads at most this many rows, keeps the ids of those to
@@ -849,11 +845,6 @@ const ROW_TABLES: [(&str, &[&str]); 2] = [
 /// entries are out of order (a damaged or crafted file), a batch could end before rows it had already read and the
 /// next batch read them again, without end, on the writer thread, which has no interrupt. With the check, each index
 /// entry is read at most once, so the pass ends whatever the file holds.
-///
-/// Item 632 (BC-3800): the batches read each row once only while both searches use the end index in its order. A
-/// `sqlite_stat1` row in the file that marks the index `unordered` made each search scan or sort its table, (rows /
-/// [`DELETE_BATCH`]) scans per rewrite; the opens keep planner statistics out of every connection
-/// ([`crate::db::PLANNER_STATISTICS`]), and [`ReplacedRows`] counts the scan steps and sorts of the searches.
 fn delete_replaced_rows(
     conn: &Connection,
     rewrite: &Rewrite,
@@ -990,15 +981,6 @@ fn delete_replaced_rows_in_batches(
             if read < batch {
                 break;
             }
-        }
-        for search in [&same_end, &later_end] {
-            let count = |status| u64::try_from(search.get_status(status)).unwrap_or(0);
-            done.scan_steps = done
-                .scan_steps
-                .saturating_add(count(rusqlite::StatementStatus::FullscanStep));
-            done.sorts = done
-                .sorts
-                .saturating_add(count(rusqlite::StatementStatus::Sort));
         }
     }
     Ok(done)

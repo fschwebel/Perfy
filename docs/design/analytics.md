@@ -1220,17 +1220,9 @@ before it runs as a service (AGENTS.md §6).
   of runs, where a delete per run searched those rows again for each run, item 614; in batches of 4,096 rows,
   each batch's rows deleted before the next is read, so at most 4,096 ids are held at once, item 628; a row that
   does not come after the last one read in the order of end and id, from a damaged end index, fails the rewrite
-  with SQLITE_CORRUPT, so no batch reads rows again and the pass ends; these bounds hold on the end index in its
-  order, which the planner statistics found in the file at start cannot change: a writing open drops `sqlite_stat1`
-  and `sqlite_stat4` and a read-only open refuses a file that holds them, where a crafted `sqlite_stat1` row that
-  marked the end index unordered made each batch scan or sort its table, (rows / 4,096) scans per rewrite, item 632,
-  storage.md §2; residual: statistics written while the service runs (an administrator's `ANALYZE` or `PRAGMA
-  optimize`) reach the writer's connection, so a rewrite that runs before the writer thread's next maintenance pass
-  drops them, about a minute later, may plan with them, and the readers refuse the store until then; when that
-  removal is refused (a file that `PRAGMA quick_check` finds damaged, or a foreign object beside the statistics), and
-  also when a writing open keeps them in a damaged file, the writer plans with them until the service stops, so each
-  rewrite may pay those scans for the rest of the run, review plannerstats-5), and
-  the replay's ones that
+  with SQLITE_CORRUPT, so no batch reads rows again and the pass ends; planner statistics that another program wrote
+  into the file can make each batch scan or sort its table, (rows / 4,096) scans per rewrite, item 632, storage.md §2),
+  and the replay's ones that
   start at a relabelled second (inserted with the current version; item 607, next point); the day's label rollups
   (L1 and L2) when the day is before the `label_rollup` mark, and the numeric rollups of the rewritten `label.*`
   series when it is before the `rollup` mark, each only when every sealed row it reads decodes and no sealed row of

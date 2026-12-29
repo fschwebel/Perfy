@@ -348,37 +348,6 @@ fn a_data_directory_with_later_data_is_refused() {
     assert!(all.contains("replay into a new data directory"), "{all}");
 }
 
-/// Item 632 (BC-3800): a store that holds SQLite's planner statistics (an `ANALYZE` left them) is replayed into,
-/// and the statistics are gone afterwards. The replay's check of the store opened it read-only before the writer,
-/// was refused for the statistics, and stopped the host before the writer's open could remove them, so every later
-/// replay start failed the same way.
-#[test]
-fn a_replay_into_a_store_with_planner_statistics_removes_them() {
-    use perfy_store::db::{self, Access};
-    let dir = TestDir::new("collector-replay-statistics");
-    let path = write_trace(&dir, &scenario(3));
-    let data = dir.join("data");
-    std::fs::create_dir_all(&data).expect("data directory");
-    let db_path = data.join("perfy.db");
-    db::open(&db_path, Access::ReadWrite)
-        .expect("create")
-        .execute_batch("ANALYZE")
-        .expect("analyze");
-    let before = StoreView::open(&db_path).err().map(|e| e.to_string());
-    let out = replay(&data, &path, "max");
-    let after = StoreView::open(&db_path).err().map(|e| e.to_string());
-    assert_eq!(
-        (
-            before.is_some_and(|e| e.contains("planner statistics (sqlite_stat1)")),
-            out.status.code(),
-            after
-        ),
-        (true, Some(0), None),
-        "{}",
-        text(&out)
-    );
-}
-
 #[test]
 fn a_corrupt_trace_is_replayed_up_to_the_bad_record_then_reported() {
     let dir = TestDir::new("collector-replay-corrupt");

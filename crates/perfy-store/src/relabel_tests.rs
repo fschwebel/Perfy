@@ -1145,108 +1145,33 @@ fn only_the_label_series_of_the_label_group_are_rewritten() {
 fn the_row_delete_searches_the_end_index() {
     let dir = TestDir::new("relabel-delete-plan");
     let conn = row_store(&dir);
-    assert_eq!(
-        row_search_plans(&conn),
-        end_index_plans(),
-        "one index search each, in the index's order (no sort)"
-    );
-}
-
-/// The plans (EXPLAIN QUERY PLAN details) of the two searches of [`delete_replaced_rows`], per table.
-fn row_search_plans(conn: &Connection) -> Vec<Vec<Vec<String>>> {
-    ROW_TABLES
-        .into_iter()
-        .map(|(table, key)| {
-            row_search_sql(table, key)
-                .iter()
-                .map(|search| {
-                    let mut stmt = conn
-                        .prepare(&format!("EXPLAIN QUERY PLAN {search}"))
-                        .expect("plan");
-                    stmt.query_map((ts(BASE).micros(), 7, 4_096), |r| r.get::<_, String>(3))
-                        .expect("rows")
-                        .collect::<Result<_, _>>()
-                        .expect("detail")
-                })
-                .collect()
-        })
-        .collect()
-}
-
-/// The plans of [`row_search_plans`] on the end indexes: a search of the index in its order, without a sort.
-fn end_index_plans() -> Vec<Vec<Vec<String>>> {
-    ROW_TABLES
+    for ((table, key), index) in ROW_TABLES
         .into_iter()
         .zip(["episode_end", "workload_session_end"])
-        .map(|((table, _), index)| {
-            vec![
-                vec![format!(
+    {
+        let plans: Vec<Vec<String>> = row_search_sql(table, key)
+            .iter()
+            .map(|search| {
+                let mut stmt = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {search}"))
+                    .expect("plan");
+                stmt.query_map((ts(BASE).micros(), 7, 4_096), |r| r.get::<_, String>(3))
+                    .expect("rows")
+                    .collect::<Result<_, _>>()
+                    .expect("detail")
+            })
+            .collect();
+        assert_eq!(
+            plans,
+            [
+                [format!(
                     "SEARCH {table} USING INDEX {index} (end_ts=? AND rowid>?)"
                 )],
-                vec![format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
-            ]
-        })
-        .collect()
-}
-
-/// A store at `path` with 1,000 older episodes and 1,000 older sessions that start in the block's first run and end
-/// one second apart, then the planner statistics of [`db::plant_unordered_end_statistics`] (both end indexes marked
-/// unordered).
-fn row_store_with_unordered_statistics(dir: &TestDir) -> std::path::PathBuf {
-    let block = BASE + DAY + 4 * HOUR;
-    {
-        let mut conn = row_store(dir);
-        let tx = conn.transaction().expect("tx");
-        for i in 0..1_000 {
-            let mut e = episode(block, OLD);
-            e.end = ts(block + HOUR + i * SECOND);
-            labels::insert_episode(&tx, &e).expect("episode");
-            let mut s = session(block, OLD);
-            s.end = ts(block + HOUR + i * SECOND);
-            labels::insert_session(&tx, &s).expect("session");
-        }
-        tx.commit().expect("commit");
+                [format!("SEARCH {table} USING INDEX {index} (end_ts>?)")],
+            ],
+            "{table}: one index search each, in the index's order (no sort)"
+        );
     }
-    let path = dir.join("perfy.db");
-    db::plant_unordered_end_statistics(&path);
-    path
-}
-
-/// Item 632 (BC-3800): a store file whose `sqlite_stat1` marks both end indexes as unordered. Opened as it was, SQLite
-/// applied the statistic and each search of [`delete_replaced_rows`] scanned its table and sorted it. The writer's open
-/// removes the statistics, and a reader opened after it (as the service's readers are) plans both searches on the end
-/// index in its order, as the writer does.
-#[test]
-fn planner_statistics_in_the_file_leave_the_row_searches_on_the_end_index() {
-    let dir = TestDir::new("relabel-delete-statistics-plan");
-    let path = row_store_with_unordered_statistics(&dir);
-    let writer = db::open(&path, Access::ReadWrite).expect("writer");
-    let reader = db::open(&path, Access::ReadOnly).expect("reader");
-    assert_eq!(
-        [row_search_plans(&writer), row_search_plans(&reader)],
-        [end_index_plans(), end_index_plans()],
-        "writer, then reader: the end index in its order"
-    );
-}
-
-/// Item 632 (BC-3800): on the store of [`row_store_with_unordered_statistics`] opened by the writer, the batched delete
-/// in batches of 64 rows reads each of the 2,000 rows once and runs no step of a full table scan and no sort (SQLite's
-/// statement counters). With the statistic applied, each of its 64 searches (16 batches of two searches per table)
-/// sorted its rows and each search of the later ends scanned its table: 16,608 scan steps and 64 sorts, (rows / batch)
-/// scans per table, so the cost grew with the square of the rows.
-#[test]
-fn planner_statistics_in_the_file_keep_the_batched_delete_linear() {
-    let dir = TestDir::new("relabel-delete-statistics-work");
-    let path = row_store_with_unordered_statistics(&dir);
-    let writer = db::open(&path, Access::ReadWrite).expect("writer");
-    let block = BASE + DAY + 4 * HOUR;
-    let r = row_rewrite(vec![(ts(block), ts(block + STEP))], Vec::new(), Vec::new());
-    let done = delete_replaced_rows_in_batches(&writer, &r, block + 4 * HOUR, 64).expect("delete");
-    assert_eq!(
-        (done.deleted, done.read, done.scan_steps, done.sorts),
-        (2_000, 2_000, 0, 0),
-        "each row read once, by index searches only"
-    );
 }
 
 /// A new store holding only what [`delete_replaced_rows`] reads: the episodes and sessions (committed without a

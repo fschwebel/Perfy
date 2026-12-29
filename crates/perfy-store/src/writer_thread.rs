@@ -19,7 +19,6 @@
 //! row or flush, so a Suspend followed by a flush is durable when the flush answers.
 
 use crate::catalogue;
-use crate::db::{KeptStatistics, KeptWhy};
 use crate::event::Event;
 use crate::jobs::{self, DAILY_KEY, JobPolicy, JobReport};
 use crate::labels::{EpisodeRow, SessionRow};
@@ -205,10 +204,9 @@ pub struct WriterStatus {
     /// Item 635: the log line on the damaged keys that the last check met, repaired or not (`Writer::key_repairs`); the
     /// host logs each new one at Warn.
     pub keys_repaired: Option<String>,
-    /// Item 632 (review plannerstats-3 and plannerstats-4, security review 632e-lasting-1): while the store keeps
-    /// planner statistics that the writer's open or its last removal refused, or failed, to drop, the log line that says
-    /// why (the host logs each distinct line once at Warn).
-    pub statistics_kept: Option<String>,
+    /// Item 632 (BC-3800): the log line on SQLite's planner statistics that the store holds, and the start (µs) of the UTC
+    /// day whose first maintenance pass found them; the host logs each new one at Warn.
+    pub statistics: Option<(i64, String)>,
 }
 
 struct State {
@@ -232,69 +230,18 @@ struct State {
     failure: Option<CommitFailure>,
     /// The bound of the command queue: the most commands a drain before a timed pass handles.
     capacity: usize,
-    /// What the last removal of planner statistics left ([`State::remove_statistics`]); `None`: nothing kept.
-    statistics: Option<Kept>,
-    /// The log line of the statistics kept ([`WriterStatus::statistics_kept`]).
-    statistics_kept: Option<String>,
+    /// The UTC day (its start, µs) of the last look for planner statistics, and their line ([`WriterStatus::statistics`]).
+    statistics_day: Option<i64>,
+    statistics: Option<(i64, String)>,
 }
 
-/// Planner statistics that a removal left in the store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kept {
-    /// Refused by a check that completed, with `PRAGMA data_version` of the writer's connection then: not tried again
-    /// until it changes.
-    Refused { version: i64 },
-    /// The removal failed with a SQLite error `failures` times in a row, the last one at `at`: tried again after
-    /// [`removal_delay`], at each pass for a `brief` error (`db::is_brief`), and at once when `version` changed.
-    Failed {
-        failures: u32,
-        at: Timestamp,
-        version: Option<i64>,
-        brief: bool,
-    },
-}
-
-/// The longest time between two tries of a removal of planner statistics that keeps failing, as the read-only refusal
-/// states it ("or an hour after a failed try", `db::DbError::PlannerStatistics`).
-pub const REMOVAL_DELAY_MAX: Duration = Duration::from_secs(3600);
-
-/// How long the removal of planner statistics waits after its `failures`th failure in a row: 1, 2, 4 ... minutes, at most
-/// [`REMOVAL_DELAY_MAX`]. Each try reads the whole file on the writer thread (security review 632e-lasting-1: an error
-/// that lasted repeated the check at every pass).
-fn removal_delay(failures: u32) -> Duration {
-    let minutes = 1u64 << failures.saturating_sub(1).min(6);
-    Duration::from_secs(60 * minutes).min(REMOVAL_DELAY_MAX)
-}
-
-/// The log line of a removal of planner statistics that failed with a SQLite error (`error`) and is tried again
-/// (security review 632e-lasting-1).
-fn failed_line(error: &str) -> String {
+/// The log line on the planner statistics `tables` in the store (item 632).
+fn statistics_line(tables: &[&str]) -> String {
     format!(
-        "the removal of the SQLite planner statistics in the store failed ({error}); it will be tried again within about \
-         an hour, or at the next maintenance pass once another program changes the file; until it succeeds, the writer \
-         keeps recording and every read of the store is refused"
+        "the store file holds SQLite planner statistics ({}), written by a program that ran ANALYZE or PRAGMA optimize on \
+         it; Perfy leaves them there and records and reads as usual, but some reads may take longer",
+        tables.join(", ")
     )
-}
-
-/// The log line of a refused removal of the planner statistics of the store ([`WriterStatus::statistics_kept`]).
-///
-/// For a damaged file (the store at `path`) it gives the commands of the steps the window shows (security review
-/// 632e-steps-1), and the check's message last: a log line holds at most `sanitize::MAX_LOG_FIELD` bytes.
-fn kept_line(e: &crate::db::DbError, path: &str) -> String {
-    match e {
-        crate::db::DbError::DamagedStatistics { table, check } => format!(
-            "the store is damaged and holds SQLite planner statistics ({table}): recording goes on and every read of \
-             the store is refused; to read it again, use PowerShell opened as administrator, not File Explorer (it can \
-             change the folder's permissions, and Perfy then does not start): {}; without a backup, leave out \
-             Copy-Item: Perfy will create a new, empty store; PRAGMA quick_check: \"{check}\"",
-            crate::db::store_commands(path)
-        ),
-        other => format!(
-            "the store holds SQLite planner statistics that cannot be removed: {other}; the writer keeps recording and \
-             plans with them until the service stops, and every read of the store is refused meanwhile; the check \
-             runs again once another program changes the file"
-        ),
-    }
 }
 
 /// The [`WriterStatus::last_error`] of a daily job that left the rows of `line` in place
@@ -305,41 +252,9 @@ pub fn rows_left_error(line: &str) -> String {
 
 impl State {
     fn new(writer: Writer, config: ThreadConfig) -> State {
-        // Review plannerstats-4: statistics the writer's open kept (the file damaged) are a refusal of the removal
-        // from the start, reported once and not checked again until the file changes. Review 632-memory-2
-        // (BC-3946): with the `data_version` read at the open's check, so that a commit by another program during
-        // the rest of the start makes the first pass check again; none recorded (the check ran on another
-        // connection): nothing seeded, and the first pass checks. Security review 632e-lasting-1: a removal that failed
-        // with a SQLite error counts as a first failure, reported unless it is brief; the first pass tries again.
-        let conn = writer.connection();
-        let (statistics, statistics_kept) = match crate::db::kept_statistics(conn) {
-            Some(KeptStatistics {
-                why: KeptWhy::Damaged { table, check },
-                version: Some(version),
-            }) => {
-                let refused = crate::db::DbError::DamagedStatistics { table, check };
-                (
-                    Some(Kept::Refused { version }),
-                    Some(kept_line(&refused, conn.path().unwrap_or_default())),
-                )
-            }
-            Some(KeptStatistics {
-                why: KeptWhy::NotRemoved { error, brief },
-                ..
-            }) => (
-                Some(Kept::Failed {
-                    failures: 1,
-                    at: Timestamp::from_micros(i64::MIN),
-                    version: None,
-                    brief,
-                }),
-                (!brief).then(|| failed_line(&error)),
-            ),
-            _ => (None, None),
-        };
         State {
-            statistics,
-            statistics_kept,
+            statistics_day: None,
+            statistics: None,
             stage_commits: writer.stage_commits(),
             last_stage_commit: None,
             left_open: writer.transactions_rolled_back(),
@@ -454,80 +369,25 @@ impl State {
         })
     }
 
-    /// Item 632 (BC-3809): first in each pass, so that the pass's own statements plan without them, the planner
-    /// statistics written into the store since the last pass are dropped and the readers open it again
-    /// ([`crate::db::remove_new_statistics`]). Best effort: a store that the check refuses stays as it is; it is not a
-    /// failed write, so it stays out of `last_error` (BC-2988).
-    ///
-    /// Review plannerstats-3 (BC-3933): a refusal is remembered with `PRAGMA data_version` of the writer's connection,
-    /// which changes only when another connection commits to the file, and no pass tries again until it changes: each
-    /// pass repeated the whole `PRAGMA quick_check` (about 10 s for a 5 GB store, estimated from 2 ms per MiB measured
-    /// with a 107 MiB file in the OS cache on 2026-12-29; more when the file is not cached) and the refusal went
-    /// unreported. The refusal reaches the host through [`WriterStatus::statistics_kept`], which it logs once at Warn.
-    /// A SQLite error ([`crate::db::is_transient`]: a lock, a full disk, an I/O error, a check that could not read a
-    /// page) is not a verdict and is tried again (review 632-memory-1, BC-3933); only a check that completed is
-    /// remembered.
-    ///
-    /// Security review 632e-lasting-1 (BC-3933): such an error was dropped, so one that lasted repeated the whole check
-    /// at every pass and nothing reported it, while the readers were promised the removal within a minute. It is now
-    /// reported as a refusal is, a brief one ([`crate::db::is_brief`]: a lock, a full disk) from its second pass in a
-    /// row on, and an error that is not brief is tried again after [`removal_delay`].
-    fn remove_statistics(&mut self) {
-        let now = self.clock.now_utc();
-        let conn = self.writer.connection();
-        let version = crate::db::data_version(conn).ok();
-        let failures = match self.statistics {
-            Some(Kept::Refused { version: refused }) if version == Some(refused) => return,
-            Some(Kept::Failed {
-                failures,
-                at,
-                version: failed,
-                brief,
-            }) if failed.is_none() || failed == version => {
-                // A clock set back makes the next try due.
-                let waited = now
-                    .micros()
-                    .checked_sub(at.micros())
-                    .map_or(Some(Duration::MAX), |us| {
-                        u64::try_from(us).ok().map(Duration::from_micros)
-                    });
-                if !brief && waited.is_some_and(|waited| waited < removal_delay(failures)) {
-                    return;
-                }
-                failures
-            }
-            _ => 0,
-        };
-        match crate::db::remove_new_statistics(conn) {
-            Ok(Some(_)) => {
-                self.statistics = None;
-                self.statistics_kept = None;
-            }
-            Ok(None) => {}
-            Err(e) if crate::db::is_transient(&e) => {
-                let failures = failures.saturating_add(1);
-                let brief = crate::db::is_brief(&e);
-                if !brief || failures > 1 {
-                    self.statistics_kept = Some(failed_line(&e.to_string()));
-                }
-                self.statistics = Some(Kept::Failed {
-                    failures,
-                    at: now,
-                    version,
-                    brief,
-                });
-            }
-            Err(e) => {
-                self.statistics_kept = Some(kept_line(&e, conn.path().unwrap_or_default()));
-                self.statistics = version.map(|version| Kept::Refused { version });
-            }
+    /// Item 632 (BC-3800): looks for SQLite's planner statistics in the store once per UTC day, in its first pass (one
+    /// search of the schema), and keeps their log line. Nothing else depends on them (DEC-261).
+    fn look_for_statistics(&mut self, now: Timestamp) {
+        let day = crate::rollup::day_start(now).micros();
+        if self.statistics_day == Some(day) {
+            return;
+        }
+        self.statistics_day = Some(day);
+        if let Ok(tables) = crate::db::planner_statistics(self.writer.connection())
+            && !tables.is_empty()
+        {
+            self.statistics = Some((day, statistics_line(&tables)));
         }
     }
 
     /// A maintenance pass; the daily job, when due, works at most `daily_budget` (`None`: until it is done).
     fn maintain(&mut self, daily_budget: Option<Duration>) -> Result<Maintenance, String> {
-        self.remove_statistics();
         let now = self.clock.now_utc();
+        self.look_for_statistics(now);
         let before = self.writer.sealed_blocks();
         let (daily, vacuumed_pages) = self.maintain_at(now, daily_budget).map_err(|e| {
             let e = format!("maintenance: {e}");
@@ -649,7 +509,7 @@ impl State {
             keys_repaired: Some(self.writer.key_repairs())
                 .filter(|k| !k.is_empty())
                 .map(ToString::to_string),
-            statistics_kept: self.statistics_kept.clone(),
+            statistics: self.statistics.clone(),
         }
     }
 
@@ -733,15 +593,9 @@ impl State {
         false
     }
 
-    /// A timed maintenance pass; returns when the next one is due: `every` after this one started, or at once when the
-    /// daily job stopped at its budget (the commands that are waiting go first, see [`State::run`]).
-    ///
-    /// From the start, not the end (item 632, review 632-tests-1): each pass first removes the planner statistics
-    /// written since the previous one ([`crate::db::remove_new_statistics`]), and the refusal of a read-only open
-    /// says that the running service removes them within about a minute; counted from the end, two removals were
-    /// `every` plus the length of a whole pass apart.
+    /// A timed maintenance pass; returns when the next one is due: after `every`, or at once when the daily job
+    /// stopped at its budget (the commands that are waiting go first, see [`State::run`]).
     fn timed_pass(&mut self, every: Duration) -> Instant {
-        let started = Instant::now();
         let unfinished = self
             .maintain(self.daily_pass_budget)
             .is_ok_and(|pass| pass.daily.is_some_and(|daily| daily.pending));
@@ -750,7 +604,7 @@ impl State {
         if unfinished {
             Instant::now()
         } else {
-            started + every
+            Instant::now() + every
         }
     }
 
