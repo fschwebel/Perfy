@@ -1622,10 +1622,13 @@ pub fn decode(day: Timestamp, data: &[u8]) -> Result<LabelRollup, DecodeError> {
     })
 }
 
-/// The groups holding label series.
+/// The groups holding label series. CROSS JOIN makes SQLite walk the `series` table, where it could take the series of
+/// a metric from an index and search their rows by number: a sound series that a damaged number near it hides from
+/// that search failed the label rollups with SQLITE_CORRUPT at every pass, and with them the raw retention (security
+/// review stagewalk-4, BC-3746).
 fn label_groups(conn: &Connection) -> rusqlite::Result<Vec<GroupId>> {
     let mut st = conn.prepare(
-        "SELECT DISTINCT s.sample_group FROM series s JOIN metric m ON m.id = s.metric \
+        "SELECT DISTINCT s.sample_group FROM series s CROSS JOIN metric m ON m.id = s.metric \
          WHERE m.name LIKE 'label.%' ORDER BY 1",
     )?;
     st.query_map([], |r| r.get::<_, u16>(0).map(GroupId))?

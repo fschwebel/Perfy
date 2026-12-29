@@ -324,8 +324,7 @@ fn the_start_holds_one_stage_blob_at_a_time() {
 }
 
 /// Item 541: the start does not skip the first row when its id is the lowest possible (a tampered table can number a
-/// row so): that row is read and found damaged, and the others are replayed. It stays in the table: its number does
-/// not fit its neighbour's (`stage_rows::number_fits`).
+/// row so): that row is read, found damaged and moved to quarantine.
 #[test]
 fn a_stage_row_numbered_i64_min_is_read() {
     let dir = TestDir::new("stage-min-id");
@@ -346,8 +345,8 @@ fn a_stage_row_numbered_i64_min_is_read() {
     }
     let (w, _) = fixture(dir.path(), StagePolicy::default());
     no_flush(&w);
-    let left = w.stage_rows_left().unwrap_or_default();
-    assert!(left.contains(&format!("stage row {}", i64::MIN)), "{left}");
+    let moved: Vec<(String, i64)> = quarantined(&w).into_iter().map(|q| (q.0, q.1)).collect();
+    assert_eq!(moved, vec![("stage".to_owned(), i64::MIN)]);
     assert_eq!(stored(&w), oracle.data, "the other rows are replayed");
 }
 

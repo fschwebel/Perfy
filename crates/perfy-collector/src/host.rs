@@ -1646,6 +1646,8 @@ struct StoreWatch {
     last_error: Option<String>,
     /// The last line on a quarantine that does not read (`WriterStatus::quarantine_unread`).
     quarantine_unread: Option<(i64, String)>,
+    /// The last line on series that are not found by their number (`WriterStatus::series_not_found`).
+    series_not_found: Option<(i64, String)>,
     disk_full: bool,
     /// For `Diagnostics`.
     last_stage_commit: Option<perfy_model::time::Timestamp>,
@@ -1723,6 +1725,13 @@ impl StoreWatch {
             log.warn("store", line);
         }
         self.quarantine_unread.clone_from(&st.quarantine_unread);
+        // Security review stagewalk-4 (BC-3746): one line per UTC day while the search by number misses a series.
+        if let Some((_, line)) = &st.series_not_found
+            && st.series_not_found != self.series_not_found
+        {
+            log.warn("store", line);
+        }
+        self.series_not_found.clone_from(&st.series_not_found);
         // Item 632 (BC-3800): one line per UTC day on planner statistics in the store.
         if let Some((_, line)) = &st.statistics
             && st.statistics != self.statistics
@@ -2104,28 +2113,48 @@ mod store_watch_tests {
         assert_eq!(levels, vec!["WARN".to_owned(); 2]);
     }
 
-    /// Security review quarantine-readers-1 (BC-3980): a quarantine that does not read is logged at Warn once per UTC
-    /// day, and at no other level: the daily job did its work.
+    /// Security reviews quarantine-readers-1 (BC-3980) and stagewalk-4 (BC-3746): a quarantine that does not read and
+    /// series that are not found are each logged at Warn once per UTC day, and at no other level: the daily job did its
+    /// work.
     #[test]
-    fn the_store_watch_logs_an_unread_quarantine_once_per_day() {
+    fn the_store_watch_logs_what_the_daily_job_did_without_once_per_day() {
         let memory = perfy_model::log::Memory::default();
         let log = crate::logging::null();
         log.set_level(Level::Warn);
         log.add_target(Box::new(memory.clone()), Level::Warn, false);
-        let unread = |day: i64| WriterStatus {
-            quarantine_unread: Some((day, "the quarantine does not read".to_owned())),
+        let without = |quarantine: i64, series: Option<i64>| WriterStatus {
+            quarantine_unread: Some((quarantine, "quarantine".to_owned())),
+            series_not_found: series.map(|day| (day, "series 36".to_owned())),
             ..WriterStatus::default()
         };
         let mut watch = StoreWatch::default();
-        for st in [unread(1), unread(1), unread(2)] {
+        for st in [
+            without(1, None),
+            without(1, Some(1)),
+            without(1, Some(1)),
+            without(2, Some(1)),
+        ] {
             watch.check(&st, &log);
         }
-        let levels: Vec<String> = memory
+        let logged: Vec<(bool, bool, bool)> = memory
             .lines()
             .iter()
-            .map(|l| l.split_whitespace().nth(1).unwrap_or_default().to_owned())
+            .map(|l| {
+                (
+                    l.split_whitespace().nth(1) == Some("WARN"),
+                    l.contains("quarantine"),
+                    l.contains("series 36"),
+                )
+            })
             .collect();
-        assert_eq!(levels, vec!["WARN".to_owned(); 2]);
+        assert_eq!(
+            logged,
+            [
+                (true, true, false),
+                (true, false, true),
+                (true, true, false)
+            ]
+        );
     }
 
     /// Item 635 (finding operation-4): what the daily check of the keys repaired, or could not, is logged at Warn once per

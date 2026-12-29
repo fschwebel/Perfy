@@ -88,6 +88,20 @@ impl StageStore {
     }
 }
 
+/// The ticks of every group in `data`, one per series.
+fn held(data: &Stored) -> usize {
+    data.values().map(Vec::len).sum()
+}
+
+/// The ticks of every group that `block` holds.
+fn held_block(block: &crate::open_block::OpenBlock) -> usize {
+    block
+        .group_ids()
+        .into_iter()
+        .filter_map(|g| block.group(g).map(|(t, _)| t.len()))
+        .sum()
+}
+
 /// What a store whose stage table is damaged goes through: a reader before the writer's start, the start, three more
 /// rows staged, a crash (the writer dropped, nothing sealed), a second start, a reader, and the seal of the open
 /// block with a last start after it. Says where samples differ from `data` plus those rows, at the first step that
@@ -97,22 +111,19 @@ fn run(copy: &TestDir, series: &[SeriesId], data: &Stored) -> Result<Vec<String>
     let read = |step: &str, expected: &Stored| -> Result<(), String> {
         let conn = open(&path, Access::ReadOnly).map_err(|e| format!("{step}: {e}"))?;
         let own = open_block_from_stage(&conn).map_err(|e| format!("{step}: {e}"))?;
-        let ticks: usize = expected.values().map(Vec::len).sum();
-        let held = |b: &crate::open_block::OpenBlock| -> usize {
-            b.group_ids()
-                .into_iter()
-                .filter_map(|g| b.group(g).map(|(t, _)| t.len()))
-                .sum()
-        };
+        let ticks = held(expected);
         let shared = SharedOpenBlock::new();
         // The second read extends the first one's version, when it was kept.
         for n in 0..2 {
             let shared = shared.read(&conn).map_err(|e| format!("{step}: {e}"))?;
-            if held(shared.block()) != ticks {
+            if held_block(shared.block()) != ticks {
                 return Err(format!("{step}: shared read {n} without every tick"));
             }
+            if shared.skipped() != own.skipped {
+                return Err(format!("{step}: shared read {n} skips other rows"));
+            }
         }
-        if held(&own.block) != ticks {
+        if held_block(&own.block) != ticks {
             return Err(format!("{step}: a reader's own block without every tick"));
         }
         Ok(())
@@ -244,6 +255,68 @@ fn one_damaged_number_of_a_stage_row_with_overflow_pages_costs_no_other_row() {
     );
 }
 
+/// The row stored at the end of leaf page `leaf`, the first one written on it.
+fn at_the_end(numbers: &[RowNumber], leaf: usize) -> &RowNumber {
+    numbers
+        .iter()
+        .filter(|n| !n.interior && n.leaf == leaf)
+        .max_by_key(|n| n.at)
+        .expect("a row")
+}
+
+/// A connection whose page cache holds 4 pages.
+fn with_four_pages(path: &Path, access: Access) -> Connection {
+    let conn = open(path, access).expect("open");
+    conn.pragma_update(None, "cache_size", 4).expect("cache");
+    conn
+}
+
+/// Security review stagewalk-1 (BC-3746): the first row written on a page lies at its end, so its number, one byte
+/// longer, makes its cell overlap the end of the page, and `cell_size_check` refuses the page each time SQLite loads it.
+/// The walk's second try passed only while the page was still in the cache, that is on a table of fewer pages than the
+/// cache holds: with more (480 pages of the writer's, 125 of a reader's), every start failed. The cache holds 4 pages
+/// here, and the check is on again after the walk.
+#[test]
+fn a_page_with_a_cell_past_its_end_is_read_whatever_the_cache_holds() {
+    let store = StageStore::new("stage-number-cache", 500, false);
+    let numbers = row_numbers(&store.db(), "stage");
+    let last_leaf = numbers.iter().map(|n| n.leaf).max().expect("rows");
+    assert!(last_leaf > 9, "{last_leaf} leaf pages");
+    let check = |conn: &Connection| -> i64 {
+        conn.pragma_query_value(None, "cell_size_check", |r| r.get(0))
+            .expect("pragma")
+    };
+    let mut wrong = Vec::new();
+    for leaf in 6..last_leaf {
+        let at_the_end = at_the_end(&numbers, leaf);
+        let copy = store.copy(|path| flip(path, at_the_end, 7));
+        let path = copy.join("perfy.db");
+        let expected = store.without_row(at_the_end.number);
+        let ticks = held(&expected);
+        let conn = with_four_pages(&path, Access::ReadOnly);
+        let own = open_block_from_stage(&conn).map(|r| held_block(&r.block) == ticks);
+        let shared = SharedOpenBlock::new()
+            .read(&conn)
+            .map(|r| held_block(r.block()) == ticks);
+        let w = Writer::resume(
+            with_four_pages(&path, Access::ReadWrite),
+            StagePolicy::default(),
+        );
+        let start = w.map(|w| {
+            no_flush(&w);
+            (
+                first_difference(&stored(&w), &expected),
+                check(w.connection()),
+            )
+        });
+        let found = (own, shared, check(&conn), start);
+        if !matches!(found, (Ok(true), Ok(true), 1, Ok((None, 1)))) {
+            wrong.push(format!("row {}: {found:?}", at_the_end.number));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
 /// Every bit of every row number of the stage table (about 3,500 damages).
 #[test]
 fn slow_every_bit_of_every_stage_row_number() {
@@ -307,6 +380,154 @@ fn a_last_stage_row_numbered_i64_max_leaves_the_next_rows_in_order() {
     assert_eq!(run(&copy, &store.series, &store.data), Ok(Vec::new()));
 }
 
+/// Security review stagewalk-2 (BC-3746): as [`a_last_stage_row_numbered_i64_max_leaves_the_next_rows_in_order`], with
+/// data that does not decode. The row stayed in the table, since its number does not have the length of the number
+/// before it, so the next rows got random numbers: the shared open block, which knows new rows by the largest number,
+/// did not show them, and the start after a crash refused most of them. The row now goes to quarantine, and it is
+/// deleted when the quarantine does not take it.
+#[test]
+fn a_refused_last_stage_row_numbered_i64_max_leaves_the_next_rows_in_order() {
+    let store = StageStore::new("stage-number-max-refused", 20, false);
+    let last_row = row_numbers(&store.db(), "stage")
+        .iter()
+        .map(|n| n.number)
+        .max()
+        .expect("rows");
+    let expected = store.without_row(last_row);
+    for quarantine_reads in [true, false] {
+        let copy = store.copy(|path| {
+            rusqlite::Connection::open(path)
+                .expect("open")
+                .execute(
+                    "UPDATE stage SET id = ?1, data = x'00' WHERE id = ?2",
+                    [i64::MAX, last_row],
+                )
+                .expect("number");
+            if !quarantine_reads {
+                crate::testutil::break_last_leaf(path, "quarantine");
+            }
+        });
+        let path = copy.join("perfy.db");
+        let start = || {
+            let conn = open(&path, Access::ReadWrite).expect("open");
+            let w = Writer::resume(conn, StagePolicy::default()).expect("start");
+            no_flush(&w);
+            w
+        };
+        let shared = SharedOpenBlock::new();
+        let ticks_read = || {
+            let conn = open(&path, Access::ReadOnly).expect("open");
+            held_block(shared.read(&conn).expect("read").block())
+        };
+        let mut w = start();
+        let before = ticks_read();
+        let last = store.data[&G1].last().expect("ticks").0.micros();
+        for i in 1..=3 * ROW_TICKS {
+            let t = last + i * SECOND;
+            let samples = [(store.series[0], Some(i as f64), SampleFlags::NONE)];
+            w.accept(&frame(G1, t, &samples)).expect("accept");
+        }
+        w.stage().expect("stage");
+        let grown = stored(&w);
+        let new_ticks = usize::try_from(3 * ROW_TICKS).expect("ticks");
+        let after = ticks_read();
+        drop(w);
+        assert_eq!(
+            (
+                before,
+                after,
+                first_difference(&stored(&start()), &grown),
+                quarantine_reads
+            ),
+            (
+                held(&expected),
+                held(&expected) + new_ticks,
+                None,
+                quarantine_reads
+            )
+        );
+    }
+}
+
+/// Security review stagewalk-3 (BC-3746): one damaged row number of unchanged length. No version of the shared open
+/// block was kept over such a table, so each request replayed every row until the next seal. The table is now replayed
+/// once: a second request finds the version as it is, and a request after a new row replays that row alone. After a
+/// seal, the requests replay the rows that are left.
+#[test]
+fn a_damaged_stage_row_number_is_replayed_once_by_the_readers() {
+    let store = StageStore::new("stage-number-shared", 300, false);
+    let numbers = row_numbers(&store.db(), "stage");
+    let row = numbers
+        .iter()
+        .find(|n| !n.interior && n.number == 160)
+        .expect("row 160");
+    let copy = store.copy(|path| set_row_number(path, row, 145));
+    let path = copy.join("perfy.db");
+    let conn = open(&path, Access::ReadWrite).expect("open");
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("start");
+    no_flush(&w);
+    let shared = SharedOpenBlock::new();
+    // Whether a request reads what a replay of its own gives, and how the requests were answered so far.
+    let request = || {
+        let conn = open(&path, Access::ReadOnly).expect("open");
+        let own = open_block_from_stage(&conn).expect("own");
+        let read = shared.read(&conn).expect("read");
+        let same =
+            (held_block(read.block()), read.skipped()) == (held_block(&own.block), own.skipped);
+        let s = shared.stats();
+        (same, [s.rebuilt, s.same, s.extended, s.not_kept])
+    };
+    let mut answers = vec![request(), request()];
+    let last = store.data[&G1].last().expect("ticks").0.micros();
+    for i in 1..=ROW_TICKS {
+        let samples = [(store.series[0], Some(i as f64), SampleFlags::NONE)];
+        w.accept(&frame(G1, last + i * SECOND, &samples))
+            .expect("accept");
+    }
+    w.stage().expect("stage");
+    answers.push(request());
+    w.seal_due(ts(BASE + 4 * HOUR)).expect("seal");
+    answers.push(request());
+    assert_eq!(
+        answers,
+        [
+            (true, [1, 0, 0, 0]),
+            (true, [1, 1, 0, 0]),
+            (true, [1, 1, 1, 0]),
+            (true, [2, 1, 1, 0]),
+        ]
+    );
+}
+
+/// Security review stagewalk-5 (BC-3746): a seal whose deletes meet a damaged page of `stage` keeps the rows it covers
+/// and says so. It ended in silence, and the damage of the store was reported nowhere.
+#[test]
+fn a_seal_that_keeps_its_covered_rows_reports_them_once_a_day() {
+    let store = StageStore::new("stage-seal-kept", 300, false);
+    let numbers = row_numbers(&store.db(), "stage");
+    let row = at_the_end(&numbers, 1);
+    let copy = store.copy(|path| flip(path, row, 7));
+    // The deletes then load the page again, with the check of its cells.
+    let conn = with_four_pages(&copy.join("perfy.db"), Access::ReadWrite);
+    let mut w = Writer::resume(conn, StagePolicy::default()).expect("start");
+    no_flush(&w);
+    let line = |w: &mut Writer, at: i64| -> (bool, String) {
+        w.run_daily(ts(at), &crate::jobs::JobPolicy::default())
+            .expect("the daily job ends");
+        let (day, line) = w.rows_left().cloned().unwrap_or_default();
+        (day == BASE + 24 * HOUR, line)
+    };
+    let first = line(&mut w, BASE + 25 * HOUR);
+    let again = line(&mut w, BASE + 26 * HOUR);
+    assert!(
+        first.0
+            && first.1.contains("stage 2,")
+            && first.1.contains("when their samples were sealed"),
+        "{first:?}"
+    );
+    assert_eq!(first, again);
+}
+
 /// The rows a start refuses are moved in a list of at most [`crate::writer::REFUSED_MAX`]; the others stay for the
 /// next start.
 #[test]
@@ -315,7 +536,7 @@ fn a_start_moves_a_bounded_number_of_refused_rows() {
     let max = crate::writer::REFUSED_MAX as i64;
     let copy = store.copy(|path| {
         let conn = rusqlite::Connection::open(path).expect("open");
-        // Every number of two bytes, so that each fits between its neighbours (`number_fits`).
+        // Every number of two bytes, so that each fits between its neighbours ([`number_fits`]).
         conn.execute("UPDATE stage SET id = id + 1000", [])
             .expect("numbers");
         conn.execute(
@@ -338,7 +559,7 @@ fn a_start_moves_a_bounded_number_of_refused_rows() {
 }
 
 /// Each row whose columns do not read costs a walk from the first row, so their number is bounded: past the bound the
-/// walk ends with the error.
+/// walk ends with the error. The check of the pages' cells is on again after either end.
 #[test]
 fn a_walk_passes_a_bounded_number_of_rows_that_do_not_read() {
     let store = StageStore::new("stage-unreadable-bound", 90, false);
@@ -358,16 +579,23 @@ fn a_walk_passes_a_bounded_number_of_rows_that_do_not_read() {
         });
         let conn = open(&copy.join("perfy.db"), Access::ReadOnly).expect("open");
         let (mut good, mut bad) = (0, 0);
-        for_each(&conn, None, |row| match row.data {
+        let walked = for_each(&conn, None, |row| match row.data {
             StageData::Blob(_) => good += 1,
             StageData::NoBlob | StageData::Unreadable(_) => bad += 1,
         })
         .map(|()| (good, bad))
-        .map_err(|e| is_damage(&e))
+        .map_err(|e| is_damage(&e));
+        let check: i64 = conn
+            .pragma_query_value(None, "cell_size_check", |r| r.get(0))
+            .expect("pragma");
+        (walked, check)
     };
     assert_eq!(
         (walk(UNREADABLE_MAX), walk(UNREADABLE_MAX + 1)),
-        (Ok((rows - UNREADABLE_MAX, UNREADABLE_MAX)), Err(true))
+        (
+            (Ok((rows - UNREADABLE_MAX, UNREADABLE_MAX)), 1),
+            (Err(true), 1)
+        )
     );
 }
 

@@ -2091,8 +2091,11 @@ fn an_intact_chunk_whose_ticks_entry_is_damaged_is_not_moved() {
 /// row has the number of another series. The rollups of a day took the series in batches, each by a search for the
 /// numbers from the last one on: the series up to a number far above the others got no rollup of the day, which was
 /// then done, or the same batch came back in every pass. Every series that a search by its number still finds now has
-/// its rollups, and the day is done in one pass. (Where the damage hides another series from the search by its number,
-/// the read of that series fails, as before.)
+/// its rollups, and the day is done in one pass.
+///
+/// Security review stagewalk-4: in about half of the cases the damage hides sound series from the search by their
+/// number. The read of the first one failed the step at every pass, so no later day got rollups and the raw retention
+/// waited for good. They are now counted and left out, and the retention deletes the day.
 #[test]
 fn one_damaged_series_number_leaves_no_other_series_without_its_rollups() {
     use crate::testutil::{RowNumber, row_numbers, set_row_number};
@@ -2125,7 +2128,8 @@ fn one_damaged_series_number_leaves_no_other_series_without_its_rollups() {
         ..JobPolicy::default()
     };
     let mut wrong = Vec::new();
-    let mut cases = 0;
+    // The cases in which every other series is found, and those in which one is not.
+    let mut cases = (0, 0);
     for n in numbers.iter().filter(|n| n.number > 9).step_by(3) {
         for bit in 0..6 {
             let to = n.number ^ (1 << bit);
@@ -2143,16 +2147,31 @@ fn one_damaged_series_number_leaves_no_other_series_without_its_rollups() {
                 conn.query_row("SELECT 1 FROM series WHERE id = ?1", [id], |_| Ok(()))
                     .is_ok()
             };
-            if !(10..=109).all(|id| id == n.number || found(id)) {
-                continue;
+            let hidden = (10..=109)
+                .filter(|id| *id != n.number && !found(*id))
+                .count() as u64;
+            if hidden == 0 {
+                cases.0 += 1;
+            } else {
+                cases.1 += 1;
             }
-            cases += 1;
-            let report = run_daily(&conn, ts(BASE + DAY + HOUR), &policy);
-            let rolled = count(&conn, "SELECT count(DISTINCT series) FROM rollup");
-            if rolled != 102 || !report.is_ok_and(|r| !r.pending && r.series_days == 102) {
-                wrong.push((n.number, to, rolled));
+            // Past the raw retention, which waits for the rollups of the day.
+            let report = run_daily(&conn, ts(BASE + 40 * DAY + HOUR), &policy);
+            let rolled = count(&conn, "SELECT count(DISTINCT series) FROM rollup") as u64;
+            let left = count(&conn, "SELECT count(*) FROM raw_ticks");
+            let done = report.is_ok_and(|r| {
+                !r.pending
+                    && r.series_days == rolled
+                    && r.series_not_found.map_or(0, |(met, ..)| met) == hidden
+            });
+            if (rolled, left, done) != (102 - hidden, 0, true) {
+                wrong.push((n.number, to, hidden, rolled, left, done));
             }
         }
     }
-    assert_eq!((wrong, cases > 30), (Vec::new(), true), "{cases} cases");
+    assert_eq!(
+        (wrong, cases.0 > 30, cases.1 > 30),
+        (Vec::new(), true, true),
+        "{cases:?} cases"
+    );
 }

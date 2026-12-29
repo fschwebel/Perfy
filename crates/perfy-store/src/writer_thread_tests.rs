@@ -150,6 +150,7 @@ fn the_status_counts_frames_pending_samples_and_every_seal() {
             repair: None,
             rows_left: None,
             quarantine_unread: None,
+            series_not_found: None,
             keys_repaired: None,
             statistics: None,
         }
@@ -329,6 +330,69 @@ fn maintenance_repeats_on_its_interval() {
     assert_eq!(status.blocks_sealed, 1);
     assert_eq!(status.last_error, None);
     assert_eq!(handle.shutdown().expect("shutdown").written, 0);
+}
+
+/// Security reviews quarantine-readers-1 (BC-3980) and stagewalk-4 (BC-3746): a store whose `quarantine` table has a
+/// damaged page, and one damaged number of the `series` table that hides others from the search by number. The daily
+/// job is done, and the status gives a line on each, with the job's UTC day, and no last error.
+#[test]
+fn the_status_says_what_the_daily_job_did_without() {
+    use crate::testutil::{desc, row_numbers, set_row_number};
+    let dir = TestDir::new("thread-done-without");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let labels = GroupId(10);
+    w.register_group(labels, "labels", SECOND).expect("group");
+    let state = w
+        .register_series(&desc("label.state", 1.0), labels, ts(BASE))
+        .expect("series");
+    let mut all: Vec<(GroupId, SeriesId)> = vec![(labels, state)];
+    all.extend(
+        series
+            .iter()
+            .flat_map(|(g, ids)| ids.iter().map(|s| (*g, *s))),
+    );
+    let groups: std::collections::BTreeSet<GroupId> = all.iter().map(|(g, _)| *g).collect();
+    for g in groups {
+        let samples: Vec<_> = all
+            .iter()
+            .filter(|(of, _)| *of == g)
+            .map(|(_, s)| (*s, Some(1.0), SampleFlags::NONE))
+            .collect();
+        w.accept(&frame(g, BASE, &samples)).expect("accept");
+    }
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    drop(w);
+    let db = dir.join("perfy.db");
+    crate::testutil::break_last_leaf(&db, "quarantine");
+    let numbers = row_numbers(&db, "series");
+    // SQLite compares the middle cell of a page first: with 100 there, it finds none of the higher numbers.
+    let middle = &numbers[(numbers.len() - 1) / 2];
+    set_row_number(&db, middle, 100);
+    let conn = crate::db::open(&db, crate::db::Access::ReadWrite).expect("open");
+    let w = Writer::resume(conn, StagePolicy::default()).expect("resume");
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE + DAY + 600 * SECOND), None)).expect("spawn");
+    handle.maintain().expect("maintain");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    handle.shutdown().expect("shutdown");
+    let lines = [status.quarantine_unread, status.series_not_found].map(|line| {
+        line.map(|(day, line)| {
+            (
+                day == BASE + DAY,
+                line.contains("(`quarantine`) does not read"),
+                line.contains("stored series could not be found by number"),
+            )
+        })
+    });
+    assert_eq!(
+        (lines, status.last_error, status.daily_done),
+        (
+            [Some((true, true, false)), Some((true, false, true))],
+            None,
+            Some(ts(BASE + DAY))
+        )
+    );
 }
 
 /// Before 00:05 UTC the daily job is not due; a pass on request seals the previous day's block.

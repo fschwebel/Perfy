@@ -44,8 +44,14 @@
 //! id, and a group's mark leaves a row of the group uncovered only if it leaves that last row uncovered. A version
 //! names its rows that do not replay ([`Version::skipped`], counted as a rebuild counts them), since the writer's
 //! start can leave one in the table for good (a damaged number, `stage_rows::number_fits`). It is kept with at most
-//! [`SKIPPED_MAX`] of them, and only if the rows' numbers increase as the writer left them: otherwise the request gets
-//! a result of its own, replayed from every row, and the next request extends the same version again.
+//! [`SKIPPED_MAX`] of them.
+//!
+//! A damaged file can hold rows whose numbers do not increase (BC-3746), where the search for the rows after a number
+//! can miss some or give held ones again. A replay that meets such numbers is done again over every row, which reads
+//! them in stored order whatever their numbers. The result is kept as a version out of order
+//! ([`Version::out_of_order`]). It holds every row of its snapshot, so a request finds it the same as long as the marks
+//! and the largest number are, and extends it with the rows after that number, all new. Once a mark rose, its rows'
+//! numbers would have to tell which rows are left: it is rebuilt.
 //!
 //! Not detected: a change of the stage rows within one epoch that none of 1-4 makes, that is another program
 //! writing the database while the collector runs (only SYSTEM, the Administrators and the collector's service may
@@ -92,6 +98,8 @@ pub struct Version {
     epoch: Option<i64>,
     /// The rows of the snapshot that did not replay, by id, at most [`SKIPPED_MAX`] in a kept version.
     skipped: Vec<i64>,
+    /// The numbers of the snapshot's rows do not increase in stored order: one is damaged.
+    out_of_order: bool,
 }
 
 /// The most rows that do not replay in a version kept for the next requests.
@@ -103,8 +111,8 @@ impl Version {
     }
 }
 
-/// The open block a view reads: the shared version, or a replay of its own (stage rows whose numbers are damaged, or
-/// more than [`SKIPPED_MAX`] rows that did not replay).
+/// The open block a view reads: the shared version, or a replay of its own (more than [`SKIPPED_MAX`] rows that did not
+/// replay, or a table that changed since the snapshot).
 #[derive(Debug)]
 pub enum OpenRead {
     Shared(Arc<Version>),
@@ -137,8 +145,8 @@ pub struct SharedStats {
     pub extended: u64,
     /// A replay of every stage row.
     pub rebuilt: u64,
-    /// Results that were not kept (an older snapshot, a damaged row number, too many rows that did not replay, or
-    /// another request stored its version first).
+    /// Results that were not kept (an older snapshot, too many rows that did not replay, or another request stored its
+    /// version first).
     pub not_kept: u64,
 }
 
@@ -269,7 +277,10 @@ fn plan(version: &Version, snap: &Snapshot) -> Plan {
         };
     }
     // A seal since: the snapshot is the newer one. The last row of the version that its marks do not cover is
-    // the last row of its group among the version's entries (module documentation).
+    // the last row of its group among the version's entries (module documentation); damaged numbers do not tell it.
+    if version.out_of_order {
+        return Plan::Rebuild { older: false };
+    }
     let after = version
         .latest
         .iter()
@@ -284,16 +295,13 @@ fn plan(version: &Version, snap: &Snapshot) -> Plan {
 }
 
 /// Brings a clone of `base` to the snapshot: registers the catalogue, drops the ticks the raised marks
-/// cover, and replays the rows after `after` (`None`: every row). Returns the version, and whether the rows' numbers
-/// increase from `after` up to the snapshot's largest one, as the writer leaves them: otherwise a row number is
-/// damaged, the search for `after` may have given rows the base already holds, and the next snapshot's search could
-/// too (security review stage-1, BC-3746).
+/// cover, and replays the rows after `after` (`None`: every row). Returns the version, and how the rows given lie.
 fn extend(
     conn: &Connection,
     base: &Version,
     snap: &Snapshot,
     after: Option<i64>,
-) -> Result<(Version, bool), ReadError> {
+) -> Result<(Version, Given), ReadError> {
     let mut block = base.block.clone();
     for (id, info) in &snap.series {
         block.register(*id, *info);
@@ -315,15 +323,17 @@ fn extend(
         .map(|(group, entry)| (*group, *entry))
         .collect();
     // The base's rows that did not replay and that are not read again below, unless a seal deleted them since (the
-    // writer may have replayed a row before it was damaged).
+    // writer may have replayed a row before it was damaged). A base out of order is extended with new rows alone and
+    // no seal since (`plan`), so all of its rows count.
     let mut skipped = Vec::new();
     for id in &base.skipped {
-        if after.is_some_and(|a| *id <= a)
-            && conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM stage WHERE id = ?1)",
-                [id],
-                |r| r.get::<_, bool>(0),
-            )?
+        if base.out_of_order
+            || after.is_some_and(|a| *id <= a)
+                && conn.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM stage WHERE id = ?1)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )?
         {
             skipped.push(*id);
         }
@@ -332,8 +342,6 @@ fn extend(
     let mut previous = after;
     crate::stage_rows::for_each(conn, after, |row| {
         let id = row.id;
-        // A row past the snapshot's largest number is replayed too, but no version names a largest number below a
-        // row it holds.
         if previous.is_some_and(|p| id <= p) || snap.last_id.is_none_or(|last| id > last) {
             ordered = false;
         }
@@ -356,6 +364,10 @@ fn extend(
             Err(_) => skipped.push(id),
         }
     })?;
+    let given = Given {
+        ordered,
+        to_the_last: previous == snap.last_id,
+    };
     Ok((
         Version {
             block,
@@ -364,9 +376,21 @@ fn extend(
             marks: snap.marks.clone(),
             epoch: snap.epoch,
             skipped,
+            out_of_order: !ordered || base.out_of_order,
         },
-        ordered,
+        given,
     ))
+}
+
+/// How the rows lie that a replay was given after a number ([`extend`]).
+struct Given {
+    /// Their numbers increase from that number on and none is above the snapshot's largest, as the writer leaves them.
+    /// Otherwise one is damaged, and the search may have given rows that the base already holds (security review
+    /// stage-1, BC-3746).
+    ordered: bool,
+    /// The last of them has the snapshot's largest number, which is that of the table's last row. Otherwise the search
+    /// missed rows, or the table changed since the snapshot.
+    to_the_last: bool,
 }
 
 impl SharedOpenBlock {
@@ -427,11 +451,12 @@ impl SharedOpenBlock {
                 (&empty, None)
             }
         };
-        let (mut version, ordered) = extend(conn, from, snap, after)?;
-        if !ordered && after.is_some() {
-            (version, _) = extend(conn, &empty, snap, None)?;
+        let (mut version, mut given) = extend(conn, from, snap, after)?;
+        if !(given.ordered && given.to_the_last) && after.is_some() {
+            (version, given) = extend(conn, &empty, snap, None)?;
         }
-        if version.skipped.len() > SKIPPED_MAX || !ordered {
+        // No version names a largest number that is not that of its last row.
+        if version.skipped.len() > SKIPPED_MAX || !given.to_the_last {
             self.not_kept.fetch_add(1, Ordering::Relaxed);
             return Ok(OpenRead::Own(StageReplay {
                 block: version.block,

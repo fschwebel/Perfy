@@ -41,6 +41,9 @@ pub enum Why {
     NotSearched,
     /// Its move to quarantine failed for another reason, which a note gives.
     MoveFailed,
+    /// A stage row that a seal covered: a page of the table does not read, so the seal deleted none (security review
+    /// stagewalk-5).
+    SealKept,
 }
 
 impl fmt::Display for Why {
@@ -58,6 +61,9 @@ impl fmt::Display for Why {
                  stopped at its limit"
             }
             Why::MoveFailed => "their move to quarantine failed",
+            Why::SealKept => {
+                "a page of their table does not read, so they could not be deleted when their samples were sealed"
+            }
         })
     }
 }

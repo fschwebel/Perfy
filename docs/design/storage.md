@@ -187,8 +187,8 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   leave such a row out). Not covered: a key column that an index search, an index walk or a delete compares
   (`rollup.day`, `event.ts`, a `job_state.name` next to the row a delete removes) is loaded whole by SQLite's b-tree,
   and the event readers read `event.kind` as stored.
-  A table that does not read (a damaged page: SQLITE_CORRUPT, or a sector the disk cannot read) stops none of its
-  readers (`quarantine_events.rs`, security review quarantine-readers-1, BC-3980): the table is empty in an ordinary
+  A table with a damaged page (SQLITE_CORRUPT) stops none of its readers
+  (`quarantine_events.rs`, security review quarantine-readers-1, BC-3980): the table is empty in an ordinary
   store, and one damaged page failed the label rollup of every daily job, with it the raw retention, and every request
   of Timeline, Advice, Compare and Explain. What was moved is then told by the `Quarantine` event that each move writes
   in its transaction, at the time of the row. A range without such an event had no row moved and reads as before.
@@ -197,7 +197,10 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   series nor origin, so more can stay unknown than was moved, and none of it reads as good. The daily job reports the
   table (`LabelJobReport::quarantine_unread`, a Warn line of the service once per UTC day). The reads that a write
   transaction depends on are made before it, since SQLite refuses every later write of a transaction in which a read
-  met a damaged page. An interrupt, a busy database and any other error still end the read. Not covered: the moves
+  met a damaged page. An I/O error can be gone at the next read, so only the reads of a request, whose answer is not
+  stored, take it as a damaged page (`quarantine::raw_blocks_of`, `starts_in`): in the daily job, which writes a day's
+  label rollups once and for good, it fails the label step, and the next pass reads the table again (security review
+  quarantine-events-1). An interrupt, a busy database and any other error still end the read. Not covered: the moves
   themselves and a bounded history tier's pass, which write the table, fail as before while it is damaged. Tests:
   `migrate_tests.rs` `a_v2_store_moves_to_v3_and_keeps_its_quarantine_rows` (a crash inside the step leaves version 2 unchanged),
   `quarantine::tests::a_quarantined_raw_row_keeps_its_group_series_and_block_end`,
@@ -446,14 +449,24 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
    runs a start, a crash, a second start, a seal and the readers over each: no other row is lost.
    - A number whose varint becomes a byte longer or shorter also shifts the row's own columns. The row then does not
      decode, or its columns do not read at all (SQLITE_CORRUPT); the walk passes it by its place, at most 64 such rows.
+   - In the first row written on a page, which lies at its end, a longer number makes the row's cell pass the end of the
+     page, and `cell_size_check` refuses the page each time SQLite loads it. From the first damage on, the walk goes on
+     with that check off, and turns it on again at its end (security review stagewalk-1: the page was read only while
+     it was in the page cache, so with more than about 480 pages of stage rows every start still failed). SQLite still
+     checks each page's type and cell pointers and the bounds of what it reads.
    - Such a row stays in the table, as does a refused row whose number a replayed row also has: the delete of a cell of
      a wrong size overwrites a byte of the cell beside it, and a move by number could take the sound row. A refused row
-     is moved only when its number fits between its neighbours' (`stage_rows::number_fits`). The start logs the rows it
-     leaves (`Writer::stage_rows_left`), the readers count them as skipped, and the next start tries again.
+     is moved only when its number fits between its neighbours' or has 9 bytes, which no flipped bit gives one of the
+     writer's numbers (`stage_rows::number_fits`). The start logs the rows it leaves (`Writer::stage_rows_left`), the
+     readers count them as skipped, and the next start tries again.
    - A seal whose delete of the covered stage rows meets a damaged page stores its block without the deletes: those
-     rows lie before the marks, so they restore nothing at the next start. Before, every later seal failed.
+     rows lie before the marks, so they restore nothing at the next start. Before, every later seal failed. The daily
+     job's line on the rows left in place names them (§10, `Writer::rows_left`).
    - A last row numbered past 2^62 gets the number after the row before it, since SQLite numbers the rows inserted after
-     a row numbered 2^63 - 1 at random, in no order of time.
+     a row numbered 2^63 - 1 at random, in no order of time. One that does not replay goes to quarantine, or is deleted
+     when the quarantine does not take it (security review stagewalk-2).
+   - The readers' shared open block replays a table with such a number whole once, then keeps it until a seal
+     (`shared_open::Version::out_of_order`, security review stagewalk-3).
    - Not covered: a page of the `stage` tree that does not read. The walk cannot pass it, and the start fails.
 
 - Process sections (M1b.20, `Writer::accept_with_processes`): the writer thread keeps a section queued with
@@ -1134,8 +1147,12 @@ Resolution = max(sensor LSB, analysis step):
   days are final; the job then rolls up each UTC day before the current one that has raw data and is not yet rolled up,
   in transactions of 32 series (`JobPolicy::rollup_batch`), each committed with the cursor `rollup/next_series`; the
   series of a day are listed once, by one walk of the `series` table (`jobs::series_of_day`: a search per batch from the
-  cursor on left out series, or came back to the same batch at every pass, with one damaged row number, BC-3746); a
-  finished day moves the mark `rollup` to the next day with raw data. Day compaction follows (§6 step 4). Retention then
+  cursor on left out series, or came back to the same batch at every pass, with one damaged row number, BC-3746). A
+  damaged number can also hide sound series from the search by their number: such a series has no rollups of the day,
+  the others, the day and the retention go on, and the service logs their number and the first one at Warn once per
+  UTC day (`JobReport::series_not_found`, security review stagewalk-4). The label rollups list their series by such a
+  walk too: a hidden label series failed them with SQLITE_CORRUPT, and with them the raw retention. A finished day moves
+  the mark `rollup` to the next day with raw data. Day compaction follows (§6 step 4). Retention then
   deletes raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction
   (mark `retention/raw`), and L1 rollups older than 365 days and before the day the rollup works on, one day per
   transaction (mark `retention/l1`), then, with a bounded history tier, the history passes above. A step that fails does

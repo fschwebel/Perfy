@@ -9,12 +9,17 @@
 //! A damaged number can also be one byte longer or shorter than the original: SQLite then reads the row's columns
 //! one byte off, and the statement ends with SQLITE_CORRUPT. The walk gives such a row as unreadable and starts
 //! again after it, by its place (OFFSET reads no column of the rows it passes).
+//!
+//! With `cell_size_check`, SQLite also refuses a whole page, when it loads it, for one cell that overlaps the end of the
+//! page: that of the first row written on it, once one flipped bit made its number a byte longer. From the first damage
+//! on, the walk goes on with that check off ([`CellSizeCheckOff`]), so that the other rows of the page are read whether
+//! the page is still in the cache or not.
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode};
 
 /// The most rows of one walk whose columns do not read: past it the walk ends with the error. Each one costs two walks
-/// from the first row (their columns unread). A run of 64 KiB lost by a disk holds 16 pages, so about as many rows.
+/// from the first row (their columns unread), and the first damage one more. A run of 64 KiB lost by a disk holds 16 pages, so about as many rows.
 pub(crate) const UNREADABLE_MAX: usize = 64;
 
 /// A row of the walk.
@@ -47,10 +52,14 @@ pub(crate) enum StageData<'a> {
 /// varint, so a number that one flipped bit made a byte longer or shorter gives both one byte off. The delete of such
 /// a row frees the first byte of the cell stored next to it, which a later insert overwrites (seen in
 /// `one_damaged_stage_row_number_costs_no_other_row`: the row before it no longer read), or the pages of another
-/// table.
+/// table. A number of 9 bytes (negative, or from 2^56 on) fits anywhere: one bit changes the length by one byte, and the
+/// writer's numbers are far below 8 bytes, so the row was stored under that number and its cell is whole.
 pub(crate) fn number_fits(before: Option<i64>, id: i64, after: Option<i64>) -> bool {
     // SQLite's varint: 7 bits a byte, 9 bytes at most; a negative number takes 9.
     let len = |n: i64| (64 - (n as u64).leading_zeros()).div_ceil(7).clamp(1, 9);
+    if len(id) == 9 {
+        return true;
+    }
     before.is_none_or(|b| b < id && (len(b) == len(id) || b.checked_add(1) == Some(id)))
         && after.is_none_or(|a| id < a && (len(a) == len(id) || id.checked_add(1) == Some(a)))
 }
@@ -58,6 +67,25 @@ pub(crate) fn number_fits(before: Option<i64>, id: i64, after: Option<i64>) -> b
 /// True for an error that says the file is damaged.
 pub(crate) fn is_damage(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt)
+}
+
+/// `PRAGMA cell_size_check` off on a connection, and on again once dropped, as [`crate::db::open`] sets it. SQLite still
+/// checks the type and the cell pointers of each page and the bounds of what it reads.
+struct CellSizeCheckOff<'a>(&'a Connection);
+
+impl CellSizeCheckOff<'_> {
+    fn new(conn: &Connection) -> rusqlite::Result<CellSizeCheckOff<'_>> {
+        conn.pragma_update(None, "cell_size_check", false)?;
+        Ok(CellSizeCheckOff(conn))
+    }
+}
+
+impl Drop for CellSizeCheckOff<'_> {
+    fn drop(&mut self) {
+        // Twice at most: an interrupt can end the first statement before it takes effect, and comes once.
+        let on = || self.0.pragma_update(None, "cell_size_check", true);
+        let _ = on().or_else(|_| on());
+    }
 }
 
 /// Gives each row of `stage` to `each`, in stored order: every row, or those found after the row number `after`. One
@@ -80,9 +108,9 @@ pub(crate) fn for_each(
     };
     // The rows given so far, that is the place of the next one.
     let mut given = 0i64;
-    // The place and the number of the walks that ended with an error.
-    let mut failed_at = None;
+    // The walks that ended with an error; from the first one on, the check of the pages' cells is off.
     let mut failures = 0usize;
+    let mut check_off = None;
     let mut st = conn.prepare(rows_sql)?;
     loop {
         let mut rows = match after {
@@ -114,13 +142,12 @@ pub(crate) fn for_each(
         };
         drop(rows);
         failures += 1;
-        if !is_damage(&failed) || failures > 2 * UNREADABLE_MAX {
+        if !is_damage(&failed) || failures > UNREADABLE_MAX + 1 {
             return Err(failed);
         }
-        // Once more from the same place: with `cell_size_check`, SQLite reports a cell that overlaps the end of its
-        // page (a key above the leaves that one flipped bit made a byte longer) when it first loads the page, and
-        // walks the page from its cache afterwards. The row there is sound.
-        if failed_at.replace(given) != Some(given) {
+        // Once more from the same place without the check: the row there may be sound.
+        if check_off.is_none() {
+            check_off = Some(CellSizeCheckOff::new(conn)?);
             continue;
         }
         // The number lies before the columns, so it still reads when only they do not. When it does not, the tree

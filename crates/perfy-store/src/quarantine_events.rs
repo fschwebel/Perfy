@@ -3,7 +3,10 @@
 //! One damaged page of that table, which is empty in an ordinary store, failed every read of it: the daily label rollup
 //! at every pass, and with it the raw retention, which waits for its mark, and each request of Timeline, Advice,
 //! Compare and Explain, over ranges in which nothing was ever moved. The readers of [`crate::quarantine`] now go on
-//! without the table when it does not read ([`does_not_read`]).
+//! without the table when one of its pages is damaged (SQLITE_CORRUPT). An I/O error may be gone at the next read, and
+//! what is told without the table can leave out more than was moved, so only the reads whose answer is not stored
+//! take it the same way ([`does_not_read`]): the daily job, the relabel and the repair, which store theirs, fail and
+//! read the table again in a later pass.
 //!
 //! Each move writes a `Quarantine` event in its transaction, with the time of the row. A range without such an event had
 //! no row moved, and reads as with a sound table. Around an event, what is no longer stored counts as moved, so that
@@ -22,8 +25,9 @@ use perfy_model::identity::SeriesId;
 use perfy_model::time::Timestamp;
 use rusqlite::{Connection, ErrorCode, OptionalExtension};
 
-/// True for an error that says that the table does not read: a damaged page, or a sector the disk cannot read. An
-/// interrupt, a busy database and every other error are the caller's.
+/// True for an error that says that the table does not read, for a read whose answer is not stored: a damaged page, or
+/// a sector the disk cannot read. An interrupt, a busy database and every other error are the caller's. A read whose
+/// answer can be stored asks [`crate::stage_rows::is_damage`] instead.
 pub(crate) fn does_not_read(e: &rusqlite::Error) -> bool {
     matches!(
         e.sqlite_error_code(),

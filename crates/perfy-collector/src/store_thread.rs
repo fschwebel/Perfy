@@ -213,6 +213,7 @@ mod tests {
             repair: None,
             rows_left: None,
             quarantine_unread: None,
+            series_not_found: None,
             keys_repaired: None,
             statistics: None,
         };

@@ -672,6 +672,54 @@ fn a_quarantine_page_that_does_not_read_leaves_the_label_rollup_and_the_raw_rete
     );
 }
 
+/// Security review quarantine-events-1 (BC-3980): a sound store in which a stage row was refused on the day, and one
+/// I/O error on the daily job's read of the `quarantine` table. The job fails its label step and writes nothing; the
+/// next pass reads the table and writes the whole day. The job took the error as a table that does not read and wrote
+/// the day at once and for good, without the 4 h around the refused row.
+#[test]
+fn an_io_error_on_the_quarantine_leaves_the_label_rollup_to_the_next_pass() {
+    let dir = TestDir::new("label-rollup-quarantine-io");
+    let (mut w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let series = label_series(&mut w);
+    // Two 4 h blocks, which the job's compaction merges before the label step.
+    for start in [BASE, BASE + 5 * HOUR] {
+        for i in 0..360 {
+            w.accept(&label_frame(&series, start + i * 10 * SECOND))
+                .expect("frame");
+        }
+    }
+    w.seal_due(ts(BASE + DAY)).expect("seal");
+    crate::event::insert(
+        w.connection(),
+        &crate::event::Event::Quarantine {
+            ts: ts(BASE + HOUR + 5 * SECOND),
+            quarantine_id: 1,
+        },
+    )
+    .expect("event");
+    let mut pass = || {
+        let report = w.run_daily(
+            ts(BASE + DAY + 600 * SECOND),
+            &crate::jobs::JobPolicy::default(),
+        );
+        let seconds: u32 = load(w.connection(), None, Level::L2, ts(BASE), ts(BASE + DAY))
+            .expect("load")
+            .days
+            .iter()
+            .flat_map(|d| d.buckets.iter().map(|b| b.seconds))
+            .sum();
+        let stored: i64 = w
+            .connection()
+            .query_row("SELECT count(*) FROM label_rollup", [], |r| r.get(0))
+            .expect("count");
+        (report.is_ok(), stored, seconds)
+    };
+    crate::quarantine::FAIL_ONCE.set(Some(rusqlite::ffi::SQLITE_IOERR));
+    // The first pass stores nothing, and a reader computes the day from its rows.
+    assert_eq!([pass(), pass()], [(false, 0, 720), (true, 2, 720)]);
+}
+
 /// Item 635 (BC-3747): a quarantine row of the day whose reason is not UTF-8 (SQLite does not check TEXT, and one
 /// flipped bit of a damaged file makes such a reason) leaves the daily job going: it writes the day's label rollups,
 /// and the raw retention then deletes the day. The reason read as a Rust `String` failed the day's label rollups on

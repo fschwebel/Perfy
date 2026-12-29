@@ -7,6 +7,7 @@ use crate::damaged_key::Why;
 use crate::event::{self, Event};
 use crate::quarantine_events::{self, MovedStarts, does_not_read};
 use crate::seal::BLOCK_4H_US;
+use crate::stage_rows::is_damage;
 use crate::typed::integer_at;
 use perfy_model::frame::GroupId;
 use perfy_model::identity::SeriesId;
@@ -195,7 +196,7 @@ pub struct Quarantined {
 /// no unique key, so a damaged or tampered file can hold any number of rows in a range, and the read held them all.
 /// BOUND: `max` rows, whatever the table holds.
 ///
-/// A table that does not read gives the blocks of the moves' events ([`MovedStarts`]), whatever their origin: the
+/// A table with a damaged page gives the blocks of the moves' events ([`MovedStarts`]), whatever their origin: the
 /// caller leaves out those it still finds stored.
 pub fn rows_in(
     conn: &Connection,
@@ -205,7 +206,7 @@ pub fn rows_in(
     max: usize,
 ) -> rusqlite::Result<QuarantinedRead> {
     match read_rows_in(conn, origin, from, to, max) {
-        Err(e) if does_not_read(&e) => {
+        Err(e) if is_damage(&e) => {
             let moved = MovedStarts::read(conn, from, to, max)?;
             let mut rows: Vec<Quarantined> = moved
                 .starts
@@ -326,7 +327,7 @@ pub fn starts_in(
 
 /// Whether a sealed row (`raw_ticks` or `raw_chunk`, of any group or series) whose block starts in
 /// `[from, to)` was moved to quarantine: rollups written before the move hold seconds that the rows no longer have,
-/// so they are not written again from what is left (the relabel, N3R-F18). With a table that does not read, whether the
+/// so they are not written again from what is left (the relabel, N3R-F18). With a damaged page in the table, whether the
 /// event of a move of any origin lies in the range ([`quarantine_events::any`]).
 ///
 /// To be asked before the transaction that writes: inside one, SQLite refuses every later write of a transaction in
@@ -350,7 +351,7 @@ pub fn holds_sealed_rows(
         |r| r.get(0),
     );
     match read {
-        Err(e) if does_not_read(&e) => quarantine_events::any(conn, from, to),
+        Err(e) if is_damage(&e) => quarantine_events::any(conn, from, to),
         read => read,
     }
 }
@@ -581,6 +582,12 @@ pub struct QuarantinedRawRead {
     pub unread: Option<String>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The SQLite error with which the next [`read_raw_rows_of_groups`] of the test's thread fails.
+    pub(crate) static FAIL_ONCE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
 /// The raw rows of the sample groups `groups` moved to quarantine since schema v3 (item 529) whose block meets
 /// `[from, to)`: their chunks and their ticks rows, in time order, at most `max` of them (item 528, the recompute's
 /// read of a slice of seconds; [`QuarantinedRawRead::more`] tells that more meet the range). A row moved before v3,
@@ -594,8 +601,9 @@ pub struct QuarantinedRawRead {
 /// ([`reason_at`]) and a damaged row is left out, so that one damaged row does not fail the label rollups of its day:
 /// their mark would stay and hold the raw retention (`jobs::retain`, item 635).
 ///
-/// A table that does not read gives the blocks around the moves' events that are no longer stored
-/// ([`QuarantinedRawRead::unread`]).
+/// A table with a damaged page gives the blocks around the moves' events that are no longer stored
+/// ([`QuarantinedRawRead::unread`]). An I/O error is the caller's: the daily job stores what it makes of these rows once
+/// and for good, and its next pass reads the table again.
 pub fn raw_rows_of_groups(
     conn: &Connection,
     groups: &[GroupId],
@@ -604,7 +612,7 @@ pub fn raw_rows_of_groups(
     max: usize,
 ) -> rusqlite::Result<QuarantinedRawRead> {
     match read_raw_rows_of_groups(conn, groups, from, to, max) {
-        Err(e) if does_not_read(&e) => {
+        Err(e) if is_damage(&e) => {
             quarantine_events::rows_of_groups(conn, groups, (from, to), max, &e)
         }
         read => read,
@@ -623,6 +631,13 @@ fn read_raw_rows_of_groups(
         return Ok(QuarantinedRawRead::default());
     }
     crate::interrupt::check()?;
+    #[cfg(test)]
+    if let Some(code) = FAIL_ONCE.take() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ));
+    }
     // Group ids are `u16`: written into the statement, they need no placeholder per group.
     let list = groups
         .iter()

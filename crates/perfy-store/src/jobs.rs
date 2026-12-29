@@ -233,6 +233,10 @@ pub struct JobReport {
     /// The rows that damage in the store kept in place in this run, with the reason, and what the maintenance did not do
     /// because of it (item 635, BC-3930, BC-3931, [`crate::damaged_key`]).
     pub left: LeftRows,
+    /// The series that have samples in a completed day and that the search by their number does not find, because a
+    /// number of the `series` table is damaged: how many times one was met, and the first with its day. They have no
+    /// rollups of that day; the other series, the day and the retention went on (security review stagewalk-4, BC-3746).
+    pub series_not_found: Option<(u64, SeriesId, Timestamp)>,
     /// What the check of the block tables' keys repaired, or could not (item 635, [`crate::key_repair`]).
     pub keys: KeyRepairs,
     /// Process aggregates and retention.
@@ -622,8 +626,20 @@ fn roll_up(
         of_day = Some((day, all));
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         if let Some(last) = series.last() {
+            let mut rolled_up = 0;
             for s in &series {
-                report.corrupt.extend(roll_up_series(&tx, *s, day)?);
+                match roll_up_series(&tx, *s, day) {
+                    Ok(corrupt) => {
+                        report.corrupt.extend(corrupt);
+                        rolled_up += 1;
+                    }
+                    // `series_of_day` just met it: a sound series that a damaged number near it hides from the search.
+                    Err(JobError::Read(ReadError::UnknownSeries(_))) => {
+                        let (met, ..) = report.series_not_found.get_or_insert((0, *s, day));
+                        *met = met.saturating_add(1);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             set_mark(
                 &tx,
@@ -631,7 +647,7 @@ fn roll_up(
                 Timestamp::from_micros(i64::from(last.0) + 1),
             )?;
             tx.commit()?;
-            report.series_days += series.len() as u64;
+            report.series_days += rolled_up;
             failpoint::hit(failpoint::ROLLUP_MID);
         } else {
             // The day is complete: move to the next day with raw data (empty days have nothing to roll

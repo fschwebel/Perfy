@@ -103,8 +103,7 @@ impl fmt::Display for StageLeft {
         write!(
             f,
             "{} row(s) of the samples not yet sealed do not read, because the store file is damaged: their samples \
-             (about 5 s each) are missing from the history and the rows stay in the file; every other row was \
-             restored",
+             (about 5 s each) are missing from the history; every other row was restored",
             self.rows
         )?;
         match &self.first {
@@ -1026,7 +1025,7 @@ impl Writer {
             .map(|(id, _)| *id)
             .collect();
         self.roll_back_left_open();
-        // `None`: the delete of a covered stage row met a damaged page of `stage`; nothing was stored.
+        // `None`: the delete of a covered stage row met a damaged page of `stage`; nothing was stored or deleted.
         let write = |delete_covered: bool| -> Result<Option<_>, WriterError> {
             let tx =
                 rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
@@ -1056,10 +1055,17 @@ impl Writer {
         // Security review stage-1: one damaged row number can make the delete of its neighbours fail (SQLite then
         // refuses every write of the transaction), and every seal failed until the service lost its samples. The block
         // is now sealed without the deletes: the covered rows, whose ticks lie before the marks, restore nothing at
-        // the next start, and a seal after it tries their deletes again.
+        // the next start, and a seal after it tries their deletes again. The daily job's line names them
+        // ([`Writer::rows_left`]).
         let written = match write(true)? {
             Some(instances) => Some(instances),
-            None => write(false)?,
+            None => {
+                let written = write(false)?;
+                for id in &covered {
+                    self.left.add(Why::SealKept, Origin::Stage.table(), *id);
+                }
+                written
+            }
         };
         failpoint::hit(failpoint::SEAL_AFTER_COMMIT);
         let Some(instances) = written else {
@@ -1179,14 +1185,15 @@ impl Writer {
     /// damaged row number made the start skip sound rows or quarantine rows it had replayed, and could keep it going
     /// round for ever. Now each row is read once, and a refused row stays in the table when its move could cost a sound
     /// one: when a replayed row has the same number, which the move would take instead, or when the number does not
-    /// fit between its neighbours' ([`stage_rows::number_fits`]).
+    /// fit between its neighbours' ([`stage_rows::number_fits`]). A refused row past [`STAGE_NUMBER_MAX`] whose move
+    /// fails is deleted: the numbers of the next rows depend on the last one ([`Writer::renumber_last_stage_row`]).
     fn replay_stage(&mut self) -> Result<(), WriterError> {
         let mut refused: Vec<Refused> = Vec::new();
         // Whether the last row given is the last one in `refused`, whose next number is then to come.
         let mut open_end = false;
         let mut left = StageLeft::default();
-        // The last row's number, and the one before it.
-        let mut numbers: (Option<i64>, Option<i64>) = (None, None);
+        // The number of the last row given.
+        let mut previous: Option<i64> = None;
         let (block, groups, stage_rows) = (&mut self.block, &self.groups, &mut self.stage_rows);
         stage_rows::for_each(&self.conn, None, |row| {
             if std::mem::take(&mut open_end)
@@ -1194,8 +1201,7 @@ impl Writer {
             {
                 r.after = Some(row.id);
             }
-            let before = numbers.0;
-            numbers = (Some(row.id), before);
+            let before = previous.replace(row.id);
             // Item 635 (BC-3804, BC-3426): `t0` and `data` through their types, where `get::<i64>` and
             // `get::<Vec<u8>>` failed the start on a `t0` that is not an integer or on data that is no blob (one
             // flipped bit of a serial type: integer to real, blob to text), so the service did not start.
@@ -1238,31 +1244,57 @@ impl Writer {
                 left.add(row.id, &row.reason);
                 continue;
             }
-            match quarantine::move_row(&self.conn, row) {
-                Ok(Some(_)) => {}
-                // The search by its number does not find it: the number of another row of its page is damaged.
-                Ok(None) => left.add(row.id, &row.reason),
-                Err(e) if stage_rows::is_damage(&e) => left.add(row.id, &row.reason),
+            let moved = match quarantine::move_row(&self.conn, row) {
+                // `None`: the search by its number does not find it, as the number of another row of its page is damaged.
+                Ok(to) => to.is_some(),
+                Err(e) if stage_rows::is_damage(&e) => false,
                 Err(e) => return Err(e.into()),
+            };
+            if !moved {
+                left.add(row.id, &row.reason);
+                if row.id > STAGE_NUMBER_MAX {
+                    self.delete_stage_row(row.id)?;
+                }
             }
         }
-        if let (Some(last), before) = numbers {
-            self.renumber_last_stage_row(last, before)?;
-        }
+        self.renumber_last_stage_row()?;
         self.stage_left = left;
         Ok(())
     }
 
-    /// Gives the last stage row the number after the one before it when its own, `last`, is past
-    /// [`STAGE_NUMBER_MAX`], which only a damaged or tampered file holds. SQLite numbers a new row one past the last
-    /// row, and at random once that one is `i64::MAX`: the rows staged from then on would lie in no order of time, and
-    /// the next start would refuse most of them.
-    fn renumber_last_stage_row(
-        &mut self,
-        last: i64,
-        before: Option<i64>,
-    ) -> Result<(), WriterError> {
-        let next = before.map_or(1, |b| b.saturating_add(1));
+    /// Deletes stage row `id`, when a damaged page does not prevent it.
+    fn delete_stage_row(&self, id: i64) -> Result<(), WriterError> {
+        let deleted = (|| -> rusqlite::Result<()> {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM stage WHERE id = ?1", [id])?;
+            bump_epoch(&tx)?;
+            tx.commit()
+        })();
+        match deleted {
+            Err(e) if !stage_rows::is_damage(&e) => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Gives the last stage row the number after the one before it when its own is past [`STAGE_NUMBER_MAX`], which
+    /// only a damaged or tampered file holds. SQLite numbers a new row one past the last row, and at random once that
+    /// one is `i64::MAX`: the rows staged from then on would lie in no order of time, and the next start would refuse
+    /// most of them.
+    fn renumber_last_stage_row(&mut self) -> Result<(), WriterError> {
+        let last_two = || -> rusqlite::Result<Vec<i64>> {
+            let mut st = self
+                .conn
+                .prepare("SELECT id FROM stage ORDER BY id DESC LIMIT 2")?;
+            st.query_map([], |r| r.get(0))?.collect()
+        };
+        let ids = match last_two() {
+            Ok(ids) => ids,
+            Err(e) if stage_rows::is_damage(&e) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let last = ids.first().copied().unwrap_or(0);
+        let next = ids.get(1).map_or(1, |b| b.saturating_add(1));
         // A row that did not replay stays as it is (`stage_rows::number_fits`).
         if last <= STAGE_NUMBER_MAX
             || next > STAGE_NUMBER_MAX

@@ -207,6 +207,9 @@ pub struct WriterStatus {
     /// log line of the last daily job that met it and the start (µs) of its UTC day: the host logs each new one at Warn.
     /// The job did its work without the table, so it stays out of `last_error`, as [`WriterStatus::rows_left`] does.
     pub quarantine_unread: Option<(i64, String)>,
+    /// Security review stagewalk-4 (BC-3746): series that are not found by their number and got no rollups, as the log
+    /// line of the last daily job that met some and the start (µs) of its UTC day: the host logs each new one at Warn.
+    pub series_not_found: Option<(i64, String)>,
     /// Item 635: the log line on the damaged keys that the last check met, repaired or not (`Writer::key_repairs`); the
     /// host logs each new one at Warn.
     pub keys_repaired: Option<(i64, String)>,
@@ -225,8 +228,9 @@ struct State {
     accepted: u64,
     rejected: u64,
     last_error: Option<String>,
-    /// [`WriterStatus::quarantine_unread`].
+    /// [`WriterStatus::quarantine_unread`] and [`WriterStatus::series_not_found`].
     quarantine_unread: Option<(i64, String)>,
+    series_not_found: Option<(i64, String)>,
     /// The process section waiting for its frame.
     section: Option<ProcessSection>,
     /// Stage commits seen, and the time the last new one was seen.
@@ -250,6 +254,18 @@ fn quarantine_unread_line(why: &str) -> String {
         "the table of the damaged rows set aside (`quarantine`) does not read ({why}): the daily totals of the labels were \
          written without it, leaving out the seconds around each row ever set aside that day; recording, the other daily \
          work and the pages of the window go on"
+    )
+}
+
+/// The log line of a daily job that met series that the search by their number does not find
+/// ([`crate::jobs::JobReport::series_not_found`]).
+fn series_not_found_line((met, first, day): &(u64, SeriesId, Timestamp)) -> String {
+    format!(
+        "{met} stored series could not be found by number, because the store file is damaged (first: series {} on {}): \
+         the 1 min and 1 h totals of these days are missing for them; recording, the totals of the other series and the \
+         deletion of old data go on",
+        first.0,
+        perfy_model::log::utc_day(*day)
     )
 }
 
@@ -280,6 +296,7 @@ impl State {
             rejected: 0,
             last_error: None,
             quarantine_unread: None,
+            series_not_found: None,
             section: None,
             capacity: config.capacity,
         }
@@ -461,11 +478,22 @@ impl State {
                 // Best effort (T4-F04): reported, and the job is done for the day.
                 self.last_error = Some(format!("maintenance: vacuum: {e}"));
             }
-            if let Some(e) = &report.labels.quarantine_unread {
-                self.quarantine_unread = Some((
-                    crate::rollup::day_start(now).micros(),
-                    quarantine_unread_line(e),
-                ));
+            let day = crate::rollup::day_start(now).micros();
+            let lines = [
+                report
+                    .labels
+                    .quarantine_unread
+                    .as_deref()
+                    .map(quarantine_unread_line),
+                report.series_not_found.as_ref().map(series_not_found_line),
+            ];
+            let kept = [&mut self.quarantine_unread, &mut self.series_not_found];
+            for (kept, line) in kept.into_iter().zip(lines) {
+                if let Some(line) = line
+                    && kept.as_ref().is_none_or(|(d, _)| *d != day)
+                {
+                    *kept = Some((day, line));
+                }
             }
             return Ok((Some(report), 0));
         }
@@ -507,6 +535,7 @@ impl State {
             disk_full_since: self.writer.disk_full().map(|f| f.since),
             last_error: self.last_error.clone(),
             quarantine_unread: self.quarantine_unread.clone(),
+            series_not_found: self.series_not_found.clone(),
             last_stage_commit: self.last_stage_commit,
             processes: self.writer.proc_stats(),
             repair: self.writer.repair_progress(),
