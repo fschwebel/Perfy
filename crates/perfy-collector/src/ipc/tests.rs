@@ -2622,13 +2622,13 @@ fn a_stale_totals_scan_holds_no_query_thread() {
 /// The scans of [`runs_until_stopped`].
 static STOPPED_SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// A totals scan that runs until it is interrupted (at most 20 s).
+/// A totals scan that runs until it is interrupted (at most 120 s, longer than its test waits for the stop).
 fn runs_until_stopped(
     _: &std::path::Path,
     _: Timestamp,
 ) -> Result<handlers::Scanned, handlers::Refusal> {
     STOPPED_SCANS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let until = std::time::Instant::now() + Duration::from_secs(120);
     while !perfy_store::interrupt::interrupted() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -2637,26 +2637,34 @@ fn runs_until_stopped(
 
 /// N4-F01R-02: the service stop interrupts the totals scan in progress (its bound is 30 s, and before the scan left
 /// the query pool its thread was waited for and counted), and a request after the stop starts no scan. Before, the
-/// scan read on until its bound and a queued `Diagnostics` started a new one.
+/// scan read on until its bound and a queued `Diagnostics` started a new one. Item 601 (BC-3668): the scan's thread
+/// runs below normal priority, so the test waits until the scan has begun before it stops it. The scan's bound and its
+/// own end lie beyond the wait for the stop, so only the stop's interrupt ends it in time.
 #[test]
 fn the_stop_interrupts_the_totals_scan_and_starts_no_other() {
     let dir = TestDir::new("ipc-diag-totals-stop");
     let db = dir.join("perfy.db");
     add_chunk(&db, 1, 100);
     let totals = handlers::StoredTotals::with_scan(
-        Duration::from_secs(60),
+        Duration::from_secs(120),
         runs_until_stopped,
         crate::logging::null(),
     );
+    let scans = || STOPPED_SCANS.load(std::sync::atomic::Ordering::SeqCst);
+    // Two such waits stay below nextest's limit of 120 s.
+    let cap = Duration::from_secs(50);
     let t0 = std::time::Instant::now();
     let before = totals.get_waiting(&db, t0, Duration::from_millis(50));
-    let left = totals.stop_within(Duration::from_secs(10));
+    while scans() == 0 {
+        assert!(t0.elapsed() < cap, "no scan began within {cap:?}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let left = totals.stop_within(cap);
     let scanning = totals.scanning();
     // Due again, long after the scan that stored nothing.
     let after = totals.get_waiting(&db, t0 + handlers::STORED_TOTALS_MAX_AGE, Duration::ZERO);
-    let scans = STOPPED_SCANS.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
-        (before, left, scanning, after, scans),
+        (before, left, scanning, after, scans()),
         (Ok((0, 0)), 0, false, Ok((0, 0)), 1)
     );
 }

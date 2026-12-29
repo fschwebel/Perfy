@@ -254,11 +254,13 @@ nextest configuration (`.config/nextest.toml`, which holds the exact filters and
   time limits one after another (BC-3451): when a regression hangs every test of a group, the group holds the run
   for its number of tests times their limit. The tests of `relabel-template` and of the three `live-f10d` groups,
   whose longest took 1.2 s and 7.5 s in the gates of 2026-12-21 (templates built), are therefore ended after 60 s
-  (two periods of 30 s): at most 26 and 57 minutes for the two large groups, instead of 52 and 114; the waits of the
-  relabel worker tests give up after 25 s (`relabel_worker_tests.rs`: `STATE_WAIT`), so that such a test fails with
-  the worker's status before nextest ends it. The other groups keep the default 120 s: the Compare groups, whose
-  tests that build a template took 11 and 14 s in a gate (at most 10 minutes for the 5 tests of `compare-builds`),
-  and the other groups of two or three tests (4 or 6 minutes each).
+  (two periods of 30 s), except those of the relabel worker (item 601), which get 300 s: the worker runs below normal
+  priority, and beside 64 busy processes on 32 logical processors a pass took up to 55 s. Their waits give up after
+  120 s (`relabel_worker_tests.rs`: `STATE_WAIT`), at most two in a test, so that such a test fails with the worker's
+  status before nextest ends it. The two large groups take at most 26 minutes and, for the 65 tests of `live-f10d`
+  with 18 of the relabel worker, 137 minutes. The other groups keep the default 120 s: the Compare groups, whose tests
+  that build a template took 11 and 14 s in a gate (at most 10 minutes for the 5 tests of `compare-builds`), and the
+  other groups of two or three tests (4 or 6 minutes each).
 
   Measured on 2026-12-21 with the relabel and Compare tests alone (8 test threads, three interleaved runs, each
   without templates): the run took 8.6 to 8.9 s with a group per Compare template, 11.1 to 12.3 s with one group for

@@ -13,11 +13,12 @@ use perfy_store::writer_thread::{self, ThreadConfig};
 use perfy_testkit::TestDir;
 use std::sync::atomic::AtomicU32;
 
-/// The longest a test of the live F10d stores waits for a state of the worker (the end of its pass, a pause, a
-/// count): less than half of these tests' nextest limit of 60 s (`.config/nextest.toml`, BC-3451), so that a test
-/// with two such waits fails with the worker's status when the state never comes, instead of being ended by
-/// nextest. A pass over these stores ended within 4 s in the gates of 2026-12-21.
-const STATE_WAIT: Duration = Duration::from_secs(25);
+/// The longest a test waits for a state of the worker (the end of its pass, a pause, a count): a hang guard, not a
+/// speed the worker promises. The worker runs below normal priority: a pass that ends within 4 s in a gate took up to
+/// 55 s beside 64 busy processes on 32 logical processors (item 601, BC-3668). Two such waits stay below these
+/// tests' nextest limit of 300 s (`.config/nextest.toml`, BC-3451), so that a test fails with the worker's status when
+/// the state never comes, instead of being ended by nextest.
+const STATE_WAIT: Duration = Duration::from_secs(120);
 
 fn label(t: i64, state: State, workload: Option<Workload>) -> TickLabel {
     TickLabel {
@@ -450,10 +451,7 @@ fn a_stop_ends_an_idle_worker_promptly() {
         if status.progress.is_some() || status.last_error.is_some() {
             break status;
         }
-        assert!(
-            looking.elapsed() < Duration::from_secs(10),
-            "the worker lists the store"
-        );
+        assert!(looking.elapsed() < STATE_WAIT, "the worker lists the store");
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(
@@ -1992,7 +1990,7 @@ fn a_stop_ends_an_idle_worker_at_once() {
     .expect("worker");
     // The first look at the store finds nothing; the worker then waits for the next one.
     let listed = Instant::now();
-    while worker.status().progress.is_none() && listed.elapsed() < Duration::from_secs(20) {
+    while worker.status().progress.is_none() && listed.elapsed() < STATE_WAIT {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(

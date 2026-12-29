@@ -99,6 +99,13 @@ test-group = "compare-builds"
 filter = "package(perfy-collector) & (test(=compare_cmd::tests::the_mix_of_one_workload_units_is_comparable) | test(=compare_cmd::tests::units_of_different_workloads_are_not_comparable_whatever_the_window_mix))"
 test-group = "compare-game-then-build"
 
+# Item 601 (BC-3668): the relabel worker runs below normal priority, so its tests wait up to 120 s for a state of it
+# (`STATE_WAIT`, relabel_worker_tests.rs), at most twice in a test: 300 s each. The first override that sets a limit
+# counts, so this one stands before those of the live-f10d groups, whose 60 s keep to their other tests.
+[[profile.default.overrides]]
+filter = "package(perfy-collector) & test(/^relabel_worker::tests::/) & not test(/(^|::)slow_/)"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [[profile.default.overrides]]
 filter = '''package(perfy-collector) & (
     test(=ipc::timeline_wire::tests::explain_of_a_second_whose_measurements_were_not_read_is_a_bad_request_the_window_recognises)
@@ -169,8 +176,8 @@ filter = '''package(perfy-collector) & (
 )'''
 test-group = "live-f10d"
 # BC-3451: the 65 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# 65 times their limit: 60 s each (65 min) instead of the default 120 s (130 min). Their longest took 7.5 s in a gate
-# that built the templates (2026-12-21); their waits for the relabel worker give up after 25 s (STATE_WAIT).
+# the sum of their limits: 60 s for 47 of them and 300 s for the 18 of the relabel worker (the override above, whose
+# waits give up after 120 s): 137 min. Their longest took 7.5 s in a gate that built the templates (2026-12-21).
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [[profile.default.overrides]]
