@@ -306,6 +306,47 @@ fn the_hardware_report_of_this_machine_matches_its_golden() {
     golden("hwreport-documents.md", &report(Some(&fake_redactor())));
 }
 
+/// Item 647 (BC-3900): a report made right after the service starts, from a status in the Starting state that lists
+/// no source, copied the Components rows that said the hardware sensors service was not installed, and counted "0
+/// sources listed, all ok"; the rows and the Sources table now say that the status is not known yet.
+#[test]
+fn a_report_of_a_starting_service_says_its_status_is_not_known_yet() {
+    use perfy::cli::hwreport::STATUS_PENDING;
+    let status = StatusReply {
+        state: ServiceState::Starting,
+        sources: Vec::new(),
+        ..status()
+    };
+    let (diagnostics, series, inventory) = (diagnostics(), catalogue(), inventory());
+    let text = render(&HardwareInput {
+        agent_session: perfy::ui::agent_session::AgentSession::Console,
+        status: Ok(&status),
+        diagnostics: Ok(&diagnostics),
+        series: Ok(series.iter().collect()),
+        inventory: Ok(Some(&inventory)),
+        runtimes: None,
+        nvml: None,
+        windows: Ok("10.0.26100".to_owned()),
+        connected: true,
+        generated: Timestamp::from_secs(GENERATED),
+        version: "0.1.0-test",
+        redactor: Some(&fake_redactor()),
+        extras: perfy::cli::hwreport::Extras::none(),
+    });
+    let said = |s: &str| text.contains(s);
+    assert_eq!(
+        (
+            said(STATUS_PENDING),
+            said(NO_STATUS),
+            said("| not known yet |"),
+            said("hardware sensors service is not installed"),
+            said("not in the status"),
+        ),
+        (true, true, true, false, false),
+        "{text}"
+    );
+}
+
 /// DEC-166 (BC-2750): PawnIO switched off by Perfy's safety check is reported as off, once under BIOS and board, not
 /// as missing support of three components; the Sources table says "off" with the broker's detail.
 #[test]

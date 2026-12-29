@@ -193,6 +193,14 @@ pub trait Provider: Send {
     fn description_changed(&mut self) -> bool {
         false
     }
+
+    /// The status of a provider that knows before its first sample that it cannot run ([`Unstarted`]): registration
+    /// gives the source this status instead of `Ok` and does not schedule it, so its first published status is the
+    /// known one (item 647, BC-3901). `None`, the default, for a provider that runs: its status is `Ok` until its
+    /// first sample says otherwise.
+    fn known_status(&self) -> Option<(ReasonCode, String)> {
+        None
+    }
 }
 
 /// Builds a provider, or says why it cannot run on this machine.
@@ -200,9 +208,10 @@ pub type Factory = fn() -> Result<Box<dyn Provider>, ProviderError>;
 
 /// A source whose factory or start failed (SIDE-01): it describes no series and answers every call with the
 /// failure as `Unavailable`, so the source has a status with its reason, as a source that runs and fails does,
-/// instead of being missing from the status list (the window then read it as "not known"). The runtime stops
-/// calling it after its first answer, as any `Unavailable` source: the factory is not retried before the service
-/// restarts (N4-COL-09).
+/// instead of being missing from the status list (the window then read it as "not known"). Registration gives it
+/// that status at once ([`Provider::known_status`], item 647: its first published status was `Ok`, the registration
+/// status of a provider not sampled yet) and the runtime never calls it: the factory is not retried before the
+/// service restarts (N4-COL-09).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unstarted {
     source: String,
@@ -245,6 +254,10 @@ impl Provider for Unstarted {
             reason: self.reason,
             detail: self.detail.clone(),
         })
+    }
+
+    fn known_status(&self) -> Option<(ReasonCode, String)> {
+        Some((self.reason, self.detail.clone()))
     }
 }
 

@@ -1538,6 +1538,36 @@ fn optional_features_not_installed_are_named_as_such_in_both_themes() {
     }
 }
 
+/// Item 647 (BC-3900): right after the service starts, its status has the state Starting and lists no source; the
+/// lines of the broker's sources read "Hardware sensors service not installed" and the others "not reported by this
+/// service". A status in the Starting state, or one that lists no source, now says that the window waits for the
+/// service's status. In both themes.
+#[test]
+fn a_status_sent_while_the_service_starts_waits_for_the_service_in_both_themes() {
+    use perfy::ui::pages::now::WAITING_FOR_STATUS;
+    let empty = |state| StatusReply {
+        state,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: Vec::new(),
+    };
+    for state in [ServiceState::Starting, ServiceState::Running] {
+        for look in [DARK, LIGHT] {
+            let mut h = source_harness(trace_source().with_status(empty(state)), look);
+            tall(&mut h);
+            assert_eq!(
+                [
+                    value_of(&h, RMSDK_LINE),
+                    value_of(&h, "Board temperatures, voltages and fans"),
+                    value_of(&h, "Coolant, pump and fan"),
+                ],
+                [WAITING_FOR_STATUS; 3],
+                "{state:?}"
+            );
+        }
+    }
+}
+
 /// Now's line for the Ryzen Master SDK without another Tctl: the catalogue's list (item 623, A-17 and R-B-21).
 const RMSDK_LINE: &str = "Tctl, PPT, TDC, EDC, the HTC limit and voltages";
 

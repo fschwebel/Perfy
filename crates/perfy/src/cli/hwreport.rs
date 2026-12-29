@@ -440,6 +440,20 @@ fn uptime_text(us: u64) -> String {
     }
 }
 
+/// The summary's sources sentence for a status sent before the service published its sources' statuses
+/// ([`status_pending`], item 647): it lists no source, and the hardware support rows say
+/// [`support::NO_STATUS`].
+pub const STATUS_PENDING: &str =
+    "Not known yet: the service had not sent the status of its sources when this report was made.";
+
+/// Whether the report's status was sent before the service published its sources' statuses
+/// (`source_names::status_pending`, item 647, BC-3900): its missing entries say nothing about any source.
+fn status_pending(input: &HardwareInput<'_>) -> bool {
+    input.status.as_ref().is_ok_and(|s| {
+        crate::ui::source_names::status_pending(s.state, s.sources.len(), input.agent_session)
+    })
+}
+
 fn state_word(state: ServiceState) -> &'static str {
     match state {
         ServiceState::Starting => "starting",
@@ -490,6 +504,7 @@ pub fn render(input: &HardwareInput<'_>) -> String {
     o.line(TITLE);
     o.blank();
     let sources = match status {
+        Some(_) if status_pending(input) => STATUS_PENDING.to_owned(),
         Some(_) => {
             // DEC-167: a source whose device this computer does not have is named apart, not as not ok.
             let mut not_ok: Vec<String> = Vec::new();
@@ -832,6 +847,7 @@ fn source_status(
     md: Md<'_>,
 ) -> String {
     match &row.status {
+        None if status_pending(input) => "not known yet".to_owned(),
         None if input.status.is_ok() => "not in the status".to_owned(),
         None => "not read".to_owned(),
         Some(s) => {

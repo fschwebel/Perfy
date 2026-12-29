@@ -4,9 +4,10 @@
 //! perfy-collect does not depend on perfy-store: the host implements [`SeriesRegistrar`] (with
 //! `perfy_store::writer::Writer::register_group` and `register_series`, before the writer thread is spawned).
 //! A provider whose cadence is not in the group table ([`crate::groups`]), whose `describe()` panics or whose
-//! series the store refuses is kept with an `Unavailable` status and never scheduled. A series id already
-//! claimed by an earlier provider (two providers describing the same series key) is not mapped for the later
-//! one, so that a frame never holds a series twice.
+//! series the store refuses is kept with an `Unavailable` status and never scheduled, as is a provider that knows
+//! before its first sample that it cannot run ([`crate::provider::Provider::known_status`], item 647). A series id
+//! already claimed by an earlier provider (two providers describing the same series key) is not mapped for the
+//! later one, so that a frame never holds a series twice.
 
 use crate::groups::{GroupSpec, group_for_period};
 use crate::provider::{Cadence, Provider};
@@ -149,9 +150,13 @@ pub fn register(
         let source = catch_unwind(AssertUnwindSafe(|| provider.source().to_owned()))
             .unwrap_or_else(|_| String::from("?"));
         let described = catch_unwind(AssertUnwindSafe(|| {
-            (provider.cadence(), provider.describe())
+            (
+                provider.cadence(),
+                provider.describe(),
+                provider.known_status(),
+            )
         }));
-        let (cadence, descs) = match described {
+        let (cadence, descs, known) = match described {
             Ok(d) => d,
             Err(_) => {
                 out.push(RegisteredProvider {
@@ -188,7 +193,11 @@ pub fn register(
                 })?;
         }
         let mut series = Vec::with_capacity(descs.len());
-        let mut status = SourceStatus::Ok;
+        // Item 647: a provider that knows it cannot run starts with that status, not Ok, and is not scheduled.
+        let mut status = match known {
+            Some((reason, detail)) => unavailable(reason, detail),
+            None => SourceStatus::Ok,
+        };
         for (local, desc) in descs.iter().enumerate() {
             match registrar.register_series(desc, group.id) {
                 Ok(id) => {
@@ -409,6 +418,48 @@ pub(crate) mod tests {
         );
         assert!(r.providers().iter().all(|p| !p.schedulable()));
         assert!(r.groups().is_empty());
+    }
+
+    /// Item 647 (BC-3901): an unstarted provider (its factory failed, or the hardware sensors service could not be
+    /// queried) is registered with the status it knows, so the statuses the runtime starts with, which the host
+    /// publishes before any sample, give its reason; they gave Ok until its first sample. A provider that runs
+    /// still starts Ok and scheduled.
+    #[test]
+    fn an_unstarted_provider_starts_with_its_known_status_and_is_not_scheduled() {
+        use crate::assembler::{Assembler, Budgets};
+        use crate::provider::Unstarted;
+        let error = ProviderError::Unavailable {
+            reason: ReasonCode::BrokerNotRunning,
+            detail: "could not be queried: error 5".into(),
+        };
+        let r = register(
+            vec![
+                provider("a", 1, &["cpu.busy"]),
+                Box::new(Unstarted::new("rmsdk", &error)),
+            ],
+            &mut MemRegistrar::default(),
+        )
+        .expect("register");
+        let first: Vec<(String, SourceStatus, bool)> = Assembler::new(&r, 0, 0, Budgets::default())
+            .statuses()
+            .into_iter()
+            .zip(r.providers())
+            .map(|(s, p)| (s.source, s.status, p.schedulable()))
+            .collect();
+        assert_eq!(
+            first,
+            [
+                ("a".to_owned(), SourceStatus::Ok, true),
+                (
+                    "rmsdk".to_owned(),
+                    unavailable(
+                        ReasonCode::BrokerNotRunning,
+                        "could not be queried: error 5".into()
+                    ),
+                    false
+                ),
+            ]
+        );
     }
 
     #[test]

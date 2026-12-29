@@ -33,12 +33,31 @@ pub fn needs_agent(id: &str) -> bool {
     matches!(id, "adlx" | "adl" | "nvml" | "kraken" | "agent")
 }
 
-/// The broker's sources: the service leaves them out of its status only when the service manager says that the
-/// Perfy broker service (the hardware sensors service of the setup) is not installed (`perfy-collector`
-/// `broker_client::service_providers`, SIDE-01; a failed query lists them, item 619); a console host lists them
-/// always with the native source, without `--broker-pipe` as not connected ([`BrokerLink`]); a console host of another
-/// source lists no hardware source ([`Unlisted::NotReadByConsoleHost`]).
+/// The broker's sources: once the service has published the status of its sources, it leaves them out only when
+/// the service manager says that the Perfy broker service (the hardware sensors service of the setup) is not
+/// installed (`perfy-collector` `broker_client::service_providers`, SIDE-01; a failed query lists them, item 619); a
+/// console host lists them always with the native source, without `--broker-pipe` as not connected
+/// ([`BrokerLink`]); a console host of another source lists no hardware source
+/// ([`Unlisted::NotReadByConsoleHost`]). Before that first status, the service's status lists no source
+/// ([`status_pending`], item 647): the missing entries then say nothing about the broker.
 pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
+
+/// Whether a status in the service state `state` that lists `listed` sources was sent before the service published
+/// the status of its sources, for a window in `session` (item 647, BC-3900): the collector's pipe answers from the
+/// moment it is open with the state Starting and no source (`perfy-collector` `ipc::IpcServer::start_readers`),
+/// and its runtime publishes its sources' statuses with the state Running a moment later (`host.rs`). Such a status
+/// says nothing about any source, so the window says that the status is not known yet instead of reading each
+/// missing entry as a source not installed or not reported. A service always lists its native sources once it has
+/// published, so a status that lists none is also not known yet, in any state; a console host started with
+/// `--source none` lists none for good, and its window says so by source ([`Unlisted::NotReadByConsoleHost`]).
+pub fn status_pending(
+    state: perfy_wire::ui::ServiceState,
+    listed: usize,
+    session: AgentSession,
+) -> bool {
+    state == perfy_wire::ui::ServiceState::Starting
+        || (listed == 0 && session != AgentSession::ConsoleHost)
+}
 
 /// Why the service's status has no entry for a source the window knows (T4-UI): the cause is said from what is
 /// known, not from the missing entry alone.
@@ -46,8 +65,8 @@ pub const BROKER_SOURCES: [&str; 2] = ["rmsdk", "pawnio"];
 pub enum Unlisted {
     /// A source of the agent ([`needs_agent`]) while the status says no agent runs in the session.
     NoAgent,
-    /// A broker source ([`BROKER_SOURCES`]): the service manager said that Perfy's hardware sensors service is not
-    /// installed.
+    /// A broker source ([`BROKER_SOURCES`]) in a status that lists the service's sources ([`status_pending`] is
+    /// false): the service manager said that Perfy's hardware sensors service is not installed.
     BrokerNotInstalled,
     /// A broker source on a console host's window (`AgentSession::ConsoleHost`, item 619): a console host of this
     /// build lists both with the native source, so a missing entry means one started with another source
@@ -59,7 +78,8 @@ pub enum Unlisted {
 }
 
 /// Why the status lists no entry for `id`, with `no_agent_in_session` from the same status, for a window in
-/// `session` (a console host's window: `AgentSession::ConsoleHost`).
+/// `session` (a console host's window: `AgentSession::ConsoleHost`). Asked only of a status that lists the
+/// service's sources: a status sent before ([`status_pending`]) is not known yet, for every source.
 pub fn unlisted(
     id: &str,
     no_agent_in_session: bool,
@@ -1225,6 +1245,28 @@ mod tests {
                 assert!(!text.contains("not installed"), "{text}");
             }
         }
+    }
+
+    /// Item 647 (BC-3900): a status in the Starting state, or one that lists no source, was sent before the service
+    /// published its sources' statuses, in every session; a console host's window keeps an empty list of a running
+    /// host (started with `--source none`) as known, and a status that lists sources in another state is known.
+    #[test]
+    fn a_status_before_the_sources_are_published_is_pending() {
+        use crate::ui::agent_session::AgentSession;
+        use perfy_wire::ui::ServiceState::{Running, Starting, Stopping};
+        assert_eq!(
+            [
+                status_pending(Starting, 0, AgentSession::Console),
+                status_pending(Starting, 3, AgentSession::Other),
+                status_pending(Starting, 0, AgentSession::ConsoleHost),
+                status_pending(Running, 0, AgentSession::Console),
+                status_pending(Stopping, 0, AgentSession::Other),
+                status_pending(Running, 0, AgentSession::ConsoleHost),
+                status_pending(Running, 3, AgentSession::Console),
+                status_pending(Stopping, 3, AgentSession::Console),
+            ],
+            [true, true, true, true, true, false, false, false]
+        );
     }
 
     /// Item 619 review (BC-3786): on a console host's window a missing broker entry is a console host of another

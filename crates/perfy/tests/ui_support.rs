@@ -351,6 +351,46 @@ fn without_the_hardware_broker_the_rows_say_it_is_not_installed_in_both_themes()
     }
 }
 
+/// Item 647 (BC-3900): right after the service starts, its pipe answers before its runtime publishes the status of
+/// its sources, with the state Starting and no source. The CPU and Board rows read that status as the hardware
+/// sensors service not installed, with a remedy that needs an administrator. A status in the Starting state, or one
+/// that lists no source, is now not known yet on every row, as before the first status. In both themes.
+#[test]
+fn a_status_sent_while_the_service_starts_is_not_known_yet_on_every_row_in_both_themes() {
+    use perfy::ui::support::NO_STATUS;
+    use perfy_wire::ui::ServiceState;
+    let mut listed = this_machine();
+    let mut starting_with_sources = status_with(&mut listed, &[]);
+    starting_with_sources.state = ServiceState::Starting;
+    let empty = |state| StatusReply {
+        state,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: Vec::new(),
+    };
+    for status in [
+        empty(ServiceState::Starting),
+        empty(ServiceState::Running),
+        starting_with_sources,
+    ] {
+        for look in [DARK, LIGHT] {
+            let h = on_components(this_machine().with_status(status.clone()), look);
+            let rows: Vec<(String, Vec<String>)> = [Component::Cpu, Component::Board]
+                .into_iter()
+                .map(|c| (value_of(&h, &state_name(c)), lines(&h, c)))
+                .collect();
+            let expected = ("Not checked".to_owned(), vec![NO_STATUS.to_owned()]);
+            assert_eq!(
+                rows,
+                [expected.clone(), expected],
+                "{:?} with {} sources",
+                status.state,
+                status.sources.len()
+            );
+        }
+    }
+}
+
 /// Item 619 (R-B-05): the lines of an optional part that is not installed (the hardware sensors service on Board
 /// sensors, Frame timing's PresentMon) said "Modify for Perfy in Settings > Apps adds it.", a page that disables
 /// Change components for a standard account (DEC-194 item 10). They now give About's Change components, and each

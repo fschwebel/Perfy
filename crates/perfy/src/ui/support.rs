@@ -42,7 +42,8 @@ pub const NO_BATTERY: &str = "This computer has no battery.";
 /// The text of a component that needs the inventory while the service has sent none.
 pub const NO_INVENTORY: &str = "Not known yet: the service has not sent an inventory.";
 
-/// The text of every component before the first status.
+/// The text of every component before the first status, and while the status was sent before the service published
+/// its sources' statuses (`source_names::status_pending`, item 647: right after the service starts).
 pub const NO_STATUS: &str = "Not known yet: waiting for the service's status.";
 
 /// A component of the card, in its order.
@@ -328,6 +329,9 @@ pub fn connected_nets(model: &crate::ui::model::Model) -> Option<BTreeSet<String
 pub struct Input {
     /// The merged status of each source (`pages::sensors::merged_sources`); `None` before the first status.
     pub statuses: Option<BTreeMap<String, SourceStatus>>,
+    /// The service's state in the same status; `None` before the first status. With the number of sources listed,
+    /// it tells a status sent before the service published its sources' statuses ([`Input::known_statuses`]).
+    pub service_state: Option<perfy_wire::ui::ServiceState>,
     /// (metric, source) of every series of the catalogue.
     pub series: BTreeSet<(String, String)>,
     /// The inventory facts; `None` while the service has sent none.
@@ -359,6 +363,7 @@ impl Input {
                     .map(|e| (e.source.as_str().to_owned(), e.status))
                     .collect()
             }),
+            service_state: status.map(|s| s.state),
             series: series.into_iter().collect(),
             facts: inventory.map(crate::ui::facts::from_snapshot),
             connected_nets: None,
@@ -391,6 +396,17 @@ impl Input {
             }
         }
         self
+    }
+
+    /// The status of each source when the service has published them: `None` before the first status, and for a
+    /// status sent before the service published its sources' statuses (`source_names::status_pending`, item 647),
+    /// whose missing entries say nothing about any source.
+    pub fn known_statuses(&self) -> Option<&BTreeMap<String, SourceStatus>> {
+        self.statuses.as_ref().filter(|s| {
+            !self.service_state.is_some_and(|state| {
+                source_names::status_pending(state, s.len(), self.agent_session)
+            })
+        })
     }
 
     /// The value of fact `key`, trimmed, `None` when absent or blank ([`crate::ui::facts::fact`]).
@@ -558,11 +574,13 @@ pub const BROKER_FOR_RMSDK: &str = concat!(
      runs, ",
     readings_follow!()
 );
-/// The sentence of a broker source the status does not list: the service leaves them out only when the service
-/// manager says that the broker service is not installed, and a console host of this build lists them always
-/// (`source_names::BROKER_SOURCES`, item 619). The setup shows its hardware sensors box when PawnIO is installed,
-/// or AMD's SDK on an AMD CPU (`PERFY_SENSORS_FOUND`, installer/perfy.wxs), so the box can show while this line's
-/// own prerequisite is missing; and it configures the service for PawnIO only when PawnIO is there
+/// The sentence of a broker source the status does not list: once the service has published its sources' statuses,
+/// it leaves them out only when the service manager says that the broker service is not installed, and a console
+/// host of this build lists them always (`source_names::BROKER_SOURCES`, item 619); a status sent before that first
+/// publication lists no source and gives [`NO_STATUS`] instead (`source_names::status_pending`, item 647). The
+/// setup shows its hardware sensors box when PawnIO is installed, or AMD's SDK on an AMD CPU (`PERFY_SENSORS_FOUND`,
+/// installer/perfy.wxs), so the box can show while this line's own prerequisite is missing; and it configures the
+/// service for PawnIO only when PawnIO is there
 /// (`SetPerfyPawnioDefault`; PawnIO installed later needs the box unticked and ticked again, docs/install.md section
 /// 4). Each sentence therefore asks for its own prerequisite first. The Ryzen Master SDK's rows are those of an AMD
 /// CPU only.
@@ -639,7 +657,7 @@ fn classify(session: AgentSession, source: &str, reason: ReasonCode) -> Got {
 
 /// What `source` gives for the series `wants` accepts.
 fn got(input: &Input, source: &str, wants: &dyn Fn(&str) -> bool) -> Got {
-    let Some(statuses) = &input.statuses else {
+    let Some(statuses) = input.known_statuses() else {
         return Got::NotNow(NO_STATUS.to_owned());
     };
     let Some(status) = statuses.get(source) else {
@@ -975,7 +993,7 @@ fn tctl_elsewhere(input: &Input) -> bool {
 
 fn assess_one(input: &Input, component: Component) -> Row {
     let mut b = Builder::new(input, component);
-    if input.statuses.is_none() {
+    if input.known_statuses().is_none() {
         b.line("status", LineKind::NotNow, NO_STATUS.to_owned());
         return b.finish();
     }
@@ -2052,6 +2070,7 @@ mod tests {
         statuses.insert("battery".to_owned(), unavailable(ReasonCode::NotPresent));
         Input {
             statuses: Some(statuses),
+            service_state: Some(perfy_wire::ui::ServiceState::Running),
             series: series(&THIS_MACHINE_SERIES),
             facts: Some(facts(&THIS_MACHINE_FACTS)),
             connected_nets: None,
@@ -2083,6 +2102,7 @@ mod tests {
         );
         Input {
             statuses: Some(statuses),
+            service_state: Some(perfy_wire::ui::ServiceState::Running),
             series: series(&[
                 ("cpu.busy", "pdh-cpu"),
                 ("proc.count", "nt-proc"),
@@ -2141,6 +2161,7 @@ mod tests {
         }
         Input {
             statuses: Some(statuses),
+            service_state: Some(perfy_wire::ui::ServiceState::Running),
             series: series(&[
                 ("cpu.busy", "pdh-cpu"),
                 ("proc.count", "nt-proc"),

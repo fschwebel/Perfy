@@ -1137,7 +1137,20 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   type or field is added ([security-architecture.md](security-architecture.md) §4).
 - The collector, as client, applies §4: owner `S-1-5-18` and server PID equal to the `PerfyBroker` service PID. A
   squatted broker pipe is refused (V3, M4 test). While the broker is absent or stopped, broker-backed providers report
-  `Unavailable{BrokerNotRunning}`. The collector makes no broker connection before it has read its settings file
+  `Unavailable{BrokerNotRunning}`. Four cases give the broker's sources (`rmsdk`, `pawnio`) no connection, each with
+  its own form in the UI pipe's status (`broker_client::service_providers`, `console_without_pipe`; item 619):
+  - the service, when the service manager says that the hardware sensors service is not installed: no entry for
+    either source;
+  - the service, when that query fails: both listed as `Unavailable{BrokerNotRunning}`, with a detail that starts
+    with "the hardware sensors service could not be queried" and gives Windows' error;
+  - a console host started without `--broker-pipe`: both listed as `Unavailable{DisabledByConfig}` with the detail
+    `BROKER_NOT_CONNECTED`;
+  - a console host started with a `--source` other than `native`: no entry, as for every hardware source.
+
+  An unstarted source gets this status at registration, so the first published status already gives it (item 647).
+  Before the host's first publication, the UI pipe's status has the state `Starting` and lists no source (§6): the
+  window then says that the status is not known yet, never that the service is not installed
+  (`source_names::status_pending`, item 647). The collector makes no broker connection before it has read its settings file
   (S6-L1) nor while recording is stopped (#88, `broker_client.rs`, `RecordingSwitch`): it drops its connection at a
   stop, so the broker idles its helpers 60 s later, and connects again at once at a start (§6.3).
 - Ryzen Master records arrive at most once per second ([sensors.md](sensors.md) §3.4).

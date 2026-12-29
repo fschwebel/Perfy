@@ -496,8 +496,12 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
 - The data directory gets an owner-only DACL (current user and SYSTEM), built by the same code as the production
   descriptors.
 - Never registers services, Run values, scheduled tasks or event sources.
-- Broker-backed providers report `Unavailable{BrokerNotRunning}`; providers that need privileges report their reason
-  code.
+- Broker-backed providers report `Unavailable{BrokerNotRunning}` while a connected broker is absent or stopped;
+  providers that need privileges report their reason code. The broker's sources have four absent cases
+  ([ipc.md](ipc.md) §8, item 619): the service lists neither when the service manager says that the hardware sensors
+  service is not installed, and both as `Unavailable{BrokerNotRunning}` "could not be queried" when that query fails;
+  a console host lists both as `Unavailable{DisabledByConfig}` with `BROKER_NOT_CONNECTED` when started without
+  `--broker-pipe`, and neither when started with a `--source` other than `native`.
 - Lifecycle test commands arrive on stdin (`suspend`, `resume`, `preshutdown`, `session-change`); they are never
   exposed on a pipe. Under the SCM the service's controls send the same commands to the same host code (§3.1.1).
   `reload` reads `<data-dir>\config.toml` again, as PARAMCHANGE does

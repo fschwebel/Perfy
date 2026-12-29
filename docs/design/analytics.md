@@ -1468,10 +1468,13 @@ before it runs as a service (AGENTS.md §6).
         sensors service was not installed, or Perfy was not connected to it; Components says its current state". The
         collector writes their series whenever the service is installed, running or not, so the cause is a service
         not installed (or, rarely, a connection thread that did not start or a service query that failed, or a
-        console host started without `--broker-pipe` or with another source than native), never a stopped one. About, Sources leaves the broker's
-        sources out when the service manager says that the service is not installed, and Components then says that
-        it is not and what installing it adds; a failed query and that console host list them with their own reason
-        (item 619).
+        console host started without `--broker-pipe` or with another source than native), never a stopped one. The
+        broker's sources have four absent cases in the service's status ([ipc.md](ipc.md) §8, item 619): the service
+        leaves them out when the service manager says that the service is not installed, and Components then says
+        that it is not and what installing it adds; a failed query lists them as `BrokerNotRunning` "could not be
+        queried"; a console host without `--broker-pipe` lists them as `DisabledByConfig` with
+        `BROKER_NOT_CONNECTED`; a console host of another source than native leaves them out. A status sent before
+        the service's first publication lists no source and is not known yet (item 647).
     - A 1 s sample counts at its second; a slower group's sample counts at each second the classifier uses it
       (`[tick + period, tick + 3·period)`, §3.1), so SATA SMART, read every 600 s, is named exactly while the
       readings in use over the 300 s gave none. The seconds the recompute does not read (a process block, a block of

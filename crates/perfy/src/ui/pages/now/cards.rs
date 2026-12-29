@@ -163,11 +163,16 @@ pub const NEEDS_AGENT: &str = "Needs the Perfy agent";
 /// not installed (Components says what installing it adds).
 pub const FRAME_TIMING_NOT_INSTALLED: &str = "Frame timing is not installed";
 
-/// What a line of a broker source says when the status does not list it: the service lists the broker's sources
-/// unless the service manager says that the broker service is not installed, and a console host of this build lists
-/// them always with the native source (`source_names::BROKER_SOURCES`, item 619; another source:
-/// `source_names::Unlisted::NotReadByConsoleHost`).
+/// What a line of a broker source says when the status does not list it: once the service has published its
+/// sources' statuses, it lists the broker's sources unless the service manager says that the broker service is not
+/// installed, and a console host of this build lists them always with the native source
+/// (`source_names::BROKER_SOURCES`, item 619; another source: `source_names::Unlisted::NotReadByConsoleHost`). Before
+/// that first publication, every line says [`WAITING_FOR_STATUS`] (item 647).
 pub const BROKER_NOT_INSTALLED: &str = "Hardware sensors service not installed";
+
+/// What a line says before the first status, and while the status was sent before the service published its
+/// sources' statuses (`source_names::status_pending`, item 647: right after the service starts).
+pub const WAITING_FOR_STATUS: &str = "waiting for the service's status";
 
 /// What the cooler line says while a listed Kraken has sent no status report (Perfy does not ask for one).
 pub const KRAKEN_NO_REPORT: &str = "no status report from the cooler yet";
@@ -312,7 +317,14 @@ pub fn absence_reason(model: &Model, source: &str) -> String {
         return NEEDS_AGENT.to_owned();
     }
     match model.source_status(source) {
-        None if model.status.is_none() => "waiting for the service's status".to_owned(),
+        // Item 647 (BC-3900): a status sent before the service published its sources' statuses says nothing about
+        // any source; its missing entries read as the broker not installed.
+        None if model.status.as_ref().is_none_or(|s| {
+            crate::ui::source_names::status_pending(s.state, s.sources.len(), model.agent_session)
+        }) =>
+        {
+            WAITING_FOR_STATUS.to_owned()
+        }
         // T4-UI: the cause of a missing entry from what is known (`source_names::unlisted`).
         None => {
             let name = crate::ui::source_names::display_name(source);
