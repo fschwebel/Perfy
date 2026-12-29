@@ -754,7 +754,8 @@ fn moved_label_chunks_at_another_groups_moved_ticks_row_leave_the_label_ticks_kn
 /// `MAX_MOVED_BLOCKS` + 1 starting in a block whose every label chunk was moved leave it without a known tick (the
 /// label series' listings, read whole, hold no label ticks row), and the label group's own ticks row moved makes its
 /// ticks unknown. A bounded read of the moved ticks rows of every group, cut at its bound, would have taken the first
-/// block as of unknown ticks.
+/// block as of unknown ticks. This pins the answers; the full read that the existence test replaced gives the same
+/// answers, and the next test pins its cost.
 #[test]
 fn many_moved_ticks_rows_of_other_groups_leave_the_label_block_ticks_known() {
     let store = LabelStore::build("moved-runs-646-other-groups");
@@ -777,6 +778,35 @@ fn many_moved_ticks_rows_of_other_groups_leave_the_label_block_ticks_known() {
             crate::timeline::BlockTicks::None,
             crate::timeline::BlockTicks::Unreadable
         )
+    );
+}
+
+/// Item 646 (review 646-tests-1, BC-3893): the ticks of a label block in which 10^5 moved ticks rows of another group
+/// start, each with a reason of 240 characters, are read gaining less than 8 MiB of private bytes
+/// (`advice_measure_tests::peak_private_bytes`; nextest runs the test in a process of its own): the test of a moved
+/// ticks row holds none of those rows. Measured on 2026-12-29 (test profile, two runs each): 0.36 and 0.47 MB, and 34.6
+/// and 37.6 MB with the full read that it replaced (`view.quarantined(Origin::RawTicks, ..)` tested for emptiness).
+#[test]
+fn the_moved_ticks_rows_of_other_groups_are_not_held_by_a_label_block_read() {
+    let store = LabelStore::build("moved-runs-646-existence-memory");
+    let block = (T0 + DAY + 12 * H, T0 + DAY + 16 * H);
+    let conn = open(&store.db, Access::ReadWrite).expect("open");
+    conn.execute(
+        "WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k < 99999) \
+         INSERT INTO quarantine (ts, origin, origin_id, reason, data, sample_group, series, block_end) \
+         SELECT ?1 + k, 'raw_ticks', k, printf('%.*c', 240, 'x'), x'', ?2, NULL, ?3 FROM n",
+        (block.0 * US, i64::from(G.0), block.1 * US),
+    )
+    .expect("moved rows");
+    drop(conn);
+    let (view, series) = (store.view(), store.series());
+    let (ticks, gained) = crate::advice_measure_tests::peak_private_bytes(|| {
+        crate::timeline::block_ticks(&view, &series, (block.0 * US, block.1 * US))
+    });
+    assert_eq!(
+        (ticks, gained < 8 << 20),
+        (Ok(crate::timeline::BlockTicks::None), true),
+        "+{gained} bytes of private bytes"
     );
 }
 

@@ -336,10 +336,14 @@ pub(crate) enum BlockTicks {
     /// Item 646, residual (finding timeline-4): a block whose chunk of every label series failed to decode, or was
     /// moved to quarantine, before its day's first daily job is counted by no numeric rollup of the label series (the
     /// job rolls the day up before the writer moves the rows it met). Once the raw retention has deleted its day, it
-    /// gives `None`, and its minutes read as Not recorded instead of Not read. Such a block is not taken as of unknown
-    /// ticks: here it cannot be told from a moved block whose day's rollups are gone, for which `None` is the answer
-    /// (`advice_reads_tests::a_moved_label_block_without_raw_rows_or_rollups_has_no_not_read_span`), and only a damaged
-    /// store makes the chunk of every label series of a block fail.
+    /// gives `None`, and its minutes read as Not recorded instead of Not read. It could be told apart in most cases:
+    /// its day still holds rollup rows of a label series (those of the day's other blocks; [`day_buckets`] sees them)
+    /// with no bucket in the block, and the label series' listings of moved blocks name its chunks, whereas a moved
+    /// block whose day's rollups are gone, for which `None` is the answer
+    /// (`advice_reads_tests::a_moved_label_block_without_raw_rows_or_rollups_has_no_not_read_span`), finds no rollup
+    /// row; the two match only when every label block of the day failed before the job. It is left as it is (review
+    /// 646-tests-2): the test would add one listing per label series to every such block read from the rollups, and
+    /// only a damaged store makes the chunk of every label series of a block fail.
     None,
 }
 
