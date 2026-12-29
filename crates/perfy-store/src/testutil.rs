@@ -1283,6 +1283,77 @@ fn flip_bits(
     true
 }
 
+/// A stored row number of a table: a row's own, or a key of a page above the leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowNumber {
+    /// Its place in the file and its length (a varint).
+    pub at: usize,
+    pub len: usize,
+    pub number: i64,
+    /// The leaf page it lies on, counted from the first (a key above the leaves: the page it leads to).
+    pub leaf: usize,
+    pub interior: bool,
+}
+
+/// Security review stage-1 (BC-3746): every row number of the table `table` in the closed store at `path`, in stored
+/// order; its log is checkpointed first.
+pub fn row_numbers(path: &Path, table: &str) -> Vec<RowNumber> {
+    fn walk(file: &[u8], size: usize, page: u32, leaf: &mut usize, out: &mut Vec<RowNumber>) {
+        let base = (page as usize - 1) * size;
+        let interior = match file[base] {
+            0x05 => true,
+            0x0D => false,
+            kind => panic!("b-tree page type {kind}"),
+        };
+        let u32_at =
+            |at: usize| u32::from_be_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]]);
+        let cells = usize::from(u16::from_be_bytes([file[base + 3], file[base + 4]]));
+        let pointers = base + if interior { 12 } else { 8 };
+        for c in 0..cells {
+            let at = pointers + 2 * c;
+            let cell = base + usize::from(u16::from_be_bytes([file[at], file[at + 1]]));
+            let key = if interior {
+                walk(file, size, u32_at(cell), leaf, out);
+                cell + 4
+            } else {
+                cell + varint(file, cell).1
+            };
+            let (number, len) = varint(file, key);
+            out.push(RowNumber {
+                at: key,
+                len,
+                number: number as i64,
+                leaf: if interior { *leaf - 1 } else { *leaf },
+                interior,
+            });
+        }
+        if interior {
+            walk(file, size, u32_at(base + 8), leaf, out);
+        } else {
+            *leaf += 1;
+        }
+    }
+    let (file, size, root) = file_and_root(path, table);
+    let mut out = Vec::new();
+    walk(&file, size, root, &mut 0, &mut out);
+    out
+}
+
+/// Replaces the row number `n` ([`row_numbers`]) by `number`, which must have as many bytes.
+pub fn set_row_number(path: &Path, n: &RowNumber, number: i64) {
+    let mut file = std::fs::read(path).expect("read");
+    for k in 0..n.len {
+        let more = if k + 1 < n.len { 0x80 } else { 0 };
+        file[n.at + k] = more | (number >> (7 * (n.len - 1 - k)) & 0x7F) as u8;
+    }
+    assert_eq!(
+        varint(&file, n.at),
+        (number as u64, n.len),
+        "the same length"
+    );
+    std::fs::write(path, &file).expect("write");
+}
+
 /// The bytes of the closed store at `path` after a checkpoint of its log, its page size and the root page of `btree`.
 fn file_and_root(path: &Path, btree: &str) -> (Vec<u8>, usize, u32) {
     let root: u32 = if btree == "sqlite_schema" {

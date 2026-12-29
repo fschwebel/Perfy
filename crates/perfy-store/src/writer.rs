@@ -58,74 +58,78 @@ use crate::procs::{self, ProcBlockError, ProcTick, ProcTicks};
 use crate::quarantine::{self, CorruptRow, Moved, Origin};
 use crate::seal::{self, SealError, block_span_us, block_start, encode_block_from, insert_block};
 use crate::stage::{self, StageError, encode_stage};
+use crate::stage_rows::{self, StageData};
 use perfy_model::frame::{GroupFrame, GroupId, SampleFlags};
 use perfy_model::identity::{SeriesDesc, SeriesId};
 use perfy_model::process::ProcessSection;
 use perfy_model::time::Timestamp;
 use perfy_model::units::Resolution;
-use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-/// A stage row as [`Writer::replay_stage`] reads it: its start and blob, or the time and the reason of its quarantine
-/// row.
-type StageRead = Result<(i64, held::Blob), (i64, String)>;
+/// The most stage rows one start moves to quarantine; the others stay in the table until the next start. Each is
+/// held as its number and its reason, a short text: under 1 MiB in all.
+pub(crate) const REFUSED_MAX: usize = 4_096;
 
-/// A stage row's blob while the writer's start replays it (item 541). Tests count the bytes of such blobs alive at
-/// once on the thread, to show that the start holds one row at a time; a build without tests keeps the bytes only.
-mod held {
-    pub(super) struct Blob(Vec<u8>);
+/// Past this number the last stage row is given another one ([`Writer::replay_stage`]). At one row every 5 s the
+/// writer's own numbers do not reach it.
+const STAGE_NUMBER_MAX: i64 = i64::MAX >> 1;
 
-    impl Blob {
-        pub(super) fn new(bytes: Vec<u8>) -> Self {
-            #[cfg(test)]
-            count::add(bytes.len());
-            Self(bytes)
-        }
+/// A stage row that does not replay, with the numbers stored before and after its own.
+struct Refused {
+    row: CorruptRow,
+    before: Option<i64>,
+    after: Option<i64>,
+}
 
-        pub(super) fn bytes(&self) -> &[u8] {
-            &self.0
+/// The stage rows a start could neither replay nor move to quarantine: how many, and the first one's number and
+/// reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StageLeft {
+    rows: u64,
+    first: Option<(i64, String)>,
+}
+
+impl StageLeft {
+    fn add(&mut self, id: i64, reason: &str) {
+        self.rows = self.rows.saturating_add(1);
+        self.first.get_or_insert_with(|| (id, reason.to_owned()));
+    }
+}
+
+impl fmt::Display for StageLeft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} row(s) of the samples not yet sealed do not read, because the store file is damaged: their samples \
+             (about 5 s each) are missing from the history and the rows stay in the file; every other row was \
+             restored",
+            self.rows
+        )?;
+        match &self.first {
+            Some((id, reason)) => write!(f, " (first: stage row {id}: {reason})"),
+            None => Ok(()),
         }
     }
+}
 
-    #[cfg(test)]
-    impl Drop for Blob {
-        fn drop(&mut self) {
-            count::remove(self.0.len());
-        }
+/// Adds stage row `id`, which holds each group of `last` up to its tick, to `rows`. A damaged file can hold two rows
+/// of one number: the entry then covers both, so that a seal deletes neither before every group of both is sealed.
+fn note_stage_row(
+    rows: &mut BTreeMap<i64, Vec<(GroupId, Timestamp)>>,
+    id: i64,
+    last: Vec<(GroupId, Timestamp)>,
+) {
+    let entry = rows.entry(id).or_default();
+    if entry.is_empty() {
+        *entry = last;
+        return;
     }
-
-    /// The bytes of the blobs alive on this thread now, and the most there were at once since [`reset`].
-    #[cfg(test)]
-    pub(crate) mod count {
-        use std::cell::Cell;
-
-        thread_local! {
-            static ALIVE: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
-        }
-
-        pub(super) fn add(bytes: usize) {
-            ALIVE.with(|c| {
-                let (now, peak) = c.get();
-                let now = now.saturating_add(bytes);
-                c.set((now, peak.max(now)));
-            });
-        }
-
-        pub(super) fn remove(bytes: usize) {
-            ALIVE.with(|c| {
-                let (now, peak) = c.get();
-                c.set((now.saturating_sub(bytes), peak));
-            });
-        }
-
-        pub(crate) fn reset() {
-            ALIVE.with(|c| c.set((0, 0)));
-        }
-
-        pub(crate) fn peak() -> usize {
-            ALIVE.with(|c| c.get().1)
+    for (group, tick) in last {
+        match entry.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, t)) => *t = tick.max(*t),
+            None => entry.push((group, tick)),
         }
     }
 }
@@ -357,6 +361,8 @@ pub struct Writer {
     groups: BTreeMap<GroupId, GroupMeta>,
     /// Committed stage rows: row id, then the last tick of each group the row holds.
     stage_rows: BTreeMap<i64, Vec<(GroupId, Timestamp)>>,
+    /// What the start left in `stage` ([`Writer::stage_rows_left`]).
+    stage_left: StageLeft,
     /// Frames refused because their tick was not after the group's last stored tick.
     refused: u64,
     /// Groups refusing ticks since a backward clock step (one event per group and step).
@@ -418,6 +424,7 @@ impl Writer {
             policy,
             groups: BTreeMap::new(),
             stage_rows: BTreeMap::new(),
+            stage_left: StageLeft::default(),
             refused: 0,
             stepping: BTreeSet::new(),
             pending_events: Vec::new(),
@@ -903,7 +910,7 @@ impl Writer {
             self.failures = 0;
         }
         if let Some(id) = row {
-            self.stage_rows.insert(id, last_ticks(&groups));
+            note_stage_row(&mut self.stage_rows, id, last_ticks(&groups));
             self.block.mark_staged();
             self.stage_commits = self.stage_commits.saturating_add(1);
             Ok(samples)
@@ -1019,25 +1026,45 @@ impl Writer {
             .map(|(id, _)| *id)
             .collect();
         self.roll_back_left_open();
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        for b in &blocks {
-            insert_block(&tx, b)?;
-        }
-        let instances = self.procs.write_spans(&tx, &proc_spans)?;
-        for p in &proc_blocks {
-            seal::insert_procs(&tx, p)?;
-        }
-        catalogue::extend_spans(&tx, &spans)?;
-        seal::set_sealed_until(&tx, group, limit)?;
-        failpoint::hit(failpoint::SEAL_BEFORE_DELETE);
-        {
-            let mut delete = tx.prepare("DELETE FROM stage WHERE id = ?1")?;
-            for id in &covered {
-                delete.execute([id])?;
+        // `None`: the delete of a covered stage row met a damaged page of `stage`; nothing was stored.
+        let write = |delete_covered: bool| -> Result<Option<_>, WriterError> {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            for b in &blocks {
+                insert_block(&tx, b)?;
             }
-        }
-        tx.commit()?;
+            let instances = self.procs.write_spans(&tx, &proc_spans)?;
+            for p in &proc_blocks {
+                seal::insert_procs(&tx, p)?;
+            }
+            catalogue::extend_spans(&tx, &spans)?;
+            seal::set_sealed_until(&tx, group, limit)?;
+            failpoint::hit(failpoint::SEAL_BEFORE_DELETE);
+            if delete_covered {
+                let mut delete = tx.prepare("DELETE FROM stage WHERE id = ?1")?;
+                for id in &covered {
+                    match delete.execute([id]) {
+                        Ok(_) => {}
+                        Err(e) if stage_rows::is_damage(&e) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(Some(instances))
+        };
+        // Security review stage-1: one damaged row number can make the delete of its neighbours fail (SQLite then
+        // refuses every write of the transaction), and every seal failed until the service lost its samples. The block
+        // is now sealed without the deletes: the covered rows, whose ticks lie before the marks, restore nothing at
+        // the next start, and a seal after it tries their deletes again.
+        let written = match write(true)? {
+            Some(instances) => Some(instances),
+            None => write(false)?,
+        };
         failpoint::hit(failpoint::SEAL_AFTER_COMMIT);
+        let Some(instances) = written else {
+            return Ok(0);
+        };
         self.left.append(&instances.left);
         self.procs.committed(instances);
         self.sealed += blocks.len() as u64;
@@ -1143,67 +1170,133 @@ impl Writer {
         Ok(w)
     }
 
-    /// Replays the stage rows into the open block in id order, one row at a time: each statement reads the next
-    /// row after the last one replayed, so that the start holds the largest stage blob and not their sum (item 541,
-    /// BC-3327: a stage row has no size cap, since its encoder's limits allow a blob above SQLite's value limit, so
-    /// a damaged or tampered table could make the start hold every row whole). A row that does not replay is moved
-    /// to quarantine and the replay goes on.
+    /// Replays the stage rows into the open block, one row at a time in stored order ([`stage_rows::for_each`]), so
+    /// that the start holds the largest stage blob and not their sum (item 541, BC-3327: a stage row has no size cap,
+    /// since its encoder's limits allow a blob above SQLite's value limit, so a damaged or tampered table could make
+    /// the start hold every row whole). A row that does not replay is moved to quarantine once every row was read.
+    ///
+    /// Security review stage-1 (BC-3746): each row was read by a search for the next number after the last one, so one
+    /// damaged row number made the start skip sound rows or quarantine rows it had replayed, and could keep it going
+    /// round for ever. Now each row is read once, and a refused row stays in the table when its move could cost a sound
+    /// one: when a replayed row has the same number, which the move would take instead, or when the number does not
+    /// fit between its neighbours' ([`stage_rows::number_fits`]).
     fn replay_stage(&mut self) -> Result<(), WriterError> {
-        // The first row has its own statement: `id > i64::MIN` would leave out a row numbered `i64::MIN`.
-        let mut first = self
-            .conn
-            .prepare("SELECT id, t0, data, t1 FROM stage ORDER BY id LIMIT 1")?;
-        let mut next = self
-            .conn
-            .prepare("SELECT id, t0, data, t1 FROM stage WHERE id > ?1 ORDER BY id LIMIT 1")?;
-        // Item 635 (BC-3804, BC-3426): `t0` and `data` through their types, where `get::<i64>` and `get::<Vec<u8>>`
-        // failed the start on a `t0` that is not an integer or on data that is no blob (one flipped bit of a serial
-        // type: integer to real, blob to text), so the service did not start. Such a row is moved to quarantine as a
-        // row that does not replay is. Its time is `t1` when `t0` is not an integer (a flipped `t0` reads as a real
-        // of about 1e-308), else 0.
-        let read = |r: &rusqlite::Row| -> rusqlite::Result<(i64, StageRead)> {
-            let id: i64 = r.get(0)?;
-            let data = match (r.get_ref(1)?, r.get_ref(2)?) {
-                (ValueRef::Integer(t0), ValueRef::Blob(b)) => Ok((t0, held::Blob::new(b.to_vec()))),
-                (ValueRef::Integer(t0), _) => Err((t0, "data that is no blob".to_owned())),
-                _ => Err((
-                    crate::typed::integer_at(r, 3)?.unwrap_or(0),
-                    "a start that is not an integer".to_owned(),
-                )),
+        let mut refused: Vec<Refused> = Vec::new();
+        // Whether the last row given is the last one in `refused`, whose next number is then to come.
+        let mut open_end = false;
+        let mut left = StageLeft::default();
+        // The last row's number, and the one before it.
+        let mut numbers: (Option<i64>, Option<i64>) = (None, None);
+        let (block, groups, stage_rows) = (&mut self.block, &self.groups, &mut self.stage_rows);
+        stage_rows::for_each(&self.conn, None, |row| {
+            if std::mem::take(&mut open_end)
+                && let Some(r) = refused.last_mut()
+            {
+                r.after = Some(row.id);
+            }
+            let before = numbers.0;
+            numbers = (Some(row.id), before);
+            // Item 635 (BC-3804, BC-3426): `t0` and `data` through their types, where `get::<i64>` and
+            // `get::<Vec<u8>>` failed the start on a `t0` that is not an integer or on data that is no blob (one
+            // flipped bit of a serial type: integer to real, blob to text), so the service did not start.
+            let replayed = match row.data {
+                StageData::Unreadable(why) => {
+                    // It cannot be copied, and its delete would free the overflow pages that the damaged cell names,
+                    // which may be another table's.
+                    left.add(row.id, &why);
+                    return;
+                }
+                _ if row.t0.is_none() => Err("a start that is not an integer".to_owned()),
+                StageData::NoBlob => Err("data that is no blob".to_owned()),
+                StageData::Blob(blob) => {
+                    let _held = crate::capped::Held::new(blob.len());
+                    block.replay_stage_row(blob, |g| groups.get(&g).map(|m| m.sealed_until))
+                }
             };
-            Ok((id, data))
-        };
-        let mut after: Option<i64> = None;
-        loop {
-            let row = match after {
-                None => first.query_row([], read),
-                Some(after) => next.query_row([after], read),
-            };
-            let Some((id, data)) = row.optional()? else {
-                return Ok(());
-            };
-            after = Some(id);
-            let groups = &self.groups;
-            let replayed = data.and_then(|(t0, blob)| {
-                self.block
-                    .replay_stage_row(blob.bytes(), |g| groups.get(&g).map(|m| m.sealed_until))
-                    .map_err(|reason| (t0, reason))
-            });
             match replayed {
-                Ok(last) => {
-                    self.stage_rows.insert(id, last);
+                Ok(last) => note_stage_row(stage_rows, row.id, last),
+                Err(reason) if refused.len() < REFUSED_MAX => {
+                    refused.push(Refused {
+                        row: CorruptRow {
+                            origin: Origin::Stage,
+                            id: row.id,
+                            ts: Timestamp::from_micros(row.time),
+                            reason,
+                        },
+                        before,
+                        after: None,
+                    });
+                    open_end = true;
                 }
-                Err((t0, reason)) => {
-                    let row = CorruptRow {
-                        origin: Origin::Stage,
-                        id,
-                        ts: Timestamp::from_micros(t0),
-                        reason,
-                    };
-                    quarantine::move_row(&self.conn, &row)?;
-                }
+                Err(reason) => left.add(row.id, &reason),
+            }
+        })?;
+        for Refused { row, before, after } in &refused {
+            if self.stage_rows.contains_key(&row.id)
+                || !stage_rows::number_fits(*before, row.id, *after)
+            {
+                left.add(row.id, &row.reason);
+                continue;
+            }
+            match quarantine::move_row(&self.conn, row) {
+                Ok(_) => {}
+                Err(e) if stage_rows::is_damage(&e) => left.add(row.id, &row.reason),
+                Err(e) => return Err(e.into()),
             }
         }
+        if let (Some(last), before) = numbers {
+            self.renumber_last_stage_row(last, before)?;
+        }
+        self.stage_left = left;
+        Ok(())
+    }
+
+    /// Gives the last stage row the number after the one before it when its own, `last`, is past
+    /// [`STAGE_NUMBER_MAX`], which only a damaged or tampered file holds. SQLite numbers a new row one past the last
+    /// row, and at random once that one is `i64::MAX`: the rows staged from then on would lie in no order of time, and
+    /// the next start would refuse most of them.
+    fn renumber_last_stage_row(
+        &mut self,
+        last: i64,
+        before: Option<i64>,
+    ) -> Result<(), WriterError> {
+        let next = before.map_or(1, |b| b.saturating_add(1));
+        // A row that did not replay stays as it is (`stage_rows::number_fits`).
+        if last <= STAGE_NUMBER_MAX
+            || next > STAGE_NUMBER_MAX
+            || !self.stage_rows.contains_key(&last)
+        {
+            return Ok(());
+        }
+        let changed = (|| -> rusqlite::Result<usize> {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            // OR IGNORE: the number may be another row's in a table with more than one damaged number.
+            let changed = tx.execute(
+                "UPDATE OR IGNORE stage SET id = ?1 WHERE id = ?2",
+                (next, last),
+            )?;
+            // Readers' shared open blocks, which name rows by number, are rebuilt (R8-F02).
+            bump_epoch(&tx)?;
+            tx.commit()?;
+            Ok(changed)
+        })();
+        match changed {
+            Ok(0) => {}
+            Ok(_) => {
+                if let Some(row) = self.stage_rows.remove(&last) {
+                    note_stage_row(&mut self.stage_rows, next, row);
+                }
+            }
+            Err(e) if stage_rows::is_damage(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    /// The stage rows that the start could neither replay nor move to quarantine, as a log line (`None`: none).
+    pub fn stage_rows_left(&self) -> Option<String> {
+        (self.stage_left.rows > 0).then(|| self.stage_left.to_string())
     }
 
     /// Moves rows that a reader found corrupt (sealed ticks or chunks) to the quarantine table; returns

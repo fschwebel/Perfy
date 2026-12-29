@@ -391,6 +391,9 @@ pub fn run_with(
         .map_err(|e| format!("cannot open the database: {e}"))?;
     let mut writer = Writer::resume(conn, StagePolicy::default())
         .map_err(|e| format!("cannot resume the writer: {e}"))?;
+    if let Some(left) = writer.stage_rows_left() {
+        log.warn("store", &left);
+    }
     // The pipe comes first: a taken name stops the host before the runtime or the writer thread runs.
     let pipe = layout
         .pipe

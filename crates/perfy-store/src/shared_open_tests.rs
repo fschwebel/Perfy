@@ -568,9 +568,11 @@ fn a_rebuild_replays_the_row_numbered_with_the_smallest_id() {
     );
 }
 
-/// A stage row that does not replay is counted as a rebuild counts it, and the result is not kept.
+/// A stage row that does not replay is counted as a rebuild counts it, in the version of the request that met it and
+/// in those extended from it. The writer's start can leave such a row in the table for good, and a version was not
+/// kept with one: every later request replayed the whole stage. Past [`SKIPPED_MAX`] such rows it still is not kept.
 #[test]
-fn a_row_that_does_not_replay_is_counted_and_not_kept() {
+fn rows_that_do_not_replay_are_counted_in_the_versions_kept() {
     let dir = TestDir::new("shared-open-skip");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
@@ -581,28 +583,51 @@ fn a_row_that_does_not_replay_is_counted_and_not_kept() {
     w.stage().expect("stage");
     let shared = SharedOpenBlock::new();
     agree(&shared, &snapshot(&db)).expect("first");
-    w.connection()
-        .execute(
-            "INSERT INTO stage (t0, t1, data) VALUES (?1, ?1, ?2)",
-            (BASE + HOUR, vec![0xffu8; 12]),
-        )
-        .expect("insert a broken row");
+    let break_rows = |w: &Writer, rows: usize| {
+        for _ in 0..rows {
+            w.connection()
+                .execute(
+                    "INSERT INTO stage (t0, t1, data) VALUES (?1, ?1, ?2)",
+                    (BASE + HOUR, vec![0xffu8; 12]),
+                )
+                .expect("insert a broken row");
+        }
+    };
+    break_rows(&w, 1);
+    agree(&shared, &snapshot(&db)).expect("with a broken row");
+    w.accept(&frame(
+        G1,
+        BASE + SECOND,
+        &[(s, Some(2.0), SampleFlags::NONE)],
+    ))
+    .expect("accept");
+    w.stage().expect("stage");
     let conn = snapshot(&db);
-    agree(&shared, &conn).expect("with a broken row");
-    assert_eq!(shared.read(&conn).expect("read").skipped(), 1);
-    assert_eq!(shared.stats().not_kept, 2);
+    agree(&shared, &conn).expect("with a row after it");
+    let kept = (
+        shared.read(&conn).expect("read").skipped(),
+        shared.stats().rebuilt,
+        shared.stats().not_kept,
+    );
+    break_rows(&w, SKIPPED_MAX);
+    let conn = snapshot(&db);
+    agree(&shared, &conn).expect("with too many broken rows");
     assert_eq!(
-        shared.current().expect("version").last_id,
-        Some(1),
-        "the version before the broken row stays current"
+        (
+            kept,
+            shared.read(&conn).expect("read").skipped(),
+            shared.stats().not_kept
+        ),
+        ((1, 1, 0), SKIPPED_MAX + 1, 2)
     );
 }
 
 /// Within one read transaction no stage row is numbered above the snapshot's largest id. On a connection without
-/// one, the replay can see a row committed after the snapshot's own reads: it is counted as skipped and the result
-/// is not kept, so that no version names a largest id below a row it holds.
+/// one, the replay can see a row committed after the snapshot's own reads: the result is not kept, so that no version
+/// names a largest id below a row it holds. The row itself is replayed (security review stage-1): in a read
+/// transaction, a number above the snapshot's largest is a damaged one, and the row is as sound as the others.
 #[test]
-fn a_row_committed_after_the_snapshots_reads_is_skipped_and_not_kept() {
+fn a_row_committed_after_the_snapshots_reads_is_replayed_and_not_kept() {
     let dir = TestDir::new("shared-open-after-snapshot");
     let db = dir.join("perfy.db");
     let (mut w, series) = fixture(dir.path(), StagePolicy::default());
@@ -629,7 +654,7 @@ fn a_row_committed_after_the_snapshots_reads_is_skipped_and_not_kept() {
             Arc::ptr_eq(&shared.current().expect("version"), &current),
             shared.stats().not_kept
         ),
-        (Some(2), 1, true, 1)
+        (Some(2), 0, true, 1)
     );
 }
 

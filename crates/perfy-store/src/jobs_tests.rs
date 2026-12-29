@@ -2086,3 +2086,73 @@ fn an_intact_chunk_whose_ticks_entry_is_damaged_is_not_moved() {
     );
     assert_eq!((moved, stored), (Ok(0), 1));
 }
+
+/// Security review stage-1's class (BC-3746): one flipped bit in one row number of the `series` table, so that a series
+/// row has the number of another series. The rollups of a day took the series in batches, each by a search for the
+/// numbers from the last one on: the series up to a number far above the others got no rollup of the day, which was
+/// then done, or the same batch came back in every pass. Every series that a search by its number still finds now has
+/// its rollups, and the day is done in one pass. (Where the damage hides another series from the search by its number,
+/// the read of that series fails, as before.)
+#[test]
+fn one_damaged_series_number_leaves_no_other_series_without_its_rollups() {
+    use crate::testutil::{RowNumber, row_numbers, set_row_number};
+    let dir = TestDir::new("jobs-series-number");
+    {
+        let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+        no_flush(&w);
+        let g1 = GroupId(1);
+        let mut ids = series[&g1].clone();
+        for i in 0..100 {
+            let d = desc(&format!("many.s{i}"), 1.0);
+            ids.push(w.register_series(&d, g1, ts(BASE)).expect("series"));
+        }
+        for i in 0..3 {
+            let samples: Vec<_> = ids
+                .iter()
+                .map(|s| (*s, Some(1.0), SampleFlags::NONE))
+                .collect();
+            let f = crate::testutil::frame(g1, BASE + i * SECOND, &samples);
+            w.accept(&f).expect("accept");
+        }
+        w.seal_due(ts(BASE + DAY)).expect("seal");
+    }
+    let numbers: Vec<RowNumber> = row_numbers(&dir.join("perfy.db"), "series")
+        .into_iter()
+        .filter(|n| !n.interior)
+        .collect();
+    let policy = JobPolicy {
+        rollup_batch: 2,
+        ..JobPolicy::default()
+    };
+    let mut wrong = Vec::new();
+    let mut cases = 0;
+    for n in numbers.iter().filter(|n| n.number > 9).step_by(3) {
+        for bit in 0..6 {
+            let to = n.number ^ (1 << bit);
+            // The number of another series with samples: the damaged row is then in a batch.
+            if !(10..=109).contains(&to) {
+                continue;
+            }
+            let copy = TestDir::new("jobs-series-number-case");
+            let path = copy.join("perfy.db");
+            std::fs::copy(dir.join("perfy.db"), &path).expect("copy");
+            set_row_number(&path, n, to);
+            let conn = open(&path, Access::ReadWrite).expect("open");
+            crate::testutil::no_flush_conn(&conn);
+            let found = |id: i64| {
+                conn.query_row("SELECT 1 FROM series WHERE id = ?1", [id], |_| Ok(()))
+                    .is_ok()
+            };
+            if !(10..=109).all(|id| id == n.number || found(id)) {
+                continue;
+            }
+            cases += 1;
+            let report = run_daily(&conn, ts(BASE + DAY + HOUR), &policy);
+            let rolled = count(&conn, "SELECT count(DISTINCT series) FROM rollup");
+            if rolled != 102 || !report.is_ok_and(|r| !r.pending && r.series_days == 102) {
+                wrong.push((n.number, to, rolled));
+            }
+        }
+    }
+    assert_eq!((wrong, cases > 30), (Vec::new(), true), "{cases} cases");
+}

@@ -501,21 +501,23 @@ pub fn vacuum(conn: &Connection, now: Timestamp, policy: &JobPolicy, report: &mu
     }
 }
 
-/// The series with at least one chunk in `[day, day + 1 day)`, from id `next` on, at most `limit`.
-fn series_batch(
-    conn: &Connection,
-    day: Timestamp,
-    next: i64,
-    limit: usize,
-) -> rusqlite::Result<Vec<SeriesId>> {
+/// The series with at least one chunk in `[day, day + 1 day)`, in id order: one walk of the `series` table, whose
+/// rows' numbers may be out of order in a damaged file (BC-3746). Each batch of a day used to search for the numbers
+/// from the last one on: with one damaged number, the search left out series, whose rollups of the day were never
+/// written, or went back to series already done, in every daily run.
+fn series_of_day(conn: &Connection, day: Timestamp) -> rusqlite::Result<BTreeSet<SeriesId>> {
     let mut st = conn.prepare(
-        "SELECT s.id FROM series s WHERE s.id >= ?1 AND EXISTS (SELECT 1 FROM raw_chunk c \
-         WHERE c.series = s.id AND c.block_start >= ?2 AND c.block_start < ?3) ORDER BY s.id LIMIT ?4",
+        "SELECT s.id FROM series s WHERE EXISTS (SELECT 1 FROM raw_chunk c \
+         WHERE c.series = s.id AND c.block_start >= ?1 AND c.block_start < ?2) ORDER BY s.id",
     )?;
-    st.query_map(
-        (next, day.micros(), day.micros() + DAY_US, limit as i64),
-        |r| r.get(0).map(SeriesId),
-    )?
+    let ids = st.query_map((day.micros(), day.micros() + DAY_US), |r| {
+        r.get::<_, i64>(0)
+    })?;
+    ids.filter_map(|id| match id {
+        // A number past the range of an id is a damaged one, and names no chunk's series.
+        Ok(id) => u32::try_from(id).ok().map(|id| Ok(SeriesId(id))),
+        Err(e) => Some(Err(e)),
+    })
     .collect()
 }
 
@@ -589,6 +591,7 @@ fn roll_up(
 ) -> Result<bool, JobError> {
     let today = day_start(now);
     let batch = policy.rollup_batch.max(1);
+    let mut of_day: Option<(Timestamp, BTreeSet<SeriesId>)> = None;
     loop {
         let day = match mark(conn, ROLLUP_KEY)? {
             Some(day) => day,
@@ -604,7 +607,17 @@ fn roll_up(
             return Ok(false);
         }
         let next = mark(conn, ROLLUP_CURSOR_KEY)?.map_or(0, Timestamp::micros);
-        let series = series_batch(conn, day, next, batch)?;
+        let all = match of_day.take() {
+            Some((d, all)) if d == day => all,
+            _ => series_of_day(conn, day)?,
+        };
+        let series: Vec<SeriesId> = all
+            .iter()
+            .copied()
+            .filter(|s| i64::from(s.0) >= next)
+            .take(batch)
+            .collect();
+        of_day = Some((day, all));
         let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         if let Some(last) = series.last() {
             for s in &series {

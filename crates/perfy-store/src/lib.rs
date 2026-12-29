@@ -56,6 +56,7 @@ pub mod sealed_days;
 pub mod sealed_label_days;
 pub mod shared_open;
 pub mod stage;
+pub(crate) mod stage_rows;
 pub mod stats;
 pub mod system_event;
 #[cfg(test)]

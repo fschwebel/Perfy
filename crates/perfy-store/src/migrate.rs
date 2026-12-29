@@ -44,8 +44,8 @@ use crate::rollup::{self, rollup_data};
 use crate::stage::{self, decode_stage, encode_stage};
 use crate::ticks::{decode_ticks, encode_ticks, ticks_data};
 use perfy_model::time::Timestamp;
-use rusqlite::Connection;
-use std::collections::BTreeMap;
+use rusqlite::{Connection, OptionalExtension};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -644,6 +644,39 @@ pub fn migrate(path: &Path) -> Result<Report, MigrateError> {
     Ok(report)
 }
 
+/// The numbers of the next rows of `table` after the row `after` (`None`: from the first row), at most `limit`, in
+/// increasing order.
+///
+/// BC-3746: each number lies after `after`, and the caller goes on after the last one, so the scan of a table ends. The
+/// numbers stored in a damaged file may be out of order: with one flipped bit, the search went back to the same rows
+/// for ever when a batch ended at that row, or left out the rows up to a number far above the others. A number at or
+/// before `after` is passed over here, and one more row than the limit is read, of which the largest number is left
+/// for a later batch. A row that the search itself misses keeps its older blob, which every reader decodes.
+fn next_ids(
+    conn: &Connection,
+    table: &str,
+    after: Option<i64>,
+    limit: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    // A table not started is read without a bound: `id > i64::MIN` would leave out a row numbered `i64::MIN` (BC-3320).
+    let bound = if after.is_some() { "WHERE id > ?1" } else { "" };
+    let mut st = conn.prepare(&format!("SELECT id FROM {table} {bound} ORDER BY id"))?;
+    let mut rows = match after {
+        Some(after) => st.query([after])?,
+        None => st.query([])?,
+    };
+    let mut ids = BTreeSet::new();
+    while ids.len() <= limit
+        && let Some(r) = rows.next()?
+    {
+        let id: i64 = r.get(0)?;
+        if after.is_none_or(|a| id > a) {
+            ids.insert(id);
+        }
+    }
+    Ok(ids.into_iter().take(limit).collect())
+}
+
 /// One bounded pass of the blob rewrite on a connection of this build's schema (the writer's, in its
 /// maintenance passes, R2-F02; or [`migrate`]'s): rewrites the older blobs from `cursor` on, within `budget`,
 /// adding to `report`, and moves `cursor` past the rows it scanned. Returns true once every table is done: the
@@ -666,23 +699,8 @@ pub fn rewrite_pass(
         let limit = BATCH.min(budget.rows.saturating_sub(scanned)).max(1);
         // The ids of the batch first, then one row at a time: its blob is read, written again and dropped before
         // the next one is read (P-F19 of the 0.2.4 audit: a batch of 256 process blocks held every blob and its
-        // new encoding at once, 250 to 370 MB). A table not started is read without a bound: `id > i64::MIN`
-        // would leave out a row numbered `i64::MIN` (BC-3320).
-        let batch: Vec<i64> = match cursor.last_id {
-            Some(last_id) => {
-                let mut st = conn.prepare(&format!(
-                    "SELECT id FROM {table} WHERE id > ?1 ORDER BY id LIMIT ?2"
-                ))?;
-                st.query_map((last_id, limit as i64), |r| r.get(0))?
-                    .collect::<Result<_, _>>()?
-            }
-            None => {
-                let mut st =
-                    conn.prepare(&format!("SELECT id FROM {table} ORDER BY id LIMIT ?1"))?;
-                st.query_map([limit as i64], |r| r.get(0))?
-                    .collect::<Result<_, _>>()?
-            }
-        };
+        // new encoding at once, 250 to 370 MB).
+        let batch = next_ids(conn, table, cursor.last_id, limit)?;
         if batch.is_empty() {
             *cursor = Cursor {
                 kind: cursor.kind.saturating_add(1),
@@ -704,10 +722,13 @@ pub fn rewrite_pass(
             let mut write =
                 conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2"))?;
             for id in &batch {
-                // Item 518 (BC-3327): a blob longer than its kind's cap is refused unread: it does not decode.
-                let reencoded = match read.query_row([id], |r| blob.read(r))? {
-                    Err(refused) => Err(refused.to_string()),
-                    Ok(bytes) => {
+                // Item 518 (BC-3327): a blob longer than its kind's cap is refused unread: it does not decode. A row
+                // that the search by its number does not find (`None`: a damaged number near it or its own) keeps its
+                // older blob, which every reader decodes.
+                let reencoded = match read.query_row([id], |r| blob.read(r)).optional()? {
+                    None => Ok(None),
+                    Some(Err(refused)) => Err(refused.to_string()),
+                    Some(Ok(bytes)) => {
                         if let Some(version) =
                             blob.version_of(&bytes).filter(|v| *v > blob.newest())
                         {

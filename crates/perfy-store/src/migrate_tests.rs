@@ -1379,3 +1379,63 @@ fn a_long_job_state_name_is_not_read_when_the_saved_position_is_cleared() {
         (8 * 1024 * 1024, Ok(()), vec![12, 13, 14])
     );
 }
+
+/// Security review stage-1's class (BC-3746): one flipped bit in one row number of a table. The rewrite reads the rows
+/// in batches, each by a search for the numbers after the last one: with a batch that ended at the damaged row, the
+/// search went back to the same rows for ever (the service then rewrote its position at every maintenance pass, and
+/// `perfy-collector migrate` did not end), or left out the rows up to a number far above the others. A row that the
+/// search by its number did not find failed the pass at every start. The rewrite now ends whatever the batch size, and
+/// every row that a search by its number finds is rewritten.
+#[test]
+fn one_damaged_row_number_neither_stops_nor_shortens_the_blob_rewrite() {
+    use crate::testutil::{RowNumber, row_numbers, set_row_number};
+    let dir = TestDir::new("migrate-number");
+    // Numbers of two bytes.
+    let ids: Vec<i64> = (200..300).collect();
+    let path = store_with_numbered_older_blocks(&dir, &ids);
+    let numbers: Vec<RowNumber> = row_numbers(&path, "proc_block")
+        .into_iter()
+        .filter(|n| !n.interior)
+        .collect();
+    let first = numbers.iter().position(|n| n.leaf == 1).expect("two pages");
+    let mut wrong = Vec::new();
+    for at in [first - 1, first, first + 1] {
+        let n = &numbers[at];
+        for to in [n.number - 1, n.number + 1, n.number ^ 64, 129, 16_000] {
+            for rows in [1, 2, 7, usize::MAX] {
+                let copy = TestDir::new("migrate-number-case");
+                let path = copy.join("perfy.db");
+                std::fs::copy(dir.join("perfy.db"), &path).expect("copy");
+                set_row_number(&path, n, to);
+                let conn = db::open(&path, Access::ReadWrite).expect("open");
+                crate::testutil::no_flush_conn(&conn);
+                let mut cursor = Cursor::START;
+                let budget = Budget {
+                    rows,
+                    time: Duration::MAX,
+                };
+                // Two passes a row and one a table are more than the rewrite needs.
+                let passes = 2 * ids.len() + Blob::ALL.len();
+                let done = (0..passes).any(|_| {
+                    rewrite_pass(&conn, &mut cursor, budget, &mut Report::default()).expect("pass")
+                });
+                drop(conn);
+                let found = |id: i64| {
+                    db::open(&path, Access::ReadOnly)
+                        .expect("open")
+                        .query_row("SELECT 1 FROM proc_block WHERE id = ?1", [id], |_| Ok(()))
+                        .is_ok()
+                };
+                let older = block_versions(&path)
+                    .into_iter()
+                    .filter(|(id, v)| *v != Some(Blob::Processes.current()) && *id != to)
+                    .filter(|(id, _)| found(*id))
+                    .count();
+                if !done || older > 0 {
+                    wrong.push((n.number, to, rows, done, older));
+                }
+            }
+        }
+    }
+    assert_eq!(wrong, []);
+}

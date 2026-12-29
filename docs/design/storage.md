@@ -425,9 +425,24 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
    mark (`compact`). Failpoint `compact.before_commit`. The raw reader looks up blocks from the UTC day of the
    range start, so day blocks and 4 h blocks read alike.
 5. **Startup**: stage rows are replayed into the open block, then any overdue block is sealed. Every committed sample is
-   present exactly once. The replay reads one stage row at a time, each by the next id after the last one replayed
-   (`Writer::replay_stage`), so the start holds the largest stage blob and not their sum (item 541); a row that does
-   not replay is moved to quarantine and the replay goes on.
+   present exactly once. The replay reads one stage row at a time (`Writer::replay_stage`), so the start holds the
+   largest stage blob and not their sum (item 541); a row that does not replay is moved to quarantine once every row
+   was read, at most 4 096 rows a start. The rows are read by one walk of the table, in stored order
+   (`stage_rows::for_each`), never by a search for the next id: with one flipped bit in one row number, such a search
+   skipped sound rows (the next seal then raised the mark past their samples), quarantined rows it had already
+   replayed, or did not end (security review stage-1, BC-3746). `stage_rows::tests` flips every bit of row numbers and
+   runs a start, a crash, a second start, a seal and the readers over each: no other row is lost.
+   - A number whose varint becomes a byte longer or shorter also shifts the row's own columns. The row then does not
+     decode, or its columns do not read at all (SQLITE_CORRUPT); the walk passes it by its place, at most 64 such rows.
+   - Such a row stays in the table, as does a refused row whose number a replayed row also has: the delete of a cell of
+     a wrong size overwrites a byte of the cell beside it, and a move by number could take the sound row. A refused row
+     is moved only when its number fits between its neighbours' (`stage_rows::number_fits`). The start logs the rows it
+     leaves (`Writer::stage_rows_left`), the readers count them as skipped, and the next start tries again.
+   - A seal whose delete of the covered stage rows meets a damaged page stores its block without the deletes: those
+     rows lie before the marks, so they restore nothing at the next start. Before, every later seal failed.
+   - A last row numbered past 2^62 gets the number after the row before it, since SQLite numbers the rows inserted after
+     a row numbered 2^63 - 1 at random, in no order of time.
+   - Not covered: a page of the `stage` tree that does not read. The walk cannot pass it, and the start fails.
 
 - Process sections (M1b.20, `Writer::accept_with_processes`): the writer thread keeps a section queued with
   `FrameSender::send_processes` until the next frame, which must have the same group and tick. Its rows are bounded
@@ -659,9 +674,9 @@ the complete format. Timestamps are INTEGER microseconds UTC; blobs live only in
   blob usefully below SQLite's limit (a stage blob may hold 1 024 groups of 65 536 ticks with their process ticks,
   more than 10^9 bytes; a process block of 2^20 ticks and 2^22 rows of 64-bit values reaches about 0.41 GB at version
   3, and more in the per-instance columns of version 2). Both are residuals of
-  [threat-model.md](../security/threat-model.md) TM-91. The writer's start reads the stage rows one at a time (item
-  541), so it holds the largest row and not the sum of the rows; the readers' open blocks
-  (`reader::open_block_from_stage`, `shared_open::extend`) and the migration still read each row whole.
+  [threat-model.md](../security/threat-model.md) TM-91. The writer's start and the readers' open blocks
+  (`reader::open_block_from_stage`, `shared_open::extend`) read the stage rows one at a time (item 541), so they hold
+  the largest row and not the sum of the rows; they and the migration still read each row whole.
 
   Cost, measured on 2026-12-21 (release build; in-process A/B of the raw reader's statement against the bare columns,
   12 alternated rounds a run, three runs a measurement, each started once the processor load was below 20 % between
@@ -1105,7 +1120,9 @@ Resolution = max(sensor LSB, analysis step):
 - Implementation of the daily job (M1b.3, `jobs.rs`, `Writer::run_daily`): `jobs::is_due` is true from 00:05 UTC once
   per UTC day (mark `daily`). The writer first seals every block that ended before the current one, so the completed
   days are final; the job then rolls up each UTC day before the current one that has raw data and is not yet rolled up,
-  in transactions of 32 series (`JobPolicy::rollup_batch`), each committed with the cursor `rollup/next_series`; a
+  in transactions of 32 series (`JobPolicy::rollup_batch`), each committed with the cursor `rollup/next_series`; the
+  series of a day are listed once, by one walk of the `series` table (`jobs::series_of_day`: a search per batch from the
+  cursor on left out series, or came back to the same batch at every pass, with one damaged row number, BC-3746); a
   finished day moves the mark `rollup` to the next day with raw data. Day compaction follows (§6 step 4). Retention then
   deletes raw ticks and chunks of days before both the 30-day cutoff and the `rollup` mark, one day per transaction
   (mark `retention/raw`), and L1 rollups older than 365 days and before the day the rollup works on, one day per
@@ -1548,7 +1565,8 @@ Resolution = max(sensor LSB, analysis step):
   `perfy-collector` `ipc::kept_reads`, [overhead.md](../dev/overhead.md) §4.5).
   A reader on another connection rebuilds the writer's open block from the committed stage rows with
   `reader::open_block_from_stage` (M1b.11; the replay code of `Writer::resume`, `OpenBlock::replay_stage_row`,
-  without writing; rows that cannot be replayed are counted, and the writer quarantines them at its next start),
+  without writing, over the same walk of the stage table, §4; rows that cannot be replayed are counted, and the writer
+  quarantines them at its next start, or leaves them when it cannot, §4 step 5),
   so it sees everything up to the last stage commit. `reader::latest` returns the latest sample of a series that
   is valid or flagged without a scan: from the open block if it holds one, else at `series.last_ts`.
 - Read handle (M1b.12, `view.rs`): `StoreView` owns a read-only connection and answers catalogue, statistics,
@@ -1726,7 +1744,9 @@ Resolution = max(sensor LSB, analysis step):
   plus the decode of one row), and not while the disk is full; a STOP is read between passes. A pass reads the
   ids of a batch and then one row at a time: its blob is read, written again and dropped before the next row is
   read, inside the batch's transaction, which the first change opens (P-F19 of the 0.2.4 audit, 2026-11-15: a
-  batch of 256 process blocks held every blob and its new encoding at once, 250 to 370 MB). When a pass reaches
+  batch of 256 process blocks held every blob and its new encoding at once, 250 to 370 MB). The ids of a batch are
+  taken in increasing order after the last one done (`migrate::next_ids`), so the rewrite ends whatever row numbers a
+  damaged file holds (BC-3746); a row that a search by its number does not find keeps its older blob. When a pass reaches
   the end of every table it sets the `job_state` mark `migrate/blob_versions` to this build's blob versions, so
   later starts do not scan again; until then each committed batch saves its position (`migrate/rewrite_target`
   and `migrate/rewrite_at/<table>.<column>`, removed at the end), so a restart goes on from there instead of the

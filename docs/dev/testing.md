@@ -491,12 +491,16 @@ Rules per tier:
   fixtures.
 - **Rows held by a read** (items 541 and 543, BC-3496): the bound tests of the store's reads
   (`sealed_read_memory_tests`, `writer::full_tests::the_start_holds_one_stage_blob_at_a_time`) read the peak of the
-  bytes that the read's own code declares as held (`capped::Held`, `writer::held`, counted per thread in test builds
+  bytes that the read's own code declares as held (`capped::Held`, counted per thread in test builds
   only), not what is allocated: a read that keeps rows without declaring them passes. A counting global allocator
   is not used, as it needs `unsafe` (`GlobalAlloc`), which perfy-store forbids (AGENTS.md section 7). So a change to
   a read of stored blobs declares what it keeps through `Held` (a copy as it is made, before it is allocated where
   the copy is bounded, as `label_rollup::RowsCopy` does), and the review of such a change checks that every row or
   copy the read keeps is declared.
+
+- **Damaged row numbers** (BC-3746): `testutil::row_numbers` lists the places of a table's row numbers in a closed
+  store's file, leaves and the pages above them, and `set_row_number` or a flipped bit changes one, as a disk does. A
+  read that goes on from the last number it read is tested over such a file: it ends, and it reads the other rows.
 
 ## 7. Console host and end-to-end tests
 

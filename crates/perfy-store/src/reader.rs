@@ -20,6 +20,7 @@ use crate::kept_blocks::{DecodedBlocks, KeptColumn, KeptTicks};
 use crate::open_block::{OpenBlock, SeriesInfo};
 use crate::quarantine::{CorruptRow, Origin};
 use crate::seal::{self, BLOCK_DAY_US, block_start};
+use crate::stage_rows::StageData;
 use crate::ticks::{TicksError, decode_ticks, ticks_data};
 use perfy_model::frame::{GroupId, SampleFlags};
 use perfy_model::identity::SeriesId;
@@ -595,23 +596,20 @@ pub fn open_block_from_stage(conn: &Connection) -> Result<StageReplay, ReadError
         };
         marks.insert(group, seal::sealed_until(conn, group)?);
     }
-    let mut st = conn.prepare("SELECT data FROM stage ORDER BY id")?;
-    let mut rows = st.query([])?;
-    while let Some(row) = rows.next()? {
+    let StageReplay { block, skipped } = &mut replay;
+    crate::stage_rows::for_each(conn, None, |row| {
         // Item 635 (BC-3426): data that is no blob is a row that does not replay (the writer moves it to quarantine
         // at its next start), where `get::<Vec<u8>>` failed every rebuild of the open block until then.
-        let rusqlite::types::ValueRef::Blob(blob) = row.get_ref(0)? else {
-            replay.skipped += 1;
-            continue;
+        let replayed = match row.data {
+            StageData::Blob(blob) => block
+                .replay_stage_row(blob, |g| marks.get(&g).copied())
+                .is_ok(),
+            StageData::NoBlob | StageData::Unreadable(_) => false,
         };
-        if replay
-            .block
-            .replay_stage_row(blob, |g| marks.get(&g).copied())
-            .is_err()
-        {
-            replay.skipped += 1;
+        if !replayed {
+            *skipped += 1;
         }
-    }
+    })?;
     Ok(replay)
 }
 

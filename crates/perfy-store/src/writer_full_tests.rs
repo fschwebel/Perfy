@@ -301,10 +301,10 @@ fn the_start_holds_one_stage_blob_at_a_time() {
         }
         (rows, damaged)
     };
-    super::held::count::reset();
+    crate::capped::held::reset();
     let (w, _) = fixture(dir.path(), StagePolicy::default());
     no_flush(&w);
-    let peak = super::held::count::peak();
+    let peak = crate::capped::held::peak();
     assert_eq!(
         peak, DAMAGED as usize,
         "the largest stage blob, not their sum"
@@ -323,11 +323,11 @@ fn the_start_holds_one_stage_blob_at_a_time() {
     assert_eq!(stored(&w), expected, "the good rows are replayed");
 }
 
-/// Item 541: the read of the next row after the last one replayed does not skip the first row when its id is the
-/// lowest possible (a tampered table can number a row so): that row is read, found damaged and moved to quarantine
-/// before the others.
+/// Item 541: the start does not skip the first row when its id is the lowest possible (a tampered table can number a
+/// row so): that row is read and found damaged, and the others are replayed. It stays in the table: its number does
+/// not fit its neighbour's (`stage_rows::number_fits`).
 #[test]
-fn a_stage_row_numbered_i64_min_is_replayed_first() {
+fn a_stage_row_numbered_i64_min_is_read() {
     let dir = TestDir::new("stage-min-id");
     let mut rng = Rng::new(42);
     let mut oracle = Oracle::default();
@@ -346,8 +346,8 @@ fn a_stage_row_numbered_i64_min_is_replayed_first() {
     }
     let (w, _) = fixture(dir.path(), StagePolicy::default());
     no_flush(&w);
-    let moved: Vec<(String, i64)> = quarantined(&w).into_iter().map(|q| (q.0, q.1)).collect();
-    assert_eq!(moved, vec![("stage".to_owned(), i64::MIN)]);
+    let left = w.stage_rows_left().unwrap_or_default();
+    assert!(left.contains(&format!("stage row {}", i64::MIN)), "{left}");
     assert_eq!(stored(&w), oracle.data, "the other rows are replayed");
 }
 
