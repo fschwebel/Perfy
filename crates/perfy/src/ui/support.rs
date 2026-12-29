@@ -185,6 +185,10 @@ pub struct Row {
     /// The sources its rule asked, in the order asked, each once: what Components lists under "What Perfy reads"
     /// (DEC-212). Not part of the hardware report.
     pub sources: Vec<String>,
+    /// Why a Not checked component cannot be judged now, in one short line for its closed row on Components (item 623,
+    /// R-B-15): "Not read now: the Perfy agent is not running in this session.". Made with the line of [`Row::lines`]
+    /// that says it in full; `None` in every other state, and when no line says why.
+    pub why_not_checked: Option<String>,
 }
 
 /// The card: one row per [`Component::ALL`].
@@ -733,6 +737,24 @@ fn item(key: &str, what: impl Into<String>) -> Item<'_> {
     }
 }
 
+/// The cause `why` of `source` after "Not read now: " (item 623, R-B-15): its first sentence, with the source's name
+/// where it says "It" (the row's name stands above, so "It" would read as the component), and with its first letter in
+/// lower case unless it starts with a name. The line of the open row holds `why` whole.
+fn short_cause(source: &str, why: &str) -> String {
+    let first = why.split_inclusive(". ").next().unwrap_or(why).trim_end();
+    if let Some(rest) = first.strip_prefix("It ") {
+        return format!("{} {rest}", source_names::component(source));
+    }
+    let word = first.split(' ').next().unwrap_or_default();
+    if matches!(word, "A" | "Another" | "No" | "The" | "This") {
+        let mut chars = first.chars();
+        return chars.next().map_or_else(String::new, |c| {
+            c.to_lowercase().chain(chars).collect::<String>()
+        });
+    }
+    first.to_owned()
+}
+
 /// One component's lines and state while its rule runs.
 struct Builder<'a> {
     input: &'a Input,
@@ -743,6 +765,13 @@ struct Builder<'a> {
     delivered: bool,
     absent: bool,
     not_supported: bool,
+    /// Whether a source of the rule gives readings now, so that another's passing state leaves the component read in
+    /// part.
+    read: bool,
+    /// The first passing state's cause and the first source an older service does not report, for
+    /// [`Row::why_not_checked`].
+    passing: Option<String>,
+    unlisted: Option<String>,
 }
 
 /// The component a source mainly reads, where an off source's line says why (the others name it in short).
@@ -772,6 +801,25 @@ impl<'a> Builder<'a> {
             delivered: false,
             absent: false,
             not_supported: false,
+            read: false,
+            passing: None,
+            unlisted: None,
+        }
+    }
+
+    /// Whether the inventory lists several AMD GPUs, of which one may repeat its sample while the others are read.
+    fn several_amd_gpus(&self) -> bool {
+        gpu_list(self.input)
+            .iter()
+            .filter(|g| g.vendor == Some(AMD))
+            .count()
+            > 1
+    }
+
+    /// Notes the cause of a passing line for [`Row::why_not_checked`], the first one kept.
+    fn note_passing(&mut self, source: &str, why: &str) {
+        if self.passing.is_none() {
+            self.passing = Some(short_cause(source, why));
         }
     }
 
@@ -788,7 +836,15 @@ impl<'a> Builder<'a> {
         if !self.sources.iter().any(|s| s == source) {
             self.sources.push(source.to_owned());
         }
-        got(self.input, source, wants)
+        let got = got(self.input, source, wants);
+        self.read |= match &got {
+            Got::Delivers => true,
+            Got::Degraded { sample, .. } => {
+                *sample != Some(source_names::GpuSample::Frozen) || self.several_amd_gpus()
+            }
+            _ => false,
+        };
+        got
     }
 
     /// The line of `got` for `item` of `source` (none while it delivers).
@@ -806,13 +862,12 @@ impl<'a> Builder<'a> {
                 self.delivered = true;
                 // Review M2: the GPU rule lists the discrete GPUs only, and the agent names a GPU by its place in
                 // ADLX's list; with several AMD GPUs, the frozen one may be another than the one this line names.
-                let several = gpu_list(self.input)
-                    .iter()
-                    .filter(|g| g.vendor == Some(AMD))
-                    .count()
-                    > 1;
+                let several = self.several_amd_gpus();
                 let gpu = several.then_some(crate::ui::model::ONE_GPU);
                 let why = source_names::gpu_sample_sentence(*state, gpu);
+                if *state == source_names::GpuSample::Frozen {
+                    self.note_passing(source, &why);
+                }
                 let (kind, text) = match state {
                     source_names::GpuSample::Frozen if several => {
                         (LineKind::NotNow, format!("{what}: partly read now. {why}"))
@@ -837,6 +892,7 @@ impl<'a> Builder<'a> {
                     *reason,
                 );
                 if PASSING.contains(reason) {
+                    self.note_passing(source, &why);
                     self.line(
                         item.key,
                         LineKind::NotNow,
@@ -864,17 +920,24 @@ impl<'a> Builder<'a> {
             }
             Got::Absent => self.absent = true,
             Got::NotNow(why) => {
+                self.note_passing(source, why);
                 self.line(
                     item.key,
                     LineKind::NotNow,
                     format!("{what}: not read now. {why}"),
                 );
             }
-            Got::Unlisted => self.line(
-                item.key,
-                LineKind::Note,
-                format!("{what}: not known. This version of the service does not report {name}."),
-            ),
+            Got::Unlisted => {
+                let why = format!("This version of the service does not report {name}.");
+                self.line(
+                    item.key,
+                    LineKind::Note,
+                    format!("{what}: not known. {why}"),
+                );
+                if self.unlisted.is_none() {
+                    self.unlisted = Some(short_cause(source, &why));
+                }
+            }
             // DEC-166: the cause once, under the component the source mainly reads; elsewhere in short.
             Got::Off { stop } => {
                 let text = match (home(source).is_none_or(|c| c == self.component), stop) {
@@ -902,6 +965,25 @@ impl<'a> Builder<'a> {
         g
     }
 
+    /// Why the component is Not checked ([`Row::why_not_checked`]): the first passing state, else the wait for the
+    /// first status or the inventory (its line as it is), else a source an older service does not report.
+    fn why_not_checked(&self) -> Option<String> {
+        if let Some(why) = &self.passing {
+            let head = if self.read {
+                "Partly read now"
+            } else {
+                "Not read now"
+            };
+            return Some(format!("{head}: {why}"));
+        }
+        if let Some(line) = self.lines.iter().find(|l| l.kind == LineKind::NotNow) {
+            return Some(line.text.clone());
+        }
+        self.unlisted
+            .as_ref()
+            .map(|why| format!("Not known: {why}"))
+    }
+
     fn finish(self) -> Row {
         let state = if self.lines.iter().any(|l| l.kind.is_limit()) {
             if self.not_supported {
@@ -923,6 +1005,9 @@ impl<'a> Builder<'a> {
         Row {
             component: self.component,
             state,
+            why_not_checked: (state == State::NotChecked)
+                .then(|| self.why_not_checked())
+                .flatten(),
             device: self.device,
             lines: self.lines,
             sources: self.sources,
@@ -1652,6 +1737,12 @@ pub const KRAKEN_SILENT: &str =
     "The cooler has sent no status report yet; Perfy does not ask the cooler for one.";
 
 fn cooler(b: &mut Builder<'_>) {
+    // The Cooling row also shows the board's fans, which the board's rule judges: while they are read, a missing cooler
+    // leaves the row read in part (`Row::why_not_checked`).
+    b.read = matches!(
+        got(b.input, "pawnio", &|m| m == "board.fan.speed"),
+        Got::Delivers | Got::Degraded { .. }
+    );
     let g = b.need(
         "kraken",
         &|m| m.starts_with("cooler."),
@@ -3029,6 +3120,137 @@ mod tests {
         assert!(text_of(&s, "board.chip").contains("partly read now"));
         assert!(!s.has_limit());
         assert_eq!(s.notice(), None);
+    }
+
+    fn why(s: &Support, c: Component) -> Option<&str> {
+        row(s, c).why_not_checked.as_deref()
+    }
+
+    /// Item 623 (R-B-15): the short reason of a Not checked component says whether a part of it is read (the GPU's load
+    /// by Windows' counters) and why the rest is not, in the words of the open row's line.
+    #[test]
+    fn a_not_checked_component_says_why_in_one_short_line() {
+        let mut input = this_machine();
+        let st = input.statuses.as_mut().expect("statuses");
+        for s in ["adlx", "adl", "kraken"] {
+            st.insert(s.to_owned(), unavailable(ReasonCode::NoAgentInSession));
+        }
+        st.insert("pawnio".to_owned(), unavailable(ReasonCode::Hung));
+        let s = assess(&input);
+        assert_eq!(
+            [
+                why(&s, Component::Gpu),
+                why(&s, Component::Cooler),
+                why(&s, Component::Board),
+                why(&s, Component::Network),
+            ],
+            [
+                Some("Partly read now: the Perfy agent is not running in this session."),
+                Some("Not read now: the Perfy agent is not running in this session."),
+                Some("Not read now: PawnIO stopped responding; Perfy retries it."),
+                None,
+            ]
+        );
+    }
+
+    /// Item 623 (R-B-15): without the agent, a Cooling row that shows the board's fans is read in part, not "not read".
+    #[test]
+    fn a_cooling_row_with_the_boards_fans_is_read_in_part_without_the_agent() {
+        let mut input = this_machine();
+        input
+            .series
+            .insert(("board.fan.speed".to_owned(), "pawnio".to_owned()));
+        input.statuses.as_mut().expect("statuses").insert(
+            "kraken".to_owned(),
+            unavailable(ReasonCode::NoAgentInSession),
+        );
+        assert_eq!(
+            why(&assess(&input), Component::Cooler),
+            Some("Partly read now: the Perfy agent is not running in this session.")
+        );
+    }
+
+    /// Item 623 (R-B-15): each cause that has no source's reason: the wait for the first status and for the inventory,
+    /// and a source that an older service does not report.
+    #[test]
+    fn a_not_checked_component_says_what_it_waits_for_or_what_is_not_reported() {
+        let mut no_facts = this_machine();
+        no_facts.facts = None;
+        let mut older = this_machine();
+        older
+            .statuses
+            .as_mut()
+            .expect("statuses")
+            .remove("presentmon");
+        assert_eq!(
+            [
+                why(&assess(&Input::default()), Component::Network),
+                why(&assess(&no_facts), Component::Cpu),
+                why(&assess(&older), Component::Frames),
+            ],
+            [
+                Some(NO_STATUS),
+                Some(NO_INVENTORY),
+                Some(
+                    "Not known: this version of the service does not report Frame timing (PresentMon)."
+                ),
+            ]
+        );
+    }
+
+    /// Item 623 (R-B-15): whatever source is in whatever passing state, in each session, a Not checked component has a
+    /// reason, one sentence that reads on after its colon and that its open row says too; a component in another state
+    /// has none.
+    #[test]
+    fn every_cause_of_a_not_checked_component_gives_one_sentence_of_its_open_row() {
+        let sources: Vec<String> = this_machine()
+            .statuses
+            .expect("statuses")
+            .into_keys()
+            .collect();
+        let sessions = [
+            AgentSession::Console,
+            AgentSession::Other,
+            AgentSession::ConsoleHost,
+        ];
+        let mut seen = 0;
+        for source in &sources {
+            for reason in PASSING.into_iter().chain([ReasonCode::NotSupported]) {
+                for session in sessions {
+                    let mut input = this_machine();
+                    input.agent_session = session;
+                    let st = input.statuses.as_mut().expect("statuses");
+                    st.insert(source.clone(), unavailable(reason));
+                    for r in assess(&input).rows {
+                        let what = format!("{source} {reason:?} {session:?}: {r:?}");
+                        assert_eq!(
+                            r.why_not_checked.is_some(),
+                            r.state == State::NotChecked,
+                            "{what}"
+                        );
+                        let Some(why) = &r.why_not_checked else {
+                            continue;
+                        };
+                        seen += 1;
+                        let (head, cause) = why.split_once(": ").expect("a head");
+                        assert!(matches!(head, "Not read now" | "Partly read now"), "{what}");
+                        assert!(cause.ends_with('.') && !cause.contains(". "), "{what}");
+                        assert!(
+                            cause.starts_with(|c: char| c.is_lowercase())
+                                || cause.starts_with(&source_names::component(source)),
+                            "{what}"
+                        );
+                        // The words after the subject stand in the open row's line.
+                        let tail = cause.split_once(' ').map_or(cause, |(_, t)| t);
+                        let tail = cause
+                            .strip_prefix(&source_names::component(source))
+                            .unwrap_or(tail);
+                        assert!(r.lines.iter().any(|l| l.text.contains(tail)), "{what}");
+                    }
+                }
+            }
+        }
+        assert!(seen > 100, "{seen} Not checked rows");
     }
 
     /// Item 565 (BC-3513): a window in a session other than the console's words the missing agent as Explain does,

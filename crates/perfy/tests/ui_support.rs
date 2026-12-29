@@ -1758,6 +1758,100 @@ fn a_limited_row_shows_its_one_line_reason_in_both_themes() {
     }
 }
 
+/// Item 623 (R-B-15): a closed Not checked row says why in one weak line, whole at the usual width and inside the page
+/// at the narrowest one: a component of which Windows' counters read a part says "Partly read now", one without a
+/// reading "Not read now". Opened, the row leaves the reason to its line under What Perfy reads. In both themes.
+#[test]
+fn a_not_checked_row_says_why_until_it_is_open_in_both_themes() {
+    use perfy::ui::pages::components::{button_name, limitation_name, why_name};
+    const NO_AGENT: &str = "the Perfy agent is not running in this session.";
+    for look in [DARK, LIGHT] {
+        for width in [SIZE[0], perfy::ui::MIN_WINDOW_SIZE[0]] {
+            let mut h = source_harness(cloud_t4(), look);
+            open(&mut h, "Components");
+            h.set_size(egui::vec2(width, 8000.0));
+            h.run();
+            for (c, text) in [
+                (Component::Gpu, format!("Partly read now: {NO_AGENT}")),
+                (Component::Cooler, format!("Not read now: {NO_AGENT}")),
+            ] {
+                let name = why_name(c.title());
+                assert_eq!(value_of(&h, &state_name(c)), "Not checked");
+                assert_eq!(value_of(&h, &name), text, "{width}");
+                assert_eq!(text_colour(&h, &name), visuals(&h).weak_text_color());
+                assert!(!has_value(&h, &limitation_name(c.title())), "{c:?}");
+                assert!(drawn_whole(&h, &name), "{c:?} at {width}");
+                let rect = h.get_by_label(&name).rect();
+                assert!(rect.right() <= width, "{c:?} at {width}: {rect:?}");
+                h.get_by_role_and_label(egui::accesskit::Role::Button, &button_name(c.title()))
+                    .click();
+                h.run();
+                assert!(!has_value(&h, &name), "{c:?}: said twice");
+                assert!(
+                    lines(&h, c).iter().any(|l| l.ends_with(&NO_AGENT[4..])),
+                    "{c:?}: {:?}",
+                    lines(&h, c)
+                );
+            }
+        }
+    }
+}
+
+/// Item 623 (R-B-15): the reason in another session than the console's is one short sentence, its steps staying on the
+/// open row; a longer one than the row is cut with an ellipsis inside the narrowest window, whole in its value. In
+/// both themes.
+#[test]
+fn a_not_checked_row_in_another_session_names_that_sessions_cause_in_both_themes() {
+    use perfy::ui::agent_session::AgentSession;
+    use perfy::ui::pages::components::why_name;
+    for look in [DARK, LIGHT] {
+        let mut h = source_harness(cloud_t4(), look);
+        h.state_mut().model.agent_session = AgentSession::Other;
+        open(&mut h, "Components");
+        h.set_size(egui::vec2(perfy::ui::MIN_WINDOW_SIZE[0], 8000.0));
+        h.run();
+        let name = why_name("Cooling");
+        assert_eq!(
+            value_of(&h, &name),
+            "Not read now: no Perfy agent is running in the session shown on the computer's own screen, and an \
+             agent started from this session is not counted."
+        );
+        let rect = h.get_by_label(&name).rect();
+        assert!(
+            !drawn_whole(&h, &name) && rect.right() <= perfy::ui::MIN_WINDOW_SIZE[0],
+            "{rect:?}"
+        );
+    }
+}
+
+/// Item 623 (R-B-15) with item 647: before the service's status, whether a status without sources came or the window
+/// has no service, a closed row says that it waits for the status, in the words of its open line. In both themes.
+#[test]
+fn a_closed_row_waits_for_the_services_status_in_both_themes() {
+    use perfy::ui::pages::components::why_name;
+    use perfy::ui::support::NO_STATUS;
+    let starting = StatusReply {
+        state: perfy_wire::ui::ServiceState::Starting,
+        config_error: false,
+        no_agent_in_session: false,
+        sources: Vec::new(),
+    };
+    for look in [DARK, LIGHT] {
+        let endpoint = perfy::ui::source::pipe::Endpoint::console(&perfy_ipc::name::test_name())
+            .expect("valid name");
+        for mut h in [
+            source_harness(this_machine().with_status(starting.clone()), look),
+            source_harness(perfy::ui::source::pipe::PipeSource::new(endpoint), look),
+        ] {
+            open(&mut h, "Components");
+            tall(&mut h);
+            for c in [Component::Cpu, Component::Gpu, Component::Network] {
+                assert_eq!(value_of(&h, &why_name(c.title())), NO_STATUS, "{c:?}");
+            }
+        }
+    }
+}
+
 /// DEC-212: an open row shows Details, Live values and What Perfy reads, in this order, the last with its sources
 /// and their status; the other rows stay closed. In both themes.
 #[test]

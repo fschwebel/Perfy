@@ -1883,8 +1883,25 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   column of fixed width, its name (semibold), the device in the weak colour (`ui::support`'s device, else the
   display's name or the Windows edition and version; cut, whole in the hover text), the support chip at the right
   before the chevron; under them the key live values (`<name> values`); for a Partial or Not supported component its
-  first limitation line (`<name> limitation`, in the text colour; for an Off component its first off line, weak).
+  first limitation line (`<name> limitation`, in the text colour; for an Off component its first off line, weak); for
+  a Not checked component, while its row is closed, why (`<name> reason`, weak; below).
   Each line is cut with an ellipsis to the row's width, so that a value gaining a digit never moves a row (BC-600).
+- **Why a row is Not checked** (item 623, R-B-15, 2026-12-29; `support::Row::why_not_checked`): one short line, made
+  with the line of What Perfy reads that says it in full, so the two never differ: "Not read now: the Perfy agent is
+  not running in this session.", or "Partly read now: ..." when another source of what the row shows is read (the
+  GPU's load by Windows' counters, the board's fans under Cooling). It is the first sentence of the first passing
+  state's cause, a source named where the
+  sentence says "It" ("Not read now: PawnIO stopped responding; Perfy retries it."); before the first status "Not
+  known yet: waiting for the service's status.", without an inventory "Not known yet: the service has not sent an
+  inventory.", for a source that an older service does not have "Not known: this version of the service does not report
+  ..."; no line when nothing known says why. Opened, the row leaves it to What Perfy reads. Before, the closed row gave
+  no reason. Tests: `support::tests` `a_not_checked_component_says_why_in_one_short_line`,
+  `a_cooling_row_with_the_boards_fans_is_read_in_part_without_the_agent`,
+  `a_not_checked_component_says_what_it_waits_for_or_what_is_not_reported`,
+  `every_cause_of_a_not_checked_component_gives_one_sentence_of_its_open_row`; `ui_support`
+  `a_not_checked_row_says_why_until_it_is_open_in_both_themes`,
+  `a_not_checked_row_in_another_session_names_that_sessions_cause_in_both_themes`,
+  `a_closed_row_waits_for_the_services_status_in_both_themes`.
 - **Chips** (`components::chip`, named `<support name> support`, value the state word): Partial and Not supported in
   the warning tone, Supported, Off and Not checked neutral; None (no such device) has no chip. Only a limitation
   draws attention.
@@ -2334,7 +2351,7 @@ the summary, "off: BIOS and board", and is not one):
 | Partial | Perfy has sources for this kind of hardware, and one of them is missing (not installed, refused, failing, not supported by the device) or runs on unchecked knowledge |
 | Not supported | the device is there and Perfy has no reader for it: only what Windows reports for every device |
 | None | this machine has no such device (a device source reports `NotPresent`): not a limitation |
-| Not checked | it cannot be judged now: no status or inventory yet, or each source that would decide is in a passing state (below); the Sources table shows the fault |
+| Not checked | it cannot be judged now: no status or inventory yet, or each source that would decide is in a passing state (below); the closed row says why in one line (§3.6), the Sources table shows the fault |
 | Off | its only source is switched off, by Perfy's safety check or in the configuration (DEC-166): not a limitation, not counted as partial; a weak dot |
 
 Source classes, from the merged status:

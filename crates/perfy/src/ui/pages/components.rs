@@ -26,7 +26,7 @@ pub use reads::{
     SHOW_IN_SOURCES, check_again_name, checking_name, link_name, off_prefix, reason_name,
     status_name,
 };
-pub use row::{button_name, limitation_name, values_name};
+pub use row::{button_name, limitation_name, values_name, why_name};
 
 use crate::ui::app::{App, Page};
 use crate::ui::device_names::DeviceNames;
@@ -304,23 +304,36 @@ pub fn chip(state: State) -> Option<(&'static str, kit::Tone)> {
 }
 
 /// The one-line reason under a row: the first limitation line of a Partial or Not supported component, the first
-/// off line of an Off one; `None` otherwise. The bool says whether it is a limitation.
-pub fn reason(row: &support::Row) -> Option<(&str, bool)> {
-    if row.state.is_limit() {
-        return row
-            .lines
+/// off line of an Off one, why a Not checked one cannot be judged now (item 623, R-B-15; `None` when nothing says why,
+/// and while the row is `open`, whose first line says it); `None` otherwise.
+pub fn reason(row: &support::Row, open: bool) -> Option<row::Reason<'_>> {
+    let title = row.component.title();
+    let line = |kept: fn(support::LineKind) -> bool| {
+        row.lines
             .iter()
-            .find(|l| l.kind.is_limit())
-            .map(|l| (l.text.as_str(), true));
+            .find(|l| kept(l.kind))
+            .map(|l| l.text.as_str())
+    };
+    match row.state {
+        State::Partial | State::NotSupported => {
+            line(support::LineKind::is_limit).map(|text| row::Reason {
+                text,
+                limit: true,
+                name: limitation_name(title),
+            })
+        }
+        State::Off => line(|k| k == support::LineKind::Off).map(|text| row::Reason {
+            text,
+            limit: false,
+            name: limitation_name(title),
+        }),
+        State::NotChecked if !open => row.why_not_checked.as_deref().map(|text| row::Reason {
+            text,
+            limit: false,
+            name: why_name(title),
+        }),
+        State::NotChecked | State::Supported | State::Absent => None,
     }
-    if row.state == State::Off {
-        return row
-            .lines
-            .iter()
-            .find(|l| l.kind == support::LineKind::Off)
-            .map(|l| (l.text.as_str(), false));
-    }
-    None
 }
 
 /// The device a row names: the support assessment's, else the inventory's display or Windows edition.
@@ -572,7 +585,7 @@ fn list(
                     device: (&device, device_name(d.section)),
                     values: values.as_deref(),
                     chip,
-                    reason: d.srow.and_then(reason),
+                    reason: d.srow.and_then(|r| reason(r, open)),
                 },
                 open,
             );

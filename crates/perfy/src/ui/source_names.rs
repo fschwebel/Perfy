@@ -219,7 +219,7 @@ pub const REPAIR_PERFY: &str = "repair Perfy: in Settings > Apps > Installed app
 /// The software a vendor source loads, as the reason sentences name it (item 496, W-07: "the vendor component" named
 /// none): the AMD and NVIDIA sources load their graphics driver's library, PresentMon is installed by Perfy's setup;
 /// "this component" without a source, else the source's display name.
-fn component(id: &str) -> String {
+pub(crate) fn component(id: &str) -> String {
     match id {
         "pawnio" => "PawnIO".to_owned(),
         // Item 623 (A-17, R-B-21): the display name of About's Sources table and Explain, not the product name.

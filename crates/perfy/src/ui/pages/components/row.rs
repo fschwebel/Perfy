@@ -1,12 +1,13 @@
 //! A compact row of Components (DEC-212, ui.md §3.6), the pattern of the Advice page's rows (DEC-210): the
 //! component's icon, its name and the device the inventory names, the support chip at the right before the chevron;
-//! under them the key live values, and for a component with a limitation its one-line reason. Each line is cut with
-//! an ellipsis to the row's width (the whole text in the hover text and the accessible value), so that a row's height
-//! never depends on its texts or its values (BC-600). The row is one button that opens and closes it.
+//! under them the key live values, and for a component with a limitation, switched off or not checked its one-line
+//! reason. Each line is cut with an ellipsis to the row's width (the whole text in the hover text and the accessible
+//! value), so that a row's height never depends on its texts or its values (BC-600). The row is one button that opens
+//! and closes it.
 //!
 //! Accessible names: the button `Component: <name>` (expanded or collapsed), the device `<support name> hardware`
 //! (`<name> device` for a component without a support rule), the chip `<support name> support`, the key values
-//! `<name> values`, the reason `<name> limitation`.
+//! `<name> values`, the reason `<name> limitation` (`<name> reason` for a component not checked).
 
 use crate::ui::kit;
 use crate::ui::look;
@@ -30,6 +31,20 @@ pub fn limitation_name(title: &str) -> String {
     format!("{title} limitation")
 }
 
+/// The accessible name of the line that says why a component is not checked, which is no limitation: `GPU reason`.
+pub fn why_name(title: &str) -> String {
+    format!("{title} reason")
+}
+
+/// The one-line reason under a row.
+pub struct Reason<'a> {
+    pub text: &'a str,
+    /// A limitation is in the text colour, any other reason weak.
+    pub limit: bool,
+    /// `CPU limitation`, `GPU reason`.
+    pub name: String,
+}
+
 /// The support chip of a row.
 pub struct Chip<'a> {
     pub word: &'a str,
@@ -48,8 +63,8 @@ pub struct Row<'a> {
     /// live values (no line).
     pub values: Option<&'a [super::values::KeyValue]>,
     pub chip: Option<Chip<'a>>,
-    /// The one-line reason under the row and whether it is a limitation (in the text colour; an off line is weak).
-    pub reason: Option<(&'a str, bool)>,
+    /// The one-line reason under the row.
+    pub reason: Option<Reason<'a>>,
 }
 
 /// Draws `row` across the width of `ui`, open or closed; returns the button's response.
@@ -206,17 +221,17 @@ pub fn row(ui: &mut Ui, row: &Row<'_>, open: bool) -> Response {
         )
         .on_hover_text(super::values::joined(values));
     }
-    if let Some((reason, limit)) = row.reason {
+    if let Some(reason) = &row.reason {
         let l = line(next);
-        let colour = if limit { s.text } else { s.weak };
+        let colour = if reason.limit { s.text } else { s.weak };
         place(
             ui,
             Rect::from_min_max(egui::pos2(text_left, l.top()), l.right_bottom()),
-            RichText::new(reason).color(colour),
-            Some(&limitation_name(row.title)),
+            RichText::new(reason.text).color(colour),
+            Some(&reason.name),
             Fit::Cut,
         )
-        .on_hover_text(reason);
+        .on_hover_text(reason.text);
     }
     response
 }
