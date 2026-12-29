@@ -1980,14 +1980,6 @@ fn classes_searching_tests_by_file_name(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The classes whose `Search` line still keeps test code with `--glob "*test*"` when the check below was written
-/// (2026-12-23): found by it, not widened yet. BC-3064 also names `crates/*/tests/`, but no `#[cfg(test)]` module.
-/// A class leaves this list when its line runs over all of `crates`, kept to test code (the test fails while a
-/// widened class stays listed); a new line never joins it.
-const SEARCHES_STILL_BY_FILE_NAME: [&str; 6] = [
-    "BC-2503", "BC-2504", "BC-2510", "BC-3064", "BC-3413", "BC-3463",
-];
-
 /// One crafted class for each spelling of a test-name glob that `rg` reads and for each scope a field can name, so
 /// that a break of any one of them in the check changes the list.
 const CRAFTED_SEARCH_LINES: &str = "### BC-1 Quoted after a space\n\n- **Search**: `rg -n \"x\" crates --glob \
@@ -2008,7 +2000,8 @@ const CRAFTED_SEARCH_LINES: &str = "### BC-1 Quoted after a space\n\n- **Search*
 /// BC-3444: BC-3334's search kept test code with `--glob '*tests*.rs'` and missed 15 files with store writers, and
 /// seven other classes' searches had the same scope. A `Search` line that keeps test code by a file-name glob is
 /// refused unless it also names the `tests/` folders and the `#[cfg(test)]` modules: it runs over all of `crates`
-/// and keeps the hits in test code.
+/// and keeps the hits in test code. The six lines still flagged when the check was written (BC-2503, BC-2504, BC-2510,
+/// BC-3064, BC-3413 and BC-3463) were widened on 2026-12-29 (item 598); no line is exempt.
 #[test]
 fn no_search_line_keeps_test_code_by_a_file_name_glob_alone() {
     assert_eq!(
@@ -2020,20 +2013,10 @@ fn no_search_line_keeps_test_code_by_a_file_name_glob_alone() {
     );
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/dev/bug-classes.md");
     let text = std::fs::read_to_string(path).expect("docs/dev/bug-classes.md");
-    let flagged = classes_searching_tests_by_file_name(&text);
-    let new: Vec<&String> = flagged
-        .iter()
-        .filter(|id| !SEARCHES_STILL_BY_FILE_NAME.contains(&id.as_str()))
-        .collect();
-    assert_eq!(new, Vec::<&String>::new(), "lines to widen");
-    let widened: Vec<&str> = SEARCHES_STILL_BY_FILE_NAME
-        .into_iter()
-        .filter(|id| !flagged.iter().any(|f| f == id))
-        .collect();
     assert_eq!(
-        widened,
-        Vec::<&str>::new(),
-        "widened lines to take out of SEARCHES_STILL_BY_FILE_NAME"
+        classes_searching_tests_by_file_name(&text),
+        Vec::<String>::new(),
+        "lines to widen"
     );
 }
 

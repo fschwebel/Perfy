@@ -9461,7 +9461,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `broker::server::tests::os_connections_above_the_limit_are_closed`
   wrote the third client's Hello with `unwrap()` (`WriteFile` error 232 after a 300 ms pause); the `perfy-ipc` twin
   went on after 5 s without asserting that the first connection counted.
-- **Search**: `rg -n "MAX_CONNECTIONS|max_connections|QuotaExceeded" crates --glob "*test*"`.
+- **Search**: `rg -n "MAX_CONNECTIONS|max_connections|QuotaExceeded" crates`, kept to test code (the `tests/` folders,
+  the files named `*test*` and the `#[cfg(test)]` modules). Run on 2026-12-29 (item 598): 21 hits, no instance besides
+  the two fixed. The other connection-limit tests (perfy-collector `ipc::tests`, `ipc::agent_tests` and
+  `tests/ipc_security.rs` `os_a_fifth_connection_of_one_caller_is_refused`) hold connections that completed their
+  `Hello`, and the server counts a connection before its `HelloAck`; the session-limit test waits for the count; the
+  tests that open and close connections in turn accept a `QuotaExceeded` and try again. The other hits name the
+  settings quota, the agent's byte budget, a constant or an error code.
 - **Prevention**: a refused connection's write may fail (ignored, the close is asserted); a wait for the server's
   state asserts it, with a hang guard of seconds rather than a time the server must keep.
 - **Regression test**: the two `os_connections_above_the_limit_are_closed` tests (`perfy-broker` `broker::server`,
@@ -9476,7 +9482,13 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   machine the check runs before the end.
 - **Seen in**: 2026-10-15, FLAKY-LOAD (step 78): `perfy-agent` `os_closing_the_supervisor_closes_its_worker` asserted
   `session_of(worker).is_err()` right after the fake collector saw the worker's pipe close.
-- **Search**: `rg -n "session_of\(|running\(|Seen::Closed" crates --glob "*test*"`.
+- **Search**: `rg -n "\bsession_of\(|\brunning\(|Seen::Closed" crates`, kept to test code (the `tests/` folders, the
+  files named `*test*` and the `#[cfg(test)]` modules). Run on 2026-12-29 (item 598): 76 hits, no instance. In
+  perfy-agent `tests/agent.rs`, each check of a process end comes after `wait_exit`, polls the snapshot within the hang
+  guard, or follows the exit of the supervisor, which waits for its worker's end before its own (`supervisor::close`);
+  `PidGuard` queries the session only to end a worker left running. The other hits are helpers named `running` that
+  build statuses, records or inputs, the service state calls (`core.running()`), the count of running refreshes and
+  `session_of` of the test's own process.
 - **Prevention**: wait for the process end itself (its exit code, or the process snapshot polled within the hang
   guard), never infer it from another event.
 - **Regression test**: `perfy-agent` `os_closing_the_supervisor_closes_its_worker`.
@@ -9630,7 +9642,12 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`perfy_collect::schedule`), so on a loaded machine a second is missing from the output, store and push alike.
 - **Seen in**: 2026-10-16, FLAKY-LOAD (step 78, SG6 track's note): `perfy-collector` `tests/ipc.rs`
   `os_subscribe_continues_without_hole_or_duplicate` failed once under load.
-- **Search**: `rg -n "windows\(2\)" crates --glob "*test*"` with `+ 1` or `+ S`.
+- **Search**: `rg -n "windows\(2\)" crates`, kept to test code (the `tests/` folders, the files named `*test*` and the
+  `#[cfg(test)]` modules), with `+ 1` or `+ S` (or a fixed difference) in the lines that follow. Run on 2026-12-29
+  (item 598): 75 hits, no instance. Besides the regression test (rising ticks), the steps of a fixed size are perfy-win
+  `service` (the service's checkpoints, a counter), perfy-store `writer_time_tests` (frames written with set ticks),
+  perfy-collector `ipc::advice_schedule` (a simulated clock) and perfy `ui::power` (the column grid): none reads ticks
+  from the live runtime.
 - **Prevention**: a live test compares what it received with what the product stored for the same range (no hole
   relative to what was produced) and requires rising ticks (no duplicate); consecutive seconds only with a manual
   clock.
@@ -15656,11 +15673,15 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   worker". The fake collector answers the restarted worker's Hello with the maintenance notice, the worker exits, and
   the test read the worker's parent from the process snapshot afterwards. Reproduced on 2026-11-19 with a 500 ms pause
   before that read: the same message every time.
-- **Search**: the test reads of the live process snapshot (`rg -n "nt::processes\(\)" crates --glob "*test*"`,
-  `crates/*/tests/`): `perfy-agent` `tests/agent.rs` (the parent read, and the foreground PID check of
-  `os_the_worker_says_hello_reports_the_session_and_closes_on_request`), `perfy-collect` `tests/frametiming_child.rs` (`alive` and `gone_within` poll for an end on
-  purpose; `this_process` reads the test process itself) and `tests/presentmon_hw.rs` (the hw tier's own children,
-  polled). No other instance.
+- **Search**: the test reads of the live process snapshot (`rg -n "nt::processes\(\)" crates`, kept to test code: the
+  `tests/` folders, the files named `*test*` and the `#[cfg(test)]` modules): `perfy-agent` `tests/agent.rs` (the
+  parent read, and the foreground PID check of `os_the_worker_says_hello_reports_the_session_and_closes_on_request`),
+  `perfy-collect` `tests/frametiming_child.rs` (`alive` and `gone_within` poll for an end on purpose; `this_process`
+  reads the test process itself) and `tests/presentmon_hw.rs` (the hw tier's own children, polled). No other
+  instance. Run again over that scope on 2026-12-29 (item 598): 12 hits; besides those files, perfy-collect
+  `frametiming::check` and perfy-collector `analytics_hw_tests` read the test process itself, perfy-collect
+  `memory_tests` times the snapshot, and perfy `ui::local` takes six long-lived processes for a timing that asserts
+  nothing about them.
 - **Prevention**: read what a test needs about a process while that process is known to be alive (here inside the
   fake, before it answers the Hello); a check on a process the test does not control accepts that it has ended and
   still refuses a wrong value for a process that runs.
@@ -20385,10 +20406,20 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   only 6 of 46 changes (the window read the open block, or the block lay outside it). No test changed a ticks row's
   tick count, so the tick-count condition of `DecodedBlocks::same_ticks` could be removed with every test passing.
 - **Search**: the differential and property tests of every cache that outlives a request or a read
-  (`rg -n "kept|cache|memo" crates/perfy-store/src crates/perfy-collector/src --glob '*test*'`). Remove one condition
-  of its key or identity check at a time and run the test (BC-3300's prevention). For a test that still passes, check
-  whether its changes can hit an entry the cache holds at the next request, and whether some change alters each column
-  the check compares.
+  (`rg -n "fn \w*(kept|cache)\w*(equal|like|fresh|follow|match|answer)" crates`, kept to test code: the `tests/`
+  folders, the files named `*test*` and the `#[cfg(test)]` modules). Remove one condition of its key or identity check
+  at a time and run the test (BC-3300's prevention). For a test that still passes, check whether its changes can hit
+  an entry the cache holds at the next request, and whether some change alters each column the check compares. Run on
+  2026-12-29 (item 598), when the search moved from `kept|cache|memo` in two crates to the test names over all of
+  `crates` (`kept|cache|memo` gave 4,190 hits there, `memo` matching every `memory`): 35 hits, no instance.
+  perfy-collector `advice_memo` (`StressMemo`): without the rows condition of `Kept::same_key` 3 of its 25 tests fail,
+  without the wanted-seconds condition 2. The slice readers (`advice_reads_tests`) and the relabel plans
+  (`relabel_tests`) keep perfy-store `DecodedBlocks`, whose conditions the store tests below prove, within one
+  evaluation or plan. The kept `Catalog` reply has one condition, the writer's catalogue revision, which
+  `a_new_series_gives_a_fresh_catalog_reply` advances. perfy-win `pdh` keeps a buffer, not an answer. The window's
+  kept values (`ui::kept`, the lanes, the timeline build, Now's tiles, the power estimates) are computed from answers
+  and settings, not stored rows: BC-2976. The other hits are helpers of these tests or name no cache (`v_cache`, a
+  span, the History navigator's kept pass).
 - **Prevention**: pick the changed row among the entries the cache holds now (`DecodedBlocks::kept_columns`, a test
   seam) and ask the request that reads it right after the change. Give each compared column a change of its own (the
   bytes, the counts). Run each identity condition's removal once when the test is written.
@@ -21885,8 +21916,11 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   stall, read the number of frames taken and waited for one more; the frame of that tick was already counted ("[1, 2, 3,
   4, 5, 6, 7, 31, 32]" after 20 s). Under load: 3 of 480 runs in the runtime test set, 5 of 960 alone.
 - **Search**: a count read into a baseline (`rg -n "let (after|before|seen|count|n)\w* = .*(len\(\)|count\(\)|load\()"
-  crates --glob "*test*"`) followed by a wait for more than it (`after + 1`, `> before`): is the baseline read before
-  the step that starts the work?
+  crates`, kept to test code: the `tests/` folders, the files named `*test*` and the `#[cfg(test)]` modules) followed
+  by a wait for more than it (`after + 1`, `> before`): is the baseline read before the step that starts the work? Run
+  on 2026-12-29 (item 598): 106 hits, 18 of them compared with the baseline in the 40 lines that follow; each reads its
+  baseline before the step (a click, a key, a helper cycle, a spawned thread or signaller), and the window's tests
+  count requests that the harness records within the pass. No instance.
 - **Prevention**: wait for the item by what names it (the frame's tick, the line's text, an absolute count), or read the
   baseline before the step.
 - **Regression test**: the two stall tests. Side by side in one binary under load, as for BC-3462: the former helper
