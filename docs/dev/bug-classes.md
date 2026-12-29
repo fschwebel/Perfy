@@ -9482,12 +9482,18 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   machine the check runs before the end.
 - **Seen in**: 2026-10-15, FLAKY-LOAD (step 78): `perfy-agent` `os_closing_the_supervisor_closes_its_worker` asserted
   `session_of(worker).is_err()` right after the fake collector saw the worker's pipe close.
-- **Search**: `rg -n "\bsession_of\(|\brunning\(|Seen::Closed" crates`, kept to test code (the `tests/` folders, the
-  files named `*test*` and the `#[cfg(test)]` modules). Run on 2026-12-29 (item 598): 76 hits, no instance. In
+- **Search**: `rg -n "session_of\(|running\(|Seen::Closed" crates`, kept to test code (the `tests/` folders, the
+  files named `*test*` and the `#[cfg(test)]` modules); unanchored, so that calls whose names end in `running` (an
+  end check such as `assert_nothing_left_running`) are found. Run on 2026-12-29 (item 598): 101 hits, no instance. In
   perfy-agent `tests/agent.rs`, each check of a process end comes after `wait_exit`, polls the snapshot within the hang
   guard, or follows the exit of the supervisor, which waits for its worker's end before its own (`supervisor::close`);
-  `PidGuard` queries the session only to end a worker left running. The other hits are helpers named `running` that
-  build statuses, records or inputs, the service state calls (`core.running()`), the count of running refreshes and
+  `PidGuard` queries the session only to end a worker left running. perfy-collect `runtime_fault_tests`
+  `assert_nothing_left_running` (4 calls) reads the token's strong count after `start_failing` returns, and the failed
+  start has joined its lane threads first (`runtime::stop_started_lanes`, BC-2917). perfy-collector
+  `host_fault_tests` `switch_once_running` returns a value the host's loop recorded, perfy-win `svcsetup`
+  `restart_if_running` queries a service that does not exist, and perfy `ui::fixture` `overlay_running` builds a
+  fixture. 16 hits are test names ending in `running`. The other hits are helpers named `running` that build
+  statuses, records or inputs, the service state calls (`core.running()`), the count of running refreshes and
   `session_of` of the test's own process.
 - **Prevention**: wait for the process end itself (its exit code, or the process snapshot polled within the hang
   guard), never infer it from another event.
@@ -20405,21 +20411,38 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   series starting at or before the last window; review 506-tests-5 measured the re-asked window decoding again after
   only 6 of 46 changes (the window read the open block, or the block lay outside it). No test changed a ticks row's
   tick count, so the tick-count condition of `DecodedBlocks::same_ticks` could be removed with every test passing.
-- **Search**: the differential and property tests of every cache that outlives a request or a read
-  (`rg -n "fn \w*(kept|cache)\w*(equal|like|fresh|follow|match|answer)" crates`, kept to test code: the `tests/`
-  folders, the files named `*test*` and the `#[cfg(test)]` modules). Remove one condition of its key or identity check
-  at a time and run the test (BC-3300's prevention). For a test that still passes, check whether its changes can hit
-  an entry the cache holds at the next request, and whether some change alters each column the check compares. Run on
-  2026-12-29 (item 598), when the search moved from `kept|cache|memo` in two crates to the test names over all of
-  `crates` (`kept|cache|memo` gave 4,190 hits there, `memo` matching every `memory`): 35 hits, no instance.
-  perfy-collector `advice_memo` (`StressMemo`): without the rows condition of `Kept::same_key` 3 of its 25 tests fail,
-  without the wanted-seconds condition 2. The slice readers (`advice_reads_tests`) and the relabel plans
-  (`relabel_tests`) keep perfy-store `DecodedBlocks`, whose conditions the store tests below prove, within one
-  evaluation or plan. The kept `Catalog` reply has one condition, the writer's catalogue revision, which
-  `a_new_series_gives_a_fresh_catalog_reply` advances. perfy-win `pdh` keeps a buffer, not an answer. The window's
-  kept values (`ui::kept`, the lanes, the timeline build, Now's tiles, the power estimates) are computed from answers
-  and settings, not stored rows: BC-2976. The other hits are helpers of these tests or name no cache (`v_cache`, a
-  span, the History navigator's kept pass).
+- **Search**: every cache that outlives a request or a read, found in the shipped code by its type or field
+  (`rg -n "\b(struct|enum|type) \w*(Kept|Memo|Cache)([A-Z]\w*)?\b|\b(kept|cache|cached|memo|sealed)(_\w*)?:
+  [^,=]*(Mutex|RefCell|Option|Arc)<" crates --glob '!*test*'`, outside the `tests/` folders and the `#[cfg(test)]`
+  modules; `Memo` followed by a capital or nothing, so that `Memory` drops out), then the tests of each cache, read by
+  hand. Remove one condition of its key or identity check at a time and run its tests (BC-3300's prevention). For a
+  test that still passes, check whether its changes can hit an entry the cache holds at the next request, and whether
+  some change alters each column the check compares. Test names alone miss caches: the search of the first run of
+  item 598, on test names ending in `equal|like|fresh|follow|match|answer`, missed the kept inventory reply's test
+  (`the_inventory_reply_is_kept_until_the_store_holds_another_snapshot`). Run on 2026-12-29 (item 598): 73 hits, three
+  instances (below). The caches and their checks:
+  - perfy-store `DecodedBlocks` (`KeptTicks`, `KeptColumn`), kept per connection (perfy-collector
+    `kept_reads::ConnectionKept`) and within one evaluation or plan (`advice_reads`, `recompute`, `relabel_worker`,
+    `read_turns`): the regression tests below. `SealedDays` (`SnapshotMemo::with_sealed_days`, `shared_open`) and
+    `SealedLabelDays`: the tests under "Checked and left". `SnapshotMemo` itself lives within one read snapshot.
+  - perfy-collector `advice_memo` (`StressMemo`): without the rows condition of `Kept::same_key` 3 of its 25 tests
+    fail, without the wanted-seconds condition 2.
+  - `KeptCatalog`: without the revision's value 3 tests fail; without the revision's identity (`Revision::is`) every
+    test passed (instance).
+  - `KeptInventory`, keyed on the newest row's id and time: without the id (the time only) every test passed
+    (instance); without the time every test passes, and the reply stays right: rows are only added
+    (`inventory::identity`), so the id alone names a snapshot.
+  - `last_names::Kept`, keyed on the latest snapshot's time and item count: without the time
+    `a_complete_read_is_kept_per_latest_snapshot` fails; without the count every test passed (instance).
+  - `advice_schedule::Kept` (one condition, the change counter): 10 of the 49 `advice_schedule` and `advice_bg` tests
+    fail without it. perfy-agent's game list (`cache_valid`): `the_cached_game_list_is_reused_only_while_the_key_is_unchanged`
+    fails without either condition. `agent_hub::KnownCache` keeps the last GPU enumeration by its age, not stored
+    rows. perfy-win `pdh` keeps a buffer, not an answer.
+  - The window's kept values (`ui::kept`, `KeptDrawing`, `KeptFacts`, `KeptLines`, `KeptStrip`, `TimelineCache`,
+    `KeptEstimates`, `KeptSizes`) are computed from answers and settings, not stored rows: BC-2976.
+  - Not caches: `VCache` (a processor feature), `lookback::Kept` (a retention tier), perfy-win `cpu::Cache`, the
+    relabel's and the settings' `kept` counts and choices, the store's `sealed_until` and `kept_for` marks, the
+    evaluation's `sealed` cell and the Advice page's `kept` second.
 - **Prevention**: pick the changed row among the entries the cache holds now (`DecodedBlocks::kept_columns`, a test
   seam) and ask the request that reads it right after the change. Give each compared column a change of its own (the
   bytes, the counts). Run each identity condition's removal once when the test is written.
@@ -20436,6 +20459,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     block's chunk or ticks row is the one changed. A ticks row given another tick count joins the changes.
   - item 260, found by this search on 2026-12-21: `reader::tests::kept_reads_equal_reads_as_the_rows_change` had no
     tick-count change (fixed in 573d097b).
+  - item 258, found by this search on 2026-12-29 (item 598): perfy-collector `KeptCatalog` passed every test without
+    `Revision::is`; fixed by `another_writers_revision_at_the_same_value_gives_a_fresh_catalog_reply`.
+  - item 258, found by this search on 2026-12-29 (item 598): perfy-collector `KeptInventory` passed every test with
+    its id left out; fixed by `an_inventory_snapshot_stored_at_the_kept_ones_time_gives_a_fresh_reply`.
+  - item 134, found by this search on 2026-12-29 (item 598): `last_names::Kept` passed every test without its item
+    count; fixed by `a_snapshot_at_the_same_time_with_another_item_count_reads_the_names_again`.
   - Checked and left:
     - `label_rollup::tests::kept_days_answer_as_fresh_reads_through_the_changes_of_the_store` (item 507) fails without
       the tick-count condition of `BlockRows::same_bytes`.

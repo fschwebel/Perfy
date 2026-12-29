@@ -1258,6 +1258,36 @@ fn the_inventory_reply_is_kept_until_the_store_holds_another_snapshot() {
     );
 }
 
+/// BC-3413 (item 598): each part of the kept inventory reply's identity has a change of its own. A snapshot stored
+/// at the same time as the kept one (a clock set back can give one) has another row id, and the next request serves
+/// it, not the kept reply.
+#[test]
+fn an_inventory_snapshot_stored_at_the_kept_ones_time_gives_a_fresh_reply() {
+    let dir = TestDir::new("ipc-inventory-same-time");
+    let db = dir.join("perfy.db");
+    record_inventory(&db, 200, &[("gpu.0.name", "First name")]);
+    let names = last_names::LastNames::default();
+    let kept = handlers::KeptInventory::default();
+    let first = handlers::inventory(&db, &names, &kept);
+    record_inventory(&db, 200, &[("gpu.0.name", "Second name")]);
+    let second = handlers::inventory(&db, &names, &kept);
+    let name = |reply: &Option<perfy_wire::ui::InventorySnapshot>| {
+        reply.as_ref().and_then(|s| {
+            s.items
+                .iter()
+                .find(|i| i.key.as_str() == "gpu.0.name")
+                .map(|i| i.value.clone())
+        })
+    };
+    assert_eq!(
+        (name(&first), name(&second)),
+        (
+            Some("First name".to_owned()),
+            Some("Second name".to_owned())
+        )
+    );
+}
+
 /// Item 258: a reply whose last-known names are not final (their read was cut short: used, and read again after
 /// its back-off) is not kept, so the names of a later read reach the window. Here the second request builds its
 /// reply again (the newest row no longer decodes: it is the older snapshot).
@@ -1444,6 +1474,42 @@ fn a_new_series_gives_a_fresh_catalog_reply() {
             after == catalog_unkept(&db, 2)
         ),
         (2, 3, 2, true)
+    );
+}
+
+/// BC-3413 (item 598): a reply kept for one writer's revision is not served for another writer's revision at the
+/// same value (each writer's value starts at 0, `Revision::is`): the request reads the store again, and its reply
+/// holds the series added meanwhile.
+#[test]
+fn another_writers_revision_at_the_same_value_gives_a_fresh_catalog_reply() {
+    let dir = TestDir::new("ipc-catalog-other-writer");
+    let db = dir.join("perfy.db");
+    let mut w = catalog_writer(&db, 2);
+    let (first, second) = (
+        perfy_store::catalogue::Revision::default(),
+        perfy_store::catalogue::Revision::default(),
+    );
+    let kept = handlers::KeptCatalog::default();
+    let before = handlers::catalog(&db, 0, &kept, Some(&first)).expect("catalog");
+    w.register_series(
+        &catalog_desc("test.new"),
+        GroupId(1),
+        Timestamp::from_secs(5),
+    )
+    .expect("a new series");
+    let after = handlers::catalog(&db, 0, &kept, Some(&second)).expect("catalog");
+    let epoch = |r: &perfy_wire::ui::CatalogReply| match r {
+        perfy_wire::ui::CatalogReply::Unchanged { epoch }
+        | perfy_wire::ui::CatalogReply::Full { epoch, .. } => *epoch,
+    };
+    assert_eq!(
+        (
+            first.value() == second.value(),
+            epoch(&before),
+            epoch(&after),
+            after == catalog_unkept(&db, 0)
+        ),
+        (true, 2, 3, true)
     );
 }
 

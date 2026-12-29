@@ -304,6 +304,30 @@ mod tests {
         assert_eq!(reads.get(), 2, "read again for a new latest snapshot");
     }
 
+    /// BC-3413 (item 598): the item count of the latest snapshot is part of what the names are kept for, with a
+    /// change of its own: a snapshot taken at the same time with another item count reads the names again.
+    #[test]
+    fn a_snapshot_at_the_same_time_with_another_item_count_reads_the_names_again() {
+        let kept = LastNames::default();
+        let t0 = Instant::now();
+        let reads = std::cell::Cell::new(0);
+        let read_ok = || {
+            reads.set(reads.get() + 1);
+            read_of(vec![igpu()], false)
+        };
+        let more = Snapshot::new(
+            Timestamp::from_secs(1),
+            vec![
+                Item::new("gpu.0.device", "1002:7550").expect("item"),
+                Item::new("gpu.1.device", "1002:13C0").expect("item"),
+            ],
+        )
+        .expect("snapshot");
+        kept.items(&latest(1), t0, read_ok);
+        kept.items(&more, t0, read_ok);
+        assert_eq!(reads.get(), 2);
+    }
+
     /// Security review of a352cf1b: a read cut by the deadline is used for the reply but not kept as final, and a
     /// failed read is not retried at every request: either waits [`RETRY_AFTER`] (the clock is the caller's `now`).
     #[test]
