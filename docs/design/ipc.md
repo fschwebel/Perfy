@@ -807,8 +807,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   an Advice evaluation (on the 7-day store of analytics.md §14 an evaluation took 0.6 s on a calm PC, and up to
   16.6 s, once more than 35 s, while other builds loaded it), other callers' `Explain`s ahead of it (0.6 to 1.3 s
   each on the store at the caps of `MachineFacts::from_items`), or a relabel step, which also holds its turn while it
-  waits for the writer's status for the full-disk check (up to 10 s) and for a series registration inside a step
-  (up to 30 s). When an Advice evaluation or another `Explain` ends while the relabel waits, the relabel has the
+  waits for a series registration inside a step (at most 30 s in all, the wait for room in the writer's queue
+  included; the full-disk check before each block runs without the turn). When an Advice evaluation or another `Explain` ends while the relabel waits, the relabel has the
   next turn, so that two callers asking again at once cannot hold it off (analytics.md §11.3): an `Explain` that
   waits then also waits for that one step. The Advice evaluations and the `Explain`s that wait take the turn in the
   order they asked for it (item 612; analytics.md §11.3): an evaluation reads before the `Explain`s asked after it,

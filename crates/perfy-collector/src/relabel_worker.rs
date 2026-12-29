@@ -11,9 +11,9 @@
 //!   ([`LiveLoad`], for [`LOAD_WINDOW`] after it), and while the PC runs on battery; a host stop ends it between two
 //!   steps.
 //! - Read turns ([`Turn`], [`crate::read_turns`]): the relabel reads the store only while it holds its turn, which it
-//!   gives back whenever it sleeps, pauses, waits for a commit or idles; while an Advice evaluation or an Explain (item
-//!   572) runs or waits it takes none, and a step ends at its next pacing point when one asks. So they never read at
-//!   the same time and their memory peaks do not add up.
+//!   gives back whenever it sleeps, pauses, waits for a commit or for the full-disk check, or idles; while an Advice
+//!   evaluation or an Explain (item 572) runs or waits it takes none, and a step ends at its next pacing point when one
+//!   asks. So they never read at the same time and their memory peaks do not add up.
 //! - Progress ([`Progress`], RELABEL-PROGRESS, DEC-170): the stored label seconds done and left over the whole
 //!   store, from each listing, the blocks settled since and the ticks the current plan has replayed, and why it does
 //!   not progress ([`Status::pause`]); every change is published to the self-cost series `self.relabel.*`.
@@ -58,14 +58,15 @@ pub const LOAD_WINDOW: Duration = Duration::from_secs(70);
 const DAY_US: i64 = 86_400 * 1_000_000;
 /// How long the writer may take to commit a rewrite (a daily job can hold its queue for minutes).
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
-/// How long a series registration may take.
+/// How long a series registration may take, the wait for room in the writer's queue included.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the full-disk check may wait for the writer's counters.
+/// How long the full-disk check may wait for the writer's counters, the wait for room in its queue included.
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a plan waits for the writer to commit the rows the online classifier ended ([`Host::open_rows`]), the
 /// wait for room in its queue included: as long as a registration.
 const FLUSH_TIMEOUT: Duration = REGISTER_TIMEOUT;
-/// How often that flush is asked again while the writer's queue is full ([`flush_within`]).
+/// How often a request to the writer (the flush, the full-disk check, a registration) is asked again while its queue
+/// is full ([`ask_within`]).
 const QUEUE_RETRY: Duration = Duration::from_millis(100);
 /// A rewrite the store refuses this many times for a reason that may last records its block as failed (N3R-F05).
 pub const REFUSALS: u32 = 3;
@@ -473,29 +474,32 @@ pub fn step_cost(wall: Duration, budget: Budget) -> (Duration, Duration) {
 pub trait Committer: Send + Sync {
     /// Applies a rewrite in one transaction and waits for its commit.
     fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal>;
-    /// Whether the writer reports a full disk (`WriterStatus::disk_full_since`); false when it does not answer.
-    fn disk_full(&self) -> bool;
-    /// Registers a series in the label group.
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String>;
+    /// Whether the writer reports a full disk (`WriterStatus::disk_full_since`); false when it does not answer within
+    /// [`STATUS_TIMEOUT`] in all, the wait for room in its queue included, and at once when `stop` is set
+    /// ([`ask_within`]).
+    fn disk_full(&self, stop: &AtomicBool) -> bool;
+    /// Registers a series in the label group, at most [`REGISTER_TIMEOUT`] in all, the wait for room in the writer's
+    /// queue included, and less once `stop` is set ([`ask_within`]).
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String>;
     /// Commits everything queued before the call and waits for the commit ([`Host::open_rows`]), at most
-    /// [`FLUSH_TIMEOUT`] in all, and less once `stop` is set ([`flush_within`]).
+    /// [`FLUSH_TIMEOUT`] in all, and less once `stop` is set ([`ask_within`]).
     fn flush(&self, stop: &AtomicBool) -> Result<(), String>;
 }
 
-/// Has the writer commit what was queued before, through `try_flush` (the request queued without waiting for room in
-/// the queue, BC-2203; its argument is the longest wait for the commit): while the queue is full, asks again every
-/// [`QUEUE_RETRY`]. Gives up at `timeout` in all (the queue still full, or the commit not answered in the time left),
-/// and at once when `stop` is set during a wait for room. A flush queued but not answered in time stays queued and is
-/// applied when the writer reads it.
-fn flush_within(
-    try_flush: impl Fn(Duration) -> Result<(), String>,
+/// Asks the writer through `try_ask` (a `try_` request, queued without waiting for room in the queue, BC-2203; its
+/// argument is the longest wait for the answer): while the queue is full, asks again every [`QUEUE_RETRY`]. Gives up at
+/// `timeout` in all (the queue still full, or the answer not given in the time left), and at once when `stop` is set
+/// during a wait for room. A request queued but not answered in time stays queued and is applied when the writer reads
+/// it.
+fn ask_within<T>(
+    try_ask: impl Fn(Duration) -> Result<T, String>,
     stop: &AtomicBool,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<T, String> {
     let start = Instant::now();
     loop {
         let left = timeout.saturating_sub(start.elapsed());
-        match try_flush(left) {
+        match try_ask(left) {
             Err(e) if e == QUEUE_FULL => {
                 if left.is_zero() {
                     return Err(format!("{e} for {} s", timeout.as_secs()));
@@ -514,21 +518,21 @@ impl Committer for FrameSender {
         FrameSender::relabel(self, rewrite, COMMIT_TIMEOUT)
     }
 
-    fn disk_full(&self) -> bool {
-        self.status(STATUS_TIMEOUT)
+    fn disk_full(&self, stop: &AtomicBool) -> bool {
+        ask_within(|left| self.try_status(left), stop, STATUS_TIMEOUT)
             .is_ok_and(|s| s.disk_full_since.is_some())
     }
 
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        self.register_series(
-            desc,
-            perfy_collect::groups::LABEL_GROUP.id,
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String> {
+        ask_within(
+            |left| self.try_register_series(desc, perfy_collect::groups::LABEL_GROUP.id, left),
+            stop,
             REGISTER_TIMEOUT,
         )
     }
 
     fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
-        flush_within(|left| self.try_flush(left).map(|_| ()), stop, FLUSH_TIMEOUT)
+        ask_within(|left| self.try_flush(left).map(|_| ()), stop, FLUSH_TIMEOUT)
     }
 }
 
@@ -553,8 +557,10 @@ impl Host for WorkerHost<'_, '_> {
         self.pacer.pace_keeping(kept)
     }
 
+    /// Inside a replay step, with the read turn held (views are open): at most [`REGISTER_TIMEOUT`], the wait for room
+    /// in the writer's queue included.
     fn register(&mut self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        self.sender.register(desc)
+        self.sender.register(desc, self.pacer.stop)
     }
 
     fn progress(&mut self, ticks: u64) {
@@ -1111,11 +1117,15 @@ fn run(o: &Options, stop: &AtomicBool, status: &Mutex<Status>) {
         }
         let mut progressed = false;
         for block in blocks {
+            // No plan while the disk is full: its rewrite would be refused (N3R-F05). The pass waits. The check reads
+            // nothing from the store, so it runs without the read turn (item 626's fourth review, BC-2203): it waits
+            // for the writer, up to STATUS_TIMEOUT, and an Explain or an Advice evaluation asked meanwhile reads.
+            turn.release();
+            let full = o.sender.disk_full(stop);
             if !turn.take(stop) {
                 return;
             }
-            // No plan while the disk is full: its rewrite would be refused (N3R-F05). The pass waits.
-            if o.sender.disk_full() {
+            if full {
                 set_status(status, |s| {
                     s.phase = Phase::Paused(RelabelPause::DiskFull);
                     s.last_error = Some(RelabelRefusal::DiskFull.to_string());

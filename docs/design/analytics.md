@@ -874,10 +874,16 @@ before it runs as a service (AGENTS.md §6).
   earliest start of its open episodes in two atomics shared with the relabel worker (`relabel_worker::LiveLoad`,
   `note_open`; it never waits for the relabel), and each plan reads that note, then has the writer commit what its
   queue holds, and only then opens its first read view. The plan gives the read turn back for that commit (no view is
-  open yet) and takes it again before the view, so a slow writer never holds an Explain or an Advice evaluation behind
-  the relabel; the flush is queued without waiting for room in the writer's queue (`try_flush`, asked again every
-  100 ms while the queue is full, BC-2203), and the wait for room and for the commit is at most 30 s in all, after
-  which the plan is a transient error. A row that the note no longer shows open was queued before the note, so the
+  open yet) and takes it again before the view, so a writer slow to commit never holds an Explain or an Advice
+  evaluation behind the relabel for that commit; the flush is queued without waiting for room in the writer's queue
+  (`try_flush`, asked again every 100 ms while the queue is full, BC-2203), and the wait for room and for the commit is
+  at most 30 s in all, after which the plan is a transient error. The full-disk check before each block also runs
+  without the turn (at most 10 s in all), and the one writer request made with the turn held, a series registration
+  inside a replay step (views are open), is queued the same way and waits at most 30 s in all, the wait for room
+  included (item 626's fourth review, BC-2203: the check, then made with the turn held, and the registration made a
+  blocking send to the writer's bounded queue before their time-outs started, so while the queue was full the relabel
+  held its turn with no time limit; test `a_writer_slow_to_answer_the_full_disk_check_does_not_hold_the_read_turn`).
+  A row that the note no longer shows open was queued before the note, so the
   flush commits it and the plan reads it; a row open since the last stepped second before a gap, or earlier, is across
   that gap (a row opened during the gap is not; item 626's second review, BC-3850). On the service the case arises
   under a session that does not pause the relabel (VM, MEDIA, AI or BUILD; a GAME or VR second pauses it for 70 s);
@@ -1275,7 +1281,8 @@ before it runs as a service (AGENTS.md §6).
   latest such second is noted on the monotonic clock (`LiveLoad`: the second, then 60 s of calm), so
   a step of the system clock does not change the pause. It takes turns with the Advice evaluation (ADVICE-BG) and,
   since item 572, the `Explain` requests (`read_turns`): the relabel reads the store (the listing, the block before its plan, each step of the plan) only
-  while it holds its turn, which it gives back whenever it sleeps, pauses, waits for a commit or idles; it takes none
+  while it holds its turn, which it gives back whenever it sleeps, pauses, waits for a commit or for the full-disk
+  check before a block, or idles; it takes none
   while an evaluation runs or waits (but the next turn, below), and when an evaluation asks, the running step ends at its next pacing point,
   where no read view is open. The evaluation waits for that step, at most 10 s (a step reads at most one slice),
   then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do not add up

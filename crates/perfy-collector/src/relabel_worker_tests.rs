@@ -544,12 +544,12 @@ impl Committer for Refusing {
         Committer::relabel(&self.inner, rewrite)
     }
 
-    fn disk_full(&self) -> bool {
+    fn disk_full(&self, _stop: &AtomicBool) -> bool {
         self.full.load(Ordering::Relaxed)
     }
 
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        Committer::register(&self.inner, desc)
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String> {
+        Committer::register(&self.inner, desc, stop)
     }
     fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
         Committer::flush(&self.inner, stop)
@@ -777,12 +777,12 @@ impl Committer for Discarding {
         Ok(Applied::Stale)
     }
 
-    fn disk_full(&self) -> bool {
+    fn disk_full(&self, _stop: &AtomicBool) -> bool {
         false
     }
 
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        Committer::register(&self.0, desc)
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String> {
+        Committer::register(&self.0, desc, stop)
     }
     fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
         Committer::flush(&self.0, stop)
@@ -909,11 +909,11 @@ impl Committer for NoRegistration {
         Committer::relabel(&self.0, rewrite)
     }
 
-    fn disk_full(&self) -> bool {
+    fn disk_full(&self, _stop: &AtomicBool) -> bool {
         false
     }
 
-    fn register(&self, _desc: &SeriesDesc) -> Result<SeriesId, String> {
+    fn register(&self, _desc: &SeriesDesc, _stop: &AtomicBool) -> Result<SeriesId, String> {
         Err("injected fault: the registration is refused".to_owned())
     }
 
@@ -975,12 +975,12 @@ impl Committer for NoFlush {
         Committer::relabel(&self.0, rewrite)
     }
 
-    fn disk_full(&self) -> bool {
+    fn disk_full(&self, _stop: &AtomicBool) -> bool {
         false
     }
 
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        Committer::register(&self.0, desc)
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String> {
+        Committer::register(&self.0, desc, stop)
     }
 
     fn flush(&self, _stop: &AtomicBool) -> Result<(), String> {
@@ -1023,29 +1023,28 @@ fn a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient() {
     );
 }
 
-/// The writer thread slow to commit a flush (a long daily job, a disk stall): `flush` waits until `release` is set or
-/// the worker stops, then commits.
+/// The writer thread slow to answer (a long daily job, a disk stall): the flush, or with `check` the full-disk check,
+/// waits until `release` is set or the worker stops, then asks the writer.
 struct SlowFlush {
     inner: FrameSender,
-    /// Set when a flush begins.
+    /// The full-disk check is the slow request (else the flush).
+    check: bool,
+    /// Set when the slow request begins.
     entered: AtomicBool,
     release: AtomicBool,
 }
 
-impl Committer for SlowFlush {
-    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
-        Committer::relabel(&self.inner, rewrite)
+impl SlowFlush {
+    fn new(inner: FrameSender, check: bool) -> SlowFlush {
+        SlowFlush {
+            inner,
+            check,
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        }
     }
 
-    fn disk_full(&self) -> bool {
-        false
-    }
-
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        Committer::register(&self.inner, desc)
-    }
-
-    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+    fn slow(&self, stop: &AtomicBool) {
         self.entered.store(true, Ordering::Release);
         let deadline = Instant::now() + STATE_WAIT;
         while !self.release.load(Ordering::Acquire)
@@ -1054,24 +1053,40 @@ impl Committer for SlowFlush {
         {
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+}
+
+impl Committer for SlowFlush {
+    fn relabel(&self, rewrite: Rewrite) -> Result<Applied, RelabelRefusal> {
+        Committer::relabel(&self.inner, rewrite)
+    }
+
+    fn disk_full(&self, stop: &AtomicBool) -> bool {
+        if self.check {
+            self.slow(stop);
+        }
+        Committer::disk_full(&self.inner, stop)
+    }
+
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String> {
+        Committer::register(&self.inner, desc, stop)
+    }
+
+    fn flush(&self, stop: &AtomicBool) -> Result<(), String> {
+        if !self.check {
+            self.slow(stop);
+        }
         Committer::flush(&self.inner, stop)
     }
 }
 
-/// Item 626's third review (626-correctness-1, BC-2203): the plan gives the read turn back while it waits for the writer
-/// to commit the rows the online classifier ended (`WorkerHost::open_rows`), so an Explain asked during that wait takes
-/// its turn before its deadline. Before, the flush ran with the turn held, and the Explain waited until its deadline
-/// for as long as the writer took to commit.
-#[test]
-fn a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn() {
-    let mut rig = Rig::new("relabel-slow-flush");
+/// Whether an Explain asked while the writer is slow to answer the worker's flush (or with `check` its full-disk check)
+/// takes its turn within 3 s, once that request began (`None`: it never began; the worker's status in the error).
+fn explain_while_the_writer_is_slow(name: &str, check: bool) -> Result<bool, String> {
+    let mut rig = Rig::new(name);
     let turns = Arc::new(crate::read_turns::ReadTurns::default());
     rig.turns = Some(Arc::clone(&turns));
-    let slow = Arc::new(SlowFlush {
-        inner: rig.sender(),
-        entered: AtomicBool::new(false),
-        release: AtomicBool::new(false),
-    });
+    let slow = Arc::new(SlowFlush::new(rig.sender(), check));
     let mut worker = rig.worker(Arc::clone(&slow) as Arc<dyn Committer>);
     let deadline = Instant::now() + STATE_WAIT;
     while !slow.entered.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -1085,29 +1100,56 @@ fn a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn() {
     let status = worker.status();
     worker.stop();
     rig.shutdown();
+    if entered {
+        Ok(took)
+    } else {
+        Err(format!("the slow request never began: {status:?}"))
+    }
+}
+
+/// Item 626's third review (626-correctness-1, BC-2203): the plan gives the read turn back while it waits for the writer
+/// to commit the rows the online classifier ended (`WorkerHost::open_rows`), so an Explain asked during that wait takes
+/// its turn before its deadline. Before, the flush ran with the turn held, and the Explain waited until its deadline
+/// for as long as the writer took to commit.
+#[test]
+fn a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn() {
     assert_eq!(
-        (entered, took),
-        (true, true),
-        "(a flush began, an Explain asked during it took its turn)\n{status:?}"
+        explain_while_the_writer_is_slow("relabel-slow-flush", false),
+        Ok(true),
+        "an Explain asked during the flush took its turn"
+    );
+}
+
+/// Item 626's fourth review (turn-1, BC-2203): the worker checks for a full disk before each block without the read
+/// turn, so an Explain asked while the writer is slow to answer that check takes its turn before its deadline. Before,
+/// the check ran with the turn held, behind a blocking send to the writer's bounded queue, and the Explain waited until
+/// its deadline for as long as the writer took to answer.
+#[test]
+fn a_writer_slow_to_answer_the_full_disk_check_does_not_hold_the_read_turn() {
+    assert_eq!(
+        explain_while_the_writer_is_slow("relabel-slow-check", true),
+        Ok(true),
+        "an Explain asked during the full-disk check took its turn"
     );
 }
 
 /// Item 626's third review (626-robustness-1, BC-2203): the flush for the live rows never waits for room in the
 /// writer's queue unbounded: while the queue is full it asks again every [`QUEUE_RETRY`] and gives up at its timeout
-/// with the queue's error, and at once when the worker stops.
+/// with the queue's error, and at once when the worker stops. The full-disk check and a registration go through the
+/// same retry (item 626's fourth review, turn-1).
 #[test]
 fn the_flush_for_the_live_rows_is_bounded_on_a_full_queue() {
     let timeout = Duration::from_millis(400);
     let asked = AtomicU32::new(0);
-    let full = |_left: Duration| {
+    let full = |_left: Duration| -> Result<(), String> {
         asked.fetch_add(1, Ordering::Relaxed);
         Err(QUEUE_FULL.to_owned())
     };
     let start = Instant::now();
-    let answer = flush_within(full, &AtomicBool::new(false), timeout);
+    let answer = ask_within(full, &AtomicBool::new(false), timeout);
     let took = start.elapsed();
     let stopped_at = Instant::now();
-    let stopped = flush_within(full, &AtomicBool::new(true), timeout);
+    let stopped = ask_within(full, &AtomicBool::new(true), timeout);
     let stopped_took = stopped_at.elapsed();
     assert_eq!(
         (
@@ -1136,12 +1178,12 @@ impl Committer for NotingFlush {
         Committer::relabel(&self.inner, rewrite)
     }
 
-    fn disk_full(&self) -> bool {
+    fn disk_full(&self, _stop: &AtomicBool) -> bool {
         false
     }
 
-    fn register(&self, desc: &SeriesDesc) -> Result<SeriesId, String> {
-        Committer::register(&self.inner, desc)
+    fn register(&self, desc: &SeriesDesc, stop: &AtomicBool) -> Result<SeriesId, String> {
+        Committer::register(&self.inner, desc, stop)
     }
 
     fn flush(&self, stop: &AtomicBool) -> Result<(), String> {

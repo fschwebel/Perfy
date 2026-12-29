@@ -776,6 +776,22 @@ impl FrameSender {
         })
     }
 
+    /// [`FrameSender::status`] for a thread that must not wait for room in the queue (BC-2203): `Err` at once on a
+    /// full queue ([`QUEUE_FULL`]); the wait for the answer is at most `timeout`.
+    pub fn try_status(&self, timeout: Duration) -> Result<WriterStatus, String> {
+        let (answer, wait) = mpsc::channel();
+        self.0
+            .try_send(Command::Status(answer))
+            .map_err(|e| match e {
+                mpsc::TrySendError::Full(_) => QUEUE_FULL.to_owned(),
+                mpsc::TrySendError::Disconnected(_) => STOPPED.to_owned(),
+            })?;
+        wait.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => "the writer thread did not answer in time".to_owned(),
+            RecvTimeoutError::Disconnected => STOPPED.to_owned(),
+        })
+    }
+
     /// Registers a series described after start in `group` and returns its id (the same id for a known
     /// key); waits at most `timeout`.
     pub fn register_series(
@@ -785,6 +801,21 @@ impl FrameSender {
         timeout: Duration,
     ) -> Result<SeriesId, String> {
         self.ask(
+            |answer| Command::Register(Box::new(desc.clone()), group, answer),
+            timeout,
+        )
+    }
+
+    /// [`FrameSender::register_series`] for a thread that must not wait for room in the queue (BC-2203): `Err` at
+    /// once on a full queue ([`QUEUE_FULL`]); the wait for the answer is at most `timeout`, and a registration that
+    /// times out stays queued and is applied when the writer reads it.
+    pub fn try_register_series(
+        &self,
+        desc: &SeriesDesc,
+        group: GroupId,
+        timeout: Duration,
+    ) -> Result<SeriesId, String> {
+        self.try_ask(
             |answer| Command::Register(Box::new(desc.clone()), group, answer),
             timeout,
         )

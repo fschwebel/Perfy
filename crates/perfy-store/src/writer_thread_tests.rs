@@ -581,9 +581,16 @@ fn every_try_request_on_a_full_queue_answers_queue_full() {
         sender
             .try_system_events(system_batch(), Duration::ZERO)
             .map(|_| ()),
+        sender.try_status(Duration::ZERO).map(|_| ()),
+        sender
+            .try_register_series(&crate::testutil::desc("try", 1.0), G1, Duration::ZERO)
+            .map(|_| ()),
     ];
     drop(queue);
-    assert_eq!(answers, [0, 1, 2, 3, 4].map(|_| Err(QUEUE_FULL.to_owned())));
+    assert_eq!(
+        answers,
+        [0, 1, 2, 3, 4, 5, 6].map(|_| Err(QUEUE_FULL.to_owned()))
+    );
 }
 
 fn system_batch() -> crate::system_event::Batch {

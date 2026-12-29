@@ -136,6 +136,7 @@ filter = '''package(perfy-collector) & (
     | test(=relabel_worker::tests::a_pass_and_an_advice_evaluation_never_read_at_the_same_time)
     | test(=relabel_worker::tests::a_rewrite_the_store_keeps_refusing_fails_its_block_and_the_pass_ends)
     | test(=relabel_worker::tests::a_writer_slow_to_commit_the_live_rows_does_not_hold_the_read_turn)
+    | test(=relabel_worker::tests::a_writer_slow_to_answer_the_full_disk_check_does_not_hold_the_read_turn)
     | test(=relabel_worker::tests::a_writer_that_does_not_commit_the_live_rows_makes_each_plan_transient)
     | test(=relabel_worker::tests::a_worker_held_by_a_game_or_the_battery_says_why_with_its_progress)
     | test(=relabel_worker::tests::an_evaluation_during_a_plan_of_the_worker_frees_its_kept_blocks_and_says_so)
