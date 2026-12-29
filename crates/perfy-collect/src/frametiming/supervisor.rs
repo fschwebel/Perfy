@@ -41,7 +41,8 @@
 //! - Test hook (item 600, BC-87): the target check runs in [`FrameTiming::take`], on the caller's thread, and
 //!   drops only the rows read before it; a test of that drop needs rows pending when it calls `take`.
 //!   [`FrameTiming::start_with_rows_hook`] gives a [`RowsHook`] that the output reader calls, with the shared
-//!   state locked, each time it has added rows of the target to the pending second, so the test waits for rows
+//!   state locked, after each read that brought rows of the target while the pending second holds rows (rows
+//!   past the second's bound are counted as overflow, not kept, and still signal), so the test waits for rows
 //!   instead of sleeping a fixed time. The hook only observes: what the supervisor does is the same with or
 //!   without it. Without it ([`FrameTiming::start`], the collector's), it costs one branch per read: no thread,
 //!   no allocation, no `unsafe`.
@@ -226,8 +227,9 @@ struct Shared {
 }
 
 /// A function the output reader calls, with the shared state locked, after each read that brought rows of the
-/// target while the pending second holds rows ([`FrameTiming::start_with_rows_hook`]). It must return at once and must not call the
-/// [`FrameTiming`] it observes (its lock is held): sending on a channel is the intended use.
+/// target while the pending second holds rows ([`FrameTiming::start_with_rows_hook`]). It must return at once
+/// and must not call the [`FrameTiming`] it observes (its lock is held): sending on a channel is the intended
+/// use.
 pub type RowsHook = Box<dyn Fn() + Send + Sync>;
 
 fn lock(s: &Shared) -> MutexGuard<'_, Inner> {
