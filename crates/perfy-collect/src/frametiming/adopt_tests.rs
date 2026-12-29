@@ -59,6 +59,7 @@ fn supervisor(spawn_reader: ReaderSpawn) -> (Supervisor, Arc<Shared>) {
         wake: Condvar::new(),
         window_bytes: AtomicU64::new(0),
         check: Mutex::new(Box::new(Pass)),
+        rows_hook: None,
     });
     let mut s = Supervisor::new(Arc::clone(&shared), Box::new(NoLaunch), Limits::default());
     s.spawn_reader = spawn_reader;

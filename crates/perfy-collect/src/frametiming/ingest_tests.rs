@@ -133,6 +133,15 @@ fn stream(fps: u32, pid: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
 /// A capture of `target` that never started a child: the reader loop and the provider run on the calling
 /// thread (no supervisor thread, no limits).
 fn capture(target: Target, check: Box<dyn TargetCheck>) -> Arc<FrameTiming> {
+    capture_hooked(target, check, None)
+}
+
+/// [`capture`] with the output reader's [`RowsHook`].
+fn capture_hooked(
+    target: Target,
+    check: Box<dyn TargetCheck>,
+    rows_hook: Option<RowsHook>,
+) -> Arc<FrameTiming> {
     Arc::new(FrameTiming {
         shared: Arc::new(Shared {
             inner: Mutex::new(Inner {
@@ -144,6 +153,7 @@ fn capture(target: Target, check: Box<dyn TargetCheck>) -> Arc<FrameTiming> {
             wake: Condvar::new(),
             window_bytes: AtomicU64::new(0),
             check: Mutex::new(check),
+            rows_hook,
         }),
         thread: None,
     })
@@ -418,6 +428,37 @@ fn rows_read_after_the_confirming_snapshot_wait_for_the_next_handover() {
         "the later rows, one handover later"
     );
     assert_eq!(r.totals.unconfirmed, 0);
+}
+
+/// Item 600: the rows hook signals each read that left rows of the target pending, and no read of the header or
+/// of another process's rows alone.
+#[test]
+fn the_rows_hook_signals_each_read_that_leaves_rows_of_the_target_pending() {
+    let target = Target {
+        pid: 4242,
+        create_time: 1,
+        session: 1,
+    };
+    let (head, rows) = stream(60, target.pid);
+    let (_, foreign) = stream(60, 4343);
+    let signals = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&signals);
+    let timing = capture_hooked(
+        target,
+        Box::new(Pass),
+        Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        })),
+    );
+    // Header, two foreign reads, three of the target, one foreign.
+    let mut reads = std::iter::once(&head)
+        .chain(&foreign[..2])
+        .chain(&rows[..3])
+        .chain(&foreign[2..3]);
+    read_rows(&timing.shared, target.pid, Duration::ZERO, |buf| {
+        reads.next().map_or(0, |r| give(buf, r))
+    });
+    assert_eq!(signals.load(Ordering::Relaxed), 3, "{:?}", timing.totals());
 }
 
 #[test]

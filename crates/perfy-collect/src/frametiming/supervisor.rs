@@ -38,6 +38,13 @@
 //! - Start (SG4-F05): [`FrameTiming::start`] stops the launcher's session by name once, before any child runs,
 //!   so a session left by a crash of the collector does not stay until a target appears (or until a reboot,
 //!   when none does); the result is a [`Note`] the host logs ([`FrameTiming::take_notes`]).
+//! - Test hook (item 600, BC-87): the target check runs in [`FrameTiming::take`], on the caller's thread, and
+//!   drops only the rows read before it; a test of that drop needs rows pending when it calls `take`.
+//!   [`FrameTiming::start_with_rows_hook`] gives a [`RowsHook`] that the output reader calls, with the shared
+//!   state locked, each time it has added rows of the target to the pending second, so the test waits for rows
+//!   instead of sleeping a fixed time. The hook only observes: what the supervisor does is the same with or
+//!   without it. Without it ([`FrameTiming::start`], the collector's), it costs one branch per read: no thread,
+//!   no allocation, no `unsafe`.
 
 use super::check::{CheckError, TargetCheck};
 use super::child::{Child, LaunchError, Launcher};
@@ -214,7 +221,14 @@ struct Shared {
     /// The target check, shared by the supervisor (before a start) and the provider's thread (before rows are
     /// handed over). Never taken while `inner` is held.
     check: Mutex<Box<dyn TargetCheck>>,
+    /// Called by the output reader after it added rows of the target (tests only; `None` in the collector).
+    rows_hook: Option<RowsHook>,
 }
+
+/// A function the output reader calls, with the shared state locked, after each read that brought rows of the
+/// target while the pending second holds rows ([`FrameTiming::start_with_rows_hook`]). It must return at once and must not call the
+/// [`FrameTiming`] it observes (its lock is held): sending on a channel is the intended use.
+pub type RowsHook = Box<dyn Fn() + Send + Sync>;
 
 fn lock(s: &Shared) -> MutexGuard<'_, Inner> {
     s.inner.lock().unwrap_or_else(PoisonError::into_inner)
@@ -255,6 +269,26 @@ impl FrameTiming {
         check: Box<dyn TargetCheck>,
         limits: Limits,
     ) -> std::io::Result<FrameTiming> {
+        Self::start_hooked(launcher, check, limits, None)
+    }
+
+    /// [`FrameTiming::start`] with a [`RowsHook`], for tests that wait until rows are pending before they call
+    /// [`FrameTiming::take`] (the module's "Test hook"). The supervisor behaves as [`FrameTiming::start`]'s.
+    pub fn start_with_rows_hook(
+        launcher: Box<dyn Launcher>,
+        check: Box<dyn TargetCheck>,
+        limits: Limits,
+        hook: RowsHook,
+    ) -> std::io::Result<FrameTiming> {
+        Self::start_hooked(launcher, check, limits, Some(hook))
+    }
+
+    fn start_hooked(
+        launcher: Box<dyn Launcher>,
+        check: Box<dyn TargetCheck>,
+        limits: Limits,
+        rows_hook: Option<RowsHook>,
+    ) -> std::io::Result<FrameTiming> {
         // SG4-F06: the session the supervisor stops by name is Perfy's own, whatever the launcher.
         if !super::child::session_allowed(launcher.session()) {
             return Err(std::io::Error::new(
@@ -282,6 +316,7 @@ impl FrameTiming {
             wake: Condvar::new(),
             window_bytes: AtomicU64::new(0),
             check: Mutex::new(check),
+            rows_hook,
         });
         let s = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -460,6 +495,7 @@ impl FrameTiming {
                 wake: Condvar::new(),
                 window_bytes: AtomicU64::new(0),
                 check: Mutex::new(Box::new(Pass)),
+                rows_hook: None,
             }),
             thread: None,
         }
@@ -900,6 +936,7 @@ fn read_rows(shared: &Shared, pid: u32, pause: Duration, mut read: impl FnMut(&m
                 foreign += 1;
             }
         });
+        let added = !rows.is_empty();
         let mut g = lock(shared);
         for r in rows.drain(..) {
             g.second.add(r, at);
@@ -908,6 +945,13 @@ fn read_rows(shared: &Shared, pid: u32, pause: Duration, mut read: impl FnMut(&m
         let c = stream.counters;
         add_counters(&mut g.totals.parsed, &c, &reported);
         reported = c;
+        // Under the lock: a `take` cannot hand the rows over between their addition and the signal.
+        if let Some(hook) = &shared.rows_hook
+            && added
+            && !g.second.is_empty()
+        {
+            hook();
+        }
         drop(g);
         if let Some(wait) = pause_after(n, buf.len(), pause) {
             std::thread::sleep(wait);

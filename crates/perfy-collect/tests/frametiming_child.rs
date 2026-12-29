@@ -390,16 +390,21 @@ fn a_target_whose_pid_is_in_another_session_or_session_0_is_never_launched() {
 
 /// SG4-F02, while running: the target exits and its PID is reused (by a session 0 service, or by a process of
 /// another session); the next take finds it gone, drops the rows it could not confirm, stops the child, and
-/// naming the old target again starts nothing.
+/// naming the old target again starts nothing. The take after the change must find rows read before its check:
+/// the test waits for the output reader's signal of rows pending (item 600, BC-87), not a fixed time.
 #[test]
 fn a_reused_pid_while_running_stops_the_child_and_drops_its_rows() {
     for (session, image) in [(0u32, "svchost.exe"), (2, "Game.exe")] {
         let table = Table::default();
         table.set(GAME.pid, GAME.create_time, GAME.session, "Game.exe");
-        let t = FrameTiming::start(
+        let (signal, pending) = std::sync::mpsc::channel::<()>();
+        let t = FrameTiming::start_with_rows_hook(
             FakeLauncher::boxed("frames"),
             Box::new(table.clone()),
             fast(),
+            Box::new(move || {
+                let _ = signal.send(());
+            }),
         )
         .expect("start");
         t.set_target(Some(GAME));
@@ -407,7 +412,13 @@ fn a_reused_pid_while_running_stops_the_child_and_drops_its_rows() {
         assert!(ok, "session {session}: {r:?}");
         let child = r.child_pid.expect("child");
         table.set(GAME.pid, GAME.create_time + 1, session, image);
-        std::thread::sleep(Duration::from_millis(200));
+        // A signal sent before the drain may be of rows the last take handed over; the reader signals with the
+        // state locked, so one received after it is of rows still pending, read before the next take's check.
+        while pending.try_recv().is_ok() {}
+        assert!(
+            pending.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "session {session}: no row read after the change"
+        );
         let r = t.take();
         assert!(
             r.rows.is_empty(),
