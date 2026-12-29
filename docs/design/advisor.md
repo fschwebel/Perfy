@@ -3361,8 +3361,10 @@ time-out, so the Advice page and `perfy report` failed. The evaluation now runs 
       counts at least 1 s. A holder finds a series by a map of its metric and entity and the series that holds the most
       extents by an ordered set of the series' extent counts, so an add costs a few steps whatever the number of series
       (item 638, 2026-12-29, BC-3770: each add scanned every series twice, 595,853,646 visits for 40,000 extents of
-      20,000 crafted series, 315,900 units now; test
-      `eval_spans_tests::the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent`, which counts the work).
+      20,000 crafted series, 375,899 units now; test
+      `eval_spans_tests::the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent`, which counts the work
+      through accessors that count every series, index entry and set entry they visit, so a scan brought back fails
+      it).
       So an evaluation holds at most 85 holders of 4,096 extents, or one per series, 16 bytes each
       plus the set's nodes; a span's cause is shared (`Arc<str>`) by the spans of one row of a read and by every copy of
       a span; and the readers that gathered the spans of many reads before adding them (the RAM's days, a drive's reads,

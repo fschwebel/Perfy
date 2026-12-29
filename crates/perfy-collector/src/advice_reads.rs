@@ -95,8 +95,7 @@
 //! that holds the most extents in an ordered set kept in step with the extents, so an add costs a few steps whatever
 //! the number of series ([`NotReadSeries::make_room`] states the cost past the bound).
 
-use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use perfy_model::identity::SeriesId;
@@ -871,14 +870,20 @@ pub(crate) const MAX_HELD_SPANS: usize = 4_096;
 /// bytes per extent and the set's nodes, and one cause per series.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct NotReadSeries {
-    series: Vec<NotReadOf>,
+    /// The series, in the order of their first add. Review 638-tests-1: these three structures are reached only through
+    /// the accessors of [`counted`], which count every element they visit, so that a scan of every series brought back
+    /// into an add counts its visits and fails the work tests.
+    series: counted::SeriesList,
     /// Item 638 (BC-3770): the index in `series` of each series, by metric then entity, so that an add finds its
-    /// series by two hash lookups, not by a scan of every series. One more copy of each metric and entity.
-    index: HashMap<String, HashMap<String, usize>>,
+    /// series by two hash lookups, not by a scan of every series. Memory: a copy of each series' entity and its index
+    /// (an 8-byte `usize`), and per distinct metric a copy of the metric and a hash map of its own (its table
+    /// allocated at its first series).
+    index: counted::Index,
     /// Item 638 (BC-3770): `(extents held, Reverse(index))` of every series, kept in step with `series` at each extent
     /// added or removed, so that the series that holds the most extents (the first of those) is the last element,
-    /// found without a scan of every series. 24 bytes and a node per series.
-    by_extents: BTreeSet<(usize, Reverse<usize>)>,
+    /// found without a scan of every series. Memory: a 16-byte key per series (`Reverse` adds nothing to a `usize`),
+    /// in B-tree nodes shared by up to 11 keys.
+    by_extents: counted::ByExtents,
     /// The extents held, every series together.
     held: usize,
 }
@@ -978,7 +983,7 @@ impl NotReadSeries {
     /// (`advice_drive`, review finding spans-2). Residual: where the two holders' spans differ, the series counts at
     /// least the larger count and at most the union of its extents, not the exact union of both holders' spans.
     pub(crate) fn absorb(&mut self, other: &NotReadSeries) {
-        for s in &other.series {
+        for s in other.series.iter() {
             let i = self.series_of(&s.metric, &s.entity, &s.cause);
             let before = self.series.get(i).map_or(0, NotReadOf::micros);
             for &x in &s.extents {
@@ -999,31 +1004,24 @@ impl NotReadSeries {
 
     /// The index of the series `metric` of `entity`, added with `cause` when it is not held yet.
     fn series_of(&mut self, metric: &str, entity: &str, cause: &Arc<str>) -> usize {
-        count_work(1);
-        if let Some(&i) = self.index.get(metric).and_then(|m| m.get(entity)) {
+        if let Some(i) = self.index.get(metric, entity) {
             return i;
         }
-        let i = self.series.len();
-        self.series.push(NotReadOf {
+        let i = self.series.push(NotReadOf {
             metric: metric.to_owned(),
             entity: entity.to_owned(),
             cause: Arc::clone(cause),
             extents: BTreeSet::new(),
             gaps: 0,
         });
-        self.index
-            .entry(metric.to_owned())
-            .or_default()
-            .insert(entity.to_owned(), i);
-        self.by_extents.insert((0, Reverse(i)));
-        count_work(3);
+        self.index.insert(metric, entity, i);
+        self.by_extents.insert(0, i);
         i
     }
 
     /// Holds the extent `x` (µs `[from, to)`) of the series of index `i`, once; a holder full first makes room
     /// ([`NotReadSeries::make_room`]).
     fn hold(&mut self, i: usize, x: (i64, i64)) {
-        count_work(1);
         if self.series.get(i).is_none_or(|s| s.extents.contains(&x)) {
             return;
         }
@@ -1043,9 +1041,8 @@ impl NotReadSeries {
 
     /// Moves the series of index `i` from `before` extents to `after` in the order of [`NotReadSeries::by_extents`].
     fn set_count(&mut self, i: usize, before: usize, after: usize) {
-        count_work(2);
-        self.by_extents.remove(&(before, Reverse(i)));
-        self.by_extents.insert((after, Reverse(i)));
+        self.by_extents.remove(before, i);
+        self.by_extents.insert(after, i);
     }
 
     /// Halves the extents of the series that holds the most (the first of those), the one that filled the holder
@@ -1054,15 +1051,14 @@ impl NotReadSeries {
     /// Item 638 (BC-3770): the cost of an add past the bound. The series that holds the most is the last of
     /// [`NotReadSeries::by_extents`], found by one step of the set (logarithmic in the number of series) where each
     /// add scanned every series twice (a crafted store of 20,000 series of two extents made 595,853,646 visits for
-    /// 40,000 extents added; 315,900 units now, counted by the tests). When every series holds one extent nothing is
-    /// freed and the call costs that one step. A halving of a series of `k` extents reads its `k` extents, sorts its
-    /// gaps and frees `k / 2` of them, so the halvings cost about two extents read per extent freed, and an add past
-    /// the bound costs a few steps whatever the number of series (the log factor of the sets and of the sort left
-    /// aside): `eval_spans_tests::the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent` and
-    /// `the_work_of_halvings_stays_a_few_units_per_extent` count it.
+    /// 40,000 extents added; 375,899 units now, counted by the tests through the accessors of [`counted`]). When every
+    /// series holds one extent nothing is freed and the call costs that one step. A halving of a series of `k` extents
+    /// reads its `k` extents, sorts its gaps and frees `k / 2` of them, so the halvings cost about two extents read per
+    /// extent freed, and an add past the bound costs a few steps whatever the number of series (the log factor of the
+    /// sets and of the sort left aside): `eval_spans_tests::the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent`
+    /// and `the_work_of_halvings_stays_a_few_units_per_extent` count it.
     fn make_room(&mut self) {
-        count_work(1);
-        let Some(&(before, Reverse(i))) = self.by_extents.last() else {
+        let Some((before, i)) = self.by_extents.last() else {
             return;
         };
         if before < 2 {
@@ -1107,28 +1103,27 @@ impl NotReadSeries {
             .sum()
     }
 
-    /// Whether the count of the extents held is the sum of the series' (the tests of the bound).
+    /// Whether the count of the extents held is the sum of the series', the order by extents holds every series once
+    /// with its count of extents, and the index maps every series, and only them, to its position (the tests of the
+    /// bound and of the lookups).
     #[cfg(test)]
     pub(crate) fn is_consistent(&self) -> bool {
-        let by_extents: BTreeSet<(usize, Reverse<usize>)> = self
+        let mut by_extents: Vec<(usize, usize)> = self
             .series
             .iter()
             .enumerate()
-            .map(|(i, s)| (s.extents.len(), Reverse(i)))
+            .map(|(i, s)| (s.extents.len(), i))
             .collect();
-        let indexed = self
-            .index
-            .iter()
-            .flat_map(|(m, es)| es.iter().map(move |(e, &i)| (m, e, i)))
-            .count();
+        // The order of the set: fewest extents first, the later series first among equal counts.
+        by_extents.sort_unstable_by_key(|&(n, i)| (n, std::cmp::Reverse(i)));
         self.held == self.extents()
-            && by_extents == self.by_extents
-            && indexed == self.series.len()
+            && by_extents == self.by_extents.iter().collect::<Vec<_>>()
+            && self.index.iter().count() == self.series.len()
             && self
                 .series
                 .iter()
                 .enumerate()
-                .all(|(i, s)| self.index.get(&s.metric).and_then(|m| m.get(&s.entity)) == Some(&i))
+                .all(|(i, s)| self.index.get(&s.metric, &s.entity) == Some(i))
     }
 
     /// The entries of the rules, one per series. The entity is passed as the reader names it, as the rules' other
@@ -1171,6 +1166,127 @@ impl NotReadSeries {
             self.series.first().map(|s| &*s.cause),
         );
         out
+    }
+}
+
+/// Item 638 (BC-3770, BC-3884): the structures of a [`NotReadSeries`], each behind an accessor that counts every
+/// element it visits ([`count_work`]: one unit per lookup, insert or removal, one per element an iterator yields). Their
+/// fields are private to this module, so the holder cannot walk them without counting: review 638-tests-1, a scan of
+/// every series brought back into `series_of` or `make_room` would have kept the hand-placed counts of the work tests
+/// unchanged. Outside the tests the counter does nothing.
+mod counted {
+    use super::{NotReadOf, count_work};
+    use std::cmp::Reverse;
+    use std::collections::{BTreeSet, HashMap};
+
+    /// The series of a holder, in the order of their first add.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(super) struct SeriesList(Vec<NotReadOf>);
+
+    impl SeriesList {
+        /// The number of series (no element visited).
+        #[cfg(test)]
+        pub(super) fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Whether no series is held (no element visited).
+        pub(super) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        /// The series of index `i`.
+        pub(super) fn get(&self, i: usize) -> Option<&NotReadOf> {
+            count_work(1);
+            self.0.get(i)
+        }
+
+        /// The series of index `i`, to change it.
+        pub(super) fn get_mut(&mut self, i: usize) -> Option<&mut NotReadOf> {
+            count_work(1);
+            self.0.get_mut(i)
+        }
+
+        /// The first series added.
+        pub(super) fn first(&self) -> Option<&NotReadOf> {
+            self.get(0)
+        }
+
+        /// Adds `s` last and gives its index.
+        pub(super) fn push(&mut self, s: NotReadOf) -> usize {
+            count_work(1);
+            self.0.push(s);
+            self.0.len().saturating_sub(1)
+        }
+
+        /// Every series, in the order of their first add, one unit per series visited.
+        pub(super) fn iter(&self) -> impl Iterator<Item = &NotReadOf> {
+            self.0.iter().inspect(|_| count_work(1))
+        }
+    }
+
+    /// The index of each series by metric, then entity.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(super) struct Index(HashMap<String, HashMap<String, usize>>);
+
+    impl Index {
+        /// The index of the series `metric` of `entity` (two hash lookups, no allocation).
+        pub(super) fn get(&self, metric: &str, entity: &str) -> Option<usize> {
+            count_work(1);
+            self.0.get(metric).and_then(|m| m.get(entity)).copied()
+        }
+
+        /// Records `i` as the index of the series `metric` of `entity`.
+        pub(super) fn insert(&mut self, metric: &str, entity: &str, i: usize) {
+            count_work(1);
+            self.0
+                .entry(metric.to_owned())
+                .or_default()
+                .insert(entity.to_owned(), i);
+        }
+
+        /// Every `(metric, entity, index)`, in no order, one unit per entry visited.
+        #[cfg(test)]
+        pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &str, usize)> {
+            self.0
+                .iter()
+                .flat_map(|(m, es)| es.iter().map(move |(e, &i)| (m.as_str(), e.as_str(), i)))
+                .inspect(|_| count_work(1))
+        }
+    }
+
+    /// `(extents held, Reverse(index))` of every series: the last element is the series that holds the most extents,
+    /// the first of those.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(super) struct ByExtents(BTreeSet<(usize, Reverse<usize>)>);
+
+    impl ByExtents {
+        /// Records the series of index `i` as holding `n` extents.
+        pub(super) fn insert(&mut self, n: usize, i: usize) {
+            count_work(1);
+            self.0.insert((n, Reverse(i)));
+        }
+
+        /// Forgets that the series of index `i` holds `n` extents.
+        pub(super) fn remove(&mut self, n: usize, i: usize) {
+            count_work(1);
+            self.0.remove(&(n, Reverse(i)));
+        }
+
+        /// `(extents held, index)` of the series that holds the most extents, the first of those.
+        pub(super) fn last(&self) -> Option<(usize, usize)> {
+            count_work(1);
+            self.0.last().map(|&(n, Reverse(i))| (n, i))
+        }
+
+        /// Every `(extents held, index)` in the order of the set, one unit per entry visited.
+        #[cfg(test)]
+        pub(super) fn iter(&self) -> impl Iterator<Item = (usize, usize)> {
+            self.0
+                .iter()
+                .map(|&(n, Reverse(i))| (n, i))
+                .inspect(|_| count_work(1))
+        }
     }
 }
 

@@ -353,7 +353,9 @@ fn under_the_bound_a_holder_keeps_each_extent_once_and_the_first_cause() {
 }
 
 /// Item 638 (BC-3770, finding spans-4): the work of the adds of a holder past its bound, counted in units (a series or
-/// an extent visited, a map or set operation: `advice_reads::work_done`), never in timings.
+/// an extent visited, a map or set operation: `advice_reads::work_done`), never in timings. Review 638-tests-1: the
+/// holder reaches its series, its index and its order by extents only through the counted accessors of
+/// `advice_reads::counted`, so a scan of every series counts each series it visits.
 fn work_of(f: impl FnOnce()) -> u64 {
     let before = crate::advice_reads::work_done();
     f();
@@ -363,7 +365,9 @@ fn work_of(f: impl FnOnce()) -> u64 {
 /// Many series of two extents each, as a crafted store of wired-link series gives (the catalogue sets their number
 /// without a cap): every add past the bound makes room, and the work stays a few units per extent added. Before item
 /// 638 each add scanned every series twice (the series' index and the series that holds the most): 595,853,646 units
-/// for these 20,000 series (measured with the counter), about 14,900 per extent; with the lookups, 315,900, under 8 per extent.
+/// for these 20,000 series (measured with the counter), about 14,900 per extent; with the lookups, 375,899, under 10
+/// per extent. With the counted accessors, one scan of every series brought back into `series_of` counts 200,365,899
+/// units, and one into `make_room` 396,199,547 (measured), far above the bound of 16 per extent.
 #[test]
 fn the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent() {
     let mut held = NotReadSeries::default();
@@ -378,7 +382,7 @@ fn the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent() {
     });
     assert_eq!(
         (
-            work <= 10 * 40_000,
+            work <= 16 * 40_000,
             held.is_consistent(),
             held.extents() <= 20_001
         ),
@@ -388,7 +392,9 @@ fn the_work_of_many_adds_with_many_series_stays_a_few_units_per_extent() {
 }
 
 /// One series that fills the bound and many one-extent series after it: each halving of the big series frees half its
-/// extents, so the work of the halvings stays a few units per extent added.
+/// extents, so the work of the halvings stays a few units per extent added: 230,028 units, under 7 per extent (before
+/// item 638, 27,719,713). A scan of every series brought back into `series_of` counts 18,233,028 units, and one into
+/// `make_room` 9,886,718 (measured), far above the bound of 16 per extent.
 #[test]
 fn the_work_of_halvings_stays_a_few_units_per_extent() {
     let mut held = NotReadSeries::default();
@@ -406,7 +412,7 @@ fn the_work_of_halvings_stays_a_few_units_per_extent() {
     });
     assert_eq!(
         (
-            work <= 10 * 36_000,
+            work <= 16 * 36_000,
             held.is_consistent(),
             held.extents() <= 6_001
         ),
