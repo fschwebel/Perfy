@@ -167,9 +167,10 @@ A release is two commits around a staged upgrade (PROGRESS row 92), then its pub
    `C:\ProgramData\PerfyAdmin-<UTC>-<hex>\results\msi-upgrade-pawnio-*.result.json` (exitCode, steps).
 4. "Register": `docs/dev/releases.tsv` and row 92; gate, commit.
 5. "Publish": the user publishes the package as a GitHub release through the web interface (no `gh` command). Its
-   notes, given in a fenced code block, cover every CHANGELOG.md entry newer than the last version of
-   [github-releases.txt](github-releases.txt), not only the package's own entry: one short list (0.3.135's: at most
-   10 bullets, after a "Before you upgrade" line when the upgrade changes behaviour), a change replaced by a later one
-   given in its final form, then the package's SHA-256. The version is added to that file, with row 92, only once the
+   notes, given in a fenced code block, start with one simple sentence that sums up the main changes or the focus of
+   the version (the window, fixes, advice). Then they cover every CHANGELOG.md entry newer than the last version of
+   [github-releases.txt](github-releases.txt), not only the package's own entry: one list of at most 10 bullets, a
+   change replaced by a later one given in its final form. They hold no warning about upgrading or rolling back, and
+   no SHA-256, which GitHub shows beside the package. The version is added to that file, with row 92, only once the
    release is confirmed as published; a package that is built, staged or installed is not published, and a package
    never published is covered by the next one's notes.

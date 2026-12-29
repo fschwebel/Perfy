@@ -211,9 +211,9 @@ accounts, pipe checks, the staged administrator flow and import checks.
 Download the installer package, `perfy-<version>-x64.msi`, from the
 [Releases page](https://github.com/fschwebel/Perfy/releases), or build it from source
 ([docs/dev/README.md](docs/dev/README.md#44-package-and-install)); the AMD SDK headers are optional for the build, and
-the package does not depend on the PC it was built on. Check the package's SHA-256 against the one in the release
-notes (in PowerShell: `Get-FileHash <path of the package>`), then double-click it in File Explorer from your own
-session.
+the package does not depend on the PC it was built on. Check the package's SHA-256 against the one that GitHub
+shows beside it on the Releases page (in PowerShell: `Get-FileHash <path of the package>`), then double-click it in File
+Explorer from your own session.
 
 The package is not code-signed, so Windows names no publisher for it: Microsoft Defender SmartScreen may show
 "Windows protected your PC" (click More info, then Run anyway), and the administrator prompt shows the publisher as

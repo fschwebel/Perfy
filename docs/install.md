@@ -4,8 +4,8 @@ This guide builds Perfy's MSI package, installs it by double-clicking it (or thr
 for scripted runs), adds the optional hardware sensors service (AMD's Ryzen Master SDK, PawnIO), upgrades, changes,
 repairs and uninstalls it. A staged step is one bootstrap that you paste into an elevated PowerShell window, and
 elevated code runs only from the staging folder, outside the repository. A package downloaded from the
-[Releases page](https://github.com/fschwebel/Perfy/releases) needs no build: check its SHA-256 against the release
-notes and go on with section 3. It is not code-signed: SmartScreen may show "Windows protected your PC" (More info,
+[Releases page](https://github.com/fschwebel/Perfy/releases) needs no build: check its SHA-256 against the one that
+GitHub shows beside it and go on with section 3. It is not code-signed: SmartScreen may show "Windows protected your PC" (More info,
 then Run anyway), and a PC with Smart App Control on blocks it.
 
 Status: guide for the development builds and the packages published as GitHub releases (since 0.2.1070); double-click
