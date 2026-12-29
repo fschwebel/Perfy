@@ -180,10 +180,14 @@ fn the_console_host_writes_the_state_and_client_events() {
     assert_eq!(err.matches(&admitted).count(), 1, "{err}");
 }
 
-/// The longest the console host's refusal output is awaited (BC-2891): a loaded PC delays a helper, a run that
-/// passes this is hung.
+/// The longest the console host's refusal output is awaited (BC-2891). The console host runs the broker with
+/// `Timings::PRODUCTION`, whose first helper start waits until the services have been unchanged for `first_quiet`
+/// (10 s), up to `settle_cap` (30 s; DEC-259, `src/broker/supervisor.rs`): the refusal cannot come before that
+/// wait ends. The cap is that wait's longest plus 30 s for the helper to start, check the folder and refuse it; a
+/// run that passes it is hung. The broker is a binary, so this test cannot read `settle_cap`: raise the cap with
+/// it.
 #[cfg(feature = "rmsdk")]
-const REFUSAL_CAP: Duration = Duration::from_secs(60);
+const REFUSAL_CAP: Duration = Duration::from_secs(30 + 30);
 
 /// A child's output pipe read on its own thread, so a test waits for a line to appear instead of sleeping a
 /// fixed time (BC-2891) and the child never blocks on a full pipe.
@@ -327,14 +331,21 @@ fn the_rmsdk_broker_starts_a_helper_that_refuses_an_unverified_folder() {
         .spawn()
         .unwrap();
     // Both pipes are read on threads from the start (a full pipe would stall the child), and the refusal is
-    // awaited, not slept for: a loaded PC can delay the helper by any time, the cap only ends a hung run.
+    // awaited, not slept for: the helper starts only after the broker's settle wait of 10 to 30 s (REFUSAL_CAP),
+    // so a fixed 10 s sleep quit the host before the refusal; the cap only ends a hung run.
+    let started = Instant::now();
     let stdout = OutputTap::start(child.stdout.take().unwrap());
     let stderr = OutputTap::start(child.stderr.take().unwrap());
     let refused = |text: &str| {
         text.contains("rmsdk: Unavailable (UnsafeDirectoryAcl)")
             || text.contains("rmsdk: Unavailable (HashNotAllowListed)")
     };
-    stdout.wait_for(REFUSAL_CAP, refused);
+    let found = stdout.wait_for(REFUSAL_CAP, refused);
+    // The wait's length, shown by `--no-capture`: the margin left under REFUSAL_CAP.
+    eprintln!(
+        "refusal found: {found}, after {:.2} s",
+        started.elapsed().as_secs_f64()
+    );
     let _ = child.stdin.as_mut().unwrap().write_all(b"q\n");
     let status = child.wait().unwrap();
     let _ = std::fs::remove_dir_all(sdk.parent().unwrap());
