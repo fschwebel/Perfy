@@ -26513,3 +26513,17 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Regression test**: default tier, perfy-store `stage_rows::tests`; slow tier
   `slow_every_bit_of_every_stage_row_number`.
 - **Instances**: item 631 (4ff87029), 2026-12-29, fixed before the integration.
+
+### BC-3984 A removed feature that takes the tests of its neighbours with it
+
+- **Class**: a commit removes a feature and deletes the block of its tests as a whole, and tests of behaviour that stays
+  stood in the same block. The suite passes, with less of the code tested.
+- **Seen in**: the check of this file's test names against the code, 2026-12-31: 8d09f8c4 (item 632) removed the refusals
+  of planner statistics and 11 tests of the writer thread that have nothing to do with them.
+- **Search**: `git log -p -U0 -- '*.rs'` for removed test functions whose name, or a similar one, exists nowhere today;
+  read what each tested.
+- **Prevention**: delete tests one by one, by name, and compare the names removed by a commit with the behaviour that its
+  message says it removes. A regression test named in this file goes only with its class's entry changed.
+- **Regression test**: none (a rule for the change's review); the tests named here are checked against the code when the
+  documents are.
+- **Instances**: item 706, 2026-12-31, fixed: the 11 tests are back in perfy-store `writer_thread_tests.rs`.

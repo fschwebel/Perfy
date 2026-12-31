@@ -479,6 +479,366 @@ fn planner_statistics_are_reported_once_per_day_and_left_in_the_store() {
     );
 }
 
+/// Item 301 review F5: a failed pass of the Ryzen Master records' repair stops the repair until the next start and
+/// shows in the status's repair progress, which the host logs once at Warn; it is not a failed write, so the writer's
+/// last error, which the Health page reads as "Writes failed" until the next start, stays clear.
+#[test]
+fn a_failed_repair_shows_in_its_progress_and_not_as_a_failed_write() {
+    let dir = TestDir::new("thread-repair-failed");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    // The repair's marks cannot be written: a temporary trigger of the writer's connection.
+    w.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_repair_marks BEFORE INSERT ON main.job_state \
+             WHEN NEW.name LIKE 'repair/%' BEGIN SELECT RAISE(ABORT, 'no repair mark'); END;",
+        )
+        .expect("trigger");
+    let handle = spawn(w, config(&clock_at(BASE), Some(Duration::from_secs(3600)))).expect("spawn");
+    // The pass at start scans for older blobs (a new store has no rewrite mark), and the repair takes a pass of its
+    // own (BC-2990): the next one.
+    handle.maintain().expect("maintain");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert!(
+        matches!(
+            &status.repair,
+            Some(crate::rmsdk_repair::Progress::Failed { error }) if error.contains("no repair mark")
+        ),
+        "{status:?}"
+    );
+    assert_eq!(status.last_error, None);
+    handle.shutdown().expect("shutdown");
+}
+
+/// Item 301 integration (BC-2990): the repair of the stored Ryzen Master records takes a maintenance pass of its own,
+/// never one that ran the daily job, so that a pass still spends one budget besides its seals. After 00:05 UTC the
+/// first pass runs the daily job and leaves the repair; the next pass, the job done for the day, runs it (here it
+/// ends at once: the store holds no `rmsdk` sample).
+#[test]
+fn the_repair_takes_a_pass_without_the_daily_job() {
+    let dir = TestDir::new("thread-repair-after-daily");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE + DAY + HOUR), None)).expect("spawn");
+    let first = handle.maintain().expect("maintain");
+    assert!(first.daily.is_some(), "the daily job is due");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        status.repair, None,
+        "the pass of the daily job leaves the repair"
+    );
+    let second = handle.maintain().expect("maintain");
+    assert!(second.daily.is_none(), "the job is done for the day");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert!(
+        matches!(
+            &status.repair,
+            Some(crate::rmsdk_repair::Progress::Done { cover: None, .. })
+        ),
+        "{status:?}"
+    );
+    handle.shutdown().expect("shutdown");
+}
+
+/// While the disk is full, the status says so and a flush is an error (nothing unwritten is acknowledged).
+#[test]
+fn a_full_disk_shows_in_the_status_and_fails_flushes() {
+    let dir = TestDir::new("thread-full");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    let pages: i64 = w
+        .connection()
+        .pragma_query_value(None, "page_count", |r| r.get(0))
+        .expect("page_count");
+    w.connection()
+        .pragma_update(None, "max_page_count", pages)
+        .expect("max_page_count");
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let mut tick = BASE;
+    let full = loop {
+        for _ in 0..50 {
+            tick += SECOND;
+            handle.send(one(s, tick)).expect("send");
+        }
+        let status = handle.status(STATUS_WAIT).expect("status");
+        if status.disk_full_since.is_some() || tick > BASE + 20_000 * SECOND {
+            break status;
+        }
+    };
+    assert!(full.disk_full_since.is_some(), "SQLITE_FULL never came");
+    assert_eq!(full.frames_rejected, 0, "samples are kept in memory");
+    let e = handle.flush().expect_err("a flush cannot commit");
+    assert!(e.contains("full"), "{e}");
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|l| l.starts_with("flush: ")),
+        "{status:?}"
+    );
+    assert!(handle.shutdown().is_err());
+}
+
+/// S-F06 of the 0.2.4 audit: a commit that fails with another error than SQLITE_FULL (here SQLITE_READONLY,
+/// from `query_only`) is reported in the status with its reason; the frames are kept in memory, not rejected,
+/// and the status does not report a full disk.
+#[test]
+fn a_failing_commit_shows_its_reason_in_the_status() {
+    let dir = TestDir::new("thread-commit-fails");
+    let (w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    w.connection()
+        .pragma_update(None, "query_only", true)
+        .expect("query_only");
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    for i in 1..=20 {
+        handle.send(one(s, BASE + i * SECOND)).expect("send");
+    }
+    let status = handle.status(STATUS_WAIT).expect("status");
+    assert_eq!(
+        (
+            status.frames_accepted,
+            status.frames_rejected,
+            status.pending_samples,
+            status.disk_full_since
+        ),
+        (20, 0, 20, None)
+    );
+    let error = status.last_error.unwrap_or_default();
+    assert!(
+        error.starts_with("commits are failing since ") && error.contains("readonly"),
+        "{error}"
+    );
+    assert!(handle.flush().is_err(), "nothing unwritten is acknowledged");
+}
+
+/// A sampler sends inventory snapshots through its sender: the writer stores a changed one with its change
+/// event and skips an unchanged one (M2b.10).
+#[test]
+fn inventory_snapshots_sent_to_the_thread_are_stored_when_they_change() {
+    use perfy_model::inventory::{Item, Snapshot};
+    let dir = TestDir::new("thread-inventory");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let snap = |t: i64, v: &str| {
+        Snapshot::new(ts(t), vec![Item::new("pagefile.mode", v).expect("item")]).expect("snapshot")
+    };
+    let sender = handle.sender();
+    sender.inventory(snap(BASE, "fixed")).expect("send");
+    sender.inventory(snap(BASE + HOUR, "fixed")).expect("send");
+    sender
+        .inventory(snap(BASE + 2 * HOUR, "system managed"))
+        .expect("send");
+    handle.shutdown().expect("shutdown");
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    assert_eq!(
+        crate::inventory::summary(&conn).expect("summary"),
+        (2, Some(ts(BASE + 2 * HOUR)))
+    );
+    let events = crate::event::load_range(&conn, ts(BASE), ts(BASE + DAY)).expect("events");
+    assert_eq!(events.len(), 1, "{events:?}");
+}
+
+/// N3L-F04: a reading of some families is queued without waiting: on a full queue it is refused at once (and not
+/// queued), and once the writer is gone it is refused as stopped.
+#[test]
+fn a_families_reading_on_a_full_queue_is_refused_without_waiting() {
+    use perfy_model::inventory::{Item, Snapshot};
+    let reading = || crate::inventory::FamiliesReading {
+        families: vec!["power"],
+        reading: Snapshot::new(
+            ts(BASE),
+            vec![Item::new("power.plan", "Balanced").expect("item")],
+        )
+        .expect("snapshot"),
+    };
+    let (sender, queue) = unread(1);
+    let first = sender.try_inventory_families(reading());
+    let started = Instant::now();
+    let full = sender.try_inventory_families(reading());
+    let waited = started.elapsed();
+    let queued = queue.drain();
+    drop(queue);
+    let stopped = sender.try_inventory_families(reading());
+    assert_eq!(
+        (first, full, queued, stopped),
+        (
+            Ok(()),
+            Err("the writer queue is full".to_owned()),
+            1,
+            Err(STOPPED.to_owned())
+        )
+    );
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+}
+
+/// S6-R2: every `try_` request refused by a full queue answers exactly [`QUEUE_FULL`], the text callers compare with
+/// to keep a request for a retry.
+#[test]
+fn every_try_request_on_a_full_queue_answers_queue_full() {
+    let (sender, queue) = unread(1);
+    sender
+        .try_event(Event::Suspend { ts: ts(BASE) })
+        .expect("the queue is filled");
+    let families = crate::inventory::FamiliesReading {
+        families: vec!["power"],
+        reading: perfy_model::inventory::Snapshot::new(ts(BASE), Vec::new()).expect("snapshot"),
+    };
+    let answers = [
+        sender.try_event(Event::Suspend { ts: ts(BASE) }),
+        sender.try_inventory_families(families),
+        sender.try_flush(Duration::ZERO).map(|_| ()),
+        sender
+            .try_set_policy(JobPolicy::default(), ts(BASE), Duration::ZERO)
+            .map(|_| ()),
+        sender
+            .try_system_events(system_batch(), Duration::ZERO)
+            .map(|_| ()),
+        sender.try_status(Duration::ZERO).map(|_| ()),
+        sender
+            .try_register_series(&crate::testutil::desc("try", 1.0), G1, Duration::ZERO)
+            .map(|_| ()),
+    ];
+    drop(queue);
+    assert_eq!(
+        answers,
+        [0, 1, 2, 3, 4, 5, 6].map(|_| Err(QUEUE_FULL.to_owned()))
+    );
+}
+
+fn system_batch() -> crate::system_event::Batch {
+    crate::system_event::Batch {
+        events: vec![crate::system_event::EventRow {
+            ts: ts(BASE + HOUR),
+            kind: 5,
+            record: 3,
+        }],
+        from: ts(BASE),
+        until: ts(BASE + 2 * HOUR),
+        position: Some(crate::system_event::Position {
+            record: 9,
+            time: ts(BASE + 2 * HOUR),
+        }),
+    }
+}
+
+/// G-01: a batch of the System-log reader is stored at once and answered after its commit; the same batch again
+/// stores nothing new, and the coverage and the position are in the store.
+#[test]
+fn a_system_log_batch_is_stored_and_answered() {
+    let dir = TestDir::new("thread-system-events");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let handle = spawn(w, config(&clock_at(BASE), None)).expect("spawn");
+    let sender = handle.sender();
+    let first = sender
+        .try_system_events(system_batch(), STATUS_WAIT)
+        .expect("stored");
+    let again = sender
+        .try_system_events(system_batch(), STATUS_WAIT)
+        .expect("stored again");
+    handle.shutdown().expect("shutdown");
+    assert_eq!((first.stored, again.stored, again.duplicates), (1, 0, 1));
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    let state = crate::system_event::reader_state(&conn).expect("state");
+    assert_eq!(
+        (state.from, state.until, state.position.map(|p| p.record)),
+        (Some(ts(BASE)), Some(ts(BASE + 2 * HOUR)), Some(9))
+    );
+}
+
+/// BC-2203 (S6-M1): a flush or a policy change from a pipe request is refused at once on a full queue (a stalled
+/// writer), never waiting for room; a queued one that is not answered in time times out.
+#[test]
+fn a_flush_or_policy_on_a_full_queue_is_refused_without_waiting() {
+    let (sender, queue) = unread(1);
+    let started = Instant::now();
+    let queued = sender.try_flush(Duration::from_millis(50));
+    let full_flush = sender.try_flush(Duration::from_secs(30));
+    let full_policy =
+        sender.try_set_policy(JobPolicy::default(), ts(BASE), Duration::from_secs(30));
+    let waited = started.elapsed();
+    drop(queue);
+    assert_eq!(
+        (
+            queued.map(|_| ()),
+            full_flush.map(|_| ()),
+            full_policy.map(|_| ())
+        ),
+        (
+            Err("the writer thread did not answer in time".to_owned()),
+            Err("the writer queue is full".to_owned()),
+            Err("the writer queue is full".to_owned())
+        )
+    );
+    assert!(waited < Duration::from_secs(1), "waited {waited:?}");
+}
+
+/// P-F19 of the 0.2.4 audit: a timed pass gives the daily job its budget, and the job goes on at the next pass,
+/// which follows at once after the commands that wait. Three days of hourly samples, a budget of zero (one
+/// unit of work per pass) and an interval of one hour: the job is done within seconds, not after the hours its
+/// passes would take at that interval, and the frame sent meanwhile is stored.
+#[test]
+fn a_timed_pass_gives_the_daily_job_its_budget_and_goes_on_at_once() {
+    let dir = TestDir::new("thread-budget");
+    let (mut w, series) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let s = series[&G1][0];
+    for hour in 0..3 * 24 {
+        assert!(w.accept(&one(s, BASE + hour * HOUR)).expect("accept"));
+    }
+    let now = BASE + 3 * DAY + HOUR;
+    let clock = clock_at(now);
+    let config = ThreadConfig {
+        daily_pass_budget: Some(Duration::ZERO),
+        ..config(&clock, Some(Duration::from_secs(3600)))
+    };
+    let handle = spawn(w, config).expect("spawn");
+    handle.send(one(s, now)).expect("today");
+    let deadline = Instant::now() + STATUS_WAIT;
+    let mut status = handle.status(STATUS_WAIT).expect("status");
+    while status.daily_done.is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        status = handle.status(STATUS_WAIT).expect("status");
+    }
+    assert_eq!(status.daily_done, Some(ts(BASE + 3 * DAY)), "{status:?}");
+    assert_eq!((status.frames_accepted, status.frames_rejected), (1, 0));
+    assert_eq!(status.last_error, None);
+    handle.shutdown().expect("shutdown");
+    // The three days are rolled up (one row per day and level for the series), and the frame of today is
+    // staged, by a pass of the job or by the shutdown.
+    let conn = crate::db::open(&dir.join("perfy.db"), crate::db::Access::ReadOnly).expect("open");
+    let rows = |table: &str| -> i64 {
+        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count")
+    };
+    assert_eq!((rows("rollup"), rows("stage")), (6, 1));
+}
+
+/// BC-2981: the drain before a timed pass handles at most the queue's capacity of commands (what can have been
+/// queued when it began), so that commands arriving at least as fast as the writer handles them (here an endless
+/// supply, cut at 1,000 so that the test ends) never hold the pass, its seals and its daily job.
+#[test]
+fn the_drain_before_a_timed_pass_is_bounded_by_the_queue_capacity() {
+    let dir = TestDir::new("thread-drain-bound");
+    let (w, _) = fixture(dir.path(), StagePolicy::default());
+    no_flush(&w);
+    let clock = clock_at(BASE);
+    let mut config = config(&clock, None);
+    config.capacity = 8;
+    let mut state = State::new(w, config);
+    let mut taken = 0;
+    let stopped = state.drain_queued(|| {
+        taken += 1;
+        (taken <= 1000).then(|| Command::Status(mpsc::channel().0))
+    });
+    assert_eq!((stopped, taken), (false, 8));
+}
+
 /// Item 635 (findings 635-tests-2 and damage-7, BC-3930): a corrupt row that cannot be moved (a chunk row whose block start
 /// is a real, found by the search by type, with its record made unreadable) is named in the status with the day and the
 /// reason, and the daily job is done. No write of a reading failed, so the last error, which the Health page reads as
