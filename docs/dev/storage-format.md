@@ -5,9 +5,9 @@ lossless replay trace: SQLite settings, every table, the blob envelope, every bl
 codecs, the rollups, the label series and the event payloads, with the compatibility rules and what the freeze
 fixes. [../design/storage.md](../design/storage.md) gives the design reasons; this document states the bytes.
 
-Status: v1, revised 2026-12-22. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
+Status: v1, schema version 3. The format is frozen (M2c, merged 2026-10-13 as 86202081; freeze decisions FZ-1 to
 FZ-6 of [runs/M2c-capture.md](runs/M2c-capture.md) §7.1, approved in DEC-133). From v1 on, a change is a new blob
-version or a new schema step (§10).
+version or a new schema step (§10); checked against the code 2026-12-31 (0.3.485)
 
 ## 1. Conventions
 
@@ -17,7 +17,7 @@ version or a new schema step (§10).
 - Text in blobs is a varint byte length followed by UTF-8 bytes, with a per-field cap.
 - Timestamps are i64 microseconds since 1970-01-01 UTC, in columns and blobs alike. A "day" is a UTC day; its
   start is midnight UTC.
-- A quantized value is an i64 count of LSBs; the SI value of one LSB is the series' `scale` (§2).
+- A quantized value is an i64 count of LSBs; the SI value of one LSB is the series' `scale` (§3).
 - Every decoder is bounded: each count is checked against its cap before any allocation, every read is
   bounds-checked, trailing bytes are an error, and arbitrary input never causes a panic.
 - Sample flags (one byte): RESET 1, CLAMPED 2, STALE 4, LATE 8, ESTIMATED 16, SOURCE_ERROR 32, IMPLAUSIBLE 64
@@ -84,6 +84,11 @@ version or a new schema step (§10).
 `history_days`, forever by default (the "Keep summaries" history choice, #87; "Keep everything" keeps `raw_days` and `l1_days`
 forever too, DEC-193); the default values are in parentheses.
 
+Three passes write rows of the tables above again: the relabel (`raw_chunk`, `rollup`, `label_rollup`, `episode` and
+`workload_session` of the blocks and days it relabels), the one-time repair of the Ryzen Master records (`raw_chunk` and
+`rollup`) and the rewrite of older blobs at the current version (§8, §11: `stage`, `raw_chunk`, `raw_ticks`, `rollup`,
+`proc_block` and `workload_session`).
+
 - A sealed block of a group starts at a multiple of its block span: 4 h for periods up to 1.4 s, one day for
   slower groups (`seal::block_span_us`); after day compaction a completed day is one block starting at midnight.
   Sample `i` of every chunk of a block belongs to tick `i` of the group's ticks row of the same `block_start`. A
@@ -136,7 +141,7 @@ Arithmetic wraps, so every i64 sequence round-trips. Order 2 needs at least 3 va
 above 64, non-zero padding, over-long runs and trailing bytes; it accepts non-minimal but valid encodings (the
 goldens pin the encoder's output).
 
-Process blobs of version 3 (§5.5) use two more codes in their columns (`pcol.rs`); chunks, ticks and rollups
+Process blobs of versions 3 and 4 (§5.5) use two more codes in their columns (`pcol.rs`); chunks, ticks and rollups
 keep codes 0-3. Both need at least one value; the residuals are the values (order 0) or the first value and then
 the wrapping differences (order 1), as many as values.
 
@@ -197,7 +202,7 @@ bits, about 7 MB), and the readers refuse a longer one unread, as chunks. Golden
 ### 5.5 Process blob (kind 5)
 
 One per sample group and block (`procs.rs`). Every "column" is a value column (§5.1): codes 0-3 up to version 2,
-codes 0-5 in version 3. Versions 0-2:
+codes 0-5 in versions 3 and 4. Versions 0-2:
 
 ```text
 tick count T | tick column (µs, strictly increasing) | other bucket: 4 columns of T values (processes,
@@ -225,6 +230,10 @@ The encoder writes one segment per walk over the ticks (instances in id order, a
 = 32 768 rows unless one instance has more), so a segment holds at most 2^20 rows, the validity cap
 (`MAX_SEGMENT_ROWS`; a compile-time assertion ties `ENCODE_BATCH_ROWS` and the tick cap to it). The decoder
 refuses a segment whose counts sum above it before it decodes any row column (T4-F06).
+
+Version 4 (DEC-172) has the layout of version 3; its `perfy run` column holds 0 (not in a run), 1 (in a BUILD run) or
+2 (in a RENDER run), where version 3 holds 0 or 1. The encoder writes version 4 only for a block with a row in a RENDER
+run.
 
 Caps: 2^20 ticks and instances, 2^22 rows, 32 rows per tick. They allow a blob of about 0.41 GB at version 3, and
 more in the per-instance layout of version 2, so the readers have no size cap for a process blob (item 518).
@@ -327,9 +336,9 @@ readers refuse a longer one unread and leave its row out as one that does not de
 The classifier's per-second record is stored as series of sample group 10 `labels` (period 1 s), source
 `analytics` (`perfy_analyze::record`, the `label.*` rows of [../design/metrics.md](../design/metrics.md)):
 `label.state`, `label.workload`, `label.reason`, `label.confidence`, `label.headroom`, `label.tags`,
-`label.version`, and per resource `label.score.<kind>` (S̃, 0.1 % LSB) and `label.role.<kind>` (0 OFF, 1 ON, 2 ON
-but excluded, 3 dominant). They are ordinary series: staged, sealed, compacted, rolled up and retained like the
-others.
+`label.version`, `label.clock.reference` (the reference clock of the CPU_ALL run, 0.5 MHz LSB), and per resource
+`label.score.<kind>` (S̃, 0.1 % LSB) and `label.role.<kind>` (0 OFF, 1 ON, 2 ON but excluded, 3 dominant). They are
+ordinary series: staged, sealed, compacted, rolled up and retained like the others.
 
 ## 7. Events
 
@@ -349,15 +358,17 @@ memory, and read a NULL `data` as an empty payload.
 | 7 | Annotation | its start | end (zigzag, ≥ start), kind code, text (≤ 480 B), caller SID (≤ 184 B) |
 | 8 | Mark | arrival | bits (0 stop, 1 run result follows, 2 CPU time follows, 3 root follows; 2 needs 1, 1 needs 0), label (≤ 64 B), SID (≤ 184 B), wall µs, exit code, CPU µs, root PID (varint) and CreateTime (zigzag) of the `perfy run` process tree (DEC-99 item 4) |
 | 9 | RecordingChange | when applied | state (varint: 1 started, 0 stopped), caller SID (≤ 184 B) (#88) |
-| 10 | RetentionChange | when applied | old and new history choice (varints 1-255; the Settings choices are 1-6), caller SID (≤ 184 B) (#87) |
+| 10 | RetentionChange | when applied | old and new history choice (varints 1-255; the Settings choices are 1-7, of which 5, no longer offered, reads as 6), caller SID (≤ 184 B) (#87) |
 
 ## 8. Job marks
 
 `job_state` rows (names within the frozen table, not a schema change): `seal/<group id>` (sealed-until per group),
 `daily` (last daily job), `rollup` and `rollup/next_series` (numeric rollups), `compact` (day compaction), `proc_day`,
 `label_rollup`, `retention/raw`, `retention/l1`, `retention/label_l1`, `retention/l2`, `retention/history` (the
-last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (µs), except:
+last three with a bounded history tier, #87), `vacuum`, and those listed here. Each holds a timestamp (µs), except where
+said otherwise:
 
+- `rollup/next_series`: the id of the next series to roll up in the day the rollup works on, not a time.
 - `writer/epoch`: a counter incremented by every writer start and every quarantined stage row (R8-F02, V5.14), which
   tells the readers' shared open block that the stage rows may have changed outside the seal.
 - `migrate/blob_versions` (R2-F02): the blob versions of the build whose rewrite reached the end of every table, one
@@ -378,6 +389,16 @@ last three with a bounded history tier, #87), `vacuum`. Each holds a timestamp (
   window within them and after `retention/history`. `system_log/record` (a record ID, not a time) and
   `system_log/record_time` (that record's time created, µs): where the next read starts, and how it tells a log
   cleared since ([../design/sensors.md](../design/sensors.md) §20).
+- `keys/repairs` (item 635): the number of key repairs made, which a relabel compares with the one it planned on.
+  `keys/rest/<table>` (`raw_ticks`, `raw_chunk`, `proc_block`): the UTC day until which the daily check does not compare
+  the whole table again.
+- `quarantine/set_aside` (BC-3976): the end of the last day whose rollups may have been written when the step to v3 set
+  a damaged quarantine table aside (§11).
+- `repair/rmsdk/v<n>` (item 301; `<n>` the version of the judgement, 4 now): the repair of the Ryzen Master records is
+  done, up to this time. Below it: `/cover` (the end of what the repair covers), `/planned` (it decided to apply) with
+  `/planned/reported/<group>/<entity>` (the bits of the fields the machine reports), the counts `/refused` and
+  `/flagged`, `/first` and `/last` (the first and last refused record), and `/held` (the plan its guard held, in place
+  of the done mark) with the counts `/held/judged`, `/held/refused`, `/held/days_over_half` and `/held/samples`.
 
 ## 9. Replay trace (lossless capture)
 
@@ -405,8 +426,9 @@ Traces hold image names: captured traces are never committed; committed fixtures
 
 ## 10. Compatibility rules
 
-1. Nothing stored is rewritten in place to change its format. A new layout is a new format version (envelope
-   blobs) or version byte (other blobs); decoders keep every version that can still be on disk.
+1. The layout of a version never changes. A new layout is a new format version (envelope blobs) or version byte (other
+   blobs); decoders keep every version that can still be on disk, and the rewrite of older blobs (§8, §11) writes the
+   values they decode to at the current version.
 2. Codes are append-only: unit codes, metric kinds, blob kinds, value codecs, validity forms, flag bits, event
    kinds, presence bits, workload, state and resource codes keep their meaning forever.
 3. Optional fields are added behind presence bits or flag bits that older payloads leave at 0, and decoders
@@ -415,8 +437,8 @@ Traces hold image names: captured traces are never committed; committed fixtures
    a file of another schema or version unchanged.
 5. Stage rows are transient: an older stage version is decoded until no such row can remain (the next seal after
    an upgrade).
-6. Every format version has a golden fixture of the encoder's output, and the decoder of the current build is
-   tested on the goldens of every older version.
+6. Every format version gets a golden fixture of the encoder's output (stage version 4 and process blob version 4 have
+   none yet, §11), and the decoder of the current build is tested on the goldens of every older version.
 
 A new catalogue metric needs no format change: its series is a new `series` row (§3) with the scale of its metric
 ([../design/metrics.md](../design/metrics.md)), in the sample group of its cadence, written from its provider's first
@@ -439,7 +461,7 @@ v0 schema was refused and recreated. The freeze fixed:
 
 - the format described here as v1: `user_version` 1 and the file name `perfy.db`;
 - `perfy-collector migrate` converts a v0 database into v1 (decode every blob version present, re-encode at the
-  current version, values within one LSB of the series resolution), so the data collected before is kept. The
+  current version, the same quantized values), so the data collected before is kept. The
   schema step from v0 to v1 is in `SCHEMA_STEPS` (`perfy_store::migrate`): the schema objects are checked against
   v1's (`db::open_older`) and `user_version` becomes 1 in one transaction (crash-tested at `migrate.before_commit`);
   the blob rewrite is also continued by a writer's maintenance passes (§8). The host and `migrate` move an existing
