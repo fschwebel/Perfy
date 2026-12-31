@@ -45,8 +45,8 @@ the SG2 items below state the as-built choice. Items marked **(DD3)** depend on 
 
 ## 2. Common items (every gate)
 
-- [ ] **G-01** `cargo xtask check --full` passes, its 15 steps: env-pin check, fmt, leakcheck, licence scan,
-  changelog check, clippy `-D warnings`, nextest (with the full-tier tests), doctests, graph test, manifest check,
+- [ ] **G-01** `cargo xtask check --full` passes, its 16 steps: env-pin check, fmt, leakcheck, licence scan,
+  changelog check, documents check, clippy `-D warnings`, nextest (with the full-tier tests), doctests, graph test, manifest check,
   elevated-test names, PowerShell checks, cargo-deny, cargo-vet, dependency count. Without `--full` the gate runs only
   the steps and tests that the changes need. *Verify:* command output in the report. *Source:* V1.
 - [ ] **G-02** `cargo deny fetch`, then `cargo deny check` passes with the allow-list, `allow-build-scripts`,

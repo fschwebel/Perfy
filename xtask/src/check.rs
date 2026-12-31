@@ -29,9 +29,10 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// Every step, in the order of the summary.
-pub const STEPS: [&str; 15] = [
+pub const STEPS: [&str; 16] = [
     "env pins",
     "changelog",
+    "documents",
     "fmt",
     "clippy",
     "tests",
@@ -51,7 +52,7 @@ pub const STEPS: [&str; 15] = [
 /// holds every step that builds into the target directory (they would only wait for each other's build lock);
 /// the second the steps that read the manifests and the lock file; the PowerShell checks, the leak check and the
 /// licence scan read only the working tree or the index and run alone in theirs.
-pub const LANES: [&[&str]; 6] = [
+pub const LANES: [&[&str]; 7] = [
     &[
         "env pins",
         "clippy",
@@ -71,6 +72,7 @@ pub const LANES: [&[&str]; 6] = [
     &["leakcheck"],
     &["licence"],
     &["changelog"],
+    &["documents"],
 ];
 
 /// The nextest profile of `--full` (`.config/nextest.toml`): the default one with a longer hang limit.
@@ -81,9 +83,10 @@ const FULL_PROFILE: &str = "full";
 /// limit is several times the step's normal duration (measured 2026-11-18: tests 350-500 s, powershell 75-110 s,
 /// a cold clippy build several minutes, the other steps seconds to a minute or two), with room for a cold build
 /// directory (`--tree`, a new worktree) and a loaded machine.
-pub const STEP_LIMITS: [(&str, u64); 15] = [
+pub const STEP_LIMITS: [(&str, u64); 16] = [
     ("env pins", 120),
     ("changelog", 300),
+    ("documents", 300),
     ("fmt", 600),
     ("clippy", 2400),
     ("tests", 3600),
@@ -259,6 +262,7 @@ fn run_step(name: &str, repo: &Path, options: &Options) -> Option<Result<(), Str
         "leakcheck" => from_problems(crate::leak::leakcheck(repo)),
         "licence" => from_problems(crate::licence::problems(repo)),
         "changelog" => from_problems(crate::changelog::problems(repo)),
+        "documents" => from_problems(crate::docrefs::problems(repo)),
         _ => return None,
     })
 }

@@ -26563,3 +26563,16 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Instances**:
   - item 709, 2026-12-31, fixed: the memory specification is fixed, the line-up checked again as of 2026-12-31.
   - Open (next step 724): the BIOS facts of 2026-10-06 confirm "current" until 2027-02-03.
+
+### BC-3987 A reference in a document that nothing checks
+
+- **Class**: a document names a file, a heading, a section, a decision or a command; a later change moves or removes the
+  target, and no check reads the document.
+- **Seen in**: the check of every document against the code, 2026-12-31 (item 705): links, section numbers and paths
+  that no longer existed, in documents read at every session.
+- **Search**: `cargo xtask check --step documents`; the names of functions, constants and tests need a comparison with
+  the code (every name in backticks that the sources do not contain, then read by hand).
+- **Prevention**: the gate's step "documents" (`xtask/src/docrefs.rs`) refuses a reference whose target does not exist.
+- **Regression test**: `xtask` `docrefs::tests::each_reference_that_does_not_exist_is_named_with_its_line`,
+  `docrefs::tests::references_that_exist_are_no_problem`.
+- **Instances**: item 715, 2026-12-31: every document passes.

@@ -26,16 +26,17 @@ Status: v1, written 2026-10-03, checked against the code 2026-12-31 (0.3.485)
 - `.cargo/config.toml` sets the build target `x86_64-pc-windows-msvc`, the hardening flags (Control Flow Guard,
   `/CETCOMPAT`, `/DEPENDENTLOADFLAG:0x800`, `/guard:cf` for C/C++), the CPU level `x86-64-v2` (DEC-195) and the
   static C runtime (DEC-186). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
-- Per-commit gate (V1): `cargo xtask check`, 15 steps (items 230-234): the quick steps first (env pins, fmt,
-  leakcheck, licence, the changelog check; a failure ends the gate before any build), then the steps and the tests
-  the changes need (the changed packages and their dependents; docs-only changes test only the packages that read
+- Per-commit gate (V1): `cargo xtask check`, 16 steps (items 230-234): the quick steps first (env pins, fmt,
+  leakcheck, licence, the changelog check, the documents check; a failure ends the gate before any build), then the
+  steps and the tests the changes need (the changed packages and their dependents; docs-only changes test only the packages that read
   them; [testing.md](docs/dev/testing.md#2-per-commit-gate-v1)). `cargo xtask check --full` runs everything plus the
   full-tier tests (`.config/full-tier.txt`): required at the integration of parallel work, at the end of each series
   of commits and before a release package is built. One gate runs at a time on the PC (the others wait, in the order they arrived; item 489). Above
   80 GB, a gate first empties its build folder (xtask's own outputs kept) and builds from scratch (item 362). A
   passing gate records what it checked, and the pre-commit hook refuses a commit of anything else (item 235);
   `cargo xtask check --tree` gates a copy in `<checkout>-gate` so the checkout can be edited meanwhile. The
-  steps: the environment-variable pin check, the changelog check, fmt `--check`, clippy
+  steps: the environment-variable pin check, the changelog check, the documents check (every link, section number,
+  decision, bug class, `cargo xtask` command and repository path they name exists, item 715), fmt `--check`, clippy
   `--workspace --all-targets --locked -D warnings`, `cargo nextest run --workspace --locked` (default profile, one
   thread per logical CPU), `cargo test --doc --workspace`, the graph test, the manifest check, the elevated-test name
   check (DEC-169), the PowerShell checks

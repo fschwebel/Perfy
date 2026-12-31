@@ -42,14 +42,14 @@ Status: v1, revised 2026-11-07, checked against the code 2026-12-31 (0.3.485)
 
 ## 2. Per-commit gate (V1)
 
-`cargo xtask check` runs these 15 steps, reports every failure at the end, and every step it runs must pass before a
+`cargo xtask check` runs these 16 steps, reports every failure at the end, and every step it runs must pass before a
 commit ([conventions.md](conventions.md), AGENTS.md §2). Source: `xtask/src/check.rs`, `xtask/src/gatescope.rs`.
 
 Items 230-234 (decided 2026-11-12, after a measure of the gate: 200-280 s of its 210-340 s were the
 tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 
-- **Quick steps first** (230): env pins, fmt, leakcheck, licence and changelog run first; when one fails, the gate
-  ends before anything is built and the summary marks the others "not run".
+- **Quick steps first** (230): env pins, fmt, leakcheck, licence, changelog and documents run first; when one fails,
+  the gate ends before anything is built and the summary marks the others "not run".
 - **Scope** (231, 232): the gate checks what the next commit changes (the paths that differ from `HEAD` and the new
   files that are not ignored). The tests are those of each changed package and of every package depending on it
   (nextest `rdeps`); a changed file outside the packages selects the packages whose Rust sources name it (a
@@ -118,6 +118,7 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
 | 12 | dependency count | the count of vetted third-party crates for the Windows target equals `vetted-crates: N` in [../security/dependencies.md](../security/dependencies.md) |
 | 13 | leakcheck | `cargo xtask leakcheck`: no machine or user identifier in a tracked or staged file, or in a changed or new file not staged yet (BC-2941); a hex-dump golden (`perfy-testkit` `golden::hex_dump`) is also scanned as the bytes it encodes (R477-F6) |
 | 14 | licence | `cargo xtask licence`: no vendor header, stray binary or missing licence text; no C0 control character other than tab, LF and CR in text files (BC-38); each binary under `assets/` is listed with its SHA-256, and the icon files `cargo xtask icon` generates equal a fresh build from the indexed PNGs |
+| 15 | documents | what the Markdown files point to exists (quick step, item 715, `xtask/src/docrefs.rs`): each relative link and its heading, each section number after a document's name (`file.md §x.y`), each decision `DEC-n`; and, outside the dated records (reviews, audits, run records, `CHANGELOG.md`, `PROGRESS.md`), each bug class `BC-n`, each `cargo xtask` command and each repository path in code marks. A path that a document names although it does not exist is listed with its reason in `ABSENT_PATHS`; a stale entry there fails too. Not checked: names of functions, constants and tests, and what a sentence says |
 
 - The gate checks the working tree. It ends with a note listing every path that differs from the index (unstaged
   edits, untracked files), because a commit of the index alone was not checked (BC-20). Commit only when the command
@@ -148,18 +149,18 @@ tests, 5,900 CPU-seconds on 32 threads; 6 of 12 gate runs that day were reruns):
   counted. The gate prints `check: the build folder <path> holds <N> GB, above the 80 GB limit (item 362): emptying
   it; this gate builds from scratch`, then what it removed. A `--full` gate from an empty folder leaves 15.8 GB and
   takes 7 minutes (2026-11-20).
-- Lanes (#213 GATE-SPEED): the steps run in six lanes at the same time, the steps of a lane in the table's order,
+- Lanes (#213 GATE-SPEED): the steps run in seven lanes at the same time, the steps of a lane in the table's order,
   the quick steps in a first round and the others in a second one that starts when these passed (item 230):
   (1) env pins, clippy, tests, doctests, manifests, elevated test names (every step that builds into the target
   directory); (2) fmt, graph, cargo deny, cargo vet, dependency count; (3) powershell; (4) leakcheck; (5) licence;
-  (6) changelog.
+  (6) changelog; (7) documents.
   Each step runs in its own process (`cargo xtask check --step <name>`, internal) whose standard output and error
   are captured together and printed as one block (`check: ---- <step> ----`, the output, `check: <step> ok|FAILED
   (<s> s)`) when the step ends, so outputs never interleave; a summary lists every step with its time, then the
   index note, then the result with the wall time. A failing step fails the gate as before; the others of its
   round still run.
 - Time limits (item 333): every step has a time limit (`STEP_LIMITS` in `xtask/src/check.rs`, the one place): env
-  pins 120 s, changelog 300 s, fmt 600 s, clippy 2400 s, tests 3600 s, doctests 1800 s, graph 600 s, manifests
+  pins 120 s, changelog 300 s, documents 300 s, fmt 600 s, clippy 2400 s, tests 3600 s, doctests 1800 s, graph 600 s, manifests
   900 s, elevated test names 1800 s, powershell 1800 s, cargo deny 600 s, cargo vet 900 s, dependency count 300 s,
   leakcheck 900 s, licence 300 s; `--full` doubles them. Each is several times the step's measured duration
   (tests 350-500 s, powershell 75-110 s, a cold clippy build several minutes). A step bounds its own external

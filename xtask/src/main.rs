@@ -15,6 +15,7 @@ mod check;
 mod checklock;
 mod checkout;
 mod conversation;
+mod docrefs;
 mod elevnames;
 mod envpins;
 mod facts;
@@ -73,9 +74,9 @@ commands:
              [--out <file>]), or the run-B acceptance (calibrate --accept [--runs <dir>])
   changelog  draft the next CHANGELOG.md entry from the commits since the previous release
              (docs/dev/releases.tsv): changelog --draft [--version x.y.z] [--since <commit>]
-  check      run the per-commit gate, 15 steps: environment pins, changelog, fmt, clippy, tests, doctests,
-             graph, manifests, elevated test names, PowerShell checks, cargo deny, cargo vet, dependency
-             count, leakcheck, licence; the quick steps first, then the steps and tests the changes need
+  check      run the per-commit gate, 16 steps: environment pins, changelog, documents (what they point to
+             exists), fmt, clippy, tests, doctests, graph, manifests, elevated test names, PowerShell checks,
+             cargo deny, cargo vet, dependency count, leakcheck, licence; the quick steps first, then the steps and tests the changes need
              (--full: every step and test, the full tier included); one gate at a time per target directory
              (a second one is refused at once) and on the PC (a second one waits); --tree checks a copy of the
              changes in the sibling worktree <checkout>-gate, so the checkout can be edited meanwhile (one

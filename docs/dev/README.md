@@ -414,9 +414,9 @@ Perfy/
 
 ```
 cargo build
-cargo xtask check        # per-commit gate, 15 steps: env pins, changelog, fmt, clippy, tests, doctests, graph,
-                         # manifests, elevated test names, PowerShell, cargo-deny, cargo-vet, dependency count,
-                         # leakcheck, licence; --full runs every step and test, the full tier included
+cargo xtask check        # per-commit gate, 16 steps: env pins, changelog, documents, fmt, clippy, tests, doctests,
+                         # graph, manifests, elevated test names, PowerShell, cargo-deny, cargo-vet, dependency
+                         # count, leakcheck, licence; --full runs every step and test, the full tier included
 cargo xtask hardening    # release binaries: ASLR, NX, Control Flow Guard, CET, import allow-list
 cargo xtask screenshots  # the README images (docs/screenshots/); --gallery renders the UI review gallery
 cargo xtask help         # every command

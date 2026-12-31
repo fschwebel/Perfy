@@ -105,7 +105,14 @@ pub fn path_matches(pattern: &str, path: &str) -> bool {
 pub const FULL_TIER_FILE: &str = ".config/full-tier.txt";
 
 /// The quick steps: run first, and the gate stops before the others when one fails (item 230).
-pub const QUICK_STEPS: [&str; 5] = ["env pins", "fmt", "leakcheck", "licence", "changelog"];
+pub const QUICK_STEPS: [&str; 6] = [
+    "env pins",
+    "fmt",
+    "leakcheck",
+    "licence",
+    "changelog",
+    "documents",
+];
 
 /// One workspace package: its name and its folder (repository-relative, forward slashes, ending with `/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
