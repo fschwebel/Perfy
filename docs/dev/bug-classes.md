@@ -235,7 +235,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `board::tests::nct`: `an_all_ones_image_is_refused_not_decoded`,
   `inputs_that_turn_to_all_ones_mid_cycle_are_absent`,
   `one_all_ones_input_leaves_only_itself_and_the_full_duties_out`; the `spd` temperature test;
-  `pawnio_helper::tests`: `an_all_ones_register_image_is_an_error_and_the_chip_is_detected_again`,
+  `pawnio_helper::tests`: `an_all_ones_register_image_is_refused_and_the_chip_is_detected_again`,
   `a_busy_ec_skips_the_rest_of_the_cycle`, `a_controller_busy_mid_cycle_sends_what_it_read`; `watch::tests`
   `post_bios_pairs_relabelled_modules_whose_manufacturer_string_the_flash_changed`,
   `post_bios_does_not_compare_kits_that_report_placeholder_part_numbers_and_makers`,
@@ -967,7 +967,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_failed_initialisation_without_a_side_effect_is_retried`, `a_change_after_the_settled_reference_is_a_side_effect`,
   `a_resume_with_stable_services_settles_after_two_snapshots`,
   `changes_while_the_services_settle_are_logged_not_side_effects`, `the_settle_phase_ends_at_its_cap`,
-  `samples_are_held_back_while_the_services_settle`, three `a_settle_phase_...` rule tests,
+  `samples_are_held_back_while_the_services_settle`, the `a_settle_phase_...` rule tests,
   `the_first_start_settles_after_two_snapshots_when_the_services_are_stable`,
   `changes_while_the_services_settle_at_the_first_start_are_not_side_effects`,
   `the_first_start_settle_phase_ends_at_its_cap`, `a_change_after_the_first_start_reference_is_a_side_effect`,
@@ -2104,7 +2104,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_seal_after_the_last_uncovered_row_was_deleted_gives_a_rebuild`,
   `a_snapshot_from_before_a_group_was_registered_keeps_the_newer_version`,
   `a_snapshot_from_before_a_seal_keeps_the_newer_version`, `a_group_registered_between_two_requests_extends_the_version`
-  and `a_row_committed_after_the_snapshots_reads_is_skipped_and_not_kept`, default tier.
+  and `a_row_committed_after_the_snapshots_reads_is_replayed_and_not_kept`, default tier.
 - **Instances**:
   - BC-99 2026-10-05: `StoreView` (one read transaction from `open` to drop); every collector user holds one
     short-lived view per answer.
@@ -2600,7 +2600,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `settings::row`); long explanations on their own wrapped line; `ScrollArea::horizontal()` only as a fallback.
 - **Regression test**: `crates/perfy/tests/ui_sensors.rs` `the_sources_table_fits_the_window`,
   `a_long_inventory_value_fits_the_window` and `the_local_check_lines_fit_the_window`; `ui_pages_other`
-  `the_settings_page_fits_the_window_with_a_long_pipe_and_owner`; `ui_history_chart`
+  `about_and_settings_fit_the_window_with_a_long_pipe_and_owner`; `ui_history_chart`
   `the_legend_table_of_long_names_fits_the_window_in_both_themes` (kittest, default tier).
 - **Instances**:
   - UIR-17 2026-10-06: Sensors' Sources grid and Inventory grid (fixed).
@@ -2975,7 +2975,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   string literal under `crates/perfy/src/ui` and `crates/perfy/examples/gallery` (captions of the review images).
 - **Regression test**: `perfy` `ui::tests::no_ui_string_names_a_milestone` (default tier; `MILESTONE_IDS_PENDING`
   lists files of parallel tracks until their fix, empty since M5.101); `ui_shell`
-  `the_workload_line_shows_the_live_label`, `disabled_pages_say_not_available_yet`; `ui_now`
+  `the_workload_line_shows_the_live_label`, `every_page_is_available`; `ui_now`
   `now_shows_the_live_limiter_line`.
 - **Instances**:
   - UIR-08 2026-10-06: the top bar's Workload placeholder and the side bar's "Arrives in" hover texts (fixed).
@@ -3218,11 +3218,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   agent running after a first install until the next sign-in (no check needs it).
 - **Prevention**: a user process the package replaces registers for a restart after an update only (Restart
   Manager starts it again with its own arguments); a service has `ServiceControl Start="install"`; a staged upgrade
-  checks that each component runs again (service, helper, agent in the reader session) before any check that
-  depends on it, and names the missing component in that check. DEC-111: nothing is started from the elevated
-  session; the step prints one request to start the agent from the UI, waits up to 300 s and records how it came
-  back (`restartManager`, `user`, `none`). The UI (`perfy.exe`) closes cleanly under Restart Manager and is not
-  registered for a restart, by decision.
+  checks that each component runs again (service, helper) before any check that depends on it, and names the
+  missing component in that check. DEC-111: nothing is started from the elevated session. DEC-121: the routine
+  upgrade reads the agent once, without waiting, and records whether Restart Manager restarted it
+  (`agent.byRestartManager`, `Read-PerfyAgentAfterUpgrade`). The UI (`perfy.exe`) closes cleanly under Restart
+  Manager and is not registered for a restart, by decision.
 - **Regression test**: `crates/perfy-agent/tests/agent.rs`
   `os_restart_manager_starts_the_supervisor_again_after_closing_it`;
   `scripts/admin/tests/AgentRestart.Tests.ps1` (both shells; seams in `ElevatedSeams.Tests.ps1`).
@@ -3417,7 +3417,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `timeline_and_health_join_every_number_and_unit_with_a_no_break_space`; `ui_history`
   `history_joins_every_number_and_unit_with_a_no_break_space`; `ui_advice`
   `advice_joins_number_and_unit_with_a_no_break_space_in_both_themes`; `ui_compare`
-  `limiter_shares_name_their_gpu_and_leave_out_zero_pairs_in_both_themes`; `ui::format::tests::durations_are_compact`
+  `limiter_shares_name_their_gpu_and_leave_out_zero_shares_in_both_themes`; `ui::format::tests::durations_are_compact`
   and the `axis`, `cpu` and `heat_strip` unit tests.
 - **Instances**:
   - M5.162 2026-10-06: `FormatProfile::quantity`, `mhz`, `storage_size` and Now's hand-built texts (fixed).
@@ -3920,9 +3920,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n 'unverified|not verified|until compared|probable' crates/perfy/src crates/perfy-analyze/src`
   for user-facing strings, and whether each depends on recorded data or is fixed. Not changed: the advice note on
   slot locator forms (`advice/slots.rs`, conditional on `measured`).
-- **Prevention**: the note is chosen from data next to the profile (`nct6687::MSI_CHECKED`, by MS code of the
-  inventory's `board.product`): checked boards say so, other boards keep the caveat.
-- **Regression test**: `perfy` `ui_now` `the_board_note_says_checked_on_a_checked_board` and
+- **Prevention**: the note is chosen from data next to the profile (`support::checked_board_family`,
+  `nct6687::msi_800_board`, on the inventory's `board.product`): the checked family says so, others keep the caveat.
+- **Regression test**: `perfy` `ui_now` `the_board_note_says_checked_on_an_800_series_board` and
   `the_board_note_keeps_unverified_on_other_boards`.
 - **Instances**:
   - BC-287 2026-10-06: Now's board note (fixed).
@@ -4171,9 +4171,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_failed_child_is_noted_as_a_problem_and_its_restart_names_it`,
   `a_reused_pid_while_running_stops_the_child_and_drops_its_rows`, `a_present_target_keeps_one_child_for_a_minute`,
   `a_gone_target_without_frames_stops_its_child_at_the_next_take`; `perfy-collector`
-  `analytics::tests::a_target_the_rule_stops_naming_is_dropped_with_the_rules_reason_and_the_restart_says_so`,
-  `a_running_target_is_held_while_in_front_and_dropped_5_s_after_it_leaves_the_foreground`; `perfy-analyze`
-  `workload::tests::the_target_rule_says_why_it_names_no_target`.
+  `analytics::tests::a_running_target_is_held_while_in_front_and_dropped_5_s_after_it_leaves_the_foreground`;
+  `perfy-analyze` `workload::tests::the_target_rule_says_why_it_names_no_target`.
 - **Instances**:
   - 2026-10-09: `frametiming::supervisor` stops (fixed).
   - 2026-10-09: the collector's online sink changed the capture's target without a reason (fixed:
@@ -4252,8 +4251,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`FactsCarry`); a consumer of change events compares two known values, the last one before a gap with the next
   one after it (never `(absent)` itself, and never only the two sides of one event, R18-F02).
 - **Regression test**: `perfy-collector` `agent_hub::tests::the_agents_facts_are_kept_while_it_is_absent`,
-  `perfy-analyze` `advice::watch::tests::x3d_alerts_ignore_values_that_were_not_read` and
-  `x3d_alerts_compare_the_last_known_value_across_a_value_not_read`.
+  `perfy-analyze` `advice::watch::tests::x3d_history_ignores_values_that_were_not_read` and
+  `x3d_history_compares_the_last_known_value_across_a_value_not_read`.
 - **Instances**:
   - 2026-10-09: `perfy-collector` `runtime` inventory merge and `perfy-analyze` `advice::watch::x3d_alerts`
     (fixed; events stored before the fix stay).
@@ -4343,10 +4342,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: categorical colours come from `palette.rs` (checked for ΔE under three simulated deficiencies,
   contrast and status hues); a second encoding on the same screen takes a disjoint set or no hue. Workloads take
   `palette::workload` (a muted set of another family, checked against every family shade and the lane background);
-  limiter and resource lanes are neutral; a legend under the lanes names every colour in words. The limiter dots
-  take the text colour.
-- **Regression test**: `ui::pages::timeline` `workload_and_limiter_lanes_share_no_colour`,
-  `lane_colours_follow_the_resource_family`; `ui::palette` `the_workload_colours_stay_apart_and_avoid_the_status_hues`;
+  limiter and resource lanes take their resource family's hue (DEC-130); a legend under the lanes names every colour
+  in words. The limiter dots take the text colour.
+- **Regression test**: `ui::pages::timeline` `lane_colours_follow_the_resource_family`;
+  `ui::palette` `the_workload_colours_stay_apart_and_avoid_the_status_hues`;
   `ui_timeline` `the_legend_names_the_colours_of_the_lanes_in_both_themes`; `ui_shell`
   `the_limiter_dots_take_the_text_colour`.
 - **Instances**:
@@ -4884,7 +4883,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `ui_now` `each_gpu_is_a_named_block_holding_its_own_rows`, `each_drive_is_a_block_with_its_medium`,
   `a_gone_gpu_is_named_by_its_last_known_model_on_now_in_both_themes`,
   `a_gone_gpu_without_a_last_known_name_keeps_its_pci_ids_on_now_in_both_themes`; `ui_timeline`
-  `run_episode_and_session_texts_name_the_gpu_as_its_lane_in_both_themes`;
+  `the_explain_panel_names_the_gpu_as_its_lane_in_both_themes`;
   `timeline::tests::gpu_lanes_read_the_gpu_name_from_the_inventory`; `ui_shell`
   `the_limiter_lines_name_the_device_from_the_inventory`; `perfy-store` `last_names::tests`;
   `perfy-collector` `ipc::last_names::tests`,
@@ -5538,9 +5537,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "TimelineRequest|CompareRequest|SeriesQuery" crates/perfy/src` against
   `rg -n "MAX_.*RANGE|MAX_COMPARE_WINDOW" crates/perfy-collector/src/ipc`. Not instances: Compare (windows of at most
   30 days, checked without rounding) and History's series queries (bounded by answer size).
-- **Prevention**: `timeline::service_range` is the one place that builds the range sent (`request_range`; since item
-  297, `timeline::cache::Key::of` through `timeline::runs_key`, for Bottlenecks and Measurements' lanes item); it
-  applies the service's rounding before the limit.
+- **Prevention**: `timeline::service_range` is the one place that applies the service's rounding before the limit;
+  the range sent goes through it (`timeline::cache::Key::of`, reached by `timeline::runs_key` for Bottlenecks and
+  Measurements' lanes item, and the Sessions page).
 - **Regression test**:
   `timeline::tests::the_requested_range_is_within_the_collectors_limit_at_every_second_of_the_minute`,
   `the_service_range_is_accepted_loses_only_its_beginning_and_never_panics`; `ui_timeline`
@@ -6764,17 +6763,16 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "ui\.columns|horizontal_top|Frame::group" crates/perfy/src` and every row of frames in the
   window. Not instances: Advice items, Compare notes, Now entity blocks, History and Sensors rows (stacked
   vertically or one frame per row).
-- **Prevention**: a row of frames is drawn with `widgets::tile::row` (tiles) or `widgets::card_row` (cards): every
-  frame is begun and laid out in the same pass, then all are closed at the height of the tallest (at least a floor).
-  A headline takes a smaller step of the headline font (`HEADLINE_SIZES`) and is never cut; detail lines keep the
-  ellipsis and the full text on hover (BC-766).
+- **Prevention**: a row of tiles is drawn with `widgets::tile::row`: every frame is begun and laid out in the same
+  pass, then all are closed at the height of the tallest (at least a floor); Now's cards stack in columns
+  (`widgets::card_columns`). A headline takes a smaller step of the headline font (`HEADLINE_SIZES`) and is never
+  cut; detail lines keep the ellipsis and the full text on hover (BC-766).
 - **Regression test**: `crates/perfy/tests/ui_tiles.rs`: `the_tiles_of_a_row_have_one_height`,
-  `the_gpu_tile_sets_the_height_of_its_row`, `the_row_height_is_fixed_while_values_change`,
+  `the_gpu_vram_line_and_bar_are_inside_the_row`, `the_row_height_is_fixed_while_values_change`,
   `no_headline_is_cut_for_realistic_values`, `absurd_values_draw_with_even_rows`,
   `long_headlines_take_a_smaller_step_and_rows_stay_even`; `crates/perfy/tests/ui_cards.rs`:
-  `the_cards_of_a_row_have_one_height`, `the_row_height_is_fixed_while_values_change`,
-  `absurd_values_draw_with_even_card_rows`, `the_cards_of_a_row_share_the_width_without_overlap` (both themes, several
-  widths).
+  `each_column_stacks_its_cards_without_a_gap`, `the_cards_keep_their_places_while_values_change`,
+  `absurd_values_draw_with_stacked_columns` (both themes, several widths).
 - **Instances**:
   - 2026-10-13: the summary strip of Now (fixed, TILE-2, `widgets::tile::row`).
   - 2026-10-13: the paired cards of Now (`pages/now/mod.rs`; BC-305) fixed by NOW-CARD-HEIGHT on `wt/n2-win2`
@@ -7536,10 +7534,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a sized purchase compares a need (a robust peak times a margin, `Peaks::typical`) with the
   installed value and advises nothing, with a note, when it fits or no product of the installed generation holds it.
 - **Regression test**: `perfy-analyze`
-  `advice::workload_rules::tests::the_ram_kit_is_sized_from_the_typical_daily_peak_and_the_installed_type`,
+  `advice::workload_rules::tests::the_ram_step_names_the_installed_type_without_a_kit_size`,
   `no_ram_purchase_when_the_need_fits_the_installed_ram`, `no_ram_purchase_above_the_boards_maximum`,
-  `one_second_of_spill_is_not_a_vram_item`, `the_game_vram_class_comes_from_the_typical_session_of_the_game`,
-  `no_gpu_purchase_when_the_game_fits_the_installed_vram`,
+  `one_second_of_spill_is_not_a_vram_item`, `the_game_vram_item_states_the_games_memory_and_holds_the_size`,
   `a_model_tried_once_does_not_size_the_gpu_and_a_fitting_need_buys_nothing`,
   `the_ai_vram_class_comes_from_the_typical_session_above_the_installed_vram`,
   `the_adapter_level_peak_is_a_lower_bound_and_never_a_size`; `perfy-collector` `workload_cmd::tests`
@@ -7704,8 +7701,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   detail; `ui_advice.rs` `the_page_shows_no_internal_codes_in_its_headings_and_empty_states` scans every label.
 - **Regression test**: `crates/perfy/tests/ui_advice.rs`
   `the_page_shows_no_internal_codes_in_its_headings_and_empty_states`,
-  `scores_are_ranks_with_the_reason_in_words_in_the_description`,
-  `a_workload_below_its_minimum_shows_early_signals_without_a_purchase`.
+  `the_list_ranks_the_items_to_act_on_across_sections_in_both_themes`,
+  `a_workload_below_its_minimum_states_its_evidence_once`.
 - **Instances**:
   - 2026-10-14: workload card minimum line, evidence unit, rank hover, title ids, header version (H2-03 to H2-06).
 
@@ -7837,10 +7834,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "label.score|peaks|Peak" crates/perfy/src`. The History picker lists `label.score.*` as series;
   Advice ranks use the score only as an order.
 - **Prevention**: the answer to "what limited" is the limiter share in words (`history::limiters`, the Timeline's
-  runs), a peak is "at its limit" or "high" (`sessions::peak_word`); the chart keeps the scores with a note on scale
-  (since item 296 in the hover text of the shares' line, `limiters::notes`).
-- **Regression test**: `crates/perfy/tests/ui_history_views.rs` `the_first_view_states_the_limiter_shares_in_one_line`,
-  `the_limiter_shares_say_when_they_are_not_available`; `crates/perfy/tests/ui_sessions.rs`
+  runs), a peak is "at its limit" or "high" (`sessions::peak_word`); the saturation score chart is not part of the
+  "What limited my machine?" view (item 299).
+- **Regression test**: `crates/perfy/tests/ui_history_views.rs`
+  `the_first_view_is_the_lanes_and_the_load_charts_in_both_themes`,
+  `the_first_view_says_when_the_lanes_are_not_available`; `crates/perfy/tests/ui_sessions.rs`
   `an_opened_session_shows_its_summary_events_and_episodes_in_both_themes`.
 - **Instances**:
   - 2026-10-14: Sessions peaks line and the first History view (H2-10, H2-18).
@@ -8077,7 +8075,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Regression test**: `perfy-analyze`
   `workload_rules::tests::the_commit_item_does_not_point_to_the_commit_check_while_that_check_is_ok`,
   `the_wsl_cap_step_follows_the_file_and_the_ram`, `ai_memory_bandwidth_purchase_waits_for_expo_while_d2_is_advised`,
-  `rules::tests::d4_names_wsl_and_local_models_only_when_they_ran`.
+  `rules::tests::d4_names_wsl_only_when_it_ran`,
+  `d4_names_local_models_only_when_its_cause_does`.
 - **Instances**:
   - 2026-10-14: X.commit and D4 (fixed by N4-adv).
   - 2026-10-14: BUILD.vmcap and D4 on the WSL cap, AI.membw and D1 (fixed by N4-adv).
@@ -8142,9 +8141,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   fixed speed-up or a measured limit? Kept: GAME.gpu, VR.gpu, AI.membw, the D2 ceiling and the token ceilings.
 - **Prevention**: a gain is bounded by the speed-up of the change or by a measured limit, and a step that lifts a
   limit checks the measured rate against it first.
-- **Regression test**: `perfy-analyze` `workload_rules::tests::the_display_gain_is_bounded_whatever_the_headroom`,
+- **Regression test**: `perfy-analyze` `workload_rules::tests::the_display_item_gives_no_gain_whatever_the_headroom`,
   `a_game_at_the_refresh_of_a_vrr_display_gets_nothing_to_change`,
-  `a_game_below_the_refresh_gets_the_cap_step_bounded_by_the_refresh`.
+  `a_game_below_the_refresh_gets_the_cap_step_without_a_figure`.
 - **Instances**:
   - 2026-10-14: GAME.display ceiling and cap step (fixed by N4-adv).
 
@@ -8633,11 +8632,11 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "max_by|\.max\(\)|busiest" crates/perfy/src/ui/pages/now` against tiles that pick one entity. Kept:
   GPU (`primary_gpu` ranks by kind, VRAM, vendor sensors, mean load), CPU, Memory, Network, Frames, Power.
 - **Prevention**: a tile that shows one entity's history picks it by a property of the whole window (`followed_drive`:
-  highest mean over the 15-minute ring), the current value only as the tie-break; every sparkline carries its time
-  axis ("15 min", "now") and a hover with the time and value.
+  highest mean over the 15-minute ring), the current value only as the tie-break; every chart's accessible description
+  names its span and scale, and the tile's hover text gives the 15-minute statistics.
 - **Regression test**: `ui_tile_chart.rs` (`the_storage_tile_follows_one_drive_whatever_the_busiest_now`,
-  `every_sparkline_has_a_time_axis_in_both_themes`,
-  `hovering_a_sparkline_shows_the_time_and_the_value_under_the_pointer`).
+  `every_chart_has_an_accessible_description_with_its_scale`, `the_chart_draws_no_text_and_has_no_hover`,
+  `the_chart_and_its_scale_cover_only_the_last_five_minutes`).
 - **Instances**:
   - 2026-10-15: the Storage tile (TILE-CHART).
 
@@ -8919,7 +8918,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: 2026-10-15, N3 advice review N3A-F04: BUILD.cpu advised more cores on a Ryzen 9 7950X (the most of AM5)
   and an i9-13900K (the most of LGA1700); the committed goldens held both.
 - **Search**: `rg -n "Purchase \{" crates/perfy-analyze/src/advice` (every purchase text) against the platform limit it
-  implies. Kept: the RAM kit (`memory_kit` reads the board's maximum and slots), the GPU, cooler, display, SSD and
+  implies. Kept: the RAM kit (`memory_purchase` reads the board's maximum), the GPU, cooler, display, SSD and
   hard-disk categories.
 - **Prevention**: the CPU facts table carries each row's socket and each socket's processor with the most cores;
   `CpuSpec::larger_on_socket` is the one test; without a row the socket is unknown and no CPU purchase is named.
@@ -9079,7 +9078,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   with `NO_STEP_NOTE`; the `golden` helpers of the `advice` and `workload_advice` tests assert that no advised item
   is left without a step.
 - **Regression test**: `perfy-analyze` `workload_rules::tests`
-  `a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_a_frame_cap_above_the_refresh`,
+  `a_main_thread_limit_on_an_x3d_part_always_has_a_step_and_no_frame_cap`,
   `an_advised_item_without_a_step_is_information_and_not_counted` (`advice::tests`, `workload_rules::tests`);
   goldens `workload-advice-*-week.txt`.
 - **Instances**:
@@ -10205,7 +10204,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `advice_cmd::tests::high_seconds_not_checked_for_a_stress_tool_count_apart`; `perfy-analyze`
   `advice::workload_rules::tests::lost_clock_seconds_not_checked_for_a_stress_tool_give_no_cooling_purchase`,
   `memory_and_commit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal`,
-  `power_limit_seconds_not_checked_for_a_stress_tool_leave_an_early_signal`,
+  `power_limit_seconds_not_checked_for_a_stress_tool_leave_low_information`,
   `thermal_seconds_of_hours_read_count_from_their_labels`, `time_not_checked_without_its_hours_names_no_zero_hours`,
   `advice::rules::tests::d4_needs_its_60_s_of_pressure_from_seconds_checked_for_a_stress_tool`.
 - **Instances**:
@@ -10961,9 +10960,10 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Seen in**: N4-W2C-02 (2026-11-01): LAP-05 put the battery reads under `MAX_WAITING_READS` (2); in the reviewer's
   probe two stuck battery reads made `x3d.driver` and the OEM tool probes read without a version (not seen on hardware).
 - **Search**: `rg -n "fetch_add\(1|static [A-Z_]+: Atomic" crates` for counts of workers in progress that have a
-  limit, and which sources share each. Current places (`inventory::Places`, one per kind of read): `FILE_READS` (2),
-  `battery::BATTERY_READS` (1), `WSLCONFIG_READS` (1, R14-F01), `DRIVER_IMAGE_READS` (`MAX_WAITING_DRIVER_IMAGE_READS`
-  2, two threads read it, W2S-F02), `OEM_TOOL_READS` (1).
+  limit, and which sources share each. Current places (`inventory::Places`, one per kind of read):
+  `battery::BATTERY_READS` (1), `inventory_devices::PLATFORM_READS` and `USB_READS` (1 each), `WSLCONFIG_READS`
+  (1, R14-F01), `DRIVER_IMAGE_READS` (`MAX_WAITING_DRIVER_IMAGE_READS` 2, two threads read it, W2S-F02),
+  `OEM_TOOL_READS` (1).
 - **Prevention**: each kind of read that can block for good has places of its own (`inventory::Places`); a read that
   finds its places taken does not start and says why (`battery.error` = "an earlier battery read is still waiting").
 - **Regression test**: `perfy-collect` `inventory::battery::tests::a_stuck_battery_read_holds_only_the_battery_place`;
@@ -11230,7 +11230,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `mspdbsrv` and the `sccache` server outlive their starters; GCC under `make`, Go, Unreal and Unity workers were not
   counted.
 - **Search**: for each seed list of `crates/perfy-analyze/src/workload.rs` (`BUILD_EXACT`, `RENDER_EXACT`,
-  `AI_PREFIXES`, `BROWSER_MEDIA`, `is_vm_process`, `is_ovr_server`) list the vendor's helper, worker and daemon images
+  `AI_PREFIXES`, `BROWSER_MEDIA`, `is_vm_process`, `is_vr_streamer`) list the vendor's helper, worker and daemon images
   and check which are reached only through `Tree::in_tree` (`rg -n "in_tree\(" crates/perfy-analyze/src`); the
   inventory is docs/design/workload-coverage.md §3 and §4.
 - **Prevention**: a seed list names every image that does the work, with its source in workload-coverage.md; a daemon
@@ -11332,7 +11332,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a sentence about held data is chosen on whether the data is held, not on the connection alone
   (`support::disconnected_line`: "no status received from the service yet").
 - **Regression test**: `ui_support` `a_window_without_a_service_draws_the_card_not_checked`,
-  `the_copied_lines_say_what_the_card_says_without_a_service`; `hwreport`
+  `the_copied_report_says_what_the_card_says_without_a_service`; `hwreport`
   `without_any_status_the_report_does_not_claim_a_last_one`.
 - **Instances**:
   - 2026-11-03 (LV-13): `pages::support::body`, `cli::hwreport::copy_text` and `render` (fixed).
@@ -11676,8 +11676,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n '"[^"]*\{[a-z_]*\} of \{[a-z_]*\}' crates/perfy/src`: do both numbers come from the list as
   drawn? Totals (Sensors & coverage, Hardware support, the CPU card's limit line, the power tile) are fine.
 - **Prevention**: compute a shown position from the items as drawn, after the filter and in their order.
-- **Regression test**: `ui_advice` `scores_are_ranks_with_the_reason_in_words_in_the_description`; `advice` unit test
-  `a_rank_is_the_place_among_the_scored_items_shown`.
+- **Regression test**: `ui_advice` `the_list_ranks_the_items_to_act_on_across_sections_in_both_themes`
+  (one list, no rank per item since DEC-210).
 - **Instances**:
   - 2026-11-04: `advice::rank` (fixed, DEC-173).
 
@@ -12073,8 +12073,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_load_of_several_processors_is_the_machines`, `a_range_on_two_processors_adds_both_and_names_the_one_left_out`;
   `cpu_view::tests::two_processors_mark_every_group_and_core`,
   `the_keys_alone_tell_two_processors_and_one_stays_unmarked`; `perfy-analyze`
-  `mapper::tests::two_processors_give_the_machine_wide_load`, `two_processors_give_the_readings_of_every_package`,
-  `a_temperature_comes_with_the_limit_of_the_package_nearest_it`,
+  `mapper::tests::two_processors_give_the_machine_wide_load`,
   `a_limit_hit_by_the_second_processor_only_is_classified`; #193:
   `two_processors_give_each_packages_readings_and_the_clock_packages_values`,
   `the_package_clock_is_the_busiest_packages`, `a_garbage_or_missing_limit_on_one_package_does_not_hide_the_others`,
@@ -12364,8 +12363,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   more and printed as `powershell: PSScriptAnalyzer crashed on <file> (<message>); re-run once` (also when the step
   passes); a second throw on the same file fails the step with both messages (fail closed); findings are never
   retried.
-- **Regression test**: `xtask` `powershell::tests`: `one_analyzer_crash_is_retried_with_a_visible_note_and_the_step_passes`,
-  `a_second_crash_on_the_same_file_fails_the_step_with_both_messages`, `a_finding_fails_the_step_and_is_never_retried`,
+- **Regression test**: `xtask` `powershell::tests`:
+  `one_analyzer_crash_is_retried_in_a_new_process_with_a_visible_note_and_the_step_passes`,
+  `a_second_crash_in_the_new_process_fails_the_step_with_both_messages`, `a_finding_fails_the_step_and_is_never_retried`,
   `a_clean_file_is_analysed_once_and_passes`, `a_missing_script_fails_the_step_without_calling_the_analyzer`,
   `notes_keeps_only_the_recovered_crash_lines` (the snippet runs in `pwsh.exe` with a stand-in
   `Invoke-ScriptAnalyzer`; the first two fail with the old snippet).
@@ -12496,8 +12496,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "\.kill\(" crates --type rust` followed by another start in the same job, and tests that assert
   the first result of a bounded background step; reproduce with `cargo nextest run --stress-count 60` while
   `cargo nextest run -p perfy` loads the machine.
-- **Prevention**: wait for the end itself (`HelperProcess::wait` after `kill`), or ask again as the production code
-  would (the next retry), never a fixed sleep.
+- **Prevention**: wait for the end itself (`perfy_win::helper::Helper::wait` after `kill`), or ask again as the
+  production code would (the next retry), never a fixed sleep.
 - **Regression test**: the two tests themselves, stressed 150 and 80 times under load without a failure.
 - **Instances**:
   - 2026-11-06: the two above (fixed); the other `kill` sites of `perfy-win` already wait.
@@ -13248,7 +13248,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (`rg -n "bound|\.max\(" crates/perfy-analyze/src/advice/cpu_rules.rs crates/perfy-analyze/src/advice/workload_cpu.rs`).
   X.power's "higher limit" uses `intel_limit_bound_w` to cap a ceiling, which is a bound for both limits: not a bug.
 - **Prevention**: one figure per reading (`CpuSpec::intel_figures_w`); the step names the profile of that figure.
-- **Regression test**: `perfy-analyze` `advice::cpu_rules::tests::d14_compares_pl1_with_the_base_power`.
+- **Regression test**: `perfy-analyze`
+  `advice::cpu_rules::tests::d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1`.
 - **Instances**:
   - 2026-11-15: D14 (fixed, item 249).
 
@@ -13533,7 +13534,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `the_marks_of_a_volt_axis_over_one_millivolt_read_apart` (failed: "1,100 V", "1,101 V", "1,101 V"),
   `no_axis_marks_a_step_finer_than_its_units_last_decimal`,
   `a_two_unit_axis_marks_no_step_finer_than_its_units_last_decimal` (failed: "1,100 V" five times),
-  `the_reach_is_the_multiples_around_the_values_unless_they_are_one_multiple`;
+  `the_reach_is_the_multiples_around_the_values_and_a_step_either_side_of_one_multiple`;
   `chart::tests::automatic_bounds_reach_two_marks_of_the_least_step`,
   `a_value_axis_labels_two_marks_that_read_apart_and_exactly`,
   `a_chart_of_values_within_their_last_decimal_draws_them_between_two_marks_in_both_themes`,
@@ -14829,7 +14830,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `a_value_outside_its_range_in_a_field_the_store_does_not_hold_is_dropped`,
   `each_stored_value_is_judged_as_the_store_keeps_it`,
   `a_limit_above_the_ceiling_of_its_unit_refuses_the_record`, `limits_up_to_ten_times_the_highest_setting_found_are_kept`,
-  `a_single_limit_below_1_other_than_the_ppt_limit_is_dropped`, `the_verdict_follows_the_rule_on_any_record`,
+  `a_single_limit_from_0_to_below_1_other_than_the_ppt_limit_is_dropped`, `the_verdict_follows_the_rule_on_any_record`,
   20 000 seeded records with absurd values); `perfy-collector`
   `broker_client::tests::the_series_are_the_stored_fields_of_the_record_judgement` (the wire's fields and the stored
   series map to the judgement's fields).
@@ -16280,7 +16281,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "above|below|this advice|\(\{\}\)" crates/perfy-analyze/src/advice --glob '!*_tests.rs'`, each
   checked against the branches that build the referred text. Fine: `workload_cpu`'s "(see Power limits)" names an
   item title.
-- **Regression test**: `perfy-analyze` `d14_compares_pl1_with_the_base_power` (the no-row case),
+- **Regression test**: `perfy-analyze`
+  `d14_does_not_judge_pl1_where_intels_documents_give_no_default_pl1` (the no-row case),
   `d9_names_one_empty_slot_for_a_second_module`, `an_hp_business_model_is_pointed_to_hp_image_assistant_with_a_note`
   (each fails before the fix).
 - **Instances**:
@@ -16298,7 +16300,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   gives GAME.vram and RENDER.vram the state word and the recurrence condition for the summary, the evidence and the
   recurrence line.
 - **Regression test**: `perfy-analyze` `workload_rules::config_tests`
-  `game_vram_uses_the_gaming_classes_and_says_under_pressure_without_full_seconds` and `workload_rules::render::tests`
+  `game_vram_says_under_pressure_without_full_seconds_and_holds_its_size` and `workload_rules::render::tests`
   `a_render_vram_spill_names_one_state_in_every_line` (both fail before the fix on the evidence or the summary).
 - **Instances**:
   - 2026-11-22 (item 384): GAME.vram evidence and recurrence line; RENDER.vram summary, evidence and recurrence
@@ -16348,7 +16350,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   with N of it" is the session's own seconds.
 - **Regression test**: `perfy-analyze` `workload_rules::tests`
   `wireless_vr_names_the_pcs_wifi_and_the_share_of_the_vr_time`, `workload_rules::render::tests`
-  `a_render_vram_note_names_what_the_purchase_waits_for`, and the golden `workload-advice-intel-hybrid-ecores.txt`.
+  `a_render_vram_note_names_why_there_is_no_purchase`, and the golden `workload-advice-intel-hybrid-ecores.txt`.
 - **Instances**:
   - 2026-11-22 (item 384): GAME.ecores summary, VR.airlink summary, RENDER.vram note (fixed). Counting the NET ON
     seconds that carry `air_link` needs an intersection the rollups do not keep (open decision).
@@ -16388,7 +16390,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: `rg -n "EXPO_SPEEDUP|1\.25|SPEEDUP" crates/perfy-analyze/src/advice`. Fixed: `Ctx::profile_speeds`
   reads the speeds the Memory profile check compares (lowest configured, lowest rated, with more than two modules at
   most the CPU's official speed); without them no memory-profile gain is given. Fine: D2's own ceiling uses
-  target over configured; `GPU_TIER_SPEEDUP` illustrates a tier and says so.
+  target over configured; the GPU tier purchase states no ceiling (BC-3152).
 - **Regression test**: `perfy-analyze` `advice::workload_rules::tests::the_memory_profile_gain_follows_the_kits_rated_speed`
   (fails before the fix with "about 1.25 times as fast ... (1.11 ×)" for a DDR5-5600 kit).
 - **Instances**:
@@ -16407,7 +16409,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the ... class"; adapters listed, none discrete, no offload: the processor texts. Fine: GAME.vram and RENDER.vram
   size a game's or a renderer's own GPU memory, which has no part on the processor.
 - **Regression test**: `perfy-analyze` `advice::workload_rules::tests::layers_on_the_processor_leave_the_models_size_unknown`,
-  `ai_vram_sizes_only_a_lower_bound_when_layers_ran_on_the_processor`,
+  `ai_vram_gives_no_card_size_while_layers_ran_on_the_processor`,
   `a_model_on_a_pc_without_a_discrete_gpu_gets_the_processor_texts` (each fails before the fix).
 - **Instances**:
   - 2026-11-22 (item 385): AI.membw's fit branch and step, AI.vram's purchase and fit note (fixed).
@@ -16631,7 +16633,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `local_stamps` for the ISO form, LE-16).
 - **Regression test**: `perfy` `ui::pages::advice::tests::the_times_of_a_when_line_read_in_local_time` (seen
   failing with the line kept as received, as the page showed it before), and `ui_advice`
-  `the_cause_and_when_are_lifted_into_the_row_in_both_themes`.
+  `a_closed_row_says_what_was_found_and_the_open_row_its_cause_and_when_in_both_themes`.
 - **Instances**:
   - 2026-11-22 (item 386): the Advice page's cause, when, finding and evidence lines (fixed).
   - The summaries and notes that name a time keep it in UTC, each marked "UTC" (`watch.rs`, `ssd.rs`); `perfy
@@ -17217,7 +17219,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   runs now is an instance, one used as the monitor's capability (its highest rate, its VRR range) is not.
 - **Prevention**: the rate Windows runs is the per-second series `session.display.refresh` (item 406: the agent reads
   `targetInfo.refreshRate` of the active display path of the foreground window's monitor,
-  `perfy_win::display::refresh_of`); the inventory's `display.<i>.*` keys describe the monitor (sensors.md §12).
+  `perfy_win::display::showing`); the inventory's `display.<i>.*` keys describe the monitor (sensors.md §12).
 - **Regression test**: `perfy-win` `display::tests::os_the_foreground_display_runs_at_the_rate_of_its_current_mode`
   (the rate read against the frequency `EnumDisplaySettingsW` gives for the current mode, an independent read) and
   `a_source_has_the_rate_of_its_available_paths_when_they_agree`; the readers' tests come with the track that moves
@@ -17923,7 +17925,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Prevention**: a bound for a sum is the number of contributors times the bound of one, and a single contributor above
   the bound of one is never excused by the others.
 - **Regression test**: `perfy-collect` `providers::gpu::tests::processes_sharing_one_engine_saturate_it_instead_of_reading_above_100_percent`,
-  `a_sum_above_the_contributors_one_engine_maxima_or_one_process_above_one_engine_stays_implausible`,
+  `one_process_above_one_engines_maximum_stays_implausible_whatever_its_neighbours_read`,
+  `a_process_above_one_engine_on_a_secondary_engine_of_the_class_stays_implausible`,
   `the_video_codec_rule_holds_for_one_and_for_several_contributors`, `every_class_is_judged_by_its_own_contributors`.
 - **Instances**: 2026-11-25 (item 433): `gpu.util` and the class series (fixed). `process_gpu.rs` reads one instance per
   engine and process: none.
@@ -17939,8 +17942,8 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   (ai-inference.md section 3), the window's VRAM card, the advice VRAM peaks.
 - **Prevention**: the remainder to all processes is its own series, with a floor and a "no value" case; a reading of the
   remainder as "other programs" says that it may hold memory of no program.
-- **Regression test**: `perfy-collect` `providers::gpu::tests::the_unattributed_bytes_are_the_adapter_usage_minus_every_process`
-  and the tests next to it.
+- **Regression test**: none at present: the series and its tests were
+  withdrawn (f97e09bb): a sum over processes counts shared memory several times.
 - **Instances**: 2026-11-25 (item 434): `gpu.vram.unattributed` added; `vram_others` of the AI sessions (open).
   - 2026-11-25 (review R433-F01): `gpu.vram.unattributed` withdrawn: a sum over processes of `GPU Process Memory` `Dedicated Usage` counts shared allocations in each process, so the remainder reads 0; a remainder needs a counter that counts shared memory once, measured against the adapter's total first.
   - 2026-11-25 (item 434, window): the GPU panel's users come with a note when they hold under half of the VRAM in use; the remainder is not computed.
@@ -18005,7 +18008,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   `implausible_reading`; `value_text`, `demote`, `ring_cells`, `components::live_table`.
 - **Prevention**: one function gives the words (`cards::implausible_text`) and one the hover line
   (`cards::implausible_hover`); a place that formats a series' latest value asks them before it writes a dash.
-- **Regression test**: `ui_now` `an_implausible_gpu_load_says_the_same_in_the_tile_the_panel_and_the_range_in_both_themes`,
+- **Regression test**: `ui_now` `an_implausible_gpu_load_says_the_same_in_the_tile_the_panel_and_the_range`,
   `an_implausible_value_is_tagged_and_kept_out_of_the_statistics`; `ui_components`
   `components_says_implausible_reading_for_an_implausible_value_in_both_themes`.
 - **Instances**: 2026-11-25 (item 433): the GPU, CPU and Frames tile headlines, card rows, the range cells, the
@@ -20273,7 +20276,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
     reads as all of them spoiled.
   - `the_ai_placement_leaves_a_tags_block_that_does_not_decode_out_of_the_offload_only`: peaks and processes as intact,
     offload medians as all spoiled.
-  - `a_block_that_does_not_decode_is_a_read_error_of_the_game_seconds_and_leaves_its_seconds_out_of_the_headroom`.
+  - `a_block_that_does_not_decode_leaves_its_day_out_of_the_game_seconds_and_its_seconds_out_of_the_headroom`.
 - **Instances**:
   - item 514 (b340bdfb), 2026-12-20: the AI placement, the game VRAM and the GAME seconds (fixed); the AI placement's
     tags (fixed by the item's review).
@@ -21361,7 +21364,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Seen in**: item 311's track, 2026-12-20: `cargo xtask screenshots --out <absolute folder>` wrote the images under
   the worktree as `Users/...`.
 - **Search**: `rg -n "split\('/'\)\.fold|fn under" xtask/src` and every argument that names a path (`"--out"`,
-  `"--dir"`, `"--file"`): is it joined to a root part by part, joined whole (`root.join(arg)` keeps an absolute
+  `"--message"`, `"--payload"`): is it joined to a root part by part, joined whole (`root.join(arg)` keeps an absolute
   path) or taken as given?
 - **Prevention**: take an absolute path as given, join a relative one to the root, and refuse a path with a drive and
   no root or a root and no drive (`screenshots::out_folder`).
@@ -22326,7 +22329,7 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   no bound so that a row numbered i64::MIN is read, BC-3320). Measure with `writer::held` in tests; testing.md section 6
   states that this counts only declared bytes.
 - **Regression test**: default tier, perfy-store `writer::full_tests::the_start_holds_one_stage_blob_at_a_time`
-  (4,194,440 bytes before, 1,048,576 after) and `a_stage_row_numbered_i64_min_is_replayed_first`.
+  (4,194,440 bytes before, 1,048,576 after) and `a_stage_row_numbered_i64_min_is_read`.
 - **Instances**:
   - item 541 (9ef9ac2e), 2026-12-22, fixed: `Writer::resume` (`Writer::replay_stage`).
   - Checked and left: the stage reads in reader.rs and shared_open.rs already stream one row at a time. The
