@@ -13,9 +13,9 @@ Developer guide:
 ## Screenshots
 
 Now shows the current values by domain, each with its unit, source and age. CPU limits appear as value / limit (PPT,
-TDC, EDC, Tctl). The page also shows the estimated power of the whole PC with today's energy and its cost, the load
-per CCD and per logical processor, the GPU panel and the current limiter; the memory and frame-timing panels follow
-further down.
+TDC, EDC, and Tctl with its headroom). Once you set your power supply in Settings, the page also shows the estimated
+power of the whole PC with today's energy and, with a price per kWh set, its cost. It shows the load per CCD and per
+logical processor, the GPU panel and the current limiter; the memory and frame-timing panels follow further down.
 
 ![Now page](docs/screenshots/now-dark.png)
 
@@ -36,8 +36,8 @@ Bottlenecks (workload and limiter) can sit above the charts. Both pages share th
 ![Measurements page with the memory view](docs/screenshots/history-dark.png)
 
 Bottlenecks shows the limiter of every second as one lane per resource, together with the workload, confidence,
-episodes, sessions and marks. Clicking a second opens Explain: the verdict, each resource's saturation highest first, and the classifier's trace
-in a fold.
+episodes, sessions and marks. Clicking a second opens Explain: the verdict, each resource's saturation highest first,
+and the classifier's trace in a fold.
 
 ![Bottlenecks page with one second explained](docs/screenshots/timeline-dark.png)
 
@@ -53,10 +53,11 @@ marked so; each topic has its essentials, a "More detail" part and a link to the
 
 ![Know your PC page](docs/screenshots/learn-dark.png)
 
-Settings holds the colour mode (auto, dark, light), the number style and the text size, the power supply's
-certification and rated power for the power estimate with an optional price per kWh, the units, how much history the
-service keeps (with the size each choice reaches on your PC) and the switch that stops recording, the connection to
-the service, and further down the About section with versions, data folder, retention and third-party notices.
+Settings holds the colour mode (auto, dark, light), the number style, the text size and the accent colour, the power
+supply's certification and rated power for the power estimate with an optional price per kWh, the units Perfy uses,
+how much history the service keeps (with the size each choice reaches on your PC) and the button that stops recording.
+
+![Settings page](docs/screenshots/settings-dark.png)
 
 Components is the page about the hardware: one row per component with its device, its key values and how fully
 Perfy reads it; a row opens to the component's details, live values and sources, with the reason for anything
@@ -64,10 +65,9 @@ Perfy cannot read.
 
 ![Components page](docs/screenshots/components-dark.png)
 
-![Settings page](docs/screenshots/settings-dark.png)
-
 The other pages: Sessions & events lists the workload sessions and the events of a range; About shows Perfy's
-version, its own health and cost, the agent, every source with its status, and the installation.
+version, data folder, retention and licence notices, its own health and cost, the agent, every source with its status,
+and the installation.
 
 ## What Perfy does
 
@@ -85,8 +85,8 @@ version, its own health and cost, the agent, every source with its status, and t
 - You choose how much history to keep, so you can go back to the evening a game started to stutter. Settings shows
   the size each choice reaches on your PC, estimated from the days Perfy has measured there.
 - The background processes are designed to use **at most 1.5 % of one CPU thread** on average (15 ms of CPU time per
-  second; the window is measured separately). On an 8-core, 16-thread processor, that is less than 0.1 % of the
-  processor.
+  second; the window is measured separately, and PresentMon, while it measures a game, has its own budget of the same
+  size). On an 8-core, 16-thread processor, 1.5 % of one thread is less than 0.1 % of the processor.
 - The data stays on the PC ([Privacy and security](#privacy-and-security)). The parts that need administrator rights
   are small, they only read the hardware, and every change to them gets a security review before it runs elevated.
 
@@ -236,11 +236,11 @@ pasted into a PowerShell window started with Run as administrator).
 
 ## First run
 
-- The `Perfy` service starts at the end of the install. Open Perfy from the Start menu (shortcut "Perfy") or run
-  `perfy`.
-- The agent starts at the next sign-in. Until then, Now shows "No Perfy agent in this session" and a
-  **Start Perfy agent** button, which About also has. The agent reads the GPU's power, clocks and fan, the cooler,
-  Game Mode and the foreground application.
+- The `Perfy` service starts at the end of the install. Open Perfy from the Start menu (shortcut "Perfy").
+- The window starts the agent by itself, unless the agent is turned off in Windows' Startup apps; the agent also starts
+  at each sign-in. While no agent runs, Now shows "No Perfy agent in this session" and a **Start Perfy agent** button,
+  which About also has. The agent reads the GPU's power, clocks and fan, the cooler, Game Mode and the foreground
+  application.
 - The first sample arrives within 2 s.
 - Full advice for a workload needs enough data about it. For games, that is at least 3 sessions and 3 hours on 2
   days or more. Advice shows the progress of each workload, and a first finding before that as an early signal.
@@ -268,7 +268,8 @@ perfy report --hardware [--out <file>] [--no-redact]
                             each source's status and read counts, the sensors' readings of the last 10
                             minutes, vendor file versions and the hardware inventory; no program names
 perfy export --from <utc> --to <utc> [--metric <name>|<prefix>.*]... [--out <file>] [--no-redact]
-                            CSV of the stored series of a window (at most one day; raw data: last 30 days)
+                            CSV of the stored series of a window (at most one day; raw data is kept 1 to 30 days
+                            or forever, by the history size in Settings)
 ```
 
 The installer does not add Perfy to `PATH`, so give the full path. PowerShell runs a quoted path only after `&`
@@ -329,4 +330,4 @@ apply to every change.
 Perfy is free software under the GNU General Public License, version 3 or (at your option) any later version (SPDX
 `GPL-3.0-or-later`, see [LICENSE](LICENSE)). It comes with no warranty ([DEC-155](docs/decisions.md)). Third-party
 components keep their own licences: [docs/security/dependencies.md](docs/security/dependencies.md) lists each crate
-with its licence, and Settings, About names the UI framework, the bundled fonts and the two crates under BSL-1.0.
+with its licence, and About names the UI framework, the bundled fonts and icons and the two crates under BSL-1.0.

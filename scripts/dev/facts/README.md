@@ -12,7 +12,8 @@ builds `crates/perfy-analyze/data/oem.tsv` (DEC-113). They never run in Perfy it
 Status: 2026-10-06, Dell (610) and HP (322) rows built; 2026-11-12, Lenovo (1323) rows built from the scope widened
 to 2017 (item 224; 1000 rows with the 2020 scope); the Dell and Lenovo catalogs are fetched with
 the robots.txt override approved in DEC-113 (see below). Gigabyte boards: assisted browser session written
-and tested on local fixtures, not yet run against the site (see "Gigabyte (assisted session)").
+and tested on local fixtures, not yet run against the site (see "Gigabyte (assisted session)"); checked against the
+code 2026-12-31 (0.3.485).
 
 ### Use
 
@@ -27,8 +28,8 @@ PowerShell 7, non-elevated, from the repository root. Output, cache and logs go 
 | `fetch-dell.ps1` | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer containing `Dell`) | `-RobotsOverride` | `-Offline` |
 
 Each script waits at least one second between requests, sends a generic User-Agent and no cookies, stops on
-HTTP 403 or 429, verifies the catalog signature before reading it, expands CABs with System32 `expand.exe` and
-parses XML with DTDs prohibited and no resolver.
+HTTP 403 or 429 (HP after one 120 s back-off), verifies the catalog signature before reading it, expands CABs with
+System32 `expand.exe` and parses XML with DTDs prohibited and no resolver.
 
 ### robots.txt
 
@@ -76,8 +77,9 @@ no network access, in Windows PowerShell 5.1 and PowerShell 7 as part of `cargo 
 
 ## Gigabyte (assisted session)
 
-`www.gigabyte.com` answers HTTP 403 to scripted clients, so the Gigabyte board facts (DEC-113: board models released from
-2020 on, for AM4 with A520, B550, X570 and X570S, AM5, LGA1200, LGA1700, LGA1851) are read in an assisted browser session that the user watches.
+`www.gigabyte.com` answers HTTP 403 to scripted clients, so the Gigabyte board facts (DEC-113: board models released
+from 2020 on, for AM4 with A520, B550, X570 and X570S, AM5, LGA1200, LGA1700, LGA1851) are read in an assisted browser
+session that the user watches.
 
 Authorization, recorded 2026-10-06 (DEC-113): the project owner has stated that this access is authorized, and
 the assisted browser session runs within the limits below. The limits are part of that decision; a change to any
@@ -127,8 +129,9 @@ Gigabyte groups its board lists by chipset ("By AMD Series": AMD X870E / X870, A
 filters; the guessed per-socket URLs such as `/Motherboard/AM4` were 404). `gigabyte-assisted/targets.json` lists
 these pages as `{url, socket, chipsets}`, several per socket; it is seeded with AMD X870E / X870
 (`All-Series?fid=3065,3066`) and filled by `--collect-lists`. Scope: board models released from 2020 on, so AM4
-A520, B550, X570 and X570S (B450, X470 and older are out), every AM5, LGA1200, LGA1700 and LGA1851 chipset. In collect mode the socket and chipsets are proposed from
-the page's in-scope board links (`B650M-...` is a B650 board) and the user confirms with Enter or types them.
+A520, B550, X570 and X570S (B450, X470 and older are out), every AM5, LGA1200, LGA1700 and LGA1851 chipset. In
+collect mode the socket and chipsets are proposed from the page's in-scope board links (`B650M-...` is a B650 board)
+and the user confirms with Enter or types them.
 
 The crawl reads every page of every recorded list (see Limits), keeps the boards whose slug starts with one of that page's chipsets,
 and visits a board listed on several pages once. For each board it reads `/Motherboard/<slug>/sp` (memory type,

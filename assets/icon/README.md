@@ -3,7 +3,7 @@
 Sources and rasters of the Perfy application icon (M5.9): a teal P on a night-blue tile, with "erfy" drawn as an
 amber square wave. Proposal 6, variant E ("square wave"), was chosen on 2026-10-04.
 
-Status: M5.9, 2026-10-04
+Status: M5.9, 2026-10-04; checked against the code 2026-12-31 (0.3.485)
 
 ## Provenance and licence
 
@@ -28,8 +28,9 @@ Both SVGs are standalone: no font, no external reference, no script.
 `scripts/dev/render-icon.ps1` renders the SVGs with the installed Microsoft Edge in headless mode (software
 rendering, scale factor 1, transparent background), keeps only the IHDR, IDAT and IEND chunks, and prints the
 SHA-256 of each PNG. Two renders in a row must agree, so the output is reproducible with the same Edge version.
-After a new render, check every size by eye, then record the hashes in `HASHED_ASSETS` of `xtask/src/licence.rs`:
-the licence scan refuses a binary file under `assets/` that is not listed with its exact SHA-256.
+After a new render, check every size by eye, record the hashes in `HASHED_ASSETS` of `xtask/src/licence.rs` and run
+`cargo xtask icon`, which builds the three generated files. The licence scan refuses a binary file under `assets/`
+that is not listed with its exact SHA-256, and refuses a generated file that differs from a fresh build from the PNGs.
 
 ```powershell
 powershell.exe -NoProfile -File scripts\dev\render-icon.ps1

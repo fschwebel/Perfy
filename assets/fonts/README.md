@@ -4,7 +4,7 @@ The text font (Inter) and the icon font (Lucide) that `perfy.exe` embeds (DEC-17
 icons the window uses. This file records where each file comes from and how it was made, so that it can be made again
 byte for byte.
 
-Status: 2026-11-05, #140 (UI-REDESIGN).
+Status: 2026-11-05, #140 (UI-REDESIGN); checked against the code 2026-12-31 (0.3.485).
 
 ## 1. Files
 
@@ -15,7 +15,7 @@ Status: 2026-11-05, #140 (UI-REDESIGN).
 | `Inter-SemiBold.subset.ttf` | 124,608 | `17f12cb9e4bfa3163b539e6ca63f2a3ce27fd9d638c697e3285cc7240f115480` | Inter 4.1 `extras/ttf/Inter-SemiBold.ttf` |
 | `lucide.subset.ttf` | 32,128 | `02f8cb1c992bcc9b5df65008ae692b7cb1a283bfb4bd4ddadf90b35090dde23b` | lucide-static 1.61.0 `font/lucide.ttf` |
 | `Inter-LICENSE.txt` | 4,380 | `262481e844521b326f5ecd053e59b98c8b2da78c8ee1bdbb6e8174305e54935a` | Inter 4.1 `LICENSE.txt`, unchanged |
-| `Lucide-LICENSE.txt` | see the licence scan | `b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57` | lucide-static 1.61.0 `LICENSE`, unchanged |
+| `Lucide-LICENSE.txt` | 3,208 | `b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57` | lucide-static 1.61.0 `LICENSE`, unchanged |
 | `icons.txt` | | | the Lucide icon names kept, one per line |
 
 The hashes are also pinned in `xtask/src/licence.rs` (`HASHED_ASSETS`); the licence scan fails on any other content.
@@ -52,8 +52,8 @@ Steps, the same for every run (two runs gave identical bytes):
 2. Lucide: subset to the code points that `font/codepoints.json` gives for the names in `icons.txt`, with no layout
    feature and the same other options.
 
-Characters outside these ranges (Chinese, Japanese, Korean, emoji) fall back to egui's bundled fonts and the Windows
-CJK font (`ui::fonts`).
+Characters outside these ranges (emoji, symbols) fall back to egui's bundled fonts. Chinese, Japanese and Korean
+characters come from a Windows font that the window adds only on a CJK display language (`ui::fonts`).
 
-To add an icon: add its Lucide name to `icons.txt`, make the files again from the same inputs, and update the hashes
-here and in `HASHED_ASSETS`.
+To add an icon: add its Lucide name to `icons.txt`, make the files again from the same inputs, update the hashes here
+and in `HASHED_ASSETS`, and add its constant in `crates/perfy/src/ui/icons.rs`.

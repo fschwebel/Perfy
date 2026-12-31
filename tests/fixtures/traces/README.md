@@ -4,18 +4,18 @@ Recorded replay traces used as test and analytics fixtures (VR-09): what may be 
 produced and scrubbed, and the record each trace needs. Synthetic traces are not stored here: `ScenarioBuilder`
 builds them in code from a one-line reason ([../../../docs/dev/testing.md](../../../docs/dev/testing.md) §5).
 
-Status: M2a.46, 2026-10-04. One trace is committed: the end-to-end fixture of the replay path. The classifier
-fixtures come from the M10 scenario runs (S1-S7) and from real sessions (F4, F12-F15).
+Status: M2a.46, 2026-10-04; checked against the code 2026-12-31 (0.3.485). One trace is committed: the end-to-end
+fixture of the replay path. No classifier fixture is committed here; testing.md §5 names the source of each (the M10
+scenario runs S1-S7, real sessions, or `ScenarioBuilder`).
 
 ## Rules
 
-- **Format**: the `perfy-replay` trace format, version 2 with process rows; version 1 still reads (magic
-  `PERFYTRC`; layout in `crates/perfy-replay/src/trace.rs`), file extension `.ptrace`. The header origin is
-  `recorded`.
+- **Format**: the `perfy-replay` trace format, current version 6; versions 1 to 6 read, and the committed trace is
+  version 2, with process rows (magic `PERFYTRC`; layout in `crates/perfy-replay/src/trace.rs`), file extension
+  `.ptrace`. The header origin is `recorded`.
 - **Origin**: recorded from a real run with `perfy-collector --console --record target\captures\<name>.ptrace`
-  (M2a.44) and scrubbed, or exported with `perfy export --trace --from --to` (M3a onwards; exports are redacted by
-  default, [../../../docs/design/storage.md](../../../docs/design/storage.md) §12; never use `--no-redact` for a
-  fixture). Raw recordings stay under the gitignored `target\captures\`.
+  (M2a.44) and scrubbed (`perfy export` writes CSV only). Raw recordings stay under the gitignored
+  `target\captures\`.
 - **Content**: only the series the classifier uses, and only the time window of the scenario.
 - **Series**: metric names, units, resolutions and sources from the metric catalogue
   ([../../../docs/design/metrics.md](../../../docs/design/metrics.md)), as the providers write them.

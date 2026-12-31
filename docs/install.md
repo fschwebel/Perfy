@@ -10,11 +10,13 @@ then Run anyway), and a PC with Smart App Control on blocks it.
 
 Status: guide for the development builds and the packages published as GitHub releases (since 0.2.1070); double-click
 upgrade added at M3b.18 (DEC-114), from any folder since M3b.20 (DEC-115); double-click first install, the component
-check boxes and Modify in Settings > Apps since item 211 (DEC-194, 2026-11-10)
+check boxes and Modify in Settings > Apps since item 211 (DEC-194, 2026-11-10); checked against the code 2026-12-31
+(0.3.485)
 
 ## 1. Before you start
 
 - Windows 11 x64. No Visual C++ redistributable: the executables carry the VC runtime (DEC-186).
+- To build: a git clone with the full history (`cargo xtask msi` takes the package's version and commit from git).
 - The build tools of the [developer guide](dev/README.md#41-requirements) and [security/tools.md](security/tools.md):
   the pinned Rust toolchain, Visual Studio Build Tools (MSVC, Windows SDK), WiX 7 (`cargo xtask tools wix-fetch`,
   then `cargo xtask tools wix-verify`), and the pinned PresentMon and PawnIO modules (`cargo xtask tools
@@ -44,8 +46,10 @@ cargo xtask msi
 The command runs seven steps: the build-environment and tool checks, a `--locked --offline` release build in a fresh
 folder, the hardening check of every shipped executable, `wix build`, ICE validation, the table lint against
 `installer/expected/tables.txt`, and the hashes. It writes `target\msi\perfy-<version>-x64.msi` and its lint record
-`target\msi\perfy-<version>-x64.msi.lint.json`, and prints `msi: <package> sha256 <hash>`. Each build gets a higher
-version (`0.<minor>.<build>`), so a newer package upgrades an older one.
+`target\msi\perfy-<version>-x64.msi.lint.json`, and prints `msi: <package> sha256 <hash>`. The version is `0.<m>.<n>`:
+`<m>` counts the months since September 2026 and `<n>` the commits of that month up to the packaged commit, so a
+package built from a newer commit upgrades an older one. Two builds of one commit share a version and replace each
+other.
 
 ## 3. Install
 
@@ -101,7 +105,8 @@ cannot tell who uses Perfy: close it and double-click the package instead), or t
    | 1 | msiexec or a post-install check failed (a failed install rolls back) |
    | 2 | a precondition failed; nothing was changed |
 
-The staged install selects the features Core and FrameTiming. Either way, the install creates the following items:
+The staged install selects Core, with FrameTiming on a PC without Perfy (over an installed Perfy, FrameTiming stays
+as installed). Either way, the install creates the following items:
 
 | Item | Detail |
 |---|---|
@@ -114,8 +119,9 @@ The staged install selects the features Core and FrameTiming. Either way, the in
 | Start-menu shortcut "Perfy" | for all users |
 | Event source `Perfy` | Application log |
 
-Then open Perfy from the Start menu. The agent starts at the next sign-in, or when you click the
-**Start Perfy agent** button on Now or About.
+Then open Perfy from the Start menu. The window starts the agent by itself (unless it is turned off in Windows'
+Startup apps); else the agent starts at the next sign-in, or when you click the **Start Perfy agent** button on Now or
+About.
 
 ## 4. The hardware sensors service (Ryzen Master SDK, PawnIO)
 
@@ -147,8 +153,9 @@ of the two components; it installs without the SDK (PawnIO alone, an Intel PC am
    connection to the hardware sensors service; each wait ends as soon as its condition holds, normally at once. The step does not wait
    for the agent (DEC-121, section 5.1).
 
-The step checks both services, the component folders and the collector's connection to the hardware sensors service. Sensors &
-coverage then shows the `rmsdk` and `pawnio` sources as Ok, and the PawnIO device row reads "closed to this account".
+The step checks both services, the component folders and the collector's connection to the hardware sensors service.
+About's Sources table then shows the `rmsdk` and `pawnio` sources as Ok, and the PawnIO device line on Components
+reads "closed to this account (only administrators can open it)".
 
 ## 5. Upgrade
 
@@ -195,8 +202,8 @@ Like any MSI, the package can be opened from any folder: `target\msi\`, Download
    these programs, click Exit (Perfy stays unchanged), end `perfy-agent.exe` and `perfy.exe` in Task Manager (Details)
    and start the setup again.
 
-5. Open Perfy from the Start menu. The window starts the agent by itself when it starts at sign-in; otherwise use
-   **Start Perfy agent** on Now.
+5. Open Perfy from the Start menu. The window starts the agent by itself, unless the agent is turned off in Windows'
+   Startup apps; otherwise use **Start Perfy agent** on Now.
 
 R13-F01 (observed 2026-11-10 with 0.1.958; fixed by item 207, pending the Windows Sandbox run of MSI-T17): up to
 0.1.958 the package had no Restart Manager dialog (MsiRMFilesInUse), so a double-clicked upgrade left the running
@@ -235,8 +242,8 @@ Modify opens "Change, repair or remove Perfy"; each choice asks Windows for admi
 | **Remove Perfy** | removes Perfy as `msi-uninstall` below; with **Also delete Perfy's recorded data and settings** checked, also `C:\ProgramData\Perfy` and the `C:\ProgramData\Perfy.quarantine-*` folders that hold Perfy's own data (as `msi-uninstall-purge`) | the per-user files below |
 
 For an account that is not an administrator, Windows runs this page without asking for approval; Change
-components, Remove Perfy and the data box are then disabled (Remove since R475-F9), and the page says to use
-**Change components** in Perfy's window instead: About, Installation, **Change components** asks for an
+components, Remove Perfy and the data box are then disabled (Remove since R475-F9), and the page says to open Perfy
+and click **Change components**. The page names Settings; the button is on About, under Installation. It asks for an
 administrator's approval (an administrator's name and password on a standard account) and opens the same page with
 every choice. The package refuses a feature change, a removal, `PERFY_RECONFIGURE` or `PERFY_PURGE` from a command
 line of such an account too (211c, 214, MSI-T25); Uninstall in Settings runs the same `msiexec /x` and is refused
