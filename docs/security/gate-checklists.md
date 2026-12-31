@@ -6,9 +6,9 @@ research (security, tooling). Each
 item names its verification and source. Threats: [threat-model.md](threat-model.md); design of the controls:
 [../design/security-architecture.md](../design/security-architecture.md).
 
-Status: v1 design, 2026-10-03 (from the planning phase); SG2 items amended to the M3b package as built, 2026-10-04
+Status: v1, 2026-10-03; SG2 items amended to the M3b package as built, 2026-10-04
 (SG2-F16, SG2-F36 of [audits/SG2-2026-10-04.md](audits/SG2-2026-10-04.md)); the CP.2 checklist (§13) added
-2026-11-01 (next step 66)
+2026-11-01 (next step 66); checked against the code 2026-12-31 (0.3.485)
 
 ## 1. How a gate runs
 
@@ -28,8 +28,8 @@ planning evidence: `ADV-##` (threat-model review), `LP-#` (least-privilege revie
 `MSI-C#` / `MSI-T#` / `MSI-S1` (MSI security research), "MSI tooling" (MSI build-tool research), `V#` (plan
 verification). Items marked **(M3b)** depended on MSI choices that were open in [threat-model.md](threat-model.md)
 §12; the package as built at M3b.14 settles them ([../design/architecture.md](../design/architecture.md) §7.10), and
-the SG2 items below state the as-built choice. Items marked **(DD3)** depend on the MSI build tool (WiX 7.0.0,
-DEC-83).
+the SG2 items below state the as-built choice. Items marked **(DD3)** depend on the MSI build tool (WiX, DEC-83;
+7.0.1 since item 356).
 
 | Gate | When | Scope |
 |---|---|---|
@@ -45,36 +45,39 @@ DEC-83).
 
 ## 2. Common items (every gate)
 
-- [ ] **G-01** `cargo xtask check` passes: fmt, clippy `-D warnings`, nextest, doctests, cargo-deny, cargo-vet, graph
-  test, leakcheck, licence scan, env-pin check, PowerShell checks. *Verify:* command output in the report.
-  *Source:* V1.
+- [ ] **G-01** `cargo xtask check --full` passes, its 15 steps: env-pin check, fmt, leakcheck, licence scan,
+  changelog check, clippy `-D warnings`, nextest (with the full-tier tests), doctests, graph test, manifest check,
+  elevated-test names, PowerShell checks, cargo-deny, cargo-vet, dependency count. Without `--full` the gate runs only
+  the steps and tests that the changes need. *Verify:* command output in the report. *Source:* V1.
 - [ ] **G-02** `cargo deny fetch`, then `cargo deny check` passes with the allow-list, `allow-build-scripts`,
   `executables = deny` (checksum bypass only for the UI's `windows_x86_64_msvc` import libraries) and the crate-scoped
   licence exceptions (BSL-1.0 for `clipboard-win` and `error-code`; OFL-1.1 and Ubuntu-font-1.0 for
   `epaint_default_fonts`); no open advisory and no yanked crate. *Verify:* command output. *Source:* DEP-4, DEP-9.
-- [ ] **G-03** `cargo vet --locked --frozen` passes with `[build] target = "x86_64-pc-windows-msvc"`, and the
-  vetted-crate count equals the count in [dependencies.md](dependencies.md). *Verify:* command output and document.
-  *Source:* DEP-2.
+- [ ] **G-03** `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` passes (cargo-vet
+  does not apply `[build] target`), and the vetted-crate count equals the count in
+  [dependencies.md](dependencies.md). *Verify:* command output and document. *Source:* DEP-2.
 - [ ] **G-04** Every own `[[trusted]]` entry has a rationale and an end date at most 12 months away, and is
   re-approved at this gate: kennykerr (64539) for the windows-rs family, trusted publisher `github:rust-lang/cc-rs`
   for `cc` and `find-msvc-tools`, dtolnay (3618) for `proc-macro2`, `quote`, `syn`, `unicode-ident` and `thiserror`
   (UI and dev only), rerunio for the egui crates (UI and dev only). *Verify:* `supply-chain/audits.toml`.
   *Source:* DEP-2.
 - [ ] **G-05** No `Cargo.lock` version is younger than 14 days at the gate unless it fixes a RustSec advisory.
-  *Verify:* publish dates recorded in [dependencies.md](dependencies.md) (crates.io API, generic User-Agent); from
-  Rust 1.100 also `[registry] global-min-publish-age = "14 days"`. *Source:* DEP-9.
+  *Verify:* publish dates recorded in [dependencies.md](dependencies.md) (crates.io API, generic User-Agent);
+  `[registry] global-min-publish-age = "14 days"` in `.cargo/config.toml` (DEC-244; test
+  `resolution_keeps_the_14_day_cooldown`). *Source:* DEP-9.
 - [ ] **G-06** `unsafe` appears only in `perfy-win`, `perfy-gpu-amd`, `perfy-gpu-nvidia` and `perfy-broker` (the
   custom-action DLL is the
   `perfy_setup` target of `perfy-broker`, as built at M3b); every block has `// SAFETY:`; the unsafe changes since the
   previous gate are listed in the report. *Verify:* `rg -n "unsafe" crates xtask -g "*.rs"`,
   `git diff <previous gate>..HEAD -G unsafe`, clippy `undocumented_unsafe_blocks`. *Source:* approved plan §4.8.
-- [ ] **G-07** Tool versions and exe SHA-256 (cargo-vet, cargo-deny, cargo-nextest, PSScriptAnalyzer;
-  WiX) match [tools.md](tools.md). *Verify:* `Get-FileHash -Algorithm SHA256 <exe>`.
+- [ ] **G-07** Tool versions and exe SHA-256 (cargo-vet, cargo-deny, cargo-nextest, cargo-mutants, cargo-llvm-cov,
+  PSScriptAnalyzer; WiX) match [tools.md](tools.md). *Verify:* `Get-FileHash -Algorithm SHA256 <exe>`.
   *Source:* DEP checklist, MSI tooling.
 - [ ] **G-08** No `LIBSQLITE3_*`, `SQLITE_MAX_*`, `CFLAGS*`, `CXXFLAGS*`, `CC`, `CXX` (or their target forms),
-  `CRATE_CC_NO_DEFAULTS`, `CC_FORCE_DISABLE` or `RUSTC_WRAPPER` is set outside `.cargo/config.toml` `[env]` (with WiX
-  also `DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`, `DOTNET_ROOT`, `DOTNET_ROOT_X64`).
-  *Verify:* env-pin check in `cargo xtask check`. *Source:* DEP-3, MSI tooling.
+  `CRATE_CC_NO_DEFAULTS`, `CC_FORCE_DISABLE`, `RUSTC_WRAPPER` or another name of `xtask/src/envpins.rs` is set outside
+  `.cargo/config.toml` `[env]`; for WiX, none of the .NET variables of `DOTNET_HOOK_VARIABLES` (`xtask/src/tools.rs`:
+  `DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`, `DOTNET_ROOT` and others) is set.
+  *Verify:* env-pin check in `cargo xtask check`; the tool check before every WiX use. *Source:* DEP-3, MSI tooling.
 - [ ] **G-09** SQLite provenance: `sqlite3.c` and `sqlite3.h` in `libsqlite3-sys` are byte-identical to sqlite.org's
   amalgamation of the same version (SHA3-256 from sqlite.org); `sqlite_build_is_pinned` passes; the gap to the newest
   SQLite release is recorded with its relevance. *Verify:* provenance check output; [dependencies.md](dependencies.md).
@@ -106,8 +109,8 @@ DEC-83).
 - [ ] **SG0-04** cargo-vet baseline: `cargo vet init` done; imports from mozilla, google, bytecode-alliance, isrg,
   embark-studios and zcash committed with `imports.lock`; certification follows the order in
   [dependencies.md](dependencies.md) (newest version covered by imported audits, own trust entries, own audits:
-  delta `bitflags` 2.11.1 to 2.13.2, full safe-to-deploy `rusqlite` 0.40.2 and `libsqlite3-sys` 0.38.2, `amd-adlx`
-  at its commit when added). *Verify:* `supply-chain/` files; `cargo vet --locked --frozen`. *Source:* DEP-2.
+  delta `bitflags` 2.11.1 to 2.13.2, full safe-to-deploy `rusqlite` 0.40.2 and `libsqlite3-sys` 0.38.2 with a delta
+  audit per update, `amd-adlx` at its commit). *Verify:* `supply-chain/` files; the command of G-03. *Source:* DEP-2.
 - [ ] **SG0-05** No exemption covers a crate that has a build script, is a proc-macro or is a build-dependency; every
   such crate in the workspace (UI tree and dev-dependencies included) has a safe-to-deploy audit; dev-dependencies are
   at least safe-to-run; exemptions exist only for crates reachable solely from `perfy.exe` or from dev-dependencies.
@@ -117,32 +120,38 @@ DEC-83).
   Apache-2.0, BSD-2/3, ISC, Zlib, Unicode-3.0, MPL-2.0 plus the crate-scoped exceptions of G-02; `[bans] allow` = the
   exact list in [dependencies.md](dependencies.md) plus explicit denies with reasons (networking crates, DuckDB,
   bincode), `multiple-versions = "warn"`, `wildcards = "deny"`; `[bans.build]` `allow-build-scripts` =
-  `libsqlite3-sys` plus the recorded UI-tree list, `executables = "deny"`, `include-archives` with checksum bypass
+  the first-party build scripts, `libsqlite3-sys` and the recorded UI-tree list, `executables = "deny"`,
+  `include-archives` with checksum bypass
   only for the UI's `windows_x86_64_msvc` import libraries; `[advisories]` `yanked = "deny"`, `unmaintained = "all"`;
   `[sources]` `unknown-registry = "deny"`, `unknown-git = "deny"`, `allow-git` = the ADLX repository only.
   *Verify:* file review; `cargo deny check`. *Source:* DEP-4, DEP-6, DEP-9.
-- [ ] **SG0-07** Graph test: `cargo tree --locked -e normal,build` per binary equals the golden lists; the collector,
-  broker and agent trees contain no proc-macro, no exempted or UI-only crate, and no build script other than
-  `libsqlite3-sys` and first-party ones. *Verify:* graph test in `cargo xtask check`; a negative test adding a
-  proc-macro to the collector fails. *Source:* ADV-07, DEP checklist.
+- [ ] **SG0-07** Graph test: `cargo tree --locked -e normal,build` per binary holds only crates of that binary's
+  allow-list (`xtask/src/graph.rs`); the collector, broker and agent trees contain no proc-macro, no exempted or
+  UI-only crate, and no build script other than `libsqlite3-sys` and first-party ones. *Verify:* graph test in
+  `cargo xtask check`; the negative test `violations_lists_crates_outside_the_allow_list`. *Source:* ADV-07, DEP
+  checklist.
 - [ ] **SG0-08** Build hardening configuration: `.cargo/config.toml` has `[build] target = "x86_64-pc-windows-msvc"`,
-  `rustflags = ["-C", "control-flow-guard", "-C", "link-arg=/CETCOMPAT", "-C", "target-cpu=x86-64-v2"]` (DEC-195; v3 until 2026-11-11), `[env]
-  CFLAGS_x86_64_pc_windows_msvc = "/guard:cf"`; the release profile has `overflow-checks = true`; the toolchain is
-  pinned (`rust-toolchain.toml`). *Verify:* file review. *Source:* LP-8, DEP-3.
+  `rustflags` with `control-flow-guard`, `link-arg=/CETCOMPAT`, `link-arg=/DEPENDENTLOADFLAG:0x800`,
+  `target-cpu=x86-64-v2` (DEC-195; v3 until 2026-11-11) and `target-feature=+crt-static` (DEC-186), and `[env]`
+  `CFLAGS_x86_64_pc_windows_msvc` and `CXXFLAGS_x86_64_pc_windows_msvc` = `/guard:cf`; the release profile has
+  `overflow-checks = true`; the toolchain is pinned (`rust-toolchain.toml`). *Verify:* file review. *Source:* LP-8,
+  DEP-3.
 - [ ] **SG0-09** `cargo xtask hardening` reads DYNAMIC_BASE, HIGH_ENTROPY_VA, NX and GUARD_CF from DllCharacteristics
-  and CETCOMPAT from the debug-directory entry of type 20; parses both the import and the delay-import tables; allows
-  only API sets, KnownDLLs, allow-listed System32 DLLs and the VC runtime; fails if the collector, broker or agent
-  imports `ws2_32`, `winhttp`, `wininet` or `urlmon`; any import that `std` forces is recorded (M0.4). *Verify:* run
-  on the current release exes; a negative test with an exe importing `ws2_32` fails. *Source:* ADV-06, DEP-7, LP-8.
-- [ ] **SG0-10** Every binary skeleton calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` first in
-  `main()`. *Verify:* code review. *Source:* ADV-06.
+  and CETCOMPAT from the debug-directory entry of type 20; requires `LOAD_LIBRARY_SEARCH_SYSTEM32` in
+  DependentLoadFlags; parses both the import and the delay-import tables; allows only API sets and the allow-listed
+  System32 DLLs of each executable, no VC runtime DLL (DEC-186); fails if any executable imports `ws2_32`, `wsock32`,
+  `winhttp`, `wininet`, `urlmon`, `dnsapi` or `webio`; any import that `std` forces is recorded (M0.4). *Verify:* run
+  on the current release exes; the import tests of `xtask/src/hardening.rs`. *Source:* ADV-06, DEP-7, LP-8.
+- [ ] **SG0-10** Every shipped binary calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` in `main()`
+  right after `errormode::turn_off_dialogs()` (item 414), before anything else. *Verify:* code review.
+  *Source:* ADV-06.
 - [ ] **SG0-11** `forbid(unsafe_code)` in every crate except `perfy-win`, `perfy-gpu-amd`, `perfy-gpu-nvidia` and
   `perfy-broker`;
   `clippy::undocumented_unsafe_blocks = "deny"` in the workspace lints. *Verify:* crate roots and `Cargo.toml`.
   *Source:* approved plan §4.8.
 - [ ] **SG0-12** Tools installed as planned and recorded in [tools.md](tools.md) with versions and exe SHA-256:
-  cargo-nextest (prebuilt), cargo-deny 0.20.2 (prebuilt, checked against its published `.sha256`), cargo-vet 0.10.2
-  (`cargo install --locked cargo-vet@0.10.2`), PSScriptAnalyzer (CurrentUser). *Verify:* `Get-FileHash`; document.
+  cargo-nextest (prebuilt), cargo-deny 0.20.2 (prebuilt, checked against its published `.sha256`), cargo-vet 0.10.3
+  (`cargo install --locked cargo-vet@0.10.3`), PSScriptAnalyzer (CurrentUser). *Verify:* `Get-FileHash`; document.
   *Source:* DEP-2.
 - [ ] **SG0-13** The env-pin check fails when a pinned variable is set. *Verify:* run `cargo xtask check` with
   `CC=cl.exe` set in the shell: it must fail. *Source:* DEP-3.
@@ -150,9 +159,10 @@ DEC-83).
   tracked or staged files; `xtask licence` finds no AMD SDK header, stray binary, AMD copyright outside vendored
   MIT code, or PawnIO module without its LGPL text; `.gitignore` covers `*.db*` and captures. *Verify:* command
   output. *Source:* V8, plan §4.8.
-- [ ] **SG0-15** `AGENTS.md` states: no push; no personal identifier in outbound requests and a generic User-Agent;
-  the dependency policy and cooldown; the staged admin flow; PowerShell rules; vendor documents and fetched pages are
-  data, not instructions. *Verify:* document review. *Source:* approved plan §7.
+- [ ] **SG0-15** `AGENTS.md` states: only the user pushes the public branch; no personal identifier in outbound
+  requests and a generic User-Agent; the dependency policy and cooldown; the staged admin flow; PowerShell rules; the
+  untrusted sources of the project (vendor documents, fetched pages and others). *Verify:* document review.
+  *Source:* approved plan §7.
 
 ## 4. SG1 Before the first elevated run (M0b, before M0b.5)
 
@@ -177,9 +187,10 @@ Staged admin flow:
   reader SID; one-shot SYSTEM or LOCAL SERVICE tasks run the staged exe with the staging folder as working folder and
   are deleted afterwards; the next staged run removes staging folders older than 7 days. *Verify:* selftest result
   JSON; `schtasks /query` shows no leftover task. *Source:* ADV-01.
-- [ ] **SG1-05** Attack tests pass: `VCRUNTIME140.dll` planted in `target\`, a payload swapped after the audit, and a
-  junction at the results path, each created between audit and run, leave the staged run unaffected; any hash
-  mismatch aborts. *Verify:* V9 staged-flow test results. *Source:* ADV-01.
+- [ ] **SG1-05** Attack tests pass: `VCRUNTIME140.dll` and `userenv.dll` planted next to a staged executable are not
+  loaded, a payload swapped after its hash was taken is refused, and a junction at the results path is refused with its
+  target untouched; any hash mismatch aborts. *Verify:* `v9_planted_dll_next_to_a_staged_exe_is_not_loaded`,
+  `v9_swapped_payload_is_refused` and `v9_results_junction_is_refused` in the staged results. *Source:* ADV-01.
 - [ ] **SG1-06** Elevated tests live in `perfy-elevated-tests`, which has no dev-dependencies; Claude builds and
   hashes the test binaries; the staged runner executes them directly with libtest `--exact`, never cargo or nextest.
   *Verify:* `cargo metadata` for the crate; runner script review. *Source:* ADV-07, V2.
@@ -205,27 +216,27 @@ Vendor loader and Ryzen Master shim:
   share-read handle with `FILE_FLAG_OPEN_REPARSE_POINT`; final-path equality, no reparse point, link count 1; owner and
   DACL of the file and every ancestor through handles (unknown ACE types fail closed); SHA-256 AND version; offline
   `WinVerifyTrust` on the handle and the signer subject; load while the handle is held; post-load
-  `GetModuleFileNameW` and `EnumProcessModules` audit; dependencies first; no `AddDllDirectory`; VC runtime from
-  System32. *Verify:* M0b.3 unit tests for reparse point, hard link, ancestor ACL and share mode, plus hash, version
-  and signer mismatch. *Source:* ADV-06, LP-7.
+  `GetModuleFileNameW` and `K32EnumProcessModules` audit; dependencies first; no `AddDllDirectory`; the VC runtime
+  that a vendor DLL imports from System32. *Verify:* M0b.3 unit tests for reparse point, hard link, ancestor ACL and
+  share mode, plus hash, version and signer mismatch. *Source:* ADV-06, LP-7.
 - [ ] **SG1-11** Verification never touches the network: `WinVerifyTrust` uses `WTD_REVOKE_NONE` and
   `WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE`. *Verify:* code review; during the M0b.5 run, no DNS
   query or connection from a Perfy process. *Source:* ADV-06, LP checklist.
-- [ ] **SG1-12** Ryzen Master helper sequence: SDK folder only from `RmsdkDir` in the admin-only `HKLM\SOFTWARE\Perfy` key (written from `RMSDK_DIR` at install), never `AMDRMSDKPATH`,
-  `PERFY_RMSDK_DIR` or another environment variable at runtime; driver pre-flight (service recorded for the
-  allow-listed build exists, is RUNNING, has an admin-only ImagePath with an allow-listed SHA-256, else
-  `DriverNotRunning`); `CoInitializeEx` then `CoInitializeSecurity(O:SYG:SYD:(A;;0x1;;;SY), …,
-  RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, EOAC_DISABLE_AAA | EOAC_NO_CUSTOM_MARSHAL)` before any
-  vendor DLL; SCM snapshot (drivers and Win32 services) and driver service key before and after `Init`, with kill,
-  `Disabled{UnexpectedSideEffect}` and an event-log error on any difference; at most 1 call per second.
-  *Verify:* code review; tests with a fake SCM layer; `rg -n AMDRMSDKPATH crates` finds no runtime use.
-  *Source:* ADV-05, LP-3.
+- [ ] **SG1-12** Ryzen Master helper sequence: SDK folder only from `RmsdkDir` in the admin-only
+  `HKLM\SOFTWARE\Perfy` key (written from `RMSDK_DIR` at install), never `AMDRMSDKPATH`, `PERFY_RMSDK_DIR` or another
+  environment variable at runtime; driver pre-flight (service recorded for the allow-listed build exists, is RUNNING,
+  has an admin-only ImagePath with an allow-listed SHA-256, else `DriverNotRunning`); `CoInitializeEx` then
+  `CoInitializeSecurity(O:SYG:SYD:(A;;0x1;;;SY), …, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE,
+  EOAC_DISABLE_AAA | EOAC_NO_CUSTOM_MARSHAL)`
+  before any vendor DLL; SCM snapshot (drivers and Win32 services) and driver service key before and after `Init`, with
+  kill, `Disabled{UnexpectedSideEffect}` and an event-log error on any difference; at most 1 call per second. *Verify:*
+  code review; tests with a fake SCM layer; `rg -n AMDRMSDKPATH crates` finds no runtime use. *Source:* ADV-05, LP-3.
 - [ ] **SG1-13** Shim build: `RMRONLYSDK` defined before the SDK headers; `static_assert(sizeof(EffectiveFreqData) ==
   40)`, `sizeof(CPUParameters) == 192` and every CPUParameters offset (public SDK 3.1.1.5478 headers, read at M0b.3;
-  the planning value 24 did not match them); no SDK import library linked; exports wrapped in try/catch and SEH; `cl.exe /EHsc /std:c++17 /guard:cf`,
-  dynamic CRT, `/CETCOMPAT` at link; `build.rs` reads only `PERFY_RMSDK_DIR`; no SDK header or DLL committed.
-  *Verify:* `build.rs` and `rm_shim.cpp` review; `xtask licence`; `cargo xtask hardening` on the probe exes. *Source:*
-  DEP-3, detailed plan §3.9.
+  the planning value 24 did not match them); no SDK import library linked; exports wrapped in try/catch and SEH;
+  `cl.exe /std:c++17 /EHsc /guard:cf /permissive- /utf-8`, static CRT (DEC-186), `/CETCOMPAT` at link; `build.rs` reads
+  only `PERFY_RMSDK_DIR`; no SDK header or DLL committed. *Verify:* `build.rs` and `rm_shim.cpp` review;
+  `xtask licence`; `cargo xtask hardening` on the probe exes. *Source:* DEP-3, detailed plan §3.9.
 
 PATH fix:
 
@@ -260,21 +271,23 @@ IPC and pipes:
 - [ ] **SG2-02** Squatting tests pass: a standard user and a service account holding SeImpersonatePrivilege own the
   pipe name before the server starts, and every client refuses with nothing above Identification level obtained; a
   1000-connect churn with another user looping `CreateNamedPipe` never lets the squatter win; a server that cannot
-  create an instance of its own name logs the squatter's PID and owner SID and exits. *Verify:* V3 M3 test results.
-  *Source:* ADV-02.
-- [ ] **SG2-03** Pipe servers set an explicit owner, always keep one listening instance, use `first_pipe_instance`,
-  reject remote clients, and take client identity only from a checked `ImpersonateNamedPipeClient` +
-  `OpenThreadToken` + `RevertToSelf` at identification level and `GetNamedPipeClientSessionId`. *Verify:* code review;
-  tests. *Source:* ADV-02, LP-2.
+  create an instance of its own name logs the owner SID and, when the name was taken before its start, the squatter's
+  PID (mid-run the PID is unknown), and exits. *Verify:* V3 M3 test results. *Source:* ADV-02.
+- [ ] **SG2-03** Pipe servers set an explicit owner, always keep one listening instance, create the first one with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, reject remote clients, and take client identity only from a checked
+  `ImpersonateNamedPipeClient` + `OpenThreadToken` + `RevertToSelf` at identification level and
+  `GetNamedPipeClientSessionId`. *Verify:* code review; tests. *Source:* ADV-02, LP-2.
 - [ ] **SG2-04** UI and agent pipes use exactly
   `O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)` with
   no INTERACTIVE ACE; restricted-token tests show: a non-reader is denied; the reader with the explicit mask is
   allowed; `GENERIC_WRITE` is denied; `CreateNamedPipe` on the same name is denied; low integrity is denied.
   *Verify:* V3 M3 DACL tests. *Source:* ADV-03, V3.
-- [ ] **SG2-05** Requests are read-only except Annotate/Mark (at most 120 characters, at most 10 per minute per SID,
-  caller SID stored); no request changes configuration; quotas hold (at most 4 connections per SID, `Hello` within
-  2 s, idle disconnect after 10 min, at most 1 concurrent Export or Explain per SID); `Hello` must match exactly.
-  *Verify:* quota and protocol-mismatch tests. *Source:* ADV-03.
+- [ ] **SG2-05** Requests are read-only except `Annotate` and `Mark` (at most 120 characters, at most 10 per minute
+  and 1000 per UTC day per SID, caller SID stored) and `SetRetention` and `SetRecording` (a configured reader only,
+  `NotAllowed` for any other caller, SYSTEM and Administrators included; at most 10 per minute and 100 per UTC day per
+  SID; TM-95); no other request changes a setting; quotas hold (at most 4 connections per SID, 8 per Windows session
+  and 16 per pipe, `Hello` within 2 s, idle disconnect after 10 min, at most 1 `Explain` and 2 costly store reads at a
+  time per SID); `Hello` must match exactly. *Verify:* quota and protocol-mismatch tests. *Source:* ADV-03.
 - [ ] **SG2-06** Exports and reports are written by the client; no request carries a path that the collector opens.
   *Verify:* message catalogue review; client-side export test. *Source:* ADV-03.
 - [ ] **SG2-07** Wire decoders: the clippy denies on decoder code, caps before allocation (requests at most 64 KiB,
@@ -296,10 +309,11 @@ IPC and pipes:
 - [ ] **SG2-09** Console host: pipe names `perfy-dev-<pid>-<random>` or `perfy-test-<uuid>`, names starting with
   `Perfy.` refused, DACL = creating user + SYSTEM, never registers services, tasks or event sources. *Verify:*
   console-host tests. *Source:* ADV-02.
-- [ ] **SG2-10** No named kernel object is created other than the pipes and, if kept, the agent's per-session
-  single-instance mutex; no URI scheme, file association or COM registration is created by the package. *Verify:*
-  `rg -n "CreateMutexW|CreateEventW|CreateSemaphoreW|CreateFileMappingW" crates` shows only unnamed objects or the
-  listed ones; MSI table lint (SG2-29). *Source:* ADV threat-model checklist.
+- [ ] **SG2-10** No named kernel object is created other than the pipes, the per-session single-instance mutexes of
+  the agent and the window (`Local\`), and the broker's `Global\Access_*` bus mutexes (SG5-02); no URI scheme, file
+  association or COM registration is created by the package. *Verify:*
+  `rg -n "CreateMutexW|CreateMutexExW|CreateEventW|CreateSemaphoreW|CreateFileMappingW" crates` shows only unnamed
+  objects or the listed ones; MSI table lint (SG2-29). *Source:* ADV threat-model checklist.
 
 Service, accounts and data folder:
 
@@ -307,8 +321,8 @@ Service, accounts and data folder:
   fail; there is no override and no `--dev-path`. *Verify:* test starting a copied exe in service mode elsewhere.
   *Source:* ADV-08.
 - [ ] **SG2-12** The collector's control handler ignores codes of 128 and above; failure actions and the event source
-  are set as in [threat-model.md](threat-model.md) §9.1 (`EventMessageFile` = the installed exe). *Verify:* code
-  review; post-install checks SG2-48 to SG2-50. *Source:* ADV-08, LP-2.
+  are set as in [threat-model.md](threat-model.md) §9.1 and TM-39 (`EventMessageFile` = .NET's `EventLogMessages.dll`
+  in the Windows folder). *Verify:* code review; post-install checks SG2-48 to SG2-50. *Source:* ADV-08, LP-2.
 - [ ] **SG2-13** `../hardware/capabilities.md` places every source according to M0b results obtained as the real
   virtual account in its three group states, not as LOCAL SERVICE. *Verify:* document review. *Source:* LP-1.
 - [ ] **SG2-14** `C:\ProgramData\Perfy` is created only by Perfy's setup code, atomically, with the protected
@@ -325,33 +339,39 @@ Service, accounts and data folder:
 
 MSI package (table lint, run on every build of the package):
 
-- [ ] **SG2-17** Summary information: Template `x64;1033`; Word Count bit 0x8 clear; Security = 2; the PackageCode
-  differs from every previous build. Package: per-machine, cabinet embedded, `MajorUpgrade` scheduled
-  `afterInstallInitialize` (the previous version is removed inside the transaction, so a failed upgrade rolls back to
-  it) with a downgrade error. *Verify:* MSI table lint. *Source:* MSI-C2, MSI tooling.
+- [ ] **SG2-17** Summary information: Template `x64;1033`; Word Count bit 0x8 clear; Security = 2; Page Count at least
+  500; the PackageCode is a GUID and differs from every previous build. Package: per-machine, cabinet embedded,
+  `MajorUpgrade` scheduled `afterInstallInitialize` (the previous version is removed inside the transaction, so a
+  failed upgrade rolls back to it) with a downgrade error. *Verify:* MSI table lint; for the PackageCode, which the
+  lint does not compare with earlier builds, the summary information of both packages. *Source:* MSI-C2, MSI
+  tooling.
 - [ ] **SG2-18** Property table: `ALLUSERS=1`; no `MSIINSTALLPERUSER`, `EnableUserControl`, `MsiLogging` or
-  `REINSTALLMODE`; `SecureCustomProperties` equals the golden list (upgrade ActionProperty names only); `READER_SID`,
-  `RMSDK_DIR`, `PAWNIO_DIR` and `PERFY_*` are never listed; the Restart Manager properties follow the M3b decision.
-  *Verify:* MSI table lint. *Source:* MSI-C3 **(M3b)**.
+  `REINSTALLMODE`; `SecureCustomProperties` equals the golden list (the upgrade ActionProperty names
+  `WIX_UPGRADE_DETECTED` and `WIX_DOWNGRADE_DETECTED`, and the setup dialogs' `PERFY_PURGE`, `PERFY_RECONFIGURE`,
+  `PERFY_START_EMPTY` and `PERFY_UI_READER`, DEC-194); `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never listed;
+  `MSIRMSHUTDOWN=1` for Restart Manager. *Verify:* MSI table lint. *Source:* MSI-C3 **(M3b)**.
 - [ ] **SG2-19** Features: Core cannot be advertised (DisallowAdvertise) and is marked UIDisallowAbsent; that
   attribute binds the selection UI only, so a command-line `REMOVE=Core` or an explicit list of every feature is not
-  blocked by it and must be refused by a type-19 guard or by conditions on the feature or component states (SG2-F16);
+  blocked by it: the type-19 action `PerfyRefuseCoreRemoval` refuses it (SG2-F16);
   FrameTiming and Broker exist as in the approved plan (Broker as a feature, as built); no advertising tables; no
-  `Condition` rows; `LaunchCondition` includes Privileged and `NOT RollbackDisabled`.
+  `Condition` rows; `LaunchCondition` includes `Privileged` and
+  `NOT RollbackDisabled OR (Installed AND REMOVE~="ALL")`.
   *Verify:* MSI table lint; engine truth table and MSI-T8/T9 with `REMOVE=Core` and `REMOVE=Core,FrameTiming,Broker`.
   *Source:* MSI-C4 **(M3b)**.
 - [ ] **SG2-20** Perfy's custom-action DLL comes from one source only: as built, the Binary-table entry `PerfySetup`,
   which the engine extracts and runs in its custom-action server (the installed-DLL option of the approved plan was
   dropped because the commit-time purge runs after RemoveFiles; architecture.md §7.10 and §9 item 1); the Binary
-  table holds nothing else; the DLL's SHA-256 equals the release manifest (until one exists: the DLL built in the same
-  `cargo xtask msi` run). *Verify:* MSI table lint. *Source:* MSI-C5 (adapted), approved plan §4.2 **(DD3)**.
+  table holds nothing else; the DLL's SHA-256 equals that of the DLL built in the same `cargo xtask msi` run.
+  *Verify:* MSI table lint. *Source:* MSI-C5 (adapted), approved plan §4.2 **(DD3)**.
 - [ ] **SG2-21** The CustomAction table equals the golden; types are limited to 51, 19 and the no-impersonate
   deferred, rollback and commit types of a Binary-table DLL (3073, 3329, 3585; as built: 51, 3073, 3329 and 3585
   only); there is no EXE custom action (2, 18, 34, 50), script custom action (5, 6, 21, 22, 37, 38, 53, 54), immediate
   DLL custom action (1, 17), custom action on an installed DLL (17 and its deferred forms 3089, 3345, 3601) or
   extension custom action. *Verify:* MSI table lint. *Source:* MSI-C6 (adapted) **(DD3)**.
-- [ ] **SG2-22** Custom actions appear only in `InstallExecuteSequence`, never in `InstallUISequence`,
-  `AdminExecuteSequence`, `AdminUISequence` or `AdvtExecuteSequence`. *Verify:* MSI table lint. *Source:* MSI-C7.
+- [ ] **SG2-22** The DLL and type-19 custom actions appear only in `InstallExecuteSequence`. `InstallUISequence` holds
+  only the seven type-51 setters of the setup dialogs (`UI_ACTIONS` of `msi_lint/rules.rs`, DEC-194);
+  `AdminExecuteSequence`, `AdminUISequence` and `AdvtExecuteSequence` hold no custom action. *Verify:* MSI table lint.
+  *Source:* MSI-C7 (adapted).
 - [ ] **SG2-23** The condition truth table, evaluated by the real engine (a safe `OpenPackage(path, 1)` session and
   `Session.EvaluateCondition`, one session per process), shows each deferred custom action running on first install,
   major-upgrade install, admin-initiated reconfiguration or feature change, and real uninstall, and never on
@@ -384,25 +404,31 @@ MSI package (table lint, run on every build of the package):
   (adapted to the approved Run value).
 - [ ] **SG2-29** These tables are absent or empty: `Class`, `ProgId`, `Extension`, `Verb`, `MIME`, `TypeLib`, `AppId`,
   `SelfReg`, `PublishComponent`, `Environment`, `IniFile`, `RemoveIniFile`, `MoveFile`, `DuplicateFile`, `ODBC*`,
-  `MsiPatchCertificate`, `MsiEmbeddedUI`, `MsiEmbeddedChainer`, and every `Wix4*` or other extension table.
-  *Verify:* MSI table lint. *Source:* MSI-C14, ADV threat-model checklist.
+  `MsiPatchCertificate`, `LockPermissions`, `MsiEmbeddedUI`, `MsiEmbeddedChainer`, `MsiServiceConfigFailureActions`,
+  `CreateFolder`, `Condition`, `RemoveFile`, every `Wix*` or other extension table, and any table outside the lint's
+  expected list. *Verify:* MSI table lint. *Source:* MSI-C14, ADV threat-model checklist.
 - [ ] **SG2-30** At most one shortcut: not advertised (Target `[#file]`), in the all-users `ProgramMenuFolder`, with no
   arguments. *Verify:* MSI table lint. *Source:* MSI-C15.
 - [ ] **SG2-31** No formatted column contains `[%`, `AppDataFolder`, `LocalAppDataFolder`, `TempFolder`,
   `StartupFolder`, `PersonalFolder`, `DesktopFolder`, `ProfilesFolder`, `[SourceDir]`, `[OriginalDatabase]`, a
-  `<domain\account>` lookup or a `C:\Users` path. *Verify:* MSI table lint. *Source:* MSI-C16.
-- [ ] **SG2-32** An administrative image (non-elevated `msiexec /a` into `target\msi-admin\`) matches the release
-  manifest hash for hash; `cargo xtask hardening` passes on every PE file and on the custom-action DLL: no `VCRUNTIME` or
-  `MSVCP` import in the DLL, imports within the allow-list (no `user32`, `gdi32`, `shell32`, `comctl32`, `ws2_32`,
-  `winhttp`, `wininet`, `urlmon`), exports exactly the custom-action entry points, CFG, CETCOMPAT, ASLR and NX present.
-  *Verify:* `cargo xtask msi` audit step output. *Source:* MSI-C17.
+  `<domain\account>` lookup, a `C:\Users` path or another text of `FORBIDDEN_TEXT` (`msi_lint/rules.rs`); `[UserSID]`
+  and `[LogonUser]` appear only where the setup dialogs name the reader (DEC-194). *Verify:* MSI table lint.
+  *Source:* MSI-C16.
+- [ ] **SG2-32** The embedded cabinet, expanded by `perfy-msi-lint` with System32 `expand.exe`, matches the release
+  build byte for byte, and the bundled third-party files match their pinned SHA-256; the hardening checks pass on every
+  PE file of Perfy and on the custom-action DLL: no `VCRUNTIME` or `MSVCP` import, the DLL's imports within its
+  allow-list (`advapi32`, `msi`, `netapi32` and the base list; no `user32`, `gdi32`, `shell32`, `comctl32` or network
+  DLL), exports exactly the custom-action entry points, CFG, CETCOMPAT, ASLR and NX present. *Verify:*
+  `cargo xtask msi` output; the lint record `target\msi\<package>.lint.json`. *Source:* MSI-C17 (adapted).
 
 Custom-action code audit:
 
 - [ ] **SG2-33** It reads only CustomActionData (and `MsiGetMode`); the parser has length caps and was fuzzed with at
-  least 10^6 cases; the reader SID is validated (`SidTypeUser`, ProfileList entry, not `S-1-5-18/19/20` or
-  `S-1-5-80/90/96-*`) and never defaulted from `UserSID` or `LogonUser`; the resolved account name is logged.
-  *Verify:* code review; fuzz results. *Source:* MSI-C18.
+  least 10^6 cases; the reader SID is validated (`S-1-5-21-…` or `S-1-12-1-…` with four canonical 32-bit parts,
+  `SidTypeUser`, ProfileList entry) and never defaulted from `UserSID` or `LogonUser` in the DLL; the only default is
+  the setup page's: the signed-in user of a double-clicked first install, passed as `PERFY_UI_READER` and accepted only
+  when it equals the server's `UserSID` (`SetPerfyReaderFromUi`, DEC-194); the resolved account name is logged.
+  *Verify:* code review; fuzz results. *Source:* MSI-C18 (adapted).
 - [ ] **SG2-34** It contains no `std::process`, `CreateProcess`, `ShellExecute` or `WinExec`; no window or message-box
   API; no environment reads; no current directory or relative paths; no temp folders; no bare-name `LoadLibrary`.
   This covers the code linked into the DLL (the Rust standard library included), not only the setup sources.
@@ -421,30 +447,35 @@ Custom-action code audit:
 
 Build tool and wrapper:
 
-- [ ] **SG2-37** **(DD3)** If WiX: version 7.0.0, fetched with a generic User-Agent; nupkg SHA-512 (base64)
-  `4GbdoDWjm0QmBLyJ8PPiknXomjI5vHat4H27AB6NNGzFpbEhN9Xw0kiPQokZ3zH8F1RcjvDSn8yGDXwKxlW8Tg==`;
+- [ ] **SG2-37** **(DD3)** WiX: version 7.0.1, fetched with a generic User-Agent; nupkg SHA-512 (base64)
+  `nHKhfUNeDGQvK6bXhCSklSb810PMLQS9HgU9Hsri3RLWP6piAceVd0kON3Vmd/Wo199/VJjmS/mWAY6+F7N9cA==`;
   `dotnet nuget verify --all -v normal` shows the author signature (subject recorded) and the nuget.org repository
-  signature `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D`; every extracted `.dll`/`.exe` has one
-  valid Authenticode signer; per-file SHA-256 and source commit `b8977d6f88e7b68e000bac226a2814f236770570` are in
-  [tools.md](tools.md); the EULA decision (`-acceptEula wix7`, no persistent `wix eula accept` file) is in
-  [../decisions.md](../decisions.md). *Verify:* `xtask tools wix-verify` output; documents. *Source:* MSI tooling.
-- [ ] **SG2-38** **(DD3)** If WiX: `wix build` runs without `-ext`; no WixUI, Burn, DTF or managed custom action; WiX is
+  signature `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D`; the Authenticode state of every
+  extracted `.dll`/`.exe` is recorded (28 of 33 signed; `wix.dll`, `wix.exe` and the three `burn.exe` are not, and
+  rest on the package signatures and their SHA-256); per-file SHA-256 and source commit
+  `642f1a0f7c857ffa4fc9fa3f9d1433aab895dd29` are in [tools.md](tools.md); the EULA decision (`-acceptEula wix7`, no
+  persistent `wix eula accept` file) is in [../decisions.md](../decisions.md). *Verify:* `xtask tools wix-verify`
+  output; documents. *Source:* MSI tooling.
+- [ ] **SG2-38** **(DD3)** WiX: `wix build` runs without `-ext`; no WixUI, Burn, DTF or managed custom action; WiX is
   launched as `C:\Program Files\dotnet\dotnet.exe <tool>\tools\net8.0\any\wix.dll` (absolute paths, no PATH lookup, no
   `dotnet tool run`) with `DOTNET_CLI_TELEMETRY_OPTOUT=1` and `DOTNET_NOLOGO=1`, never elevated; the .NET runtime that
-  runs it is in support and patched (.NET 10 updated to 10.0.12 / SDK 10.0.401, or .NET 8.0.31 until its end of
-  support on 2026-11-10; choice recorded); `wix msi validate` reports zero errors and only allow-listed, reasoned
-  warnings. If own `msi.dll` authoring: the authoring code is reviewed as build-time code and ICE validation uses
-  `darice.cub`. In both cases the golden table diff is reviewed line by line. *Verify:* `cargo xtask msi` output;
-  golden diff in the report. *Source:* MSI tooling, MSI-C14.
-- [ ] **SG2-39** The staged MSI wrapper re-reads `HKLM` and `HKCU` `Software\Policies\Microsoft\Windows\Installer`
-  before every run and aborts if any of `AlwaysInstallElevated`, `EnableUserControl`, `DisableLUAInRepair`,
-  `SecureRepairPolicy`, `SecureRepairAllowlist`/`SecureRepairWhitelist`, `AllowLockdownBrowse`/`Media`/`Patch`,
-  `DisableRollback` or `Logging` is present; it records the `msi.dll` version and the OS UBR in the result JSON.
-  *Verify:* wrapper tests with an injected policy reader; -WhatIf output. *Source:* MSI-C1.
-- [ ] **SG2-40** The staged wrapper validates `-ReaderSid` against `^S-1-5-21-\d+-\d+-\d+-\d+$`; runs
-  `%SystemRoot%\System32\msiexec.exe` on the package in the staging folder (never the repository, `target\` or
-  Downloads) with `/qn /norestart /l*vx <staging>\results\msi-<op>.log READER_SID=<sid>`; accepts exit codes 0 and
-  3010 only. *Verify:* wrapper review; -WhatIf tests. *Source:* MSI research.
+  runs it is in support and patched (.NET 10; .NET 8 support ended on 2026-11-10, DEC-88 item 8;
+  [tools.md](tools.md) records the runtime in use); `wix msi validate` reports zero errors and only allow-listed,
+  reasoned warnings (`ALLOWED_ICE_WARNINGS` and `SUPPRESSED_ICES` of `xtask/src/msi.rs`). The golden table diff is
+  reviewed line by line. *Verify:* `cargo xtask msi` output; golden diff in the report. *Source:* MSI tooling,
+  MSI-C14.
+- [ ] **SG2-39** The staged MSI wrapper re-reads `Software\Policies\Microsoft\Windows\Installer` of `HKLM`, `HKCU` and
+  the reader's hive (`HKU\<reader SID>`) before every run and aborts if any of `AlwaysInstallElevated`,
+  `EnableUserControl`, `DisableLUAInRepair`, `SecureRepairPolicy`, `SecureRepairAllowlist`/`SecureRepairWhitelist`,
+  `AllowLockdownBrowse`/`Media`/`Patch`, `DisableRollback` or `Logging` is present; it records the `msi.dll` version and
+  the OS UBR in the result JSON. *Verify:* wrapper tests with an injected policy reader; -WhatIf output. *Source:*
+  MSI-C1.
+- [ ] **SG2-40** The staged wrapper accepts a `-ReaderSid` of the form `S-1-5-21-…` or `S-1-12-1-…` with four canonical
+  32-bit parts only (`Test-PerfyReaderSidShape`); runs `%SystemRoot%\System32\msiexec.exe` on the package in the
+  staging folder (never the repository, `target\` or Downloads) with
+  `/qn /norestart /l*vx <staging>\results\msi-<op>.log`, `READER_SID=<sid>`, `ADDLOCAL=` and, with the Broker feature,
+  `RMSDK_DIR=` or `PAWNIO_DIR=`; accepts exit codes 0 and 3010 only. *Verify:* wrapper review; -WhatIf tests. *Source:*
+  MSI research.
 
 Agent stub and autostart:
 
@@ -453,16 +484,18 @@ Agent stub and autostart:
   `WM_QUERYENDSESSION` / `WM_ENDSESSION` (`ENDSESSION_CLOSEAPP`) and on the collector's maintenance-stop notice.
   *Verify:* agent tests (non-reader session, elevated start, kill test). *Source:* MSI research, LP-5 (adapted).
   M4a status (code done, M4a.1): reader and elevation checks (`checks` unit tests;
-  `hw_the_installed_settings_accept_this_user_as_a_reader` against the installed key), pipe access denied = exit
-  `REFUSED` (3 until item 292 follow-up review I-8, now 5) without restart
-  (`os_a_non_reader_exits_without_restart`), restart of a killed worker (`os_the_supervisor_restarts_a_killed_worker`,
-  under 5 s), end of session, `CLOSEAPP` and `WM_CLOSE` (`perfy-agent` `tests/agent.rs`), `Shutdown{Maintenance}`
-  ends the worker (`os_a_maintenance_notice_ends_the_worker`). Not done: the collector never sends `Maintenance` (it
-  cannot tell an MSI upgrade from a stop; Restart Manager's `WM_CLOSE` covers the upgrade, MSI-T14), the elevated
-  start (needs an elevated token: staged), and a check that the worker's token has no privilege beyond the
-  supervisor's (same token by construction: `CreateProcess` without a token).
-- [ ] **SG2-42** The MSI-T plan (MSI-T1 to MSI-T15, SG2-43 onwards) is implemented, and the test-only package variant
-  used by MSI-T3 is rejected by the release lint. *Verify:* test list; lint run on the test variant. *Source:* MSI-T3.
+  `hw_the_installed_settings_accept_this_user_as_a_reader` against the installed key), a denied pipe is retried while
+  the start check still passes (`os_a_denied_open_by_a_reader_is_retried_until_the_pipe_is_served`) and ends the agent
+  with exit `REFUSED` (5) without restart when it fails
+  (`os_a_denied_open_ends_the_agent_when_the_start_check_fails_again`), restart of a killed worker
+  (`os_the_supervisor_restarts_a_killed_worker`, under 5 s), end of session, `CLOSEAPP` and `WM_CLOSE` (`perfy-agent`
+  `tests/agent.rs`), `Shutdown{Maintenance}` ends the worker (`os_a_maintenance_notice_ends_the_worker`). Not done: the
+  collector never sends `Maintenance` (it cannot tell an MSI upgrade from a stop; Restart Manager's `WM_CLOSE` covers
+  the upgrade, MSI-T14), the elevated start (needs an elevated token: staged), and a check that the worker's token has
+  no privilege beyond the supervisor's (same token by construction: `CreateProcess` without a token).
+- [ ] **SG2-42** The MSI-T plan ([../dev/msi-tests.md](../dev/msi-tests.md), MSI-T1 to MSI-T28; SG2-43 onwards for T1
+  to T15) is implemented, and the test-only package variant used by MSI-T3 is rejected by the release lint. *Verify:*
+  test list; lint run on the test variant. *Source:* MSI-T3.
 
 Post-install verification (M3b.7, results appended to the SG2 report):
 
@@ -470,9 +503,10 @@ Post-install verification (M3b.7, results appended to the SG2 report):
   location (`C:\Windows\Installer\`, for the Binary-table DLL as built) *(unverified until this run)*; the
   event-source key exists; ProgramData owner and SDDL are as specified. *Verify:* verbose log;
   `(Get-Acl -LiteralPath 'C:\ProgramData\Perfy').Sddl`; `reg query`. *Source:* MSI-T1.
-- [ ] **SG2-44** MSI-T2: install without `READER_SID`, install launched non-elevated with UAC consent, and a standard
-  user with `ALLUSERS=""` or `MSIINSTALLPERUSER=1` each fail closed and leave no service, membership, Run value or
-  root. *Verify:* test logs. *Source:* MSI-T2.
+- [ ] **SG2-44** MSI-T2: a quiet install without `READER_SID`, a declined UAC prompt, and a standard user with
+  `ALLUSERS=""` or `MSIINSTALLPERUSER=1` each fail closed and leave no service, membership, Run value or root. A
+  double-clicked first install takes the signed-in user as the reader and succeeds after UAC consent (DEC-194,
+  MSI-T18). *Verify:* test logs. *Source:* MSI-T2 (adapted).
 - [ ] **SG2-45** MSI-T3 (injected final failure exits 1603 and restores the pre-state, on a clean machine and over an
   existing install), MSI-T4 (major upgrade keeps data, reader and memberships; the old product's unconfigure action
   does not run) and MSI-T5 (downgrade refused). *Verify:* test logs and state diffs. *Source:* MSI-T3 to MSI-T5.
@@ -480,10 +514,12 @@ Post-install verification (M3b.7, results appended to the SG2 report):
   action in the verbose log, MsiInstaller event 11728 logged, configuration, ACLs and service configuration unchanged;
   variants: `REINSTALLMODE=vamus` with the source present (files identical), source deleted (1612), modified package at
   the recreated source path (refused, nothing changed). *Verify:* test logs. *Source:* MSI-T6.
-- [ ] **SG2-47** MSI-T7 to MSI-T9: standard-user maintenance and repair with `READER_SID`, `PERFY_*`, `INSTALLFOLDER`
-  or `TARGETDIR` log "Ignoring disallowed property" for each and change nothing; standard-user `msiexec /x` is refused
-  (MSI-T8); standard-user `FILEADDLOCAL`, `ADDLOCAL=ALL`, `TRANSFORMS` and `PATCH` attempts add no service,
-  membership, file or configuration (MSI-T9). *Verify:* test logs. *Source:* MSI-T7 to MSI-T9.
+- [ ] **SG2-47** MSI-T7 to MSI-T9: standard-user maintenance and repair with `READER_SID`, `INSTALLFOLDER` or
+  `TARGETDIR` log "Ignoring disallowed property" for each and change nothing; with `PERFY_RECONFIGURE` or
+  `PERFY_PURGE`, which are secure properties (SG2-18), `PerfyRefuseStandardUserChange` ends the run and nothing
+  changes; standard-user `msiexec /x` is refused (MSI-T8); standard-user `FILEADDLOCAL`, `ADDLOCAL=ALL`, `TRANSFORMS`
+  and `PATCH` attempts add no service, membership, file or configuration (MSI-T9). *Verify:* test logs. *Source:* MSI-T7
+  to MSI-T9.
 - [ ] **SG2-48** `sc.exe qprivs Perfy` lists only SeChangeNotifyPrivilege, and the doctor's live token dump of the
   collector shows no SeImpersonatePrivilege (its presence fails the gate). *Verify:* command output. *Source:* LP-2,
   V6.
@@ -502,8 +538,8 @@ Post-install verification (M3b.7, results appended to the SG2 report):
   loop): the old root is quarantined untouched, the new root is correct, nothing outside is touched, and the held handle
   cannot affect the new root. This expectation holds for a held handle that shares delete. A handle on the root
   without `FILE_SHARE_DELETE`, a file held open inside the root, or more than three re-creations make the quarantine
-  fail (SG2-F06); the expected result for these cases waits for the decision on SG2-F06 (proposed: the install
-  fails with 1603, the planted root is untouched, nothing is created). *Verify:* test results. *Source:* MSI-T10/T11,
+  fail: the install fails with 1603, the planted root is untouched and nothing is created (SG2-F06, accepted under
+  AR7, DEC-88). *Verify:* test results. *Source:* MSI-T10/T11,
   ADV-04.
 - [ ] **SG2-53** MSI-T12/T13: uninstall keeping data, then with purge: no service, membership of the service SID, Run
   value, event source, ARP entry, cached package or setup journal remains; a junction planted in `data\` leaves its
@@ -531,22 +567,23 @@ Post-install verification (M3b.7, results appended to the SG2 report):
 - [ ] **SG3a-01** ADLX: System32 `amdadlx64.dll` is verified per [threat-model.md](threat-model.md) §9.4 and loaded
   by full path with `LoadLibraryExW(LOAD_LIBRARY_SEARCH_SYSTEM32)`;
   `ADLXInitialize`/`ADLXTerminate` are resolved by Perfy; ADLX and ADL DLLs are accepted only with a catalog signature
-  by Microsoft Windows Hardware Compatibility Publisher and an allow-listed version (SHA-256 pinning per the SG3a
-  decision recorded in the threat model §12). *Verify:* tests: catalog-signed DLL accepted; unsigned copy, wrong
+  by Microsoft Windows Hardware Compatibility Publisher and a version inside the accepted window (SG3a decision D1,
+  [threat-model.md](threat-model.md) §12.4). *Verify:* tests: catalog-signed DLL accepted; unsigned copy, wrong
   FileVersion and user-writable folder refused. *Source:* DEP-6, V3 M4.
 - [ ] **SG3a-02** The `amd-adlx` commit is unchanged since its audit or re-audited; `AdlxHelper` is not referenced.
   *Verify:* `Cargo.lock` SHA; `cargo xtask check`. *Source:* DEP-6, DEP checklist.
-- [ ] **SG3a-03** Hardware series are used only from the active console session's agent and cross-checked against
-  D3DKMT temperature and PDH engines; disagreement marks them Degraded and excludes them from advice; data from other
-  sessions is ignored. *Verify:* tests with a fake agent in another session and with diverging values.
-  *Source:* ADV-09.
+- [ ] **SG3a-03** Hardware series are used only from the active console session's agent, and each GPU's edge
+  temperature is cross-checked against its D3DKMT temperature (the check of the usage against the PDH engines is
+  deferred, DEC-100 item 6); while they disagree, every value of that GPU is written invalid, so advice does not use
+  it; data from other sessions is ignored. *Verify:* tests with a fake agent in another session and with diverging
+  values. *Source:* ADV-09.
 - [ ] **SG3a-04** Privacy: foreground app = image name only (no window title); the input-idle state is reduced to the
   Interactive flag (raw times not stored); BitLocker state comes from the shell property
   `System.Volume.BitLockerProtection` (no WMI, no admin). *Verify:* code review; stored-record test. *Source:* ADV-03,
   LP-6.
-- [ ] **SG3a-05** The agent's mitigation subset is set and verified; the agent imports only System32 DLLs and the VC
-  runtime, and no network DLL. *Verify:* `Get-ProcessMitigation -Id <agent PID>`; `cargo xtask hardening`. *Source:* LP-3,
-  DEP-7.
+- [ ] **SG3a-05** The agent's mitigation subset is set and verified; the agent imports only System32 DLLs, no VC
+  runtime DLL (DEC-186) and no network DLL. *Verify:* `Get-ProcessMitigation -Id <agent PID>`; `cargo xtask hardening`.
+  *Source:* LP-3, DEP-7.
 - [ ] **SG3a-06** ADL PMLog bindings are written from AMD's MIT headers only; no other AMD header is committed.
   *Verify:* `xtask licence`. *Source:* detailed plan §2.
 
@@ -589,12 +626,12 @@ Post-install verification (M3b.7, results appended to the SG2 report):
 
 ## 8. SG4 Before the first PresentMon run in the service (M8)
 
-- [ ] **SG4-01** The bundled PresentMon 2.5.1 console exe (MIT; bundling approved) is hash-pinned and
-  verified on a held handle (signer Intel) and started through `lpApplicationName` with fixed arguments
-  `--process_id <foreground PID>`, `--output_stdout`, `--session_name Perfy_PM`, `--stop_existing_session`; never
-  `--restart_as_admin` or `--process_name`; `PATH=%SystemRoot%\System32;%SystemRoot%`, the install folder as working
-  folder, a handle list, a job and mitigations. *Verify:* code review; staged PresentMon run. *Source:* ADV
-  threat-model checklist, LP-6.
+- [ ] **SG4-01** The bundled PresentMon 2.6.0 console exe (2.5.1 until item 357; MIT; bundling approved) is
+  hash-pinned and verified on a held handle (signer Intel) and started through `lpApplicationName` with fixed arguments
+  `--process_id <foreground PID>`, `--output_stdout`, `--session_name Perfy_PM`, `--stop_existing_session`,
+  `--qpc_time`; never `--restart_as_admin` or `--process_name`; `PATH=%SystemRoot%\System32;%SystemRoot%`, the install
+  folder as working folder, a handle list, a job and mitigations. *Verify:* code review; staged PresentMon run.
+  *Source:* ADV threat-model checklist, LP-6.
 - [ ] **SG4-02** The parser drops and counts rows with a wrong column count or non-numeric fields, joins rows to the
   collector's (PID, CreateTime) snapshot (the key is confirmed on a fresh snapshot before each start, and before rows
   are handed over on a snapshot taken after they were read, SG4-F02) and ignores PresentMon's process names; it is fuzzed. *Verify:* parser tests
@@ -645,7 +682,7 @@ installer change):
 | Call allow-list | `crates/perfy-broker/src/broker/pawnio_calls.rs` | every call against the module sources (tag 0.2.11): no write beyond the listed index and page selections; the SMN and SPD address sets |
 | Helper sequence | `crates/perfy-broker/src/broker/pawnio_helper.rs` and its tests | order (privileges, loader, module files, mutexes, executors, detection); sessions; waits; fuse; side-effect checks; exit paths; nothing reaches the device before the module files and mutexes are verified |
 | Supervision and host | `crates/perfy-broker/src/broker/supervisor.rs` (source parameter; a helper's `Starting` detail published, M9.17), `host.rs` (second supervisor, bus mutex creation and descriptor, console options and board print), `settings.rs` (`PawnioDir`, `PawnioDisabled`) | that the rmsdk behaviour is unchanged; mutexes created only when PawnIO is configured; the descriptor |
-| OS FFI (unsafe) | `crates/perfy-win/src/busmutex.rs`, `exposure.rs`, `hid.rs`, `cpu.rs` (`identity`) | handle ownership, waits, overlapped transfers cancelled and completed before return, write lengths |
+| OS FFI (unsafe) | `crates/perfy-win/src/busmutex.rs`, `exposure.rs`, `hid.rs`, `cpu.rs` (`identity`) | handle ownership, waits, overlapped reads cancelled and completed before return, no write call in `hid.rs` |
 | Wire | `crates/perfy-wire/src/broker.rs` (protocol 2, board records), `crates/perfy-wire/src/agent.rs` (agent protocol 2, cooler messages) | canonical decoding, ranges, campaigns |
 | Collector | `crates/perfy-collector/src/broker_client.rs`, `agent_hub.rs`, `agent_cooler.rs`, `service.rs`, `doctor.rs` and `main.rs` (the injected exposure check, M9.16) | untrusted values, freshness, the exposure check placement; doctor opens the device once as the user, closed at once, no I/O control |
 | Agent | `crates/perfy-agent/src/cooler.rs`, `main.rs`, `xtask/src/hardening.rs` (agent imports `hid.dll`, `cfgmgr32.dll`) | no write to the cooler; backoff |
@@ -686,8 +723,8 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
   folders by the cleanup's rule, owned by Administrators or SYSTEM and aged by creation time, a staging name another
   account created recorded and not judged, and a listing that failed a problem: R474-F2, R474-F8). *Source:* ADV
   threat-model checklist, MSI-T12/T13.
-- [ ] **SG6-07** The full MSI-T suite (MSI-T1 to MSI-T16) passes on the release package. *Verify:* test results.
-  *Source:* MSI research.
+- [ ] **SG6-07** The full MSI-T suite ([../dev/msi-tests.md](../dev/msi-tests.md), MSI-T1 to MSI-T28) passes on the
+  release package. *Verify:* test results. *Source:* MSI research.
 - [ ] **SG6-08** Machine facts re-verified: service SID constants (`sc.exe showsid`), PATH ACLs, KnownDLLs and VC
   runtime, Administrator protection state, Windows Installer policies, `msi.dll` version. *Verify:* the commands and
   a pass or a failure in the report, never the values of the PC; [threat-model.md](threat-model.md) §11 updated. *Source:* ADV threat-model checklist.
@@ -720,7 +757,7 @@ the result written to `audits/`:
 
 - privileged code: `perfy-collector`, `perfy-broker` and its helpers and shim, and every crate they link (`perfy-ipc`,
   `perfy-wire`, `perfy-win`, `perfy-store`, `perfy-collect`, `perfy-model`, `perfy-replay`, `perfy-analyze`), the
-  custom-action crate, the PresentMon handling;
+  custom-action DLL (target `perfy_setup` of `perfy-broker`), the PresentMon handling;
 - the wire format, pipe names or pipe SDDL;
 - permissions: any SDDL string, DACL, privilege list, group membership, mitigation policy or job limit;
 - the installer: MSI authoring, custom-action code, golden table files, the MSI build tool or its version, the staged
@@ -801,10 +838,11 @@ or a paid session that the user approves).
 - [ ] **CP2G-07** The pin: the official `IntelMSR.bin` of the release by size and SHA-256 in `pins.rs` and
   `xtask/src/pawnio.rs`; the module list of the package and of the staged steps (`$script:PerfyPawnioModules` in
   `PerfyAdmin.psm1`, the installer's PawnIO modules); [dependencies.md](dependencies.md) §11.2, TM-76 and
-  security-architecture.md §6 updated in the same commit; the window's pin flag for the Hardware support card set
-  with its broker test, once next step 66 adds it. The pin makes the `cpu.throttle` series exist, so N3F-F05 (the D14
-  Inputs line counts every second with a mask as a second "with throttle reasons") is fixed before it, or scheduled
-  in the gate's report (fixed on 2026-11-01 by CP2-10). *Verify:* the pin's tests replacing
+  security-architecture.md §6 updated in the same commit; the window's pin flag for the Hardware support card
+  (`perfy_model::board::intel_msr::MODULE_PINNED`) set to true, which the broker test
+  `the_window_knows_whether_intel_msr_is_pinned` ties to the pin. The pin makes the `cpu.throttle` series exist, so
+  N3F-F05 (the D14 Inputs line counts every second with a mask as a second "with throttle reasons") is fixed before it,
+  or scheduled in the gate's report (fixed on 2026-11-01 by CP2-10). *Verify:* the pin's tests replacing
   `intel_msr_is_not_pinned_and_serves_intel_only`; `cargo xtask licence`; the MSI golden tables; N3F-F05's status.
   *Source:* N3B-F11, N3F-F05, cpu-support.md §4.4.
 - [ ] **CP2G-08** The Intel start fits the supervisor's status burst, at a `Resume` too, and its devices line carries

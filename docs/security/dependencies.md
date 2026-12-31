@@ -5,10 +5,10 @@ Which third-party crates and build tools Perfy may use, how each one is certifie
 verified on 2026-10-03 (DEP-1 to DEP-10). The privileged binaries depend directly only on `windows-sys` (with
 `windows-link`), `rusqlite` with bundled SQLite (collector) and `amd-adlx` (agent); the egui stack is UI-only.
 
-Status: v1 design, 2026-10-03 (from the planning phase); UI stack onboarded 2026-10-04 (M5.0.1, M5.0.2); `amd-adlx`
+Status: v1, 2026-10-03; UI stack onboarded 2026-10-04 (M5.0.1, M5.0.2); `amd-adlx`
 onboarded 2026-10-04 (M4a.0); PresentMon 2.5.1 pinned 2026-10-04 (M8.1, §11.1), 2.6.0 since 2026-11-19 (item
 357); first-party `perfy-gpu-nvidia` and the NVML runtime and documentation recorded 2026-10-10 (CP.1, no new crate);
-§11.2 names the unpinned IntelMSR module (N3B-F11), 2026-10-15
+§11.2 names the unpinned IntelMSR module (N3B-F11), 2026-10-15; checked against the code 2026-12-31 (0.3.485)
 
 Related: [threat model](threat-model.md) (R12, R13, R15) · [gate checklists](gate-checklists.md) (SG0, SG6) ·
 [tool provenance](tools.md) · [decisions](../decisions.md) · [agent rules](../../AGENTS.md).
@@ -36,16 +36,17 @@ PresentMon, PawnIO) follow the vendor-loading rules of the threat model; §11 on
    as `perfy-collector` and `perfy-broker`, and could alter them before they are hashed. Every build script, proc-macro
    and build-dependency anywhere in the workspace, UI and dev trees included, needs a safe-to-deploy certification.
 5. **No network code**: no networking crate (§4), no crate whose build downloads anything, and no network DLL import in
-   the collector, broker or agent (`cargo xtask hardening` refuses `ws2_32`, `winhttp`, `wininet`, `urlmon`).
+   any Perfy executable (`cargo xtask hardening` refuses `ws2_32`, `wsock32`, `winhttp`, `wininet`, `urlmon`,
+   `dnsapi` and `webio`).
 6. **In-house when small** (DEC-67, DEP-8, R14): CLI parser, TOML-subset config parser, logger, wire codec, CRC32C,
    FOR64 codec, tray icon and manifests are in-house, because each crate alternative (§10.7) adds a proc-macro or 5-30
    crates to the privileged binaries. Each in-house part carries the tests DEP-8 lists: control and bidi escaping in
-   logs, differential tests against `toml` 1.1, canonical-encoding checks in decoders, CRC32C against the RFC 3720 B.4
-   vectors (check value 0xE3069283).
+   logs, hand-checked TOML documents (instead of differential tests against `toml`, §12), canonical-encoding checks in
+   decoders, CRC32C against the RFC 3720 B.4 vectors (check value 0xE3069283).
 7. **`unsafe`** only in `perfy-win`, `perfy-gpu-amd`, `perfy-gpu-nvidia` (DEC-123) and `perfy-broker` (DEC-62);
    `forbid(unsafe_code)` elsewhere;
    every block has a `// SAFETY:` comment (`clippy::undocumented_unsafe_blocks = deny`); each gate lists the unsafe
-   changes. The MSI custom-action crate would be a fourth exception (§12).
+   changes. The MSI custom actions are a target of `perfy-broker`, so they add no further exception (§12).
 
 Adding or updating a crate (one commit per crate change):
 
@@ -63,7 +64,7 @@ Adding or updating a crate (one commit per crate change):
 | `perfy-collector.exe` | service `Perfy`, `NT SERVICE\Perfy`, no admin | `windows-sys` 0.61.2 + `windows-link` 0.2.1; `rusqlite` 0.41.1 (`default-features = false, features = ["bundled"]`) | `libsqlite3-sys` build script, with `cc`, `find-msvc-tools`, `shlex`, `pkg-config`, `vcpkg` | 13 crates, no proc-macro (§10.4) |
 | `perfy-broker.exe` and its `--helper rmsdk` / `--helper pawnio` children | optional service `PerfyBroker`, LocalSystem | `windows-sys` + `windows-link` only | with feature `rmsdk` only: `cc` (+ `find-msvc-tools`, `shlex`), called by the first-party build script that compiles the C++ shim against the user's SDK headers | 2 crates linked |
 | `perfy-agent.exe` | the reader account; autostart through an HKLM Run value with a supervisor | `windows-sys` + `windows-link`, `amd-adlx` (types and vtables only); NVML through the first-party `perfy-gpu-nvidia` (no third-party crate, CP.1) | none | 3 crates |
-| `perfy.exe` (UI and CLI clients) | the reader account | `eframe` =0.37.0 (glow, clipboard), `egui` =0.37.0, `egui_plot` =0.38.0, `windows-sys` (through `perfy-win`) | UI-tree build scripts and proc-macros (§10.5) | 110 third-party packages linked or expanded (normal edges), 116 with build-dependencies, 126 with the dev-dependencies (M5.0.2); the first-party dev-dependency `perfy-store` (POWER-COVERAGE regression test) adds the collector's certified `rusqlite` set to the test tree only (135 with the dev-dependencies since); item 352 (egui 0.37): still 110 and 116 |
+| `perfy.exe` (UI and CLI clients) | the reader account | `eframe` =0.37.0 (glow, clipboard), `egui` =0.37.0, `egui_plot` =0.38.0, `windows-sys` (through `perfy-win`) | UI-tree build scripts and proc-macros (§10.5) | 107 third-party packages linked or expanded (normal edges), 113 with build-dependencies (since item 349), 123 with the `egui_kittest` tree, 132 with all dev-dependencies: the first-party dev-dependency `perfy-store` (POWER-COVERAGE regression test) adds the collector's certified `rusqlite` set to the test tree only |
 | `perfy_setup.dll` (M3b.13: the `perfy_setup` cdylib target of the `perfy-broker` package, so no new crate and the broker's graph policy applies) | msiexec custom-action server (SYSTEM), streamed from the Binary table | `windows-sys` + `windows-link` only; static C runtime (`build.rs` link arguments for the cdylib only); imports kernel32, advapi32, ntdll, msi, netapi32, bcryptprimitives and api-ms-win-core only (measured on the release build) | none | 2 crates |
 | `xtask` | the developer | none (std only) | none | 0 |
 
@@ -76,8 +77,8 @@ Related rules (checks in §6):
 - `amd-adlx`'s `AdlxHelper` (bare-name `LoadLibraryW("amdadlx64.dll")`) is never referenced; `xtask check` fails if it
   is (licence step, `xtask/src/adlxref.rs`: any tracked `.rs` line naming it, comments included). `perfy-gpu-amd` verifies System32 `amdadlx64.dll`, loads it by full path with `LoadLibraryExW` and
   `LOAD_LIBRARY_SEARCH_SYSTEM32`, and resolves the ADLX entry points itself (DEP-6).
-- `perfy.exe` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` before creating its window. Corrected at
-  M5.0.2 (glutin 0.32.3 audit): this restricts glutin's bare-name `opengl32.dll` load, but glow's EGL fallback
+- `perfy.exe` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` before creating its window. This
+  restricts glutin's bare-name `opengl32.dll` load (glutin 0.32.3 audit, M5.0.2), but glow's EGL fallback
   (`ApiPreference::FallbackEgl`, tried only when WGL fails) loads `libEGL.dll` and `atioglxx.dll` with
   `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`, which includes the application directory. The admin-only install directory
   covers this (DEP-4); a development build run from `target\` is exposed to the same user only. `perfy ui` refuses
@@ -98,8 +99,8 @@ Related rules (checks in §6):
 | `perfy-gpu-amd` | `amd-adlx` | model, win |
 | `perfy-gpu-nvidia` (CP.1, DEC-123; agent only; `unsafe` and vendor FFI allowed) | none | model, win; dev: testkit, win with the test-only feature `test-dll`, gpu-amd (the cross-vendor module-audit test, R26-F01) |
 | `perfy-testkit` (dev-only) | none (std only) | none |
-| `perfy-elevated-tests` | none; no dev-dependencies | the crates under test |
-| `perfy-probe` (M0b binary) | `windows-sys` (+ `windows-link`) | model, win |
+| `perfy-elevated-tests` | none; no dev-dependencies | none (its tests run the staged executables and check the text of `PerfyAdmin.psm1`) |
+| `perfy-probe` (M0b binary) | none of its own (`windows-sys` and `windows-link` through win) | win |
 | `xtask` | none (std only) | none |
 
 ### 2.2 Dev-only crates
@@ -110,8 +111,8 @@ administrator (ADV-07).
 
 | Crate | Features | Tree effect | Purpose |
 |---|---|---|---|
-| `egui_kittest` =0.37.0 | `default-features = false` (no `wgpu`, `snapshot` or `eframe` feature) | +10 crates (M5.0.2): `egui_kittest`, `kittest` 0.5.0 (0.4.0 until item 352), `serde`, `serde_core`, `serde_derive` 1.0.228, `serde_spanned` 1.1.1, `toml` 1.1.6, `toml_datetime` 1.1.1, `toml_parser` 1.1.3, `winnow` 1.0.4 | UI behaviour tests through AccessKit queries only (M5); first test in `crates/perfy/src/ui.rs` |
-| `toml` 1.1 | chosen at entry | the `toml` 1.1 stack | differential tests of the in-house TOML-subset parser (DEP-8; timing in §12) |
+| `egui_kittest` =0.37.0 | `default-features = false` (no `wgpu`, `snapshot` or `eframe` feature) | +10 crates: `egui_kittest`, `kittest` 0.5.0 (0.4.0 until item 352), `serde`, `serde_core`, `serde_derive` 1.0.228, `serde_spanned` 1.1.2, `toml` 1.2.0, `toml_datetime` 1.1.2, `toml_parser` 1.1.5, `winnow` 1.0.5 | UI behaviour tests through AccessKit queries only (M5); first test in `crates/perfy/src/ui/mod.rs` |
+| `toml` | not declared by any Perfy crate | none beyond `egui_kittest`'s tree, which holds 1.2.0 | planned for differential tests of the in-house TOML-subset parser (DEP-8), which do not exist (§12) |
 | `perfy-testkit` (first-party) | std only | none | replaces `proptest` (`check`: seeded, reproducible property runner), `insta` (`golden::assert_text`, `golden::assert_bytes`, `PERFY_BLESS=1` rewrites), `tempfile` (`TestDir`, removed on drop) and `criterion` (in-house timing, M1b) (DEC-77) |
 
 `proptest`, `insta`, `tempfile`, `criterion` and `wgpu` are not used (§10.7). README screenshots come from `xtask screenshots`
@@ -121,7 +122,7 @@ crate already in the UI tree); eframe's `__screenshot` feature is never enabled.
 
 ### 2.3 `windows-sys` features
 
-Compiled on 2026-10-04 (M3a.2, 27 features; 31 with the M0b.5a additions in the next paragraph): `Wdk_Graphics_Direct3D`, `Wdk_System_SystemInformation`, `Wdk_System_SystemServices` (for `RtlGetVersion`; not in the expected list below), `Win32_Devices_DeviceAndDriverInstallation`, `Win32_Devices_Properties`, `Win32_Foundation`, `Win32_Security`, `Win32_Security_Cryptography`, `Win32_Security_Cryptography_Catalog`, `Win32_Security_Cryptography_Sip` (M0b.3: `WTHelperProvDataFromStateData` and `WTHelperGetProvSignerFromChain` are declared only with it; not in the expected list below), `Win32_Security_WinTrust`, `Win32_Storage_FileSystem`, `Win32_NetworkManagement_IpHelper`, `Win32_NetworkManagement_Ndis`, `Win32_NetworkManagement_WiFi`, `Win32_System_IO`, `Win32_System_Ioctl`, `Win32_System_LibraryLoader`, `Win32_System_Performance`, `Win32_System_Power`, `Win32_System_SystemInformation`, `Win32_System_Threading`, `Win32_System_WindowsProgramming`, `Win32_System_Console` (M2a.C2: `SetConsoleCtrlHandler` for the console host), `Win32_UI_WindowsAndMessaging` (M2a.15: `PowerRegisterSuspendResumeNotification` constants `DEVICE_NOTIFY_CALLBACK` and `PBT_*`; no window is created), `Win32_Security_Authorization` (M3a.2: SDDL and SID text conversion for the pipe security descriptors and the restricted-token tests), `Win32_System_Pipes` (M3a.2: named-pipe servers and clients). Neither adds a crate or a DLL import outside the hardening allow-list. Hand-written definitions for what 0.61.2 lacks live in
+Compiled on 2026-10-04 (M3a.2, 27 features; 31 with the M0b.5a additions in the next paragraph): `Wdk_Graphics_Direct3D`, `Wdk_System_SystemInformation`, `Wdk_System_SystemServices` (for `RtlGetVersion`), `Win32_Devices_DeviceAndDriverInstallation`, `Win32_Devices_Properties`, `Win32_Foundation`, `Win32_Security`, `Win32_Security_Cryptography`, `Win32_Security_Cryptography_Catalog`, `Win32_Security_Cryptography_Sip` (M0b.3: `WTHelperProvDataFromStateData` and `WTHelperGetProvSignerFromChain` are declared only with it), `Win32_Security_WinTrust`, `Win32_Storage_FileSystem`, `Win32_NetworkManagement_IpHelper`, `Win32_NetworkManagement_Ndis`, `Win32_NetworkManagement_WiFi`, `Win32_System_IO`, `Win32_System_Ioctl`, `Win32_System_LibraryLoader`, `Win32_System_Performance`, `Win32_System_Power`, `Win32_System_SystemInformation`, `Win32_System_Threading`, `Win32_System_WindowsProgramming`, `Win32_System_Console` (M2a.C2: `SetConsoleCtrlHandler` for the console host), `Win32_UI_WindowsAndMessaging` (M2a.15: `PowerRegisterSuspendResumeNotification` constants `DEVICE_NOTIFY_CALLBACK` and `PBT_*`; no window is created), `Win32_Security_Authorization` (M3a.2: SDDL and SID text conversion for the pipe security descriptors and the restricted-token tests), `Win32_System_Pipes` (M3a.2: named-pipe servers and clients). Neither adds a crate or a DLL import outside the hardening allow-list. Hand-written definitions for what 0.61.2 lacks live in
 `perfy-win` with asserted sizes and an OS-build allow-list (`LAYOUT_BUILDS`).
 
 Added on 2026-10-04 for the SG1 fixes and the M0b.5 batch (no new crate, no new imported DLL beyond the binaries'
@@ -138,8 +139,9 @@ Added on 2026-10-04 for M3b.12 (no new crate): `Win32_System_ApplicationInstalla
 custom-action session `MsiGetPropertyW`, `MsiGetMode`, `MsiProcessMessage`, and read-only package databases for the
 MSI table lint, `perfy_win::msi`) and `Win32_NetworkManagement_NetManagement` (`netapi32.dll`:
 `NetLocalGroupAddMembers`, `NetLocalGroupDelMembers` and `NetLocalGroupGetMembers` by SID,
-`perfy_win::groups`). Both DLLs are imported only by the custom-action DLL and the lint tool, whose allow-lists
-name them (architecture.md §7.4); no shipped executable imports them.
+`perfy_win::groups`). `msi.dll` is imported only by the custom-action DLL and the lint tool, `netapi32.dll` only by
+the custom-action DLL; their allow-lists name them (`xtask/src/msi.rs`, `xtask/src/hardening.rs`; architecture.md
+§7.4), and no shipped executable imports them.
 
 Added on 2026-10-04 for M4a.1 (no new crate; agent only): `Win32_UI_Input_KeyboardAndMouse` (`GetLastInputInfo`,
 `user32.dll`), `Win32_System_RemoteDesktop` (`WTSGetActiveConsoleSessionId` and `ProcessIdToSessionId`,
@@ -162,8 +164,8 @@ call from shipped code fails `cargo xtask hardening` (the DLL is on no allow-lis
 Added on 2026-10-05 for M9.8 (no new crate; agent only): `Win32_Devices_HumanInterfaceDevice` (`hid.dll`:
 `HidD_GetAttributes`, `HidD_GetPreparsedData`, `HidD_FreePreparsedData`, `HidP_GetCaps`) for `perfy_win::hid`, the
 supported AIO cooler's HID interface; the interfaces are listed through `cfgmgr32.dll` (`perfy_win::device`), and the
-reports go through `ReadFile` and `WriteFile` (`kernel32.dll`). The agent's import allow-list gains `hid.dll` and
-`cfgmgr32.dll` when it reads the cooler (M9.9).
+reports are read with `ReadFile` (`kernel32.dll`) on a read-only handle: nothing is sent to the cooler (DEC-107). The
+agent's import allow-list names `hid.dll` and `cfgmgr32.dll` (M9.9).
 
 Added on 2026-11-01 for N3B-F07 (CP2-07; no new crate or version; `kernel32.dll`, already imported):
 `Win32_System_Kernel`, which declares `PROCESSOR_NUMBER` and so gates `GetCurrentProcessorNumberEx` in
@@ -216,22 +218,40 @@ import list changes. Added on 2026-12-22 for the same box (no new crate, version
 with `SM_REMOTESESSION` from `Win32_UI_WindowsAndMessaging` (`user32.dll`, already imported by `perfy.exe`) for
 `perfy_win::session::is_remote_session`.
 
-Expected features (DEP-7); the list compiled into the workspace replaces this one once the crates build:
-`Wdk_System_SystemInformation`, `Wdk_Graphics_Direct3D`, `Win32_Foundation`, `Win32_Security`,
-`Win32_Security_Authorization`, `Win32_Security_WinTrust`, `Win32_Security_Cryptography`,
-`Win32_Security_Cryptography_Catalog`, `Win32_Storage_FileSystem`, `Win32_Storage_Nvme`, `Win32_Storage_IscsiDisc`,
-`Win32_System_IO`, `Win32_System_Ioctl`, `Win32_System_Performance`, `Win32_System_Power`,
-`Win32_System_SystemInformation`, `Win32_System_SystemServices`, `Win32_System_WindowsProgramming`,
-`Win32_System_Threading`, `Win32_System_JobObjects`, `Win32_System_Pipes`, `Win32_System_Services`,
-`Win32_System_EventLog`, `Win32_System_LibraryLoader`, `Win32_System_Registry`, `Win32_System_Console`,
-`Win32_System_RemoteDesktop`, `Win32_System_Diagnostics_Debug`, `Win32_NetworkManagement_IpHelper`,
-`Win32_NetworkManagement_Ndis`, `Win32_NetworkManagement_WiFi`, `Win32_Networking_WinSock`,
-`Win32_Devices_DeviceAndDriverInstallation`, `Win32_Devices_Properties`, `Win32_Devices_Display`,
-`Win32_Devices_HumanInterfaceDevice`, `Win32_Globalization`, `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`,
-`Win32_UI_Input_KeyboardAndMouse`, `Win32_Graphics_Gdi`.
+Also added, each with its code (no new crate or version; every function is in a DLL on the import allow-list of the
+binaries that call it):
 
-`perfy-msi-ca` adds (MSI research, M3b): `Win32_System_ApplicationInstallationAndServicing`, `Win32_System_Services`,
-`Win32_NetworkManagement_NetManagement`, `Win32_Security`, `Win32_Storage_FileSystem`.
+- `Win32_System_EventLog` (2026-10-04, M3b.6): `ReportEventW`, `advapi32.dll`; the `Evt*` functions above since item
+  409.
+- `Win32_System_Diagnostics_Etw` (2026-10-04, M8.2): `ControlTraceW`, `advapi32.dll` (`perfy_win::etw`, the stop of
+  the PresentMon session).
+- `Win32_Storage_Packaging_Appx` (2026-10-14, X3D-REVIEW M1): `GetPackageFullName` and `GetPackagesByPackageFamily`,
+  `kernel32.dll` (`perfy_win::gamestore`, `perfy_win::package`).
+- `Win32_UI_Shell` (2026-11-10, 211c): `ShellExecuteExW`, `shell32.dll` (`perfy_win::helper::start_elevated` and
+  `open_url`, called by the window only).
+- `Win32_Devices_Display` (2026-11-12, item 223): `GetDisplayConfigBufferSizes`, `QueryDisplayConfig` and
+  `DisplayConfigGetDeviceInfo`, `user32.dll` (`perfy_win::display`).
+- `Win32_Graphics_Gdi`, compiled since M4a.1, also serves `MonitorFromWindow`, `MonitorFromPoint`, `GetMonitorInfoW`
+  and `EnumDisplayMonitors`, `user32.dll` (`perfy_win::display` since item 406, `perfy_win::workarea`).
+
+Every feature enabled in `crates/perfy-win/Cargo.toml`, the only crate that declares `windows-sys` (51 at 0.3.485):
+`Wdk_Graphics_Direct3D`, `Wdk_System_SystemInformation`, `Wdk_System_SystemServices`,
+`Win32_Devices_DeviceAndDriverInstallation`, `Win32_Devices_Display`, `Win32_Devices_HumanInterfaceDevice`,
+`Win32_Devices_Properties`, `Win32_Foundation`, `Win32_Globalization`, `Win32_Graphics_Gdi`,
+`Win32_NetworkManagement_IpHelper`, `Win32_NetworkManagement_Ndis`, `Win32_NetworkManagement_NetManagement`,
+`Win32_NetworkManagement_WiFi`, `Win32_Security`, `Win32_Security_Authorization`, `Win32_Security_Cryptography`,
+`Win32_Security_Cryptography_Catalog`, `Win32_Security_Cryptography_Sip`, `Win32_Security_WinTrust`,
+`Win32_Storage_FileSystem`, `Win32_Storage_Packaging_Appx`, `Win32_System_ApplicationInstallationAndServicing`,
+`Win32_System_Com`, `Win32_System_Console`, `Win32_System_Diagnostics_Debug`, `Win32_System_Diagnostics_Etw`,
+`Win32_System_Diagnostics_ProcessSnapshotting`, `Win32_System_EventLog`, `Win32_System_IO`, `Win32_System_Ioctl`,
+`Win32_System_JobObjects`, `Win32_System_Kernel`, `Win32_System_LibraryLoader`, `Win32_System_Performance`,
+`Win32_System_Pipes`, `Win32_System_Power`, `Win32_System_ProcessStatus`, `Win32_System_Recovery`,
+`Win32_System_Registry`, `Win32_System_RemoteDesktop`, `Win32_System_RestartManager`, `Win32_System_Services`,
+`Win32_System_StationsAndDesktops`, `Win32_System_SystemInformation`, `Win32_System_Threading`, `Win32_System_Time`,
+`Win32_System_WindowsProgramming`, `Win32_UI_Input_KeyboardAndMouse`, `Win32_UI_Shell`,
+`Win32_UI_WindowsAndMessaging`.
+
+The custom-action DLL (`perfy_setup`) uses these features through `perfy-win` and adds none.
 
 Feature names that are easy to miss: D3DKMT functions are under `Wdk_Graphics_Direct3D`; `NtQuerySystemInformation`
 under `Wdk_System_SystemInformation`; `SYSTEM_PROCESS_INFORMATION`, `SYSTEM_THREAD_INFORMATION` and
@@ -251,21 +271,22 @@ vtables (for example `IPropertyStore`) or a non-COM alternative, decided in M0b.
 - Tool: cargo-vet 0.10.3 (2026-10-22; 0.10.2 until 2026-11-19), required for `trusted-publisher` entries (install and hash in
   [tools.md](tools.md)).
 - Platform filter (DEC-08): `.cargo/config.toml` sets `[build] target = "x86_64-pc-windows-msvc"` (present since
-  M0.2). Corrected at M5.0.2: `cargo metadata` does not apply `[build] target`, so cargo-vet 0.10.2 saw every
-  platform (cargo-vet issues #579 and #652); with the UI stack it asked for 339 crates, wayland, x11, atspi and wasm
-  ones included. The gate therefore runs `cargo vet --locked --frozen
-  --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (`xtask/src/check.rs`), which gives 147 third-party crates
-  instead of the 348 in `Cargo.lock`. Build output is under `target/x86_64-pc-windows-msvc/`.
+  M0.2). `cargo metadata` does not apply `[build] target`, so cargo-vet alone sees every platform (cargo-vet issues
+  #579 and #652); at M5.0.2, with the UI stack, 0.10.2 asked for 339 crates, wayland, x11, atspi and wasm ones
+  included. The gate therefore runs `cargo vet --locked --frozen
+  --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` (`xtask/src/check.rs`), which gives 146 third-party crates
+  instead of the 341 in `Cargo.lock`. Build output is under `target/x86_64-pc-windows-msvc/`.
 - The filtered `cargo metadata` graph still unifies features across platforms: `android-activity` (Android only)
-  enables `cc`'s `parallel` feature, so cargo-vet sees `jobserver` and `getrandom` 0.3.4 under `cc` although no
-  Windows build compiles them (`cargo tree`, which the graph test uses, resolves features per target). Twelve crates
-  of the cargo-vet graph are in this situation (§10.8); they are certified like the others.
+  enables `cc`'s `parallel` feature, so cargo-vet sees `jobserver` and `getrandom` under `cc` although no
+  Windows build compiles them (`cargo tree`, which the graph test uses, resolves features per target). Thirteen
+  crates of the cargo-vet graph are in this situation (§10.8); they are certified like the others.
 - M0.6: `cargo vet init`, then `cargo vet import` for `mozilla`, `google`, `bytecode-alliance`, `isrg`,
   `embark-studios` and `zcash`; `supply-chain/` (including `imports.lock`) is committed. The M0.2 lockfile holds no
   third-party crate, so `init` creates no exemption.
-- Every commit (V1): `cargo vet --locked --frozen` with the platform filter (offline) plus the recorded-count check
-  (§10.1). Imports are refreshed only by `cargo vet` without `--frozen`, at sub-milestone ends and gates; the
-  `imports.lock` diff is reviewed.
+- Per-commit gate (V1): `cargo vet --locked --frozen` with the platform filter (offline) plus the recorded-count check
+  (§10.1), when the change touches a manifest, the workspace configuration or `xtask`, and always with
+  `cargo xtask check --full` (§6). Imports are refreshed only by `cargo vet` without `--frozen`, at sub-milestone ends
+  and gates; the `imports.lock` diff is reviewed.
 
 ### 3.2 Criteria
 
@@ -296,7 +317,7 @@ rationale and an end date no more than 12 months after its creation, and is re-a
 |---|---|---|---|---|---|
 | kennykerr | `user-id = 64539` | `windows-sys`, `windows-link` (all binaries); since M5.0.2 for the UI tree only: `windows`, `windows-core`, `windows-collections`, `windows-future`, `windows-numerics`, `windows-result`, `windows-strings`, `windows-threading`, `windows-implement`, `windows-interface`, `windows-targets`, `windows_x86_64_msvc` (also covering `windows-sys` 0.52.0, and 0.60.2 until item 349) | all binaries (windows-sys, windows-link); UI only (the rest) | safe-to-deploy | Microsoft's generated Windows bindings; the UI reaches the `windows` crate through `accesskit_windows` (UI Automation). Every version in the lockfile was published by kennykerr (crates.io API, 2026-10-04) |
 | rust-lang/cc-rs | `trusted-publisher = "github:rust-lang/cc-rs"` | `cc`, `find-msvc-tools` | build time (`libsqlite3-sys`, broker shim) | safe-to-deploy | releases since `cc` 1.3.0 (2026-07-18) are published only through crates.io Trusted Publishing from that repository, so no user publisher exists |
-| dtolnay | `user-id = 3618` | `proc-macro2` 1.0.106, `quote` 1.0.47, `syn` 2.0.119 and 3.0.6, `unicode-ident` 1.0.18, `thiserror` and `thiserror-impl` 2.0.20 (entries written M5.0.2; `proc-macro2`, `unicode-ident` and the `serde` crates are also covered by imported audits at the pinned versions) | UI and dev only | safe-to-deploy | proc-macro stack of the UI tree |
+| dtolnay | `user-id = 3618` | `proc-macro2` 1.0.107, `quote` 1.0.47, `syn` 2.0.119 and 3.0.9, `unicode-ident` 1.0.27, `thiserror` and `thiserror-impl` 2.0.21 (entries written M5.0.2, versions of item 349; the `serde` crates, also his, are certified by imported audits) | UI and dev only | safe-to-deploy | proc-macro stack of the UI tree |
 | rerunio | `user-id = 197939` (login `rerunio`, name Rerun; co-owner with emilk of every egui crate, sole owner of `kittest`; crates.io owners API, 2026-10-04) | `eframe`, `egui`, `egui-winit`, `egui_glow`, `egui_plot`, `egui_kittest`, `emath`, `ecolor`, `epaint`, `epaint_default_fonts`, `kittest` (entries written M5.0.2; every locked version was published by rerunio; item 352: the egui crates 0.37.0 of 2026-10-15, `egui_plot` 0.38.0 of 2026-10-19 and `kittest` 0.5.0 of 2026-10-05 too, crates.io API 2026-11-19) | UI and dev only | safe-to-deploy | egui release account; no registry audits any egui crate |
 
 All entries end on 2027-09-30. cargo-vet 0.10.2 accepted the entries in the commit that brings their crates in.
@@ -386,7 +407,7 @@ baselines (0.27.0 and 0.25.2) are not imported and which end at 0.37.0 and 0.35.
   accesskit, image and vello crate (DEP-4).
 - M5.0.2 (2026-10-04), the 147 crates of the Windows cargo-vet graph (`Vetting Succeeded (98 fully audited, 1
   partially audited, 48 exempted)`): 41 by imported audits alone, 4 by imported audits plus an own delta audit
-  (`bitflags`, `bytemuck_derive`, `litrs`, `log`), 36 by trusted entries (kennykerr 18, rerunio 11, dtolnay 7,
+  (`bitflags`, `bytemuck_derive`, `litrs`, `log`), 38 by trusted entries (kennykerr 18, rerunio 11, dtolnay 7,
   `github:rust-lang/cc-rs` 2), 16 by own full audits (`rusqlite`, `libsqlite3-sys` and 14 UI-tree crates), 48 by
   exemptions. Of the 134 crates new at M5.0.2, every build script, proc-macro and build-dependency is certified
   safe-to-deploy without exemption.
@@ -415,32 +436,34 @@ sub-milestone end and before each gate.
 | `[graph]` | `targets` | `["x86_64-pc-windows-msvc"]` | same platform filter as cargo-vet |
 | `[graph]` | `all-features` | `true` | feature-gated code (`rmsdk`, `failpoints`) is checked too; builds never use `--all-features` |
 | `[licenses]` | `allow` | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` | permissive only; anything else fails, the GPL, AGPL and LGPL families included |
-| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); the font licence texts go into `THIRD-PARTY-NOTICES` and Settings / About |
+| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); Settings, About names these licences; their texts belong in `THIRD-PARTY-NOTICES`, which does not exist yet (SG6-12, [publishing.md](../dev/publishing.md)) |
+| `[licenses]` | `confidence-threshold`, `unused-allowed-license` | `0.93`, `allow` | licence texts are matched strictly; an allowed licence no crate uses is no finding |
 | `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |
-| `[bans]` | `deny` | networking crates (`reqwest`, `hyper`, `ureq`, `isahc`, `curl`, `native-tls`, `rustls`), `duckdb`, `bincode`, each with its reason (§10.7) | explicit, although the allow-list already excludes them |
+| `[bans]` | `deny` | networking crates (`reqwest`, `hyper`, `ureq`, `isahc`, `curl`, `curl-sys`, `native-tls`, `rustls`, `tungstenite`, `tokio`, `mio`, `socket2`, `h2`, `openssl`, `openssl-sys`), `duckdb`, `bincode`, each with its reason (§10.7) | explicit, although the allow-list already excludes them |
 | `[bans]` | `multiple-versions` | `warn` | the UI tree carries `windows-sys` 0.52 and 0.61 (and 0.60 until item 349) |
-| `[bans]` | `wildcards` | `deny` | no `*` requirements |
-| `[bans.build]` | `allow-build-scripts` | `libsqlite3-sys` and, since M5.0.2, the 18 UI-tree build scripts: `ahash`, `glutin`, `glutin-winit`, `glutin_egl_sys`, `glutin_wgl_sys`, `khronos_api`, `num-traits`, `parking_lot_core`, `proc-macro2`, `quote`, `serde`, `serde_core`, `thiserror`, `unicode-general-category`, `windows_x86_64_msvc` 0.52.6 and 0.53.1, `winit`, `zerocopy` (each at its exact version); 17 since item 349, when `windows_x86_64_msvc` 0.53.1 left the graph | build-time code allow-list |
+| `[bans]` | `wildcards`, `allow-wildcard-paths` | `deny`, `true` | no `*` requirements; the first-party path dependencies carry no version |
+| `[bans.build]` | `allow-build-scripts` | the first-party `perfy-collector`, `perfy-broker`, `perfy-agent`, `perfy` and `perfy-probe`; `libsqlite3-sys`; the 17 UI-tree build scripts: `ahash`, `glutin`, `glutin-winit`, `glutin_egl_sys`, `glutin_wgl_sys`, `khronos_api`, `num-traits`, `parking_lot_core`, `proc-macro2`, `quote`, `serde`, `serde_core`, `thiserror`, `unicode-general-category`, `windows_x86_64_msvc` 0.52.6, `winit`, `zerocopy` (each third-party crate at its exact version; 18 until item 349, when `windows_x86_64_msvc` 0.53.1 left the graph) | build-time code allow-list |
 | `[bans.build]` | `executables` | `deny` | no binary blobs |
 | `[bans.build]` | `include-archives` | `true`, with checksum bypasses only for the `windows_x86_64_msvc` import libraries (UI only): `lib/windows.0.52.0.lib` (SHA-256 24d8cbc4...efde0), and `lib/windows.0.53.0.lib` (34b8a864...bb285) until item 349, checked at M5.0.2 to hold only x86-64 short import members and import-descriptor objects (sections `.idata$2`-`$6` and `.debug$S`, no code section) | prebuilt `.lib` files are accepted only there |
 | `[advisories]` | `yanked` | `deny` | |
 | `[advisories]` | `unmaintained` | `all` | |
-| `[sources]` | `unknown-registry` | `deny` | crates.io only |
+| `[advisories]` | `maximum-db-staleness` | `P30D` | a local advisory database older than 30 days fails the check |
+| `[sources]` | `unknown-registry`, `allow-registry` | `deny`, the crates.io index | crates.io only |
 | `[sources]` | `unknown-git` | `deny` | |
 | `[sources]` | `allow-git` | the ADLX repository `https://github.com/GPUOpen-LibrariesAndSDKs/ADLX` only (written M4a.0), or the soft-fork URL if `amd-adlx` is ever forked (mirror and work branches, fork objectives written as tests; VR-14) | |
 
 An advisory that cannot be fixed is accepted in writing in a gate report before any `ignore` entry is added.
 
-To check when the file is written *(unverified against cargo-deny 0.20.2)*:
+Behaviour of cargo-deny 0.20.2 that the file relies on:
 
 - `wildcards = "deny"` also reports path dependencies without a version; `allow-wildcard-paths = true` accepts them for
-  unpublished crates (the workspace sets `publish = false`). A git dependency without `version` may count as a wildcard
-  too; `amd-adlx` carries `version = "=0.1.0"` next to `git` and `rev` (M4a.0; `cargo deny --frozen check` passes).
-- Whether workspace members must appear in `[bans] allow`, and whether first-party build scripts fall under
+  unpublished crates (the workspace sets `publish = false`). `amd-adlx` carries `version = "=0.1.0"` next to `git` and
+  `rev` (M4a.0).
+- The workspace members appear in `[bans] allow`, and the first-party crates with a build script in
   `allow-build-scripts`.
-- Licence fields written as `MIT/Apache-2.0` (for example `fallible-iterator` 0.3.0 and `vcpkg` 0.2.15) must be read as
-  `MIT OR Apache-2.0`.
+- Licence fields written as `MIT/Apache-2.0` (for example `fallible-iterator` 0.3.0 and `vcpkg` 0.2.15) are read as
+  `MIT OR Apache-2.0` (no `clarify` entry).
 
 ## 5. Cooldown
 
@@ -500,20 +523,25 @@ To check when the file is written *(unverified against cargo-deny 0.20.2)*:
 
 | Check | When | Fails on |
 |---|---|---|
-| `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` | every commit (V1) | a crate without certification |
-| recorded vetted-crate count | every commit (V1) | a count different from §10.1; catches a silent loss of the platform filter (issue #579) |
-| `cargo deny --frozen check` | every commit (V1) | a licence, ban, build-script, archive, source or advisory violation |
-| graph test (from M0.3) | every commit (V1) | a per-binary `cargo tree --locked -e normal,build` that differs from its golden list; a proc-macro, an exempted or UI-only crate, or a third-party build script other than `libsqlite3-sys` in the collector, broker or agent tree; a forbidden first-party edge |
+| `cargo vet --locked --frozen --cargo-arg=--filter-platform=x86_64-pc-windows-msvc` | V1, manifest changes | a crate without certification |
+| recorded vetted-crate count | V1, manifest changes | a count different from §10.1; catches a silent loss of the platform filter (issue #579) |
+| `cargo deny --frozen check` | V1, manifest changes | a licence, ban, build-script, archive, source or advisory violation |
+| graph test (from M0.3) | V1, code changes | a crate outside its package's allow-list in `cargo tree --locked --all-features` over normal and build edges (first-party crates included; a listed crate that is absent passes), so a proc-macro, an exempted or UI-only crate, or a third-party build script other than `libsqlite3-sys` in the collector, broker or agent tree; a test feature (`fault-battery`, `failpoints`, `test-dll`) enabled in a shipped tree |
 | `AdlxHelper` reference check (inside the licence step, `xtask/src/adlxref.rs`) | every commit (V1) | any tracked `.rs` line naming it, comments included |
 | environment-variable pin check | every commit (V1) | §8 |
-| `xtask licence` | every commit (V1) | AMD SDK headers (for example `ICPUEx.h`, `ADLX*.h`), stray binaries (`*.dll`, `*.sys`, `*.lib` outside an allow-list), AMD copyright outside vendored MIT code, PawnIO modules without their LGPL text |
-| `sqlite_build_is_pinned` test | every commit (nextest) | `sqlite_version()` or the full `PRAGMA compile_options` list differs from the golden file |
-| `cargo xtask hardening` | every release exe, gates | an import or delay import outside the per-exe allow-list (collector, broker, agent: System32 DLLs and the VC runtime only); a missing GUARD_CF, CETCOMPAT, DYNAMIC_BASE, HIGH_ENTROPY_VA or NX flag; elevated tests whose source fails the name check (`xtask/src/elevnames.rs`, DEC-169; a passing release test binary gets the name-check record that `cargo xtask stage` requires) |
+| `xtask licence` | every commit (V1) | AMD SDK headers (for example `ICPUEx.h`, `ADLX*.h`), stray binaries (`*.exe`, `*.dll`, `*.sys`, `*.lib`, `*.msi` and others, by extension and by content, outside an allow-list), AMD copyright outside vendored MIT code, PawnIO modules without their LGPL text |
+| `sqlite_build_is_pinned` test | V1 (nextest), changes that reach `perfy-store` | `sqlite_version()` or the full `PRAGMA compile_options` list differs from the golden file |
+| `cargo xtask hardening` | every release exe, gates | an import or delay import outside the per-exe allow-list (System32 DLLs only; no VC runtime DLL since DEC-186); a missing GUARD_CF, CETCOMPAT, DYNAMIC_BASE, HIGH_ENTROPY_VA or NX flag; static imports not limited to System32 (`DependentLoadFlags` 0x800); a missing or wrong manifest or icon; test-double code in the image; elevated tests whose source fails the name check (`xtask/src/elevnames.rs`, DEC-169; a passing release test binary gets the name-check record that `cargo xtask stage` requires) |
 | `cargo deny fetch`, `cargo vet` without `--frozen` | sub-milestone ends, gates | refresh only; the resulting diffs are reviewed |
 | SQLite provenance (§7) | each `libsqlite3-sys` change, each gate | a byte difference with sqlite.org's amalgamation |
 | gate review | SG0 to SG6 | trusted entries not re-approved, cooldown violations; SG6 re-vets every dependency |
 
-The golden lists of the graph test are derived from §2 and §10; a change to either goes into the same commit.
+V1 is the per-commit gate, `cargo xtask check`. "Manifest changes" are a changed manifest, workspace configuration or
+`xtask`, "code changes" also any changed package (`xtask/src/gatescope.rs`); `cargo xtask check --full` runs every
+check ([testing.md](../dev/testing.md#2-per-commit-gate-v1)).
+
+The allow-lists of the graph test (`xtask/src/graph.rs`) are derived from §2 and §10; a change to either goes into the
+same commit.
 
 ## 7. SQLite provenance
 
@@ -542,8 +570,9 @@ The golden lists of the graph test are derived from §2 and §10; a change to ei
   3.54.0's new default limit on the number of schema objects, listed because 3.54 defines it).
 - The C objects are compiled with `/guard:cf` through the `CFLAGS_x86_64_pc_windows_msvc` pin (§8). Without it, the
   GUARD_CF bit of the exe would not show that SQLite's indirect calls are guarded (DEP-3).
-- Connection settings that limit what SQL can do (storage design): `trusted_schema=OFF`, `cell_size_check=ON`,
-  `DBCONFIG_DEFENSIVE`; no statement cache.
+- Connection settings that limit what SQL can do (storage design): `trusted_schema=OFF`, `cell_size_check=ON` (off
+  only while the rows of a damaged store are copied into a new one, `perfy-store` `quarantine_step.rs` and
+  `stage_rows.rs`), `DBCONFIG_DEFENSIVE`; no statement cache.
 
 | Checked | `libsqlite3-sys` | SQLite | Amalgamation SHA3-256 | Byte comparison | Newer SQLite releases | Assessment |
 |---|---|---|---|---|---|---|
@@ -563,9 +592,10 @@ Pinned in `.cargo/config.toml` `[env]`:
 | `LIBSQLITE3_FLAGS` | `-DSQLITE_OMIT_LOAD_EXTENSION -USQLITE_ENABLE_LOAD_EXTENSION -USQLITE_USE_URI -DSQLITE_DQS=0 -DSQLITE_TRUSTED_SCHEMA=0 -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -DSQLITE_OMIT_SHARED_CACHE` | M1a.12 (forced), effect pinned by `sqlite_build_is_pinned` | §7 |
 
 All pins use `force = true`: Cargo's `[env]` does not override a variable already present in the environment
-otherwise. The environment check (`xtask/src/envpins.rs`, run by `cargo xtask check`, `hardening`, `manifests` and
-`stage`) fails on any other value of a pinned variable and on every other variable that changes the compiler, linker,
-flags, wrapper or toolchain. What the build reads, per the M1a.12 audit (bundled path):
+otherwise. The environment check (`xtask/src/envpins.rs`, run by `cargo xtask check`, `hardening`, `manifests`,
+`stage`, `msi`, `screenshots` and `bench-format`) fails on any other value of a pinned variable and on every other
+variable that changes the compiler, linker, flags, wrapper or toolchain. What the build reads, per the M1a.12 audit
+(bundled path):
 
 - `libsqlite3-sys` build script: `LIBSQLITE3_SYS_USE_PKG_CONFIG`, `LIBSQLITE3_FLAGS` (tokens starting with `-D`, `-U` or
   `SQLITE_`), `SQLITE_MAX_VARIABLE_NUMBER`, `SQLITE_MAX_EXPR_DEPTH`, `SQLITE_MAX_COLUMN` (passed unchecked as `-D`
@@ -585,8 +615,10 @@ flags, wrapper or toolchain. What the build reads, per the M1a.12 audit (bundled
 - `find-msvc-tools`: the Visual Studio variables (`VCINSTALLDIR`, `VSINSTALLDIR`, `WindowsSdkDir` and others) and `PATH`;
   in a developer prompt cl.exe comes from `PATH`. These are set by the Visual Studio environment and are not checked.
 
-If DD3 selects WiX (M3b), the check extends to `DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`,
-`DOTNET_ROOT` and `DOTNET_ROOT_X64`, and every dotnet call sets `DOTNET_CLI_TELEMETRY_OPTOUT=1` and `DOTNET_NOLOGO=1`.
+The WiX step (`xtask/src/tools.rs`) has a check of its own: it refuses to run while one of the 15 variables of
+`DOTNET_HOOK_VARIABLES` is set (`DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`, `DOTNET_ROOT`
+and its `_X64` and `(x86)` forms, `DOTNET_HOST_PATH`, `DOTNET_ROLL_FORWARD`, and the `CORECLR_*` and `COR_*` profiler
+variables), clears the environment of the WiX process, and sets `DOTNET_CLI_TELEMETRY_OPTOUT=1` and `DOTNET_NOLOGO=1`.
 
 Allowed build input: `PERFY_RMSDK_DIR` (broker shim with feature `rmsdk`; development build input only, never read at
 runtime). `AMDRMSDKPATH` is never read.
@@ -607,20 +639,21 @@ SDK). Rules:
   installed with `npm ci --ignore-scripts`, subject to the same 14-day cooldown as crates. It is not a crate, is not
   in `Cargo.lock`, never ships and never runs in Perfy or elevated; provenance in [tools.md](tools.md).
 
-DD3 (M3b) chooses the MSI build tool. Inputs from the MSI tooling research, recorded in tools.md only if WiX is chosen:
+DD3 (M3b) chose WiX as the MSI build tool (DEC-83). Facts from the MSI tooling research, with the package pinned today
+(`xtask/src/tools.rs`, [tools.md](tools.md)):
 
 | Item | Value |
 |---|---|
 | Tool | WiX Toolset 7.0.1 since item 356 (released 2026-10-26, a security release; 7.0.0 of 2026-04-06 before; v6 gets security fixes only until 2027-02-05; v3-v5 unsupported): NuGet `wix` .NET tool package, command-line form, core schema only (no extensions, WixUI, Burn or managed custom actions) |
 | Package | `wix.7.0.1.nupkg`, 4,586,487 bytes, net8.0 only, published 2026-10-26T22:44:44Z (7.0.0: 4,584,451 bytes, 2026-04-06T23:15:03Z) |
-| Package SHA-512 (base64) | `4GbdoDWjm0QmBLyJ8PPiknXomjI5vHat4H27AB6NNGzFpbEhN9Xw0kiPQokZ3zH8F1RcjvDSn8yGDXwKxlW8Tg==` |
-| Source | commit `b8977d6f88e7b68e000bac226a2814f236770570` (tag `v7.0.0`, unsigned) |
-| Signatures | nuget.org repository signature, certificate SHA-256 `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (valid until 2027-05-18); author signature subject and fingerprint recorded at download |
+| Package SHA-512 (base64) | `nHKhfUNeDGQvK6bXhCSklSb810PMLQS9HgU9Hsri3RLWP6piAceVd0kON3Vmd/Wo199/VJjmS/mWAY6+F7N9cA==` |
+| Source | commit `642f1a0f7c857ffa4fc9fa3f9d1433aab895dd29` (tag `v7.0.1`) |
+| Signatures | nuget.org repository signature, certificate SHA-256 `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (valid until 2027-05-18); author signature `CN=FireGiant`, certificate SHA-256 `3B1DB2FB5F2AA8D88962B1ADDBEFE9A740A571C3353B6F195F66B98ADBB603E2` (valid until 2027-10-09) |
 | Pinning | NuGet cannot hash-pin a tool package: pin by version, package SHA-512, signatures and a SHA-256 list of every extracted file, in a dedicated folder |
 | Licence | source MS-RL; binaries under the OSMF EULA v1.1, which every command requires accepting (`-acceptEula wix7`, error WIX7015 otherwise); accepting is a project decision; no fee for use outside revenue-generating activity |
 | Launch | `C:\Program Files\dotnet\dotnet.exe <tool folder>\tools\net8.0\any\wix.dll`, absolute paths, no PATH lookup, no `dotnet tool run` |
 
-The alternative is own MSI authoring through `msi.dll` (`windows-sys` feature
+The alternative was own MSI authoring through `msi.dll` (`windows-sys` feature
 `Win32_System_ApplicationInstallationAndServicing`), which adds no crate and no tool (estimated 1-2 weeks of work).
 `cargo-wix` 0.3.9 (defaults to WiX v3) and `cargo-packager` 0.11.8 (downloads WiX 3.11 at build time) are unsuitable.
 
@@ -631,7 +664,7 @@ The alternative is own MSI authoring through `msi.dll` (`windows-sys` feature
 The V1 check compares this value with the number of third-party crates that `cargo vet` certifies for the Windows
 target. Since M5.0.2 it counts the distinct registry and git packages of `cargo metadata --all-features
 --filter-platform x86_64-pc-windows-msvc` (`xtask/src/inventory.rs`), the graph cargo-vet checks; `Cargo.lock` also
-lists the crates of other platforms (348 entries at M5.0.2).
+lists the crates of other platforms (341 third-party entries since item 349, 348 at M5.0.2).
 
 `vetted-crates: 146`
 
@@ -639,8 +672,9 @@ lists the crates of other platforms (348 entries at M5.0.2).
 |---|---|---|---|
 | 2026-10-03 | M0.2 | 0 | `Cargo.lock` holds only the first-party `xtask` |
 | 2026-10-03 | M1a.12 | 11 | `rusqlite` 0.40.2 and `libsqlite3-sys` 0.38.2 (own audits), `cc` 1.4.7 and `find-msvc-tools` 0.1.13 (trusted publisher), `bitflags` 2.11.1, `smallvec` 1.15.2, `fallible-iterator` 0.3.0, `fallible-streaming-iterator` 0.1.9, `shlex` 2.0.1, `pkg-config` 0.3.32, `vcpkg` 0.2.15 (imported audits) |
-| 2026-10-03 | M0b.2 | 13 | `windows-sys` 0.61.2 and `windows-link` 0.2.1 (trusted publisher kennykerr, end 2027-09-30); features enabled as code needs them, today `Win32_Foundation` and `Win32_System_LibraryLoader` |
+| 2026-10-03 | M0b.2 | 13 | `windows-sys` 0.61.2 and `windows-link` 0.2.1 (trusted publisher kennykerr, end 2027-09-30); features enabled as code needs them, at that date `Win32_Foundation` and `Win32_System_LibraryLoader` (all of them: §2.3) |
 | 2026-10-04 | M5.0.1 | 13 | `bitflags` 2.11.1 → 2.13.2 (published 2026-09-10; imported audits to 2.11.1 plus own delta audit), required by `egui` 0.36.2 |
+| 2026-10-04 | M5.0.2 | 147 | the 134 crates of the UI stack (§10.8; cargo vet: 98 fully audited, 1 partially, 48 exempted) |
 | 2026-10-04 | M4a.0 | 148 | `amd-adlx` 0.1.0 at git `6c16577f11aff8e8f9f349ee4dc725a8a681b51c` (own full audit; cargo vet: 99 fully audited, 1 partially, 48 exempted) |
 | 2026-11-16 | 288 | 148 | `clipboard-win` 5.4.1 → 5.4.3 (published 2026-10-23, past the 14-day cooldown): 5.4.1 was yanked, which `cargo deny`'s advisories check refuses; the exemption (§3.6) moved to 5.4.3 after the delta was read: the HTML fragment read from the clipboard is copied through a bounds-checked slice (5.4.1 checked its size, not its start, before `ptr::copy_nonoverlapping`), a 5 ms sleep between attempts to open the clipboard, documentation; no `unsafe`, build script or dependency added |
 | 2026-11-19 | 350 | 148 | `cc` 1.4.7 → 1.11.0 and `find-msvc-tools` 0.1.13 → 0.1.15 (published 2026-11-02 and 2026-10-19 through Trusted Publishing from `github:rust-lang/cc-rs`, crates.io API; the trusted entries cover them once `cargo vet` fetched their publisher); changelog 1.5.0 to 1.11.0 read for MSVC: `-Brepro` and the `/guard:cf` pin unchanged in the build output, the new `CC_PREFER_CLANG_CL_OVER_MSVC` refused by the environment check; `sqlite_build_is_pinned` unchanged |
@@ -655,16 +689,16 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 | Crate | Version or pin | Published | Licence | crates.io publisher | Used by | Needed from |
 |---|---|---|---|---|---|---|
 | `windows-sys` | 0.61.2 | 2025-10-06 | MIT OR Apache-2.0 | kennykerr | every binary, through `perfy-win` | first FFI code (M0.3 to M0b.2) |
-| `windows-link` (through `windows-sys`) | 0.2.1 | not recorded | MIT OR Apache-2.0 (local manifest) | kennykerr *(unverified)* | every binary | with `windows-sys` |
+| `windows-link` (through `windows-sys`) | 0.2.1 | not recorded | MIT OR Apache-2.0 (local manifest) | kennykerr | every binary | with `windows-sys` |
 | `rusqlite` | 0.41.1 since item 351 (2026-11-19; 0.42.0 and 0.43.0 were too young), `default-features = false, features = ["bundled"]`; 0.40.2 at entry | 2026-10-28 (0.40.2: 2026-08-08) | MIT | owners thomcc, gwenn; 0.41.1 published by gwenn | collector (`perfy-store`) | M1a |
 | `libsqlite3-sys` (through `rusqlite`) | 0.39.1 since item 351 (0.40.0 was too young); 0.38.2 at entry | 2026-10-25 (0.38.2: 2026-08-08) | MIT | owners thomcc, gwenn; 0.39.1 published by gwenn (crates.io API, 2026-11-19) | collector | M1a |
-| `cc` | 1.11.0 since item 350 (2026-11-19; 1.11.1 and 1.11.2 were too young), 1.4.7 at entry (1.5.0, 1.5.1 and 1.6.0 were too young) | 2026-11-02 (1.4.7: 2026-09-18) | MIT OR Apache-2.0 | Trusted Publishing from `github:rust-lang/cc-rs` (all releases since 1.3.0) | build time: `libsqlite3-sys`, later the broker shim | M1a.12 |
+| `cc` | 1.11.0 since item 350 (2026-11-19; 1.11.1 and 1.11.2 were too young), 1.4.7 at entry (1.5.0, 1.5.1 and 1.6.0 were too young) | 2026-11-02 (1.4.7: 2026-09-18) | MIT OR Apache-2.0 | Trusted Publishing from `github:rust-lang/cc-rs` (all releases since 1.3.0) | build time: `libsqlite3-sys` and the broker shim (feature `rmsdk`) | M1a.12 |
 | `amd-adlx` | 0.1.0, git `GPUOpen-LibrariesAndSDKs/ADLX` path `Samples/rust/amd-adlx`, `rev = "6c16577f11aff8e8f9f349ee4dc725a8a681b51c"` ("ADLX SDK v2.0", committed 2026-09-10; on 2026-10-04 the only commit that touches the crate, so also the newest one past the 14-day cooldown; the 5 later commits of the repository change other folders) | not on crates.io (404); commit date 2026-09-10 | MIT (AMD, 2021-2025) | none (AMD repository) | agent (`perfy-gpu-amd`) | M0b.6 (ADLX capability dump); entered at M4a.0 |
 | `eframe` | =0.37.0 since item 352 (=0.36.2 at M5.0.2), `default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"]` (`clipboard`, forced before, is a feature of its own since 0.37: the copy buttons need it) | 2026-10-15 | MIT OR Apache-2.0 | owners emilk and rerunio; this version published by rerunio (197939) | `perfy.exe` | M5.0.2 |
 | `egui` | =0.37.0 since item 352 (=0.36.2 at M5.0.2), `default-features = false, features = ["default_fonts", "monochrome_emoji_fonts"]` (0.37 moved the Noto Emoji and emoji icon fonts of `epaint_default_fonts` behind the second feature; on, the window keeps its glyphs); requires `bitflags` ^2.13, `smallvec` ^1.16, `log` ^0.4.34 | 2026-10-15 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
 | `egui_plot` | =0.38.0 since item 352 (=0.37.0 at M5.0.2), `default-features = false` (no default features exist; `serde` off) | 2026-10-19 | MIT OR Apache-2.0 (verified) | owners emilk and rerunio; published by rerunio | `perfy.exe` | M5.0.2 |
 | `egui_kittest` (dev) | =0.37.0 since item 352 (=0.36.2 at M5.0.2), `default-features = false` | 2026-10-15 | MIT OR Apache-2.0 | owners emilk and rerunio; published by rerunio | UI tests | M5.0.2 |
-| `toml` (dev) | 1.1 (patch chosen at entry) | not recorded | not recorded | not recorded | `perfy-model` differential tests | M1a (§12) |
+| `toml` (dev, not declared) | 1.2.0, through `egui_kittest` (§10.8) | 2026-11-04 | MIT OR Apache-2.0 | epage | `egui_kittest`; planned for `perfy-model` differential tests | §12 |
 
 ### 10.3 Direct crates: risk facts
 
@@ -678,10 +712,10 @@ Facts verified on 2026-10-03 by the security review (DEP-6, DEP-7, DEP-10) unles
 | `libsqlite3-sys` 0.39.1 (item 351) | SQLite 3.54.1 C amalgamation plus bindings | FFI bindings | build script (uses `cc`) | unchanged (`sqlcipher-src` optional, off) | none in the local advisory database (`cargo deny --frozen check`, 2026-11-19); no newer SQLite (§7) | own full audit 0.38.2 plus own delta audit + §7 |
 | `cc` | not recorded | not recorded | no build script of its own (1.4.6 checked locally) | `find-msvc-tools`, `shlex` | none | trusted publisher `github:rust-lang/cc-rs` |
 | `amd-adlx` at `6c16577f11af` | 4,425 Rust lines in 16 files (system, gpu, perfmon, display, desktop, gputuning, powertuning, i2c, settings3d, multimedia, vgm, helper) | 921 unsafe tokens: 918 fn-pointer types, 2 unsafe blocks and 1 unsafe fn in the helper loader | none (checked M4a.0) | none | none | own full audit (done M4a.0) |
-| `eframe`, `egui` 0.37.0 | part of the UI tree (§10.5) | not recorded | none of their own (UI tree: 18 build scripts, 5 proc-macros) | 110 packages on normal edges (§2) | none (2026-10-04) | trusted: rerunio (197939) |
+| `eframe`, `egui` 0.37.0 | part of the UI tree (§10.5) | not recorded | none of their own (UI tree: 17 build scripts, 5 proc-macros) | 107 packages on normal edges (§2) | none (2026-10-04) | trusted: rerunio (197939) |
 | `egui_plot` 0.38.0 | not recorded | not recorded | none | `egui`, `emath`, `ahash`, `nohash-hasher` | none | trusted: rerunio (197939) |
 | `egui_kittest` 0.37.0 | not recorded | not recorded | none | +10 crates, including `serde_derive` (proc-macro) | none | trusted: rerunio (197939); `serde_derive` 1.0.228 by imported audits (Google, ISRG, Mozilla) |
-| `toml` 1.1 | not recorded | not recorded | not recorded | the `toml` 1.1 stack | none | at M1a (§12) |
+| `toml` 1.2.0 (through `egui_kittest`) | not recorded | not recorded | none | `serde_core`, `serde_spanned`, `toml_datetime`, `toml_parser`, `winnow` | none | exemption (safe-to-run) |
 
 ### 10.4 Privileged trees
 
@@ -718,16 +752,16 @@ graph test allows it in the agent only).
 
 ### 10.5 UI tree facts (`perfy.exe`, DEP-4)
 
-- Measured at M5.0.2: `perfy` reaches 110 third-party packages on normal edges, 116 with build-dependencies
+- Measured at M5.0.2: `perfy` reached 110 third-party packages on normal edges, 116 with build-dependencies
   (`autocfg`, `cfg_aliases`, `gl_generator`, `khronos_api`, `version_check`, `xml-rs`) and 126 with the
-  `egui_kittest` dev tree; `Cargo.lock` holds 348 third-party entries for all platforms (wayland, x11, objc2,
+  `egui_kittest` dev tree; `Cargo.lock` held 348 third-party entries for all platforms (wayland, x11, objc2,
   android and wasm crates included), the Windows cargo-vet graph 147. The planning estimate was about 117 and 330.
-- 18 build scripts in the UI tree (§4 list; 16 compiled for `perfy.exe`, `serde` and `serde_core` only for the
+- 17 build scripts in the UI tree (§4 list; 15 compiled for `perfy.exe`, `serde` and `serde_core` only for the
   tests). 5 proc-macros on normal edges: `bytemuck_derive`, `document-features`, `thiserror-impl`,
   `windows-implement`, `windows-interface`; `serde_derive` in the dev tree.
-- Three `windows-sys` versions (0.52, 0.60, 0.61) and two `windows_x86_64_msvc` crates that ship prebuilt import
-  libraries (the only `include-archives` bypass, §4). Since item 349, two `windows-sys` versions (0.52, 0.61) and
-  one `windows_x86_64_msvc` crate (0.52.6): `arboard` 3.7.0 accepts `windows-sys` 0.61.
+- Two `windows-sys` versions (0.52, 0.61) and one `windows_x86_64_msvc` crate (0.52.6) that ships a prebuilt import
+  library (the only `include-archives` bypass, §4). Until item 349 also `windows-sys` 0.60 and `windows_x86_64_msvc`
+  0.53.1: `arboard` 3.7.0 accepts `windows-sys` 0.61.
 - The minimal eframe feature set forced egui-winit's `clipboard` feature (`arboard`, `clipboard-win`, `error-code`)
   until 0.36; since eframe 0.37 (item 352) `clipboard` is a feature of its own, enabled because the window copies
   text (Support, Sensors & coverage), so the same three crates stay. eframe pulls a non-optional `image`/png
@@ -747,7 +781,8 @@ graph test allows it in the agent only).
   `LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` (§2: admin-only install directory).
 - `perfy.exe` imports (release build, M5.0.2): `user32`, `imm32`, `gdi32`, `opengl32`, `dwmapi`, `uxtheme`,
   `uiautomationcore`, `combase`, `ole32`, `oleaut32`, `shell32`, `advapi32`, besides `kernel32`, `ntdll`,
-  `bcryptprimitives` and the CRT; no network DLL. These are its per-exe allow-list in `xtask/src/hardening.rs`.
+  `bcryptprimitives` and the CRT; no network DLL. With `wevtapi` (item 431, §2.3), these are its per-exe allow-list
+  in `xtask/src/hardening.rs`.
 - winit's OLE drop target is unsound against a malicious drag source (winit audit, §3.5): `perfy ui` creates its
   window with drag and drop off.
 - Accepted under R15: UI-only, no build-time exemption, no network, input only from the collector pipe. B8 (own Win32 +
@@ -762,7 +797,7 @@ graph test allows it in the agent only).
   in 0.9.3), RUSTSEC-2026-0204 (0.9.20) and RUSTSEC-2026-0190 (1.0.103). RUSTSEC-2022-0048 (`xml-rs`) was withdrawn.
 - Not used, listed for the record: `tracing-subscriber` (RUSTSEC-2025-0055, log poisoning through ANSI escapes, fixed in
   0.3.20; the in-house logger escapes control and bidi characters), `bincode` (RUSTSEC-2025-0141, unmaintained),
-  `ttf-parser` (RUSTSEC-2026-0192, unmaintained; epaint 0.36 uses `skrifa` and `harfrust` instead).
+  `ttf-parser` (RUSTSEC-2026-0192, unmaintained; `epaint` uses `skrifa` and `harfrust` instead).
 
 ### 10.7 Rejected or replaced candidates
 
@@ -938,13 +973,13 @@ updates, same day and cut-off; §5).
 Not crates and not vetted by cargo-vet; the vendor-loading rules of the threat model govern them (path, file and
 ancestor ACLs, SHA-256 on a held handle, version, signer, no network revocation lookup).
 
-| Component | Version on 2026-10-03 | Licence | Runs in | Expected signer |
+| Component | Version | Licence | Runs in | Expected signer |
 |---|---|---|---|---|
 | Ryzen Master Monitoring SDK (public) | 3.1.1.5478, installed by the user at M0b | AMD SDK licence; never redistributed; its headers are read only at build time from the user's SDK folder (`PERFY_RMSDK_DIR`) | `--helper rmsdk` under the broker | Advanced Micro Devices (embedded Authenticode) |
 | Ryzen Master Monitoring SDK, as installed (checked read-only 2026-10-03) | 3.1.1.5478 in `C:\Program Files\AMD\RyzenMasterMonitoringSDK\` (`AMDRMMONITORSDKPATH`); `bin\Device.dll` SHA-256 8DB02788D268AAEC250B332BF343AF49CF6562AC101F1FC2F170F0BBB81BB497, `bin\Platform.dll` 38FB8D5D2A815DD0AD7903E5CF5C016C992F0A3BF9E2BE718B972D6BF4669C88; driver `AMDRyzenMasterDriver.sys` 3.2.0.0 (service `AMDRyzenMasterDriverV32`, System32 copy identical to the SDK's, automatic start, running); folder and every ancestor admin-only; all 78 PE files validly signed (7 AMD, 71 Qt for the bundled sample app) | as above | `--helper rmsdk` (M4b) | Advanced Micro Devices; the driver catalog by Microsoft Windows Hardware Compatibility Publisher |
 | ADLX and ADL runtime | `amdadlx64.dll` 1.5.0.124, `atiadlxx.dll` 7.26.20.1616 (System32, from AMD driver 32.0.32015.7029) | AMD driver files; ADL headers MIT (own FFI); ADLX SDK headers under AMD's restrictive licence and not used (only the MIT `amd-adlx`) | agent | Microsoft Windows Hardware Compatibility Publisher (catalog); accepted by signer and version window (SG3a D1, option B: branch 32.0, build at least 32.0.31041.3013, until 2027-10-04), the SHA-256 values of the audited builds 32.0.31041.3013 (SG3a) and 32.0.32015.7029 (209 ADLX-PIN, [ADLX-PIN-2026-11-10.md](audits/ADLX-PIN-2026-11-10.md)) kept as markers (`perfy_model::amd_runtime`; `perfy-collector doctor` flags another build) |
 | ADL SDK headers (source of the hand-written ADL FFI, M4a.6) | `https://github.com/GPUOpen-LibrariesAndSDKs/display-library` at commit `84c881cb2136f04287eb3af12de00a9e2867aa9e` (2025-04-11, "ADL 18.1 update"; fetched read-only with git on 2026-10-04, approved); only `include/adl_defines.h`, `include/adl_structures.h` and `include/adl_sdk.h` are used | MIT, stated in the header of each of the three files (AMD's copyright line for 2016-2022, then "MIT LICENSE: Permission is hereby granted, free of charge, ..."); the repository has no licence file. Not used: the samples (an "AS IS" notice without a grant) and `Public-Documents` (ADL SDK EULA). No header is committed: `perfy-gpu-amd/src/adl.rs` re-types the few structures and constants it needs, with a provenance comment | agent (with the ADL runtime above) | not applicable (source text) |
-| NVML runtime (CP.1) | `nvml.dll` of the NVIDIA driver (System32 for DCH drivers, else `NVIDIA Corporation\NVSMI`); not on this machine | NVIDIA driver file, never redistributed | agent | NVIDIA Corporation (embedded Authenticode); accepted by signer and FileVersion range `[8.17.15.5000, 8.17.17.0)` (drivers 5xx and 6xx) until 2027-10-10, no hash (C-D4; `perfy_gpu_nvidia::pins`) |
+| NVML runtime (CP.1) | `nvml.dll` of the NVIDIA driver (System32 for DCH drivers, else `NVIDIA Corporation\NVSMI`) | NVIDIA driver file, never redistributed | agent | NVIDIA Corporation (embedded Authenticode); accepted by signer and FileVersion range `[8.17.15.5000, 8.17.17.0)` (drivers 5xx and 6xx) until 2027-10-10, no hash (C-D4; `perfy_gpu_nvidia::pins`) |
 | NVML API documentation (source of the hand-written NVML declarations, CP.1, C-D1) | NVIDIA's NVML API Reference, `docs.nvidia.com/deploy/nvml-api/latest/` (last updated 2026-09-09; function signatures, structure members, enumerator names), and the archived R535 reference `docs.nvidia.com/deploy/archive/R535/nvml-api/` for the numeric values the current pages do not print; read on 2026-10-10 with a generic User-Agent | documentation pages (NVIDIA terms of use); `nvml.h` itself, with its royalty-free notice that requires NVIDIA's disclaimer "in the user documentation and internal comments to the code", is not used, fetched for the declarations or committed. Perfy restates interface facts (names, member order and types, numeric values) in its own declarations (`perfy-gpu-nvidia/src/ffi.rs`, `codes.rs`), so the header's disclaimer requirement does not arise; to review if a header-derived declaration is ever added | agent (with the runtime above) | not applicable (documentation) |
 | PresentMon console exe | 2.6.0 (2.5.1 until 2026-11-19), bundled in the FrameTiming feature (DEC-95, M8.1; §11.1) | MIT | collector child process | Intel Corporation (embedded Authenticode) |
 | PawnIO | 2.2.0, installed by the user before M9, without the "expose to non-administrators" option (§11.2) | driver GPL-2.0-or-later with an exception for IOCTL-only and LGPL callers; PawnIOLib LGPL-2.1 or later; modules LGPL-2.1 | `--helper pawnio` under the broker | `PawnIOLib.dll`: `namazso.eu` (embedded Authenticode, `O=namazso`); the driver catalog by Microsoft Windows Hardware Compatibility Publisher |
@@ -1041,25 +1076,25 @@ Residual risks (accepted in planning; details in the [threat model](threat-model
 - R13 build-time compromise in the developer session (AR1, no separate build account): reduced by safe-to-deploy audits
   of all build-time code, not eliminated. B10 (separate build account or Windows Sandbox builds) stays in the backlog.
 - R14 defects in unsafe code and in-house replacements (AR10).
-- R15 egui tree: 116 crates on normal and build edges (M5.0.2), 38 of them compiled under an exemption (AR4, §10.5, §3.6).
+- R15 egui tree: 113 crates on normal and build edges, 36 of them compiled under an exemption (AR4, §10.5, §3.6).
 - Prebuilt `std`, `core` and `alloc` are not CFG-instrumented or overflow-checked on the stable toolchain (AR2, LP-8).
 
 Open points:
 
-- cargo-vet 0.10.2 was built from crates.io sources, so its own dependency tree ran build code in the developer session;
-  Perfy's cargo-vet setup does not certify that tree. To accept or mitigate at SG0.
-- `toml` 1.1 dev-dependency: since M5.0.2 the `toml` 1.1.6 stack is in the dev tree through `egui_kittest`
-  (exempted at safe-to-run, §3.6). The DEP-8 differential tests can use it once `perfy-model` declares it as a
-  dev-dependency; that declaration is a separate change.
+- cargo-vet (0.10.3 as 0.10.2 before) is built from crates.io sources, so its own dependency tree ran build code in the
+  developer session; Perfy's cargo-vet setup does not certify that tree.
+- `toml` dev-dependency: the `toml` 1.2.0 stack is in the dev tree through `egui_kittest` (exempted at safe-to-run,
+  §3.6). The DEP-8 differential tests can use it once `perfy-model` declares it as a dev-dependency; until then
+  hand-checked documents stand in (`crates/perfy-model/src/toml_subset_tests.rs`).
 - `serde_derive` 1.0.228 (dev tree) is covered by imported audits (resolved at M5.0.2).
 - `rerunio` is user-id 197939 (recorded at M5.0.2, §3.4).
 - winit 0.30.13 drop-target unsoundness, `Winit::ExecMsg` and the glutin driver-trust gaps (§3.5) are worth
   reporting upstream; Perfy's conditions make them unreachable or accepted.
-- `perfy-msi-ca` (M3b): the MSI research makes it a fourth crate allowed to contain `unsafe` (its
-  `#[unsafe(no_mangle)]` exports), while the approved plan says three. Settled at M3b.
+- The MSI custom actions (M3b): no separate crate. `perfy_setup` is the cdylib target of `perfy-broker`, so its
+  `#[unsafe(no_mangle)]` exports are inside a crate already allowed to contain `unsafe`.
 - Static CRT (`-C target-feature=+crt-static`): decided by DEC-186 for every executable (the hybrid CRT: the UCRT
   from Windows), and the Ryzen Master shim compiles with `/MT`; the custom-action DLL is fully static.
-- DD3 (M3b): WiX 7.0.0 or own `msi.dll` authoring (§9).
+- DD3 (M3b): settled, WiX (DEC-83; 7.0.1 since item 356, §9).
 - PawnIO modules in the MSI (M9.12, DEC-105): the Broker feature installs the three pinned modules and `COPYING`
   into `C:\Program Files\Perfy\pawnio\`; `cargo xtask msi` takes them from the verified `pawnio-modules-0.2.11`
   folder, checks each copy against its pin, and the lint checks the packed bytes (`--pinned`); the lint record

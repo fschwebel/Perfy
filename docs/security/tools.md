@@ -8,7 +8,8 @@ Status: recorded 2026-10-03 (M0.5); WiX Toolset 7.0.0 added 2026-10-04 (M3b.10, 
 executable, not a tool) added 2026-10-04 (M8.1, DEC-95), 2.6.0 since 2026-11-19 (item 357); PawnIO modules 0.2.11 (pinned vendor modules, not a tool)
 added 2026-10-05 (M9.1); Node.js 24.16.0 and playwright-core 1.63.0 (assisted Gigabyte session, a developer-only
 facts tool) added 2026-10-06 (DEC-113); cargo-mutants 27.1.0 and cargo-llvm-cov 0.9.1 with the rustup component
-`llvm-tools` (measuring the tests, never in the gate or a shipped build) added 2026-11-22 (item 400).
+`llvm-tools` (measuring the tests, never in the gate or a shipped build) added 2026-11-22 (item 400);
+checked against the code 2026-12-31 (0.3.485).
 
 | Tool | Version | Source | Verification at install | SHA-256 of installed file |
 |---|---|---|---|---|
@@ -25,7 +26,7 @@ facts tool) added 2026-10-06 (DEC-113); cargo-mutants 27.1.0 and cargo-llvm-cov 
 | WiX Toolset | 7.0.1 (`wix --version`: `7.0.1+642f1a0`, tag `v7.0.1` = commit `642f1a0f7c857ffa4fc9fa3f9d1433aab895dd29`; 7.0.0 until 2026-11-19) | NuGet .NET tool package `wix` 7.0.1, `https://api.nuget.org/v3-flatcontainer/wix/7.0.1/wix.7.0.1.nupkg`, fetched 2026-11-19 by `cargo xtask tools wix-fetch` (System32 `curl.exe`, User-Agent `perfy-dev`); build time only, kept in `%LOCALAPPDATA%\Perfy-tools\wix-7.0.1\` (never committed, never shipped) | see "WiX Toolset 7.0.1" below | `wix.7.0.1.nupkg` `25209a1f73b20106621f11abe5e1a4e87c1d9f5c596795d246de7bb64446df17`; every extracted file: `installer/wix-7.0.1.sha256` |
 | PresentMon console exe (bundled in the MSI, never run by the build) | 2.6.0 (tag `v2.6.0`, commit `e13fce6a`; 2.5.1 until 2026-11-19) | GitHub release `GameTechDev/PresentMon` asset `PresentMon-2.6.0-x64.exe`, fetched 2026-11-19 by `cargo xtask tools presentmon-fetch` (System32 `curl.exe`, User-Agent `perfy-dev`); kept in `%LOCALAPPDATA%\Perfy-tools\presentmon-2.6.0\` (never committed) | size, SHA-256 equal to the GitHub asset digest, Authenticode Valid with the pinned signer thumbprint: see "PresentMon 2.6.0" below | `b2a706bc6ad475749e3b7e3409263aa1e6906d45bdcf993f6dbc0f660188f1af` |
 | Node.js (developer facts tools only) | 24.16.0, npm 11.13.0 | already installed in `C:\Program Files\nodejs\` | Authenticode Valid, `CN=OpenJS Foundation` (checked 2026-10-06) | `node.exe` `b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3` |
-| playwright-core (assisted Gigabyte session only, never shipped) | 1.63.0 (published 2026-09-04); no dependencies, no install script | npm registry, `npm ci --ignore-scripts` from the committed `scripts/dev/facts/gigabyte-assisted/package-lock.json` into the gitignored `node_modules\` of that folder | lockfile integrity `sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==` equals the registry's `dist.integrity`; `npm audit signatures`: verified attestation; `npm audit`: 0 vulnerabilities (2026-10-06) | `package-lock.json` `e3b8e407ac24ca5b040b112a49f2db8890ce6220342d4f80b005a13d16e69ab7`; installed `package.json` `f061c58427e47e843e26d201f0a57076c734e57c734ecbbd87d4a23b7a20db9b` (114 files) |
+| playwright-core (assisted Gigabyte session only, never shipped) | 1.63.0 (published 2026-09-04); no dependencies, no install script | npm registry, `npm ci --ignore-scripts` from the committed `scripts/dev/facts/gigabyte-assisted/package-lock.json` into the gitignored `node_modules\` of that folder | lockfile integrity `sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==` equals the registry's `dist.integrity`; `npm audit signatures`: verified attestation; `npm audit`: 0 vulnerabilities (2026-10-06) | `package-lock.json` `b7a11b8457c0c92dc30110d19686a517b6e344f580daf5a72b867d9eee1232b4` (since 2026-10-31, when its licence field changed; the pinned package is the same); installed `package.json` `f061c58427e47e843e26d201f0a57076c734e57c734ecbbd87d4a23b7a20db9b` (114 files) |
 | fontTools (font cutting only, never shipped; DEC-174) | 4.67.0 (published 2026-10-14, the newest version at least 14 days old on 2026-11-05), on the Python 3.13.14 already installed (Microsoft Store package `PythonSoftwareFoundation.Python.3.13`) | PyPI, pure-Python wheel `fonttools-4.67.0-py3-none-any.whl` (1,213,142 bytes), `pip install --only-binary=:all: --no-deps --require-hashes` into a throwaway virtual environment outside the repository; no dependency is needed for subsetting TrueType files | wheel SHA-256 `4304f03ed7f4ba000a8dcc941ad854bfa52e2f3b6112b8f099b6f431cf98e701`, equal to the digest PyPI publishes (checked 2026-11-05) | n/a (the wheel's hash is the pin; the steps and outputs are in `assets/fonts/README.md`) |
 
 Download rules: downloads use a generic User-Agent and never carry personal identifiers; a hash mismatch
@@ -58,12 +59,12 @@ does not change what `cargo xtask msi` runs; the update keeps the pinned tool cu
 - Signatures, `dotnet nuget verify --all -v normal`, result "Successfully verified package":
   - author: `CN=FireGiant, O=FireGiant, L=West Lake Hills, S=Texas, C=US`, SHA-256
     `3B1DB2FB5F2AA8D88962B1ADDBEFE9A740A571C3353B6F195F66B98ADBB603E2`, issued by DigiCert Trusted G4 Code Signing
-    RSA4096 SHA384 2021 CA1, valid 2026-10-09 to 2027-10-10, timestamped 2026-10-26 22:28:51 by the Microsoft Public
-    RSA Time Stamping Authority. A new certificate: the one of 7.0.0 (`D95336DD...`, `L=San Diego, S=California`)
-    expired on 2026-10-05; same organisation, common name and issuing CA, a new address;
+    RSA4096 SHA384 2021 CA1, valid 2026-10-09 to 2027-10-09 (UTC), timestamped 2026-10-26 21:28:51 UTC by the
+    Microsoft Public RSA Time Stamping Authority. A new certificate: the one of 7.0.0 (`D95336DD...`,
+    `L=San Diego, S=California`) expired on 2026-10-05; same organisation, common name and issuing CA, a new address;
   - repository: `CN=NuGet.org Repository by Microsoft`, SHA-256
-    `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (unchanged, valid to 2027-05-19),
-    timestamped 2026-10-26 23:46:29.
+    `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (unchanged, valid to 2027-05-18, UTC),
+    timestamped 2026-10-26 22:46:29 UTC.
 - Authenticode of the 33 extracted `.dll` and `.exe` files (`Get-AuthenticodeSignature`): 28 valid (FireGiant
   thumbprint `AD691B49828EDAB02E90CCD4CFE31F70CF383A0C` for the 13 WixToolset assemblies and `wixnative.exe` files;
   Microsoft Corporation, .NET, Microsoft Windows Kits Publisher and Json.NET (.NET Foundation) for the others). Not
@@ -82,9 +83,10 @@ does not change what `cargo xtask msi` runs; the update keeps the pinned tool cu
   and `-acceptEula wix7` on every call; `wix eula accept` is never run, so nothing is written to the profile.
 - Re-acquisition: `cargo xtask tools wix-fetch` (refuses if the folder exists) repeats the download, the package
   SHA-256, the signature check with both fingerprints, the extraction and the per-file check.
-- Runtime: the tool targets net8.0 with RollForward=Major and runs on the installed Microsoft.NETCore.App 8.0.34
-  (2026-11-19). .NET 8 support ended 2026-11-10 (open point: update .NET 10 and accept the roll-forward, or keep
-  8.0; open decision, architecture.md §8.1).
+- Runtime: the tool targets net8.0 with RollForward=Major, so it runs on Microsoft.NETCore.App 8.0 while that is
+  installed and on the next installed major version once it is removed;
+  `DOTNET_ROLL_FORWARD` is never passed. .NET 8 support ended 2026-11-10. The decision for the time after that date is
+  .NET 10 with roll-forward (architecture.md §8.1); .NET 10 is installed, and removing the 8.0 runtime remains.
 - Before 7.0.1: 7.0.0 from 2026-10-04 (M3b.10) to 2026-11-19, package SHA-256
   `7f992e57c356dcbda2ea961bf3b348e1bd7d31d96795be4ac391e04cf140536d`, `wix --version` `7.0.0+b8977d6`, author
   certificate `D95336DD2022934D80E3F3A4F938DD66EC7076BBBA680F76C11F2B54B346D61D`; its manifest
