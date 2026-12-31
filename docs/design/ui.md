@@ -5,12 +5,14 @@ from the collector over the UI pipe. This document specifies the pages, the `Dat
 (auto/dark/light), the `FormatProfile` and units, AccessKit-based testing, the screenshot procedure, the pinned eframe
 features and the URL allow-list.
 
-Status: v1 design, 2026-10-03 (from the planning phase); M5 implementation notes 2026-10-04 (§11)
+Status: v1 design, 2026-10-03; M5 implementation notes 2026-10-04 (§11); checked against the code 2026-12-31
+(0.3.485)
 
 Sources: approved plan §4.7; detailed plan §3.7; UI research track (`wf_79bd1fb9-077`); design review PA-1, PA-9,
 PA-10, VR-06, VR-07 (`wf_e72bb429-52a`); security review DEP-4, DEP-5, ADV-03, ADV-10 (`wf_e7219b8e-765`).
 Milestones: M5 (UI v1: Now, Measurements, Sensors & coverage, Settings, Compare skeleton, screenshots), M6b (Bottlenecks +
-Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statistics).
+Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statistics). The page names of M5 are
+those of that milestone: §3 gives the present ones.
 
 ## 1. Process model and constraints
 
@@ -34,13 +36,15 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   allow-list (§9).
 - Exports and reports are written by the client in its own context; the collector never opens a client-supplied path.
 - When `Status` reports `NoAgentInSession`, the UI offers to start `perfy-agent.exe` as the user.
-- MSI upgrades: the UI is Restart Manager aware and exits cleanly on `WM_QUERYENDSESSION` / `WM_ENDSESSION` with
-  `ENDSESSION_CLOSEAPP`, so a silent upgrade needs no reboot *(handling through eframe/winit to verify in M5)*. After an
-  upgrade, a running UI whose `Hello` no longer matches tells the user to restart it (proposed).
+- MSI upgrades: the window handles no session-end message of its own (winit's window procedure receives them).
+  Restart Manager closes it, and ends it if it does not exit (`MSIRMSHUTDOWN` 1,
+  [architecture.md](architecture.md) §7.6), so that a silent upgrade needs no reboot. A running window that an
+  upgraded service refuses says which side is older and what to do ("This window is older than the Perfy service
+  (...). Close and reopen Perfy.").
 - Rendering never waits on the pipe: requests run on a worker thread and results reach the UI thread through a channel,
   which then requests a repaint: at once for a change of the connection or an answer to a request, after 100 ms
   (`LIVE_REPAINT_DELAY`) for live data alone, so that the frames and snapshots of one second are drawn in one pass
-  (a repaint asked without a delay is two passes in egui 0.36). The UI thread takes them at every repaint request,
+  (a repaint asked without a delay is two passes in egui 0.37). The UI thread takes them at every repaint request,
   with or without a pass (eframe's `App::logic`), so a minimized window keeps its model current and queues nothing.
   Each pass asks for the next one after 1 s (`REPAINT_PERIOD`), so that ages, staleness and the reconnect countdown
   move with the clock; a pass that drew live data asks for it after 1.25 s (`LIVE_GRACE`), so that the next second's
@@ -62,7 +66,8 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   confidence", the strip size, the number format with the time zone, and the theme's colours; the answer itself is
   shared with the cache (`Arc`), not copied. Over an answer of 4 096 runs a pass takes 2.4 ms instead of 4.4 ms
   (Details on: 4.0 instead of 6.6 ms; 5 min strips: 2.2 instead of 5.2 ms; release build, `ui_pass_cost`
-  `slow_bench_pass_cost_bottlenecks_4096_runs`); the rest was drawing the lanes' shapes, one per segment, hatch line,
+  `slow_bench_pass_cost_bottlenecks_4096_runs`, 2026-11-17); the rest was drawing the lanes' shapes, one per segment,
+  hatch line,
   outline and mark at each pass. Since item 312 (BC-175) the lanes are drawn from their tessellation, kept under the
   same key and the plot's geometry (`lanes::KeptDrawing`: the plot's rect and clip rect, the range, the pixels per
   point, the tessellation options, the painter's opacity and the theme's text and weak text colours): a lane is one
@@ -91,7 +96,7 @@ Explain, Sessions & events, Now limiter line), M7b (Advice page, Compare statist
   at 6 h, so that the lanes draw the whole answer of 4 096 runs, the first pass of a second of Measurements takes
   1.29 ms instead of 1.33 through the test harness and 1.02 ms instead of 1.09 as the window draws it, with the same
   shapes (release build, `ui_pass_cost` `slow_bench_pass_cost_measurements_4096_runs`, median of 40 interleaved runs
-  under other builds' load). Tests: `history::context::tests::the_lanes_are_built_once_per_answer` and
+  under other builds' load, 2026-12-20). Tests: `history::context::tests::the_lanes_are_built_once_per_answer` and
   `the_kept_lanes_follow_each_of_their_inputs`.
   Now's seven tiles
   (item 509, `now::KeptStrip`) are kept under the model's revisions (`Model::revisions`: catalogue, live rings,
@@ -131,7 +136,7 @@ At most one window per user and session (`perfy::ui::single`). The command-line 
   per user, so another account started in the same session with `runas` has its own) and holds it until the window
   closes.
 - If the name exists, it looks for the window of the holder: a top-level window of winit's class (`Window Class`;
-  eframe 0.36 cannot set another, and a test pins the locked winit version) owned by another process of this session
+  eframe 0.37 cannot set another, and a test pins the locked winit version) owned by another process of this session
   whose token user is this user and whose image path is this process's image path
   (`perfy_win::window::find_peer_windows`). No window title is read. It allows that process to set the foreground
   (`AllowSetForegroundWindow`), restores the window if it is minimized (`ShowWindowAsync(SW_RESTORE)`), calls
@@ -335,19 +340,24 @@ All pages read through one trait, so the same UI code runs against production an
 | Implementation | Used by | Backing |
 |---|---|---|
 | Pipe client | production; UI ↔ console-host integration tests | UI pipe of the installed service or of `perfy-collector --console --pipe <name>` |
-| Replay | kittest behaviour tests; `xtask screenshots` | a scrubbed recorded trace (`perfy-replay`, wire-encoded frames) held in memory (`TraceSource`, M5: §11) |
+| Replay | kittest behaviour tests; `xtask screenshots` | a `perfy-replay` trace held in memory (`TraceSource`, M5: §11): the scrubbed recorded trace of `tests/fixtures/traces`, with synthetic series added over it (`ui::fixture`), or a synthetic scenario |
 
-- The trait mirrors the UI pipe requests. v1: `Hello`, `Status`, `Diagnostics`, `Catalog`, `Inventory`,
-  `QuerySeries{ids ≤ 64, from, to, px ≤ 8192}`, `Subscribe` / `Unsubscribe`, `Cancel`. Later: `Timeline`, `Sessions`
-  (v4; `Episodes` and `Events` are covered by `Timeline` and `Sessions`), `Explain`, `Advice`, `Compare`, `ExportCsv`, `ExportTrace`, `Annotate`, `Mark`;
-  v7: `Settings`, `SetRetention`, `SetRecording` (§3.9; the in-memory source answers them through the wire codec,
-  `source::trace_settings`).
-- Server quotas the UI must respect: ≤ 4 connections per SID, `Hello` within 2 s, idle disconnect after 10 min, ≤ 1
-  concurrent `Export` or `Explain` per SID.
+- The trait (`source::DataSource`) has a method for each request the window sends ([ipc.md](ipc.md) §6): `Hello`
+  (`connect`), `Status`, `Diagnostics`, `Catalog`, `Inventory`, `QuerySeries{ids ≤ 64, from, to, px ≤ 8192}` and its
+  column means (`QuerySeriesMeans`, `QuerySeriesCoverage`, and the `...NotRead` forms), `Subscribe`, `Processes`,
+  `Advice`, `AdviceStatus`, `Compare`, `Timeline` (and `TimelineNotRead`), `Explain`, `Health`, `Sessions`,
+  `QueryRecords`, `HistorySpan`, and since v7 `Settings`, `SetRetention`, `SetRecording` (§3.9; the in-memory source
+  answers them through the wire codec, `source::trace_settings`). The window sends no `Cancel`, `Annotate` or
+  `Mark`: annotations and marks, like exports, come from the command line (`perfy::cli`).
+- Server quotas the UI must respect: ≤ 4 connections per SID (8 per Windows session), `Hello` within 2 s, a
+  disconnect after 10 min without a request or a subscription, ≤ 8 subscriptions per connection, and ≤ 2 costly store
+  reads (`QuerySeries`, `Timeline`, `Explain`, `Sessions` and the like) of one SID running at a time: one more gets
+  `Unavailable` ([ipc.md](ipc.md) §6.2).
 - Large ranges are answered from the right storage tier with M4 envelopes (first/min/max/last per pixel column), so
   the UI never receives millions of points; egui_plot has no decimation of its own.
 - Errors are typed (unavailable, denied, timeout, protocol mismatch) and shown on the page, never as a crash.
-- Of several queued `Timeline`, `Explain`, `Sessions` or episodes requests the session (`source::session`) sends only
+- Of several queued `Timeline`, `Explain`, `Sessions` or session-detail requests the session (`source::session`) sends
+  only
   the newest of each kind and answers each one it does not send with `Superseded`, which is neither an answer nor an
   error and is never shown: its owner stops waiting and asks again while it still needs the answer. Measurements'
   lanes item and Bottlenecks both ask the Timeline, through one cache since item 297 (`pages/timeline/cache.rs`),
@@ -373,8 +383,9 @@ All pages read through one trait, so the same UI code runs against production an
 Navigation: a side bar with ten entries: Now, Measurements, Bottlenecks, Sessions & events, Compare, Components,
 Advice, Know your PC (§3.10, since 104 LEARN), then after a separator Settings and About (§3.8, DEC-212: About took
 Perfy's own technical information from Sensors & coverage and Settings, and Components took the hardware; Sensors &
-coverage is no longer a page). The status line shows the collector status and, from M6b, "workload: limiter
-(confidence)".
+coverage is no longer a page). The top bar shows "Perfy", the state of the connection ("Service running", "Console
+host running", "Connecting" or the error's headline; the pipe and both builds in the hover text), the live limiter
+line (§3.1) and, at its right end, the UTC offset of the times.
 
 Page names (N25, 2026-10-15): pages are named by the question they answer, without subtitles. Measurements (formerly
 History) answers "what were the values?"; Bottlenecks (formerly Timeline) answers "what limited the PC, and when?".
@@ -501,12 +512,55 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_tiles`). The hardware-support notice is one row: dot, text, then "Show hardware support" and "Dismiss" at its
   right; the text wraps in the room left of the buttons. Test: `ui_now`
   `the_status_is_one_line_on_a_wide_page_and_two_below`.
-- The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>   <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover text), one of two drives of one model "Disk <model> #2 (NVMe)", an adapter without an alias "Network adapter 2" (its place among the catalogue's adapters; BC-3041); idle "Workload: none   Not limited (idle)", unconstrained "Not limited", capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this second. See Bottlenecks for its history." The line's hover text gives the classifier's codes ("Dominant resource: Disk (DISK)") and the device's name ("Device: D: <model> (HDD)", the model of a drive the inventory does not list), never the entity key, which holds a drive's serial number (item 302, BC-2999).
-- Limiter and share codes name their device wherever they are shown (lanes, verdicts, Sessions & events, Compare, Advice, the legend of Measurements' lanes item; `glossary::share_name_with`): a GPU by its inventory name, a drive by its letters, model and medium (letters only when the inventory lists one disk of that model: a code names a model, which the classifier writes once for two drives of one model, and the inventory, without serial numbers, cannot say which holds which letters; BC-3041). A network code of the Timeline and Sessions & events (lanes, verdicts, the legend of Measurements' lanes item) carries the first 8 hex digits of the adapter's GUID (`NET {65616a6e...}`, the only shape read so): it names the adapter by its alias, found by those digits ("Network Wi-Fi"), else by its place among the catalogue's adapters, "Network adapter 2", as Measurements, the lanes and Components number it (BC-3041; it read "Network"), else "Network", never the digits (item 302, BC-2999), and its code in a hover text is "NET" alone (DEC-218, `glossary::shown_code`: a network code whose instance starts with a brace never shows it; a lane's hover text read "Network Wi-Fi (NET {65616a6e...}): ..."). A network code of Compare and Advice carries the adapter's kind, Wi-Fi or wired (`NET Wi-Fi`), no digits, and keeps it: "Network Wi-Fi", "Network wired". A device the inventory does not name reads as its resource ("GPU", "Network"), the code in the hover text, and two network lanes that would read the same are numbered by the adapters' places among the catalogue's adapters, the numbers Measurements, the score lanes and the Explain rows give them ("Network adapter 2", "Network adapter 3"; their order in the list without a catalogue). `perfy report` never names an adapter by its alias, the user's free text (CR-R10-F01): an Advice limiter keeps its kind ("Network Wi-Fi").
-- Workloads read by their plain names everywhere the user sees them (DEC-129): Gaming, Compiling, Local AI, VR, Virtual machine, Media, General use (`glossary::workload`); the codes stay in hover texts and Explain.
-- Where several sources measure one quantity, Now shows the preferred source's value with no note and the others in the hover text. Sources are compared (DEC-127) only for temperatures, VRAM and voltages, never utilisation, over 60-second means with 3 °C, 5 % or 64 MiB, and 3 % as tolerances; a gap that lasts the whole window is reported on Components, in the row of the component it belongs to ("Sources that differ" under What Perfy reads: both sources, both values, §3.6), never on Now.
+- The live limiter line, in the top bar and on Now (DEC-128): labelled fields "Workload: <name>   Limited by: <resource>
+  <High|Medium|Low> confidence"; a limiting drive reads "Disk D: (HDD)" (letter and medium, the model in the hover
+  text), one of two drives of one model "Disk <model> #2 (NVMe)", an adapter without an alias "Network adapter 2" (its
+  place among the catalogue's adapters; BC-3041); idle "No workload   Not limited (idle)", unconstrained "Not limited",
+  capped "Capped by vsync (<n> fps)". The hover text of "Limited by" says: "The component that set the pace of this
+  second. See Bottlenecks for its history." The line's hover text gives the classifier's codes ("Dominant resource: Disk
+  (DISK)") and the device's name ("Device: D: <model> (HDD)", the model of a drive the inventory does not list), never
+  the entity key, which holds a drive's serial number (item 302, BC-2999).
+- Limiter and share codes name their device wherever they are shown (lanes, verdicts, Sessions & events, Compare,
+  Advice, the legend of Measurements' lanes item; `glossary::share_name_with`): a GPU by its inventory name, a drive by
+  its letters, model and medium (letters only when the inventory lists one disk of that model: a code names a model,
+  which the classifier writes once for two drives of one model, and the inventory, without serial numbers, cannot say
+  which holds which letters; BC-3041). A network code of the Timeline and Sessions & events (lanes, verdicts, the legend
+  of Measurements' lanes item) carries the first 8 hex digits of the adapter's GUID (`NET {65616a6e...}`, the only shape
+  read so): it names the adapter by its alias, found by those digits ("Network Wi-Fi"), else by its place among the
+  catalogue's adapters, "Network adapter 2", as Measurements, the lanes and Components number it (BC-3041; it read
+  "Network"), else "Network", never the digits (item 302, BC-2999), and its code in a hover text is "NET" alone
+  (DEC-218, `glossary::shown_code`: a network code whose instance starts with a brace never shows it; a lane's hover
+  text read "Network Wi-Fi (NET {65616a6e...}): ..."). A network code of Compare and Advice carries the adapter's kind,
+  Wi-Fi or wired (`NET Wi-Fi`), no digits, and keeps it: "Network Wi-Fi", "Network wired". A GPU or adapter the
+  inventory does not name reads as its resource ("GPU", "Network"), the code in the hover text, and two network lanes
+  that would read the same are numbered by the adapters' places among the catalogue's adapters, the numbers
+  Measurements, the score lanes and the Explain rows give them ("Network adapter 2", "Network adapter 3"; their order in
+  the list without a catalogue). `perfy report` never names an adapter by its alias, the user's free text (CR-R10-F01):
+  an Advice limiter keeps its kind ("Network Wi-Fi").
+- Workloads read by their plain names everywhere the user sees them (DEC-129): Gaming, Compiling, Local AI, VR, Virtual
+  machine, Media, General use, Rendering (`glossary::workload`); the codes stay in hover texts and Explain.
+- Where several sources measure one quantity, Now shows the preferred source's value with no note and the others in the
+  hover text. Sources are compared (DEC-127) only for temperatures, VRAM and voltages, never utilisation, over 60-second
+  means; the tolerances are 3 °C for temperatures, 5 % and at least 64 MiB for VRAM in use, and 3 % for voltages (no
+  voltage has two sources yet); a gap that lasts the whole window is reported on Components, in the row of the component
+  it belongs to ("Sources that differ" under What Perfy reads: both sources, both values, §3.6), never on Now.
 - A value flagged IMPLAUSIBLE (DEC-125) reads "implausible reading" (item 433; it was "<value>, implausible" in a row, which a value cell sized for the number cut off, and a dash with no reason on a tile), weak, in the same words in a tile's headline, a card row's value cell and the Components live values table, with "Implausible reading: 163.9 % as read, outside the plausible range -5 % to 105 %" ("no value as read" for a flagged sample without one) in its hover text; the value cell is as wide as the words (`cards::implausible_room`, added to the cell's room like an age). Its 15-minute range is not shown beside it: Min and Max read dashes while the latest reading is implausible, with the same line and "The range counts valid readings only" in the hover text, since the valid readings before it would read as the range it lies in (it read "0.0 % - 100.0 %" beside 163.9 %). It is in no statistic, sparkline or gauge (BC-560). The service clamps overlapping process sums of one GPU engine to 100 % (item 433), so that case reads 100 %, not implausible.
-- The programs that hold GPU memory (item 434, `gpu.proc.first.*` and `gpu.proc.second.*` on a GPU's rows) are named by program: "Largest GPU memory user: ollama.exe", "Second GPU memory user: chrome.exe", the image name that the window looks up by process ID as the signed-in user (`Local::image_names`, `gpu_users::names_of` over `perfy_win::nt::process_image_name`: `NtQuerySystemInformation` class 88, no handle opened, each path cut to its file name at once; item 508, where a snapshot of every process and thread was read before) for at most 8 of the IDs the series hold, when they change and at most every 10 s, never faster than every 2 s (`gpu_users`). The System process (ID 4, no image file) is named "System" without a lookup, and an ID that is not a multiple of 4 is not looked up, since Windows would answer it with the process whose ID differs in the two low bits (BC-3340). "process 2328" when the name cannot be read (the program ended, an ID that names no process, an unsupported Windows build; the hover text gives the ID and the reason). The names stay in the window: the hardware report keeps per-program series out (`cli::hwreadings`). A row of names or IDs has no 15-minute cells, not dashes. When the programs listed hold less than half of the GPU's VRAM in use and leave at least 1 GiB unexplained, one note follows them: "The programs listed hold 185 MiB of the 23.5 GiB in use; the rest belongs to other or shared programs, or to WSL or a virtual machine using the GPU." (`cards::gpu_users_note`, accessible name "<GPU>: GPU memory users note"). It does not name a remainder: per-process dedicated usage counts memory that processes share once for each of them (BC-3243), so the rest cannot be computed from it. The label "Unattributed VRAM" of the series `gpu.vram.unattributed`, which is being withdrawn, stays in `model.rs` until the catalogue loses it (`every_catalogue_metric_has_a_label`).
+- The programs that hold GPU memory (item 434, `gpu.proc.first.*` and `gpu.proc.second.*` on a GPU's rows) are named by
+  program: "Largest GPU memory user: ollama.exe", "Second GPU memory user: chrome.exe", the image name that the window
+  looks up by process ID as the signed-in user (`Local::image_names`, `gpu_users::names_of` over
+  `perfy_win::nt::process_image_name`: `NtQuerySystemInformation` class 88, no handle opened, each path cut to its file
+  name at once; item 508, where a snapshot of every process and thread was read before) for at most 8 of the IDs the
+  series hold, when they change and at most every 10 s, never faster than every 2 s (`gpu_users`). The System process
+  (ID 4, no image file) is named "System" without a lookup, and an ID that is not a multiple of 4 is not looked up,
+  since Windows would answer it with the process whose ID differs in the two low bits (BC-3340). "process 2328" when the
+  name cannot be read (the program ended, an ID that names no process, an unsupported Windows build; the hover text
+  gives the ID and the reason). The names stay in the window: the hardware report keeps per-program series out
+  (`cli::hwreadings`). A row of names or IDs has no 15-minute cells, not dashes. When the programs listed hold less than
+  half of the GPU's VRAM in use and leave at least 1 GiB unexplained, one note follows them: "The programs listed hold
+  185 MiB of the 23.5 GiB in use; the rest belongs to other or shared programs, or to WSL or a virtual machine using the
+  GPU." (`cards::gpu_users_note`, accessible name "<GPU>: GPU memory users note"). It does not name a remainder:
+  per-process dedicated usage counts memory that processes share once for each of them (BC-3243), so the rest cannot be
+  computed from it.
 - The Processes card (the last of Now) ends with "Open Task Manager" (NOW-TASK-MANAGER, #157): Windows Task
   Manager, which lists every process, from System32 of the Windows folder the system names, as the window's
   user (its manifest asks for `asInvoker`) and with nothing inherited (`Local::open_task_manager`,
@@ -518,7 +572,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   given fewer columns); card `i` goes to
   column `i % n`, by its place in that order and never by the heights, so that no card moves to another column when
   a value changes its height; each column stacks its cards, each as high as its content, with the item spacing
-  between them, so that no gap opens beside a short card. Each frame is a node `Card: <title>`. The GPU and storage
+  between them, so that no gap opens beside a short card. Under the columns, at the page's width, follow "AI
+  inference" (while the live workload is AI), "Board, fans and cooler" and "Processes". Each frame is a node
+  `Card: <title>`. The GPU and storage
   tables give the 15-minute minimum and maximum as one range column in the weak colour, "67.0 % - 75.0 %", headed
   by its span ("15 min", or "since 08:05:12" while the rings hold less, LD-03) with "The lowest and highest values
   of the last 15 minutes" in the heading's hover text; each value keeps its node (`<caption>: Min (15 min)`,
@@ -539,8 +595,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   left to the card's one line (PA-02 generalised, `cards::left_to_line`; only where the card has a line for that
   source): "Board temperatures, voltages and fans: not read while PawnIO is off" in weak text, no fan table, no
   "Unidentified inputs" heading and no board note; a source in a passing state keeps its rows. When a source comes
-  back to Ok after a safety stop, a weak line "PawnIO is back: Perfy reads it again." stands on Now and on Sensors &
-  coverage for 5 minutes (`Model::recently_back`).
+  back to Ok after a safety stop, a weak line "PawnIO is back: Perfy reads it again." stands on Now and on About's
+  Sources card for 5 minutes (`Model::recently_back`).
 - Power (estimated) tile, the seventh and last tile of the summary strip, after Network (POWER-TILE, DEC-144,
   [sensors.md](sensors.md) §17; it replaces the card that stood under the tiles). Set, the headline is the estimated
   wall power in the window's number style ("481 W"), the mean of the last 5 s of the ring (DEC-145,
@@ -548,7 +604,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   ("CPU 120 W", "Graphics 280 W", "Rest of PC 60 W", then "PSU loss 27 W", the supply's loss, so that the lines sum to the headline: LC-11; several cards read "2 cards 280 W"; an integrated GPU is never
   counted) and today's energy ("Today 3.21 kWh, about 0.99 EUR" with a price set, "Today 3 Wh, less than 0.01 EUR"
   for a cost that rounds to nothing, LE-19, as in Sessions & events; "Today: loading" until the store
-  has answered, "Today: not available" on an error), over the 5-minute chart of the estimate (the tile's background). While the window waits for current data after a connection (`Model::waiting_for_data`) the headline and each part read a dash and the tile keeps its lines, the session line reads a dash for a value not yet sent and the Advice count of the new connection's answer shows (LC-15). The
+  has answered, "Today: not available" on an error, "Today: no estimate" when the day's columns give none; the figure
+  ends with "(approximate: ...)" when the answer is approximate), over the 5-minute chart of the estimate (the tile's
+  background). While the window waits for current data after a connection (`Model::waiting_for_data`) the headline and
+  each part read a dash and the tile keeps its lines, the session line reads a dash for a value not yet sent and the
+  Advice count of the new connection's answer shows (LC-15). The
   ring takes each tick's CPU power by the live value's rule (PPT while it is held, 2.5 periods, else the package
   power; N6 F4), so the ring and the headline agree. The hover text starts "Wall power, estimated: the mean of the
   last 5 s.", then the DC split with the allowance by load ("idle" at 40 W, "light load" between, "under load" at
@@ -575,7 +635,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   click opens Settings while no power supply is set, Measurements otherwise (accessible names "Open Settings, Power
   supply" and "Open Measurements, Estimated wall power (whole PC)", the chart's title, BC-2965), scrolled to its
   estimated wall power chart, which the click adds after the charts when the page has none and room (DEC-214,
-  `App::open_power_chart`). Today's energy is derived in the window from `QuerySeriesMeans` of the CPU and graphics card power
+  `App::open_power_chart`). Today's energy is derived in the window from the column means
+  (`DataSource::query_series_means`) of the CPU and graphics card power
   over the local day so far (120 s columns, asked again when the columns or the inputs change, and only with a power
   supply set). The strip keeps its shape rules: seven tiles of equal width in one row from 1 400 points of content
   (DEC-177 (2); 1 000 before), below it two rows of four and three; the tiles of a row have one height and no
@@ -583,10 +644,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `pages::now::power_tile`; tests: `ui_power`, `ui_tiles`.
 - KPI tiles with a 5-minute chart as their background (live data through `Subscribe`; DEC-250; DEC-177 (2): the
   title in the medium weight and the weak colour, the number in the semibold weight from the look's title size, 26
-  points, down to 22, 19, 16 and 14 where it does not fit): CPU total and per-CCD load
-  (CCD0 V-Cache vs CCD1), effective clocks, temperature, package power; GPU load, temperatures, power, VRAM of 16 GB;
-  RAM used, available and commit; per-drive throughput, active time and latency; network; fans
-  and coolant. A tile's usage bar (4 points; Memory, GPU VRAM) spans the tile's inner width (the frame's width minus
+  points, down to 22, 19, 16 and 14 where it does not fit): CPU (load, the load of each core group, the highest
+  effective clock, Tctl); GPU (load, hotspot temperature with its 15-minute maximum, board power, VRAM in use); Memory
+  (in use, commit, installed); Frames
+  (rate, 99th percentile frame time); Storage (the followed drive and the sums over all drives); Network; Power (above).
+  Fans and coolant are on the cards, not on a tile. A tile's usage bar (4 points; Memory, GPU VRAM) spans the tile's
+  inner width (the frame's width minus
   its padding), at every tile width including the wrapped layout, and keeps that width and height while values change
   (TILE-SPARK-WIDTH). A value of a tile that is not current (an input with no sample for more than 2.5 periods, or
   estimated) is drawn in the tile's weak grey with the age of its oldest stale input, as on the cards (UIR-07, item
@@ -615,8 +678,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   (`the_chart_keeps_every_text_readable`). It covers exactly the last 5
   minutes (`tile::CHART_SPAN_US`, TILE-SPAN; decided 2026-10-15), 300 one-second samples across the tile's width,
   the newest at the right edge, and nothing older is drawn or counted in the scale; the live ring stays 15 minutes for
-  the cards' minimum and maximum, Measurements' live tail and the tile's statistics. A gap breaks the area: more
-  than 2.5 times the usual spacing between samples (the median), a reset, or values that are not usable. It has no
+  the cards' minimum and maximum, Measurements' live tail and the tile's statistics. A gap of more than 2.5 times the
+  usual spacing between samples (the median) breaks the area. A sample without a usable value (none, or an implausible
+  one) is not kept in the ring, so it breaks the area only when the hole it leaves is that long: a single one does not
+  (`widgets::tile` `a_gap_breaks_the_area`). It has no
   mid-scale line, no "15 min" or "now" label, no hover text, and no scale label other than the top of the tiles
   without a known maximum (TILE-TOP, below). The fill is the text
   colour at 25 % opacity (the warning and error colours at 22 % where a limit applies, from 80 % and 95 % of it, half
@@ -688,7 +753,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Frames tile without frames (M5.313): "No capture", the reason ("No game in the foreground" while PresentMon runs:
   a game in the background is not captured; "Frame timing is not installed" while PresentMon reports `NotPresent`,
   T4-UI; otherwise the source's state) and, when the 15-minute ring holds one,
-  "Last capture ended HH:mm:ss". The 15-minute frame-rate sparkline stays drawn (286): switching to Perfy
+  "Last capture ended HH:mm:ss". The tile's frame-rate chart of the last 5 minutes stays drawn (286): switching to Perfy
   ends the game's capture, and that is when its graph is looked at.
 - Frame timing card without a capture since the connection (BC-480, LA-03): one weak line, "Frame rate and frame
   times: no capture running: a capture starts when a game is in the foreground", without the frame rows.
@@ -728,12 +793,13 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   ("Tctl, Ryzen Master SDK" and "Tctl, Board sensors (PawnIO)", also in Measurements). The names are one table,
   `perfy_model::source_names`, which Explain's missing-source lines, written by the service, read too (item 546).
 - The entity blocks of the GPU and Storage cards share their name and value column widths (LA-21): each block's
-  heading row reserves the card's widest name and value of the previous frame, so the values line up. The "Min" and
-  "Max" headings stay short, their period in the hover text (LUI-52).
+  heading row reserves the card's widest name and value of the previous frame, so the values line up. The range column's
+  heading stays short, what it holds in its hover text (LUI-52).
 - Storage tile (M5.314, TILE-CHART): the active time of the followed drive, named on the next line ("Active time ·
   <model> (<medium>)", accessible name "Drive"), then "All drives: read …, write …", the sums over every drive. The
   followed drive is the one with the highest mean active time over the 15-minute ring (ties: the busiest now), kept
-  until another drive's mean is at least 25 % higher or the drive is gone (TILE-DRIVE, `Model::followed_disk`, reset by
+  until another drive's mean is more than 25 % higher or the drive has no current value (TILE-DRIVE,
+  `Model::followed_disk`, reset by
   a new connection), so the chart is one drive's history and does not change drive with the busiest of the moment; the GPU tile follows
   its primary GPU the same way (`primary_gpu`). The drive letter is not in the catalogue or the inventory yet.
 - Storage tile and disk card for SSDs (NVME-TILE, DEC-182): Windows counts a drive as active while one request is
@@ -849,9 +915,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the window (`pages/timeline/cache.rs`):
   answers kept by key, the range as the service accepts it (`timeline::service_range`), the resolution and the
   workload filter, for Bottlenecks and Measurements' lanes item (item 298, whose legend gives the limiter shares of
-  "What limited my machine?" since item 299; Measurements reads the runs through `HistoryState::timeline_runs`). A
-  key answered on the current connection or in
-  flight is not asked again, whichever page needs it; a request the session replaced unsent with a newer Timeline
+  "What limited my machine?" since item 299; Measurements reads the runs through `HistoryState::timeline_runs`). A key
+  answered on the current connection or in flight is not asked again, whichever page needs it (except once more for an
+  end not stored yet, §3.3, item 618); a request the session replaced unsent with a newer Timeline
   request (item 289, BC-2963) is forgotten and asked again by the next page that needs its key; "Refresh" or F5 on
   either page and a new connection make every answer stale, asked again as a page needs it and readable until its
   new answer arrives; an error is an answer, not asked again until stale (BC-91); at most 16 keys are kept, the least
@@ -1020,8 +1086,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     window timeline" (`prefs::SeriesRef::context_lanes`), which no series has, so an earlier version drops it without
     a note. The list is written with `layout = 2` (`prefs::LAYOUT_LANES`); a list stored without it (by an earlier
     version) that equals that version's Overview, the Overview without the lanes item, gets the item once at its top
-    (`HistoryState::offer_lanes`, settled at every pass of `App::poll` whatever the page shown, compared once
-    `Model::not_collected` can judge, LE-11); while the offer waits, the list is saved without `layout`, so that the
+    (`HistoryState::offer_lanes`, settled at every pass of `App::poll` whatever the page shown: an equal list gets the
+    item at once, and a list that differs ends the offer only once `Model::not_collected` can judge, LE-11); while the
+    offer waits, the list is saved without `layout`, so that the
     next session offers the item again (BC-2971); any other list stays as it is, and so does a list from which the
     item was removed.
   - Data: the Timeline runs of the range both pages share, from the window's Timeline cache (item 297, see the time
@@ -1038,8 +1105,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     stays visible; BC-175), else the fill that covers most of it, or none when the time without a run covers more, so
     a lane draws at most one rectangle per point (`context::by_column`: columns from the epoch, kept while the answer
     and the column width stay; 4 096 runs of 5 s at 6 h were 4 096 rectangles per lane, each widened to a point, 2.8
-    ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Waiting for the
-    Perfy service" or "Not available: <cause>" (node "Measurements Bottlenecks lanes: state").
+    ms of a 7-ms frame). Without an answer the item's place reads "Loading", "Connecting to the service", "Not
+    connected: Measurements needs the service" or "Not available: <cause>" (node "Measurements Bottlenecks lanes:
+    state").
   - Time column (SD7): the lanes' plot starts and ends where every chart's plot does (`TimeColumn::plot_x`), and the
     lane names stand whole in the left gutter (below). The plot is one node, "Measurements Bottlenecks lanes", valued
     by the second under the cursor ("13:41:07: Gaming · Limited by: CPU (all cores), high confidence (80 %)").
@@ -1117,7 +1185,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     draw and tessellation): the Overview at 6 h over 1 s data with 4 096 runs in the lanes, in the review's window of
     3 840 x 2 054 pixels at 150 %, the median of 100 frames over three runs on an idle PC: 3.7 ms per frame without
     the lanes, 3.9 ms with them, 4.1 ms with the pointer over them (whole page: 5.2 and 5.7 ms). The lanes add 0.2 to
-    0.4 ms. The Overview's own cost against 4 ms per frame is a separate performance item. The test reports these
+    0.4 ms (measured 2026-11-17). The Overview's own cost against 4 ms per frame is a separate performance item. The
+    test reports these
     times and fails only on a hang (a frame over 1 s). A range change sends one QuerySeries per chart of series (7 on
     the fixture's Overview), one QuerySeriesMeans for the page's gaps and one Timeline: 9 requests.
   Tests: `ui_history_lanes` (both themes; 640, 1 280 and 2 400 points; the legend's shape as its shares change,
@@ -1193,8 +1262,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   service of protocol 3 to 5 the window asks `QuerySeriesMeans` and adds "approximate: restart the computer to
   finish the Perfy upgrade" to an energy from minute or hour columns, on Measurements, Now and Sessions. The series charts and their
   queries are untouched.
-- A chart of PPT, TDC, EDC, Tctl or Intel's package temperature also draws the limit of the same entity (PPT, TDC
-  and EDC limits; the HTC limit for Tctl, TjMax for the package temperature, CP2-11) as a dashed line in the
+- A chart of PPT, TDC, EDC, Tctl, Intel's package temperature or the package power also draws the limit of the same
+  entity (PPT, TDC and EDC limits; the HTC limit for Tctl, TjMax for the package temperature, CP2-11; Intel's PL1 and
+  PL2 for the package power) as a dashed line in the
   neutral weak-text colour, with its own legend row (UIR-22).
 - Min-max bands (`chart::envelope_lines`): where a column holds several samples, a series draws its columns' range as
   a band in its colour at 25 % opacity, in parts that end and start where its line does, at the gaps of the series
@@ -1212,9 +1282,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   in a chart of reads and writes each drive or adapter takes its own colour, reads and receives solid and writes and
   sends dashed (PA-09: a dotted line at one sample a second read as scattered dots). The line or legend row
   under the pointer draws its series at 2.5 points and the others at 40 % opacity.
-- Legend table (UIR-14, PA-09): beside or under its chart, as high as its rows up to eight, then scrolling; the
-  entities with a non-zero value in the range come first (an active drive before the idle ones), each entity's rows
-  together.
+- Legend table (UIR-14, PA-09): beside or under its chart, as high as its rows up to eight, then scrolling; the entities
+  with a non-zero value in the range come first (an active drive before the idle ones), all the rows of such an entity
+  with them, and each of the two groups keeps the chart's order of series.
 - Gap lines (UIR-02, UIR-28, PA-10): "Gaps in range: 1 no data (13 min 30 s), 1 sleep (10 s)", per cause over the
   page range. The page's line is the status line's gaps cell ("Measurements gaps"): the collector's own gaps over the
   page range (item 296, `navigator::page_gaps`, `gaps::collector_lacking`), whatever the charts shown. With each round
@@ -1222,8 +1292,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   Load, the memory in use and the collector's own working set, read by three providers whenever the collector
   records) over the round's range in its columns (one `QuerySeriesMeans`, `navigator::request_page`); the line counts
   where all of them with a sample in the answer lack data, each piece by the most specific cause they report for it
-  (a sleep, a stop of recording, a full disk or a clock change leaves every one of them without data), and the time
-  from the start of the range to their first sample. A hole of one of them alone, a provider that failed for a
+  (a sleep, a stop of recording, a full disk or a clock change leaves every one of them without data), and the time from
+  the start of the range to their first sample. With no sample of any of them in the range, it counts the gaps they all
+  report, else the whole range as no data. A hole of one of them alone, a provider that failed for a
   while, is not the page's, whatever its cause, and a witness without a sample in the answer is left out (BC-2974: a
   hole of the Load alone was the status line's "no data", and every chart's line, which counts the page's gaps,
   equalled it and was left out; then a gap of the collector's causes from any witness was the page's, and as the
@@ -1329,8 +1400,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   or, when that column holds no sample, the nearest column's with one within one sample period (LE-12, BC-2670: a
   query asks one column per physical pixel, so a 1 s series leaves empty columns between its samples); the period is
   the median distance between neighbouring columns with samples, at most 64 columns, or at most the source's own
-  period for the sources that sample less often than once a second (N4-UI-05: NVMe every 30 s, drive fill every 60
-  s, SATA SMART every 10 min); "no data" is shown inside a gap or farther from any sample. The CPU heat strip's hover
+  period for the sources that sample less often than once a second (N4-UI-05: battery and thermal zones every 5 s, NVMe
+  every 30 s, drive fill every 60 s, SATA SMART every 10 min); "no data" is shown inside a gap or farther from any
+  sample. The CPU heat strip's hover
   reads its cells the same way. Tests:
   `ui_timeline`
   `show_in_measurements_keeps_the_shared_range_with_the_cursor_on_the_second_in_both_themes`,
@@ -1339,8 +1411,9 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `what_limited_this_and_the_shares_keep_to_the_last_31_days_of_a_longer_range_in_both_themes` (SD9: the button
   disabled with its reason before the last 31 days of a 40-day range, opening Bottlenecks within them),
   `ui_history_chart` `a_cursor_set_on_a_chart_stays_drawn_and_filled_when_the_pointer_leaves_in_both_themes`.
-- Chart header (UIR-30, `pages/history/compose.rs`): the title ("CPU load", "CPU temperatures", "GPU temperatures",
-  "Frame rate", "Memory", "Disk throughput", "Network"; a user chart takes its first quantity's name), the size S, M
+- Chart header (UIR-30, `pages/history/compose.rs`): the title (the view's or the stored one; else the default chart's
+  name, "CPU load", "CPU temperatures", "Thermal zones", "GPU temperatures", "Frame rate", "Memory", "Disk throughput"
+  or "Network", when all the chart's values belong to it; else its first quantity's name), the size S, M
   or L (120, 170 or 260 points), "Remove chart n", and a menu with rename, duplicate, show all sources (or one per
   quantity), collapse to the title and a cursor row, and move up or down. On a CPU chart, "Per core" shows one
   small chart per core instead (4 per row, 60 points high, 0-100 %, both SMT siblings, linked time axis and cursor;
@@ -1375,7 +1448,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `ui_history` `a_two_unit_chart_keys_its_axes_in_both_themes_and_the_narrowest_window`.
 - Value marks (UIR-D13, item 291, `axis::y_formatter`, `axis::right_formatter`): each mark carries its unit after a
   no-break space, and the marks of one axis share one number of decimals, the fewest that write its step
-  (`axis::step_decimals`), at most the decimals of the axis's unit (`format::display_scale`) and at least two: "0.00"
+  (`axis::step_decimals`), at most the decimals of the axis's unit (`format::display_scale`), or two where the unit has
+  fewer: "0.00"
   to "1.00" by 0.25, "0.0" to "1.0" by 0.5, "70.0 °C" and "72.5 °C" by 2.5 °C, "70 °C" by 5 °C, "1.100 V" and
   "1.105 V" by 0.005 V. Before, a whole mark had none and the others the unit's: the score axis read "1", "0.50"
   and "0"; then the marks had two decimals at most, and a voltage over 13 mV on a 160-point chart read "1.10 V",
@@ -1475,31 +1549,32 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   chart's entry (DEC-214), listed while the catalogue is known, which "Add n series" adds as a chart of its own after
   the others, whatever the target, and counts as one; the list starts with a "Bottlenecks" section holding the lanes
   item's entry (item 298), added at the top of the page and counted as one; a selection that would pass the page's
-  10 items is refused with the reason.
+  10 charts is refused with the reason (the lanes item is no chart of that limit).
 - A chart none of whose series has a sample in the range counts one "no data" gap over the whole range and draws a
   0-based axis (BC-481, LA-02).
 
 ### 3.3 Bottlenecks + Explain (M6b)
 
-- Lanes from top to bottom: workload lane; dominant-limiter band (fixed colour per resource; IDLE grey, UNCONSTRAINED
-  light, CAPPED hatched); one heat lane of S̃ per resource with episode outlines and tag markers; change-event markers
-  and annotations. The time axis above them takes the marks of Measurements' charts (`history::time_ticks`); each
-  label starts 2 points after its mark, stays within the plot, and is left out where it would come within 6 points of
-  the label before it (item 295, BC-2967; before, a label near the end was drawn before its mark, over its neighbour).
-- Confidence is drawn as opacity; Low is hatched.
+- Lanes from top to bottom: workload lane; dominant-limiter band (fixed colour per resource family; IDLE faint,
+  UNCONSTRAINED light, CAPPED hatched); the AI phase lane while there is one; with "Details" on, one lane per resource
+  (dominant or on, with episode outlines), the score heat lanes, the tag lanes and the Events lane (change-event and
+  annotation markers); the Not recorded lane last. The time axis above them takes the marks of Measurements' charts
+  (`history::time_ticks`); each label starts 2 points after its mark, stays within the plot, and is left out where it
+  would come within 6 points of the label before it (item 295, BC-2967; before, a label near the end was drawn before
+  its mark, over its neighbour).
+- Confidence is drawn as opacity while "Shade by confidence" is on (off by default); no hatch marks a low confidence.
 - Time-share summary for the visible period; a click on a segment explains it in the Explain panel, with an "Open
   in Sessions & events" link (DEC-139).
-- Explain side panel for the hovered second or the selected episode: per-resource S̃ bars; each contributing signal
-  with value, threshold and provenance tag; the rule path; the confidence breakdown; missing sources, each named as
-  About, Sources names its row (item 546), with their `Unavailable` reason, or with what their samples carried when
-  none had a usable value over the 300 s up to the second, and where About, Sources shows the source's state (item
-  116), or Components for the hardware sensors service while it is not installed (item 546). Beyond the raw
-  retention: the label, episode
-  and session only ([analytics.md](analytics.md)
+- Explain side panel for the selected second (a click, Enter, or a Left, Right or Shift step): per-resource S̃ bars;
+  each contributing signal with value, threshold and provenance tag; the rule path; the confidence breakdown; missing
+  sources, each named as About, Sources names its row (item 546), with their `Unavailable` reason, or with what their
+  samples carried when none had a usable value over the 300 s up to the second, and where About, Sources shows the
+  source's state (item 116), or Components for the hardware sensors service while it is not installed (item 546). Beyond
+  the raw retention: the label, episode and session only ([analytics.md](analytics.md)
   §12). The raw retention is the service's history size (1, 7 or 30 days, or forever; [storage.md](storage.md)
   "History size", item 87), read from its settings (`timeline::raw_days`, `raw_cutoff`: the start of the UTC day
-  that many days before today's, as the store's daily job counts; the default choice's 30 days before the settings
-  arrive or from a service without them). A second before the cutoff is not asked, and it, or one the collector
+  that many days before today's, as the store's daily job counts; a service without settings has the default choice's 30
+  days). A second before the cutoff is not asked, and it, or one the collector
   holds no raw data for, reads "Second-by-second detail is kept 7 days (History and recording, in Settings): this
   second is explained from its label, episode and session." ("No second-by-second detail is stored for this second:
   ..." with raw data kept forever; item 281, BC-2959). Explain takes the default 30 days only from a service without
@@ -1529,8 +1604,19 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   The note follows the range both pages show (§3.2), so that "All" stands for its year until Measurements has
   narrowed it to where the data is. The runs come from the window's Timeline cache (§3.2): a key answered already,
   by this page or by Measurements' lanes item, is drawn without a request; the answer of another key stays drawn,
-  "Updating", until the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131, TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline` `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline` `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes; on, also the resource lanes, the score lanes (item 283), the tag lanes and Events); lanes for workload (neutral, the
-  name in the bar), limiter (by resource family, see below), each resource with an ON second (the reply carries ON and dominant, not S̃: solid
+  "Updating", until the new one arrives. A workload filter, shading by confidence and "Details" (DEC-131,
+  TIMELINE-TOGGLES: a toggle button first in the Workload row, "Details: off" or "Details: on", a button with a toggled
+  state for AccessKit, followed by a small gap; DETAILS-TOGGLE: on, it is drawn in the selection style (filled with the
+  selection colour, as the selected range button is), off, as a framed button with the inactive fill, strong text in
+  both, at least 4.5:1 on the fill in both themes (`details_look`; tests `timeline`
+  `the_details_toggle_differs_on_and_off_and_keeps_its_contrast`, `ui_timeline`
+  `the_details_toggle_is_filled_when_on_and_framed_when_off_in_both_themes`); "Shade by confidence" is the row's check
+  box; both off by default, each kept in ui.toml `[timeline]` as `details = true` and `shade = true`, an absent key
+  meaning off, so an older file opens with both off; details off, only the Workload, Limited by and Not recorded lanes,
+  and the AI phase lane while there is one; on, also the resource lanes, the score lanes (item 283), the tag lanes and
+  Events); lanes for workload (one colour per workload, see below, the name in the bar), limiter (by resource family,
+  see below), resources (one lane per device that was the dominant limiter, on or in an episode, and one empty lane for
+  each other resource kind; the reply carries ON and dominant, not S̃: solid
   dominant, light on; its name's hover text gives the full name and the code, never an identifier: "Network Wi-Fi
   (NET): ...", "GPU <card name> (GPU 1002:<device id>): ...", DEC-218), one lane per tag named in words, events and unrecorded seconds, with a legend; a click or
   Enter explains one second (a worded summary, then the reply's text lines collapsed, in local time; one Explain
@@ -1576,7 +1662,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     actions are their hover texts.
   - "Explain workload" ("Workload: Compiling"; "No workload" while idle or without a workload, as Now's limiter
     line, item 458), "Explain verdict" ("Limited by: GPU <card name>, high confidence (86 %)", "Capped by vsync, ...",
-    "Not limited, ...", "Not limited (idle), ..."; the resources also on in its hover text), "Explain tags" ("Tags:
+    "Not limited, ...", "Not limited (idle), ..."; while the verdict is still the run's, the resources also on in its
+    hover text; with the second's record, they are the Saturation rows marked "on"), "Explain tags" ("Tags:
     ...", when the run has tags) and "Explain reason" ("Reason: tie broken by priority", only when a limited
     second's reason is not the highest score).
   - The second's own record (item 282, EXPLAIN-SCORES, `timeline/scores.rs`): explaining a second also asks the
@@ -1615,17 +1702,17 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     without devices of the kind leaves them all in) has no row and is not in the fold below, unless it is the
     second's limiter, which the verdict names; such a GPU is not taken as discrete. CPU (all cores), CPU (single
     thread), memory and each
-    discrete GPU and its VRAM always have a row; memory bandwidth only while on; any other resource (commit, disks,
-    adapters, an integrated GPU) while on or at 0.4 and above. Rows are sorted by score, highest first; equal scores
-    (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU (single thread), memory, each GPU and its
-    VRAM, then the others); each row's egui id is its resource's entity, not its place (BC-2955). Under them the
-    fold "Not saturated (4)" (item 302, EXPLAIN-FOOTER; it was a line "Off: ..."), collapsed by default, with the
-    resources that have a score and no row (not saturated and below 0.4) inside, one node "Explain not saturated"
-    valued "Commit charge, Memory bandwidth, Disk, Network"; its header is the AccessKit button "Not saturated (4)"
-    with its expanded state, its hover text "The resources not saturated this second, below 0.4 and without a row;
-    the CPU, memory and a discrete GPU always have a row." (the fold is not every resource not saturated, item 318)
-    (past the raw retention "The resources whose minute mean is below 0.4: they have no row.", no role being read),
-    and it keeps its own id, so that it stays open or closed from one second to the next whatever its count. A
+    discrete GPU and its VRAM always have a row; memory bandwidth only while on (from the minute means, at 0.4 and
+    above); any other resource (commit, disks, adapters, an integrated GPU) while on or at 0.4 and above. Rows are
+    sorted by score, highest first; equal scores (at the stored 0.001) keep the catalogue order (CPU (all cores), CPU
+    (single thread), memory, each GPU and its VRAM, then the others); each row's egui id is its resource's entity, not
+    its place (BC-2955). Under them the fold "Not saturated (4)" (item 302, EXPLAIN-FOOTER; it was a line "Off: ..."),
+    collapsed by default, with the resources that have a score and no row (not saturated and below 0.4) inside, one node
+    "Explain not saturated" valued "Commit charge, Memory bandwidth, Disk, Network"; its header is the AccessKit button
+    "Not saturated (4)" with its expanded state, its hover text "The resources not saturated this second, below 0.4 and
+    without a row; the CPU, memory and a discrete GPU always have a row." (the fold is not every resource not saturated,
+    item 318) (past the raw retention "The resources whose minute mean is below 0.4: they have no row.", no role being
+    read), and it keeps its own id, so that it stays open or closed from one second to the next whatever its count. A
     resource without a score this second (a drive not connected now, a source not read) is not listed: the line "No
     data: ..." that listed them is gone. An idle or unlabelled second stores no score
     and has no block. While the next second's record is pending, the previous rows stay, faint. Past the raw
@@ -1645,8 +1732,8 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   - One "how long" row, a weak name in a label column and its value: the limiter's episode when one covers the
     second ("GPU episode" and "Explain episode", its span and length; the episode's own confidence, "sustained" (60 s
     or more), workload and tags, then "Same label:" with the run's span and "Labelled:" in its hover text; the
-    episode of a limited second is its limiter's, none without one, and another second takes the latest episode to
-    start, `timeline::episode_at`, BC-2958), else the run's span under its state's name ("Capped", "Idle", "Not
+    episode of a limited second is its limiter's, none without one, and a second that is not limited has none,
+    `timeline::limiter_episode_at`, BC-2958), else the run's span under its state's name ("Capped", "Idle", "Not
     limited", "Limited"; "Explain span"). The programs, "Explain top processes" ("Top processes by GPU use:
     game.exe 91 %"), stand under the row they come from: the episode's, else the session's.
   - "Session" ("Explain session": "Gaming, 11:05:00–11:42:59 (38 min 00 s)"; the limiter shares, and its programs
@@ -1678,11 +1765,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
     `the_trace_key_names_the_tags_the_code_writes`, `a_trace_holds_what_its_key_explains`; `ui_timeline`
     `the_opened_trace_has_the_key_of_its_notation_above_it_in_both_themes`), then the classifier's
     trace in local time (beside the lanes it scrolls in the
-    height they leave; under them its box takes the page's view height, LE-17; a network adapter is named, "Network
-    0 = Wi-Fi", not by its shortened interface GUID; one the window does not name, not in the catalogue or sharing
-    its 8 hex digits with another, reads "(unknown adapter)", DEC-218; any brace followed by 8 hex digits is taken
-    with the hex digits, hyphens and dots after it and its closing brace: `{90d4b67a...}`, `{90d4b67a}`, a whole or
-    cut GUID).
+    height they leave, between 120 and 520 points; under them its box takes the page's view height, LE-17; a network
+    adapter is named, "Network 0 = Wi-Fi", not by its shortened interface GUID; one the window does not name, not in the
+    catalogue or sharing its 8 hex digits with another, reads "(unknown adapter)", DEC-218; any brace followed by 8 hex
+    digits is taken with the hex digits, hyphens and dots after it and its closing brace: `{90d4b67a...}`, `{90d4b67a}`,
+    a whole or cut GUID).
 
   Beside the lanes the panel's content is 338 points wide; under them at least about 540. Notes "N more runs,
   episodes or sessions are not shown" remain when the reply left some out. Tests: `ui_timeline`
@@ -1695,12 +1782,12 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 - Labelled fields (DEC-128), one wording from `glossary::limit_phrase`, `confidence_phrase` and `with_confidence`: a
   hover or block shows one field per line ("17:50:00–17:50:59 (1 min 00 s)", "Workload: Compiling", "Limited by: CPU
   (single thread), high confidence (76 %)", "Tags: ..."); a single-line row (the cursor)
-  joins its fields with " · " ("Compiling · Limited by: CPU (single thread), high confidence (76 %) · 1 min 00 s").
-  States read "Not limited", "Not limited (idle)", "Capped by vsync"; the confidence always follows a comma as
-  "high|medium|low confidence (n %)". The Explain panel has the lines Workload, Limited by and, when it is not the
-  highest score, Reason. A second
-  inside a gap shows one line, "Not recorded: no data from the Perfy service (not running, asleep, recording stopped
-  or without sensors) · span (length)", in the cursor, the hover and Explain (which then shows nothing else); the wire
+  gives the time, then joins its fields with " · " ("17:50:00: Compiling · Limited by: CPU (single thread), high
+  confidence (76 %)"). States read "Not limited", "Not limited (idle)", "Capped by vsync"; the confidence always follows
+  a comma as "high|medium|low confidence (n %)". The Explain panel has the lines Workload, Limited by and, when it is
+  not the highest score, Reason. A second inside a gap shows one line, "Not recorded: no data from the Perfy service
+  (not running, asleep, recording stopped or without sensors) · span (length)", in the cursor, the hover and Explain
+  (which then shows only its heading, the "Measurements" button and that line); the wire
   carries no cause, except that a gap reaching into the current stop of recording reads "Not recorded: recording
   stopped in Settings since <date time>" (#88, §3.9). While a workload filter is on,
   that time is the filter's: the lane is "Filtered out" (neutral, with its own legend entry), the line reads
@@ -1821,16 +1908,16 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   the higher its highest score (in tenths; touching columns of one level are one segment); a column without a finite
   value or under 0.05 is not drawn, a score out of 0-1 is clamped. A lane is named as the resource's Saturation row
   (item 302, BC-2999: "Disk D: (HDD) score", never the entity key), its full name in the hover text; a device the
-  inventory no longer lists has no lane (BC-2952). The lane's name has the meaning on hover ("saturation score, 0 to
-  1, not a utilisation, the highest of each column; darker is higher"); hovering a lane names the value under the
-  pointer first ("GPU score: 0.97", or "GPU score: highest 0.97 over 13:30:00–13:30:04" for a longer column). The
-  legend adds "Score lanes: Low score, Score 1" while they are drawn. The text equivalent is the lane names and the
-  Explain panel's Saturation rows of the second explained. A failed read says so in one line ("Bottlenecks scores
-  status") and the other lanes stay; the refused range is asked again 2 s later, then after a wait that doubles at
-  each refusal that follows, at most a minute, until an answer; another range is asked at once (BC-91, item 297:
-  before, a range refused while no earlier answer was kept was asked again at each answer, as fast as the service
-  refused it). The gallery's scene `timeline-full-details` shows them. Tests: `timeline::score_lanes::tests`
-  (`a_refused_key_waits_before_it_is_asked_again`,
+  inventory no longer lists has no lane (BC-2952). A resource with no value of 0.05 or more over the range has no lane.
+  The lane's name has the meaning on hover ("saturation score, 0 to 1 (not a utilisation), the highest of each column;
+  darker is higher"); hovering a lane names the value under the pointer first ("GPU score: 0.97", or "GPU score: highest
+  0.97 over 13:30:00–13:30:04" for a longer column). The legend adds "Score lanes: Low score, Score 1" while they are
+  drawn. The text equivalent is the lane names and the Explain panel's Saturation rows of the second explained. A failed
+  read says so in one line ("Bottlenecks scores status") and the other lanes stay; the refused range is asked again 2 s
+  later, then after a wait that doubles at each refusal that follows, at most a minute, until an answer; another range
+  is asked at once (BC-91, item 297: before, a range refused while no earlier answer was kept was asked again at each
+  answer, as fast as the service refused it). The gallery's scene `timeline-full-details` shows them. Tests:
+  `timeline::score_lanes::tests` (`a_refused_key_waits_before_it_is_asked_again`,
   `a_refresh_or_a_new_connection_asks_the_scores_of_the_same_range_again`); `ui_timeline`
   `score_lanes_appear_with_details_on_only_in_both_themes`, `a_score_lane_names_its_value_on_hover`,
   `absurd_or_absent_scores_keep_the_page_rendering`,
@@ -1845,9 +1932,10 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   30 min aggregate the minutes in the UI into bins aligned to the local clock, the same bins on every lane of the
   default set (TL-AGG-ALL; "Per second" keeps the exact runs on all of them). A strip of the limiter lane shows the
   limiter with the most recorded seconds in the bin (ties: the resource order, then idle, not limited, capped),
-  shaded by its share of them; hovering it lists the breakdown one field per line ("Limited by: GPU 62 %, CPU (1 thread) 25 %", "Not limited: 13 %").
-  A strip of the Workload lane shows the workload with the most recorded seconds (ties: the workload filter's order,
-  "No workload" last), shaded by its share; a bin led by "No workload" stays the lane's background; the hover reads
+  shaded by its share of them while "Shade by confidence" is on; hovering it lists the breakdown one field per line
+  ("Limited by: GPU 62 %, CPU (single thread) 25 %", "Not limited: 13 %"). A strip of the Workload lane shows the
+  workload with the most recorded seconds (ties: the workload filter's order, "No workload" last), shaded by its share
+  under the same check box; a bin led by "No workload" stays the lane's background; the hover reads
   "Workload: Gaming 80 %, No workload 20 %". The Not recorded lane (Filtered out under a workload filter) marks a bin
   when more than half of its seconds are not recorded (the bin's length less the seconds its runs record; touching
   bins are one span), and its hover reads "Not recorded: 80 %" ("0 %" on a bin recorded whole, "under 1 %" for a gap
@@ -1862,15 +1950,18 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 
 - Workload sessions → episodes → events. Session summaries: duration, limiter shares, peaks, top processes, fps p50 /
   p1 for games.
-- Events: throttling, temperature thresholds, sensor gaps, service restarts, change events (driver, BIOS, memory
-  speed, BAR, …), stability-watch alerts, annotations and marks.
+- Events: change events (driver, BIOS, memory speed, BAR, …), annotations, runs and marks, sleep and wake,
+  clock steps, a full disk and data set aside; throttling shows in a session's episodes.
 - Implemented (SESSIONS-PAGE, wire v4 `Sessions`, ipc.md §6.3; `pages/sessions.rs`): range "24 h", "7 days" (the
-  default) or "30 days" ending now, or the Advice window an evidence link opened ("Advice window"), a workload filter
-  as the Bottlenecks', Refresh (F5); the side-bar entry is enabled (Ctrl+4). Sessions newest first, each a collapsible
-  one-line heading ("Gaming · 2026-10-03 18:02:00–19:40:59 · 1 h 38 min · Limited by: GPU 62 %", cut with an ellipsis
-  when wider than the page, LV-05); one open at a time,
-  showing labelled fields (Time, States in the DEC-128 words, Limited by, Peak pressure score (the session's highest
-  S̃ per resource), Top CPU time, Frame rate median and 1 % low), the events of its span and its episodes, asked
+  default) or "30 days" ending now, or the range an evidence link opened ("Advice window", or "Bottlenecks selection"
+  from Bottlenecks), a workload filter as the Bottlenecks', Refresh (F5); the side-bar entry is enabled (Ctrl+4).
+  Sessions newest first, each a collapsible
+  one-line heading ("Gaming · 2026-10-03 18:02:00–19:40:59 · 1 h 38 min · Limited by: GPU 62 % of the time", cut with an
+  ellipsis when wider than the page, LV-05); one open at a time,
+  showing labelled fields (Time, States in the DEC-128 words, Limited by, "Came close to the limit:" (each resource
+  whose highest score reached 0.6, "high", or 0.9, "at its limit"), Top CPU time, Frame rate median and 1 % low, and
+  for a Rendering session "Rendered on: graphics card N %, processor N %", DEC-172), the events of its span and its
+  episodes, asked
   when it opens as a `Timeline` per minute over its span (throttling shows as an episode's tags in words: "CPU at
   its temperature limit", "NVMe drive throttling"). Then the events of the range, newest first (changes, annotations,
   runs and marks, sleep and wake, clock steps, a full disk, data set aside), the changes of one second grouped per
@@ -1899,9 +1990,11 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
 
 ### 3.5 Compare (skeleton M5, statistics M7b)
 
-- Pick two windows, or the two sides of a change event; filter by workload and process (same game, same `perfy run`
-  label). Distributions (frame-time CDF, fps p50 / p1, build wall time, temperatures, power) and limiter shares, with
-  bootstrap 95 % confidence intervals over sessions and a "not comparable" warning ([advisor.md](advisor.md) §7).
+- Three modes: "Before / after a change" (the two sides of a change event), "Runs of a label" (`perfy run`) and "Two
+  periods"; each side is 15 min, 1 h, 24 h (the default), 7 days or 30 days, with a workload filter ("Sessions:",
+  except for a label). Per metric (fps median and 1 % low, wall time, CPU time, CPU and GPU temperature, CPU power,
+  unit length) the means with bootstrap 95 % confidence intervals over the units, then the limiter shares and a "not
+  comparable" warning ([advisor.md](advisor.md) §7).
 - A typed start (`yyyy-MM-dd HH:mm`, local time) must fall in the years 2000 to 2199 (UTC), the times the service
   accepts; the page refuses another year in words and disables the button before anything is sent (H3-04, BC-1090).
   A must also start at most 20 years before B ends (`perfy_wire::advice::MAX_COMPARE_SPAN_US`, the service's bound,
@@ -1937,9 +2030,11 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   yet.", BC-2855) stands above it, and "Inventory taken <date>" (or what the page waits for) above both.
 - **Rows** (layout L1, the pattern of the Advice page's rows, DEC-210), one per component in this order: BIOS and
   board, CPU, Memory, GPU, Display, Frame timing, Storage, Network, Battery, Cooling, OS, Other. A row is drawn when its
-  inventory group has facts, it has live values, or its support state is other than None; the Battery row only with
-  the battery facts (`battery.count` above 0, DEC-168) or a state other than Not checked, so a desktop has none. A row
-  is one painted button (`Component: <name>`, expanded or collapsed) of fixed height: the component's icon in a
+  inventory group has facts, it has live values, or its support state is other than None; the Battery row only with the
+  battery facts (`battery.count` above 0 or a `battery.source`, DEC-168) or a state other than Not checked, so a desktop
+  has none. A row
+  is one painted button (`Component: <name>`, expanded or collapsed) whose height follows the number of its lines, not
+  their texts: the component's icon in a
   column of fixed width, its name (semibold), the device in the weak colour (`ui::support`'s device, else the
   display's name or the Windows edition and version; cut, whole in the hover text), the support chip at the right
   before the chevron; under them the key live values (`<name> values`); for a Partial or Not supported component its
@@ -2055,8 +2150,8 @@ differ from Sensors & coverage, which is no longer a page (its technical cards a
   row's hover text).
 - Battery (DEC-168) holds the `battery.*` facts ("Battery 1": name, maker, kind, chemistry, design capacity;
   "Batteries"; the battery error) and no live table (the battery series stay in Measurements' "Power and battery";
-  its charge is the row's key value); it exists only when `battery.count` is a whole number above 0
-  (`sensors::has_battery`). Absent, 0 or unparsable, the battery facts stay in Other. The chassis, the lid and Modern
+  its charge is the row's key value); it exists only when `battery.count` is a whole number above 0 or `battery.source`
+  is not empty (`sensors::has_battery`); otherwise the battery facts stay in Other. The chassis, the lid and Modern
   Standby stay in BIOS and board and OS.
 - Everything is on the wire already: no collector or wire change. The page draws with no connection, no inventory,
   no status, no series, unknown source codes and absurd values.
@@ -2091,15 +2186,17 @@ over per-section summary cards.
   than the 30 days the workload rules read (D-20, item 393; `lookback::WORKLOAD_DAYS`), a second line says how long
   Perfy has recorded, so that an empty list on a new install does not read as a clean bill of health: "Perfy has
   recorded for 3 days so far; workload advice needs more days of use." ("1 day"), under a day "Perfy has recorded
-  for less than a day so far; workload advice needs a few days of use.", and with a history size that keeps fewer
-  days than that "The history size in Settings keeps 1 week; workload advice looks at the last 30 days." The days
+  for less than a day so far; workload advice needs a few days of use.", and with a history size that keeps fewer days
+  than that (also while the recorded span is not known) "The history size in Settings keeps 1 week; workload advice
+  looks at the last 30 days." The days
   are whole days from the store's oldest samples (the service's `HistorySpan`, protocol 8: the oldest raw sample when
   it lies within a day of the oldest minute rollup, which is dated by its UTC day; not the history tier, which holds
-  the System-log events the first read imports from the 30 days before the install, item 633) to the advice's
-  evaluation. The page asks
-  for the span once per connection while its list is empty and the window holds none (Settings asks for it while it
-  is shown; one store-wide read per connection, item 219's review L2); without a span (an older service, an error)
-  the empty list keeps its first line only. The count's hover text says how the list is ordered, the setup checks
+  the System-log events the first read imports from the 30 days before the install, item 633) to the later of the
+  advice's evaluation and the span's own time. The page asks for the span once per connection while its list or its
+  change list is empty, or no workload has data, and the window holds none (Settings asks for it while it
+  is shown; one store-wide read per connection, item 219's review L2); without a span (an older service, an error) the
+  empty list keeps its first line, and the history-size line when that applies. The count's hover text says how the list
+  is ordered, the setup checks
   (unscored) before the workload items at the same cost (T5-03).
 - **Chips** above the list: "Show: All (5) Setup (2) Gaming (2) Across workloads (1)", one per section with an item to
   act on, each with its count (an option row: one Tab stop, Left and Right choose). They filter the list only; no
@@ -2133,14 +2230,16 @@ over per-section summary cards.
   as collapsed lists ("Evidence (3)", named "Evidence of BIOS update (3)"); and last a row of "Decline", "Why?"
   (DEC-157), "Show in Measurements" and "Show sessions" that wraps, with the cost and confidence at its right in the
   weak colour ("Free, confidence high", "Medium cost, confidence high"; no confidence for an item that concludes
-  nothing, T5-07; severity only when Critical; LUI-44), on a line of its own when they do not fit. The setup checks
-  have no links. Accessible names: `<item id> state`, `finding` (closed) or `summary` (open), `cost`, `details`,
-  `action n`, `cause`, `when`, `after`, `missing`, `purchase`, `ceiling`, `notes n`, `evidence n`.
+  nothing, T5-07; severity only when Critical; LUI-44), on a line of its own when they do not fit. "Why?" is there only
+  when Know your PC has a lesson for the rule, and the setup checks have no "Show in Measurements" or "Show sessions".
+  Accessible names are "<title>: <part>" (the parts: `state`, `finding` closed or `summary` open, `cost`, `data period`,
+  `details`, `decline`, `why`, `action n`, `cause`, `when`, `after`, `missing`, `purchase`, `ceiling`, `notes n`,
+  `evidence n`), "Advice item without a title" standing for a blank title; the AutomationIds are "<item id> <part>".
 - **Groups below the list**, collapsed, each "<title> (n)" and absent when empty: "For information" (Watching, and
   an Ok or Insufficient evidence item with steps, a purchase, a ceiling or notes; rows as above), "Early signals"
   (rows whose third line is the data period of their evidence, "Based on 1.0 h of compiling in 4 builds on 2 days,
   2026-10-03 to 2026-10-04"), "All good" (one line per passing check without such content: marker, "<title>:
-  <finding>", named `<id> all good`), "Not enough data" (the same for an Insufficient evidence item without such
+  <finding>", named "<title>: all good"), "Not enough data" (the same for an Insufficient evidence item without such
   content, its missing inputs in the hover text, "Missing inputs: ..."). A Not applicable item is not shown at all
   (DEC-207).
 - **Declined** (251 ADVICE-DECLINE, DEC-208, `pages::advice::decline`): an open row (to act on, for information or
@@ -2148,10 +2247,11 @@ over per-section summary cards.
   the side-bar badge and is one line of the collapsed group "Declined (n)": "Undo", the marker in the weak colour
   (not to act on, BC-480) and the title, the date and what brings the item back by itself (D-18): "VRAM spill:
   declined on 2026-11-15; comes back only when you undo it", "All-core CPU-bound builds: declined on 2026-11-15;
-  comes back by itself if it becomes advice" (named `<id> declined`, the button `<id> undo`).
+  comes back by itself if it becomes advice" (named "<title>: declined", the button "<title>: undo").
   The decline is kept in the window's per-user settings (`ui.toml`, `[advice] declined`, written at once): one string
-  per item, "<UTC date> <fingerprint> <level> <item id>", the id (rule and check) last since it may hold spaces, at
-  most 128. The item returns when undone, or when its finding becomes another one: the fingerprint (FNV-1a over the
+  per item, "<UTC date> <fingerprint> <level> <item id>", the id (rule and check) last since it may hold spaces, at most
+  128, the oldest going first. The item returns when undone, or when its finding becomes another one: the fingerprint
+  (FNV-1a over the
   id, the devices of its inventory evidence, `gpu.1`, `disk.0`, `display.0`, with the identity fields a name,
   model, part number, PCI device, slot locator or folder, and its device lines) differs, or its level is higher;
   changing readings, facts, dates and a lower level keep it declined. The level of a setup check is its severity
@@ -2177,8 +2277,8 @@ over per-section summary cards.
   ("another folder" for PATH folders; "becomes more severe" below Critical, "becomes an alert" while it is none,
   "becomes advice" for a workload item declined before it was advice), the first sentence alone when nothing else
   brings it back. A string that does not parse is dropped (the item shows again) with a settings note; a damaged or
-  missing file declines nothing. `perfy report` and the window's "Save report" read the same settings and list the
-  declined items under "Declined" with their date. Know your PC marks the lessons of the items to act on that are
+  missing file declines nothing. `perfy report` reads the same settings and lists the declined items under "Declined"
+  with their date. Know your PC marks the lessons of the items to act on that are
   not declined.
 - **Changes, annotations and runs** (collapsed, LUI-46) and **Details** (collapsed) close the page. The change list
   names an annotation "Note" or "Change note" (one label, T5-28) and a run's time "took" and "CPU time" (the service
@@ -2231,7 +2331,7 @@ over per-section summary cards.
   Inputs read, to see why" closes the list (an empty list reads "None listed from ... to ..." with that line), Compare's
   runs mode says "2 event rows of the last 30 days could not be read, so a run may be missing here: type its label."
   (joined with the cap's sentence by "and" when both apply, also when a run is listed), and its change mode does not
-  say that no change happened. The Timeline page shows the note among its notes. Sessions & events shows it at the
+  say that no change happened. Bottlenecks shows the note among its notes. Sessions & events shows it at the
   top of the page, and its Events list reads the same count from it: "Events (0 listed, 2 not read)", "No event
   listed in this period" instead of "No event in this period" ("... since Perfy started recording, <date and time>"
   when the store began inside the range, item 623, BC-3528), and the line "... so they are not listed: the note at
@@ -2251,7 +2351,8 @@ over per-section summary cards.
   since a driver install or update renames the adapter at its PCI id ("GPU 1: name Microsoft Basic Display Adapter ->
   <card name>; kind integrated -> discrete; ..."). Indexes whose identity has no event keep their rows by
   index, memory slots are positional, and network adapters stay per index (their identity is an interface GUID). The
-  Sessions and Timeline lists keep one line per key (H6). An adapter's identifier (`net.N.entity`, its interface
+  event lists of Sessions & events and Bottlenecks pair devices the same way (`glossary::event_rows`, H6). An adapter's
+  identifier (`net.N.entity`, its interface
   GUID) is no name: a row leaves its values out, the alias naming the adapter ("Network adapter in inventory slot 5
   added: alias Ethernet"), and says "identifier changed" after the other changes, since a GUID changed at an index is
   another interface there, not a renamed one ("Network adapter in inventory slot 3: alias Wi-Fi -> Wi-Fi 4;
@@ -2317,13 +2418,14 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   CPU 0.31 % of the whole CPU over the last 12 min", the words of the cost card's "Of the whole CPU" column, item
   623, R-B-09, "measured after 30 s of this connection" before that, LE-21: the
   share since the service started divided by an uptime that counts every sleep; an uptime step of more than a minute
-  between two answers starts the measurement again), the database size, the wire v3 `Health` counters (failed
+  between two answers starts the measurement again), the wire v3 `Health` counters (failed
   writes, dropped analytics seconds, refused
-  reports, frame-timing losses, free pages) and the configuration flag (the window's dropped live frames are the
-  Diagnostics card's). Over
+  reports, workload-analysis and frame-capture losses, the free space inside the database), how long the last advice
+  evaluation took, the recorded data set aside by setup, and the configuration flag (the window's dropped live frames
+  are the Diagnostics card's). Over
   protocol 2 the counters give way to the "older service" sentence. Database growth per day and the gaps of the last
   7 days by cause are not shown yet.
-- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), the share of one core (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB, under "Private memory", item 623, R-B-09: "Memory" beside the health card's working set did not say which measure it was). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Updating the stored seconds to the new workload rules: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("in progress" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest is updated within 4 h, once its block of data is closed", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the columns say "15 min", not "last hour". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
+- Perfy's own cost (SELF-COST-CARD, `sensors::own_cost`): a card with the collector's CPU time now, its mean and p95 over the window's 15-minute ring of the stored `self.cpu.time` series (a per-tick delta in seconds, shown in ms of CPU per second of wall time), its share of one logical processor (ms/s over 1000, 13.6 ms/s is 1.4 %) and of the whole CPU (over the logical processors the window knows, 0.04 % on 32), and the private bytes (`self.mem.private`, MiB, under "Private memory", item 623, R-B-09: "Memory" beside the health card's working set did not say which measure it was). The DEC-81 budget ("budget 15 ms/s") stands beside the row, in the warning tone only when the mean is above it. LV-05 (option B): when that row is wider than the card (the narrowest windows), the figures go one per line under "Collector", the budget beside the mean. While the relabel after a classifier upgrade runs (DEC-153, mean of `self.relabel.busy` over the ring at least 0.05 ms/s), a line under the row says how much of it is the relabel and that it stops once the stored seconds follow the current rules (N3R-F09). From a service that publishes the relabel's whole-store progress (RELABEL-PROGRESS, DEC-170: the recent values of `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left`, analytics.md §11.3), the line says instead how far it is, what is left and why it pauses, while anything is pending, paused or not: "Updating the stored seconds to the new workload rules: 62 % of the stored data done, about 40 min left at the recent pace, not counting pauses; up to 49.3 ms/s (mean, 15 min)." The share is whole percent of done over done and pending, at most 99 % while anything is left ("in progress" when it is not known). The time left is running time (pauses are not counted, N125-SR-05), rounded: "less than a minute", to the minute below an hour, to 5 min below a day, then to the hour; "time left not known yet" without an estimate (before 5 min of running time, or without progress). A pause is said in words after it: "paused while a game runs", "paused while a VR app runs", "paused while memory, commit or the store's disk is saturated", "paused while the PC runs on battery", "paused: the store's disk is full"; blocks waiting for a seal are not a pause: "the rest is updated within 4 h, once its block of data is closed", without a time left. The busy time is appended when its mean is at least 0.05 ms/s. The line disappears once nothing is pending (even while the ring still holds busy time); a pending count that is not a reading (no recent value, NaN, an infinity, a negative, beyond 10^10 s) falls back to the busy-time line; an absurd share, pause code or time left counts as not known. Figures are live cells (fixed width); no value, NaN, a negative or a rate beyond 10^6 ms/s is a dash and stays out of the statistics. The window has no history longer than its ring, so the column headings name the span it holds ("Mean, 10 min" in a window just opened, LD-03), at most "15 min". The broker and the agent have no row yet: the service stores process rows only for the busiest processes of each second (no history of a given image, and nothing the window can request), so a row would be a gap most of the time; a note under the card says so. Follow-up: a stored per-image process series for `perfy-broker.exe` and `perfy-agent.exe` (a collector and wire change), then their rows and the total. It replaces the "CPU time per tick" and "Private bytes" rows of the Collector process card, which keeps handles and threads.
 - A source listed as Ok without any series in the catalogue delivers nothing: warning dot and the reason line
   "Listed as working, but Perfy has stored no reading from it." (BC-481, LA-01; item 496). A source that stores
   events and no series (`perfy_model::source_names::EVENT_SOURCES`: the Windows System log, `eventlog`) is exempt:
@@ -2379,7 +2481,7 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   the source and whose "Show in Sources" opens About scrolled to the source's row.
 
 - Version and licence: version and build id, third-party notices and font licences (OFL-1.1, Ubuntu-font-1.0; BSL-1.0 for
-  `clipboard-win` and `error-code`), allow-listed links. The embedded Inter font and Lucide icons (DEC-174) are named
+  `clipboard-win` and `error-code`). The embedded Inter font and Lucide icons (DEC-174) are named
   with their copyright lines, and a "Font licences" button opens their licence texts, compiled into the window from
   `assets/fonts/` (`Font licence paragraph <n>`).
 - Licence (DEC-155, the Appropriate Legal Notices of GPL-3.0 sections 0 and 5(d)): the card states "Copyright (C) 2026
@@ -2495,8 +2597,8 @@ Rules per component:
 | CPU | `cpu.name` | Vendor from `cpu.vendor`, else the name's vendor word (`cpus::name_vendor`); family and model from `cpu.family`, `cpu.model`. Every CPU: `pdh-cpu` (load, clocks), `emi` (`cpu.power.package`; `NotPresent` is a limitation here: no energy meter for this CPU); `nt-proc` (processes and threads: any `proc.*` series or `cpu.thread.max_busy`; `OsBuildNotAllowed` names the Windows build of `os.build`, whose process list Perfy has not checked, PG-02); `emi.unknown_channels` names channels Perfy does not store (unchecked). Facts table (`perfy_analyze::advice::cpus::find`): no row, or a row other than the 9950X3D's (the checked one, cpu-support.md §3.1), is unchecked knowledge. AMD families 17h-1Ah: `rmsdk` (`cpu.ppt`: `source_names::rmsdk_reads`, "Tctl, PPT, TDC, EDC, the HTC limit and voltages", without Tctl while PawnIO gives it, Ok or Degraded with `cpu.tctl` in its catalogue (`Support::tctl_elsewhere`, the one rule of this line and of Now's CPU card, item 623); while its reads fail, a temporary error or the crash loop, the line adds `RMSDK_AMD_CLIENT`, AMD Software's CPU metrics, CPUMetricsServer.exe, as the likely cause, #148, #153), `pawnio` (`cpu.tctl`); CCD temperatures by `zen_thermal::ccd_layout`: a checked layout needs `cpu.temp.ccd`, an unchecked one is a line, no layout (APUs, Zen 1) none. AMD outside 17h-1Ah without a Tctl series: Not supported. Intel: `pawnio` with any of the IntelMSR metrics (`cpu.temp.package`, `cpu.temp.core`, `cpu.temp.limit`, `cpu.throttle`, `cpu.voltage.core`, `cpu.pl1.time`, `cpu.pl1.limit`, `cpu.pl2.limit`; CP2-08A); PawnIO Ok without them: this version does not load PawnIO's IntelMSR module yet, or, once the broker pins it (`intel_msr::MODULE_PINNED`, kept equal to the broker's pin by a broker test), the module returned none of the processor's registers; with them, a model outside `intel_msr::LISTED_MODELS` reads no power limits, limit reasons or core voltages (CP2-04), a listed model has one Missing line for each part the catalogue lacks (package and core temperatures, power limits by `cpu.pl1.time`, core voltages), and Intel readings stay unchecked until a tester's report (cpu-support.md §8.4, T5). Another vendor: Not supported |
 | GPU | `gpu.N.name`, else the device id | The discrete GPUs (`gpu.N.kind`), else the integrated ones; vendor 1414 (Microsoft's software adapters) left out; none: None. Every GPU: `pdh` (engine load, memory). AMD (1002): `adlx` (temperatures, clocks, power, fan, VRAM) and `adl` (memory controller load). NVIDIA (10DE): `nvml`, its readings unchecked until a real card is read (compatibility.md §3.1). Intel (8086) and other vendors: Partial, no vendor library (C-D2), `d3dkmt` for the temperature. Lines name the GPU when more than one counts |
 | Memory | `memory.count`, `memory.0.type` | `pdh-mem`. DDR5 with an AMD CPU: `pawnio` with `mem.dimm.temp` (Ok without it: no module answered). DDR5 with an Intel CPU: Partial, DIMM temperatures are read through AMD chipsets only. Other types: no DIMM rule |
-| Board sensors | `board.manufacturer`, `board.product` | `pawnio` with a `board.*` series: Supported; on an MSI 800-series board (`support::checked_board_family`: an MS code by `boards::ms_code` and a chipset of `nct6687::MSI_800_CHIPSETS` by `nct6687::msi_800_series`) a Note that the input names follow the family's layout, checked against HWiNFO on one of its boards, else unchecked input names (a limitation). `pawnio` Ok without: Not supported (Perfy reads the NCT6687D of MSI boards only). PawnIO missing: Partial with what installing it adds |
-| Cooler | the supported AIO cooler's name; while a listed cooler sends no status report, the model the agent's detail names (`model_in` of the cooler module) | the cooler source delivers: Supported; `NotSupported` (a listed cooler that has sent no status report; Perfy does not ask for one, sensors.md §11): a passing line, Not checked; `NotPresent`: None, with a text that no supported AIO cooler was found, that Perfy reads no other AIO cooler and that fans on the board's headers show with the board sensors. |
+| BIOS and board | `board.manufacturer`, `board.product` | `pawnio` with a `board.*` series: Supported; on an MSI 800-series board (`support::checked_board_family`: an MS code by `boards::ms_code` and a chipset of `nct6687::MSI_800_CHIPSETS`, `nct6687::msi_800_board`) a Note that the input names follow the family's layout, checked against HWiNFO on one of its boards, else unchecked input names (a limitation). `pawnio` Ok without: Not supported (Perfy reads the NCT6687D of MSI boards only). PawnIO missing: Partial with what installing it adds. A laptop without board readings: Not supported, as its embedded controller holds these sensors. The ACPI thermal zones (`pdh-tz`) have a note |
+| Cooling | the supported AIO cooler's name; while a listed cooler sends no status report, the model the agent's detail names (`model_in` of the cooler module) | the cooler source delivers: Supported; `NotSupported` (a listed cooler that has sent no status report; Perfy does not ask for one, sensors.md §11): a passing line, Not checked; `NotPresent`: None, with a text that no supported AIO cooler was found, that Perfy reads no other AIO cooler and that fans on the board's headers show with the board sensors. |
 | Storage | `disk.N.model`, with "(USB)" for a drive on the USB bus (`disk.N.bus`) | `pdh` (activity, throughput, latency), `nvme`, `ata` (`NotPresent`: no such drive); PG-03: one line per drive whose bus (`disk.N.bus`) has no health source, at most 8: RAID, SCSI, SAS Missing (behind a RAID or VMD controller, not queried for health), USB, SD, MMC Note (the adapters pass no health query), Storage Spaces and virtual disks Note (no health of their own), any other bus Missing (health from NVMe and SATA drives only); NVMe, SATA and ATA drives none. The inventory row names the bus in words ("USB", "NVMe bus") |
 | Network | none | `iphlp`, `wlan` (`NotPresent`: no Wi-Fi adapter) |
 | Battery | `battery.N.name` (with `battery.N.maker` when the name does not hold it; "UPS: <name>" for `battery.N.kind` `ups`) | `battery` (LAP-06, LAP-T11): "Charge, energy and charge rate" (`battery.charge`, `battery.energy`, `battery.rate`, `power.ac`) and "Design and full-charge capacity" (`battery.capacity.*`); `NotPresent` (a desktop): None, with "This computer has no battery."; while it delivers, "Battery readings: not checked on a laptop yet; values may be wrong." (Unchecked, `BATTERY_READINGS_CHECKED` false until a tester's laptop is read, DEC-151), so a laptop reads Partial |
@@ -2547,10 +2649,11 @@ Rules per component:
   the service, so no wait), redacted, and creates a new file `perfy-hardware-report-<local date>-<hhmmss>.md` in
   the Documents folder Windows knows (`SHGetKnownFolderPath`, also when OneDrive moved it; else
   `%USERPROFILE%\Documents`; refused inside Program Files, ProgramData or the
-  Windows folder), `-2`, `-3`, ... when the name is taken, never overwriting (`perfy_win::outfile::write_new`). It
-  refuses while the service is not connected. The line under the button reads "Writing the report", then "Saved to
+  Windows folder), `-2`, `-3`, ... when the name is taken, never overwriting (`perfy_win::outfile::write_new`).
+  While the service is not connected it writes the report too, which says so (item 451). The line under the button reads
+  "Writing the report", then "Saved to
   Documents\perfy-hardware-report-....md" with "Open the folder" (Explorer with the file selected), or why it was not
-  saved, in words, with the attention dot (not connected, the file refused). The window has no other way to write the
+  saved, in words, with the attention dot (the file refused). The window has no other way to write the
   advice report: `perfy report` is the command-line way. "Save the report" replaced a command and its "Copy the
   command" button: `"C:\Program Files\Perfy\perfy.exe" report ...` failed in PowerShell (a quoted path needs `&`
   there), and Perfy is not on PATH. `perfy report --hardware` (compatibility.md §5, HR-1) writes the hardware report
@@ -2571,6 +2674,7 @@ The choices (DEC-212): Appearance, Power supply, Units and time, History and rec
 the licence, the changelog, the connection, the diagnostics and the installation are on About (§3.8).
 
 - Colour mode (auto, dark, light).
+- Numbers: "Decimal point (1 234.5)" or "Decimal comma (1 234,5)" (§5).
 - Text size (UIR-36): 100, 115 or 130 %, a zoom of the whole window saved per user. Ctrl+Plus, Ctrl+Minus and Ctrl+0
   step the same saved size; egui's own keyboard zoom, which is not saved, is off (M5.310). The minimum window
   keeps its 640 x 400 points of layout at every text size: once a new size applies, the window sends its
@@ -2594,8 +2698,9 @@ the licence, the changelog, the connection, the diagnostics and the installation
   before the connection. The window asks `Settings` (protocol 7) at each connection, every 60 s while connected and
   on F5; a change is `SetRetention` or `SetRecording`, answered with the settings after it.
   - Served: an intro line, then "Sizes are the whole history, estimated from 15 recorded days on this PC, which
-    recorded 49 % of the last 30 days" (node `History size basis`; "The sizes show once the service has measured a
-    day of recording on this PC" while no day is measured). The six choices (DEC-198) are a list of radio buttons,
+    recorded 49 % of the last 30 days" (node `History size basis`; "The sizes will show once the service has
+    measured a day of recording on this PC." while no day is measured). The six choices (DEC-198) are a list of radio
+    buttons,
     shortest first: 1 day, 1 week, 1 month, 1 year, 1 year + summaries forever (the default, labelled "1 year + summaries forever
     (default)"; "Keep summaries" before DEC-198, "All" before DEC-193), Everything forever ("Keep everything"
     before DEC-198); 2 years is retired (a stored 2 years is in force as 1 year + summaries forever). Each is followed by the size the whole history reaches, when, and what the choice keeps
@@ -2603,8 +2708,9 @@ the licence, the changelog, the connection, the diagnostics and the installation
     unmeasured minor tier counted as nothing, an unknown recording share as all the time), in SI units rounded to
     two figures (node `History size <choice>`): "about 1.7 GB after 1 year (per-second data 1 month, summaries and
     events 1 year)", "about 230 MB after 1 week (all data 1 week)". A choice that keeps a tier forever is
-    anchored when its last bounded tier is full, or at 1 year when none is, and adds its yearly growth: Summaries
-    forever "about 1.7 GB after 1 year (per-second data 1 month, minute summaries 1 year), then about 62 MB more
+    anchored when its last bounded tier is full, or at 1 year when none is, and adds its yearly growth: 1 year +
+    summaries forever "about 1.7 GB after 1 year (per-second data 1 month, minute summaries 1 year), then about 62 MB
+    more
     each year (hourly summaries and events)", Everything forever "about 12 GB after 1 year, then about 12 GB more each year
     (everything is kept)". Without a measured day: "size not known yet (all data 1 week)". Under the list, for the
     choice in force only when it takes something away (DEC-189), a small weak line: "With 1 week: 5 Advice checks
@@ -2625,9 +2731,9 @@ the licence, the changelog, the connection, the diagnostics and the installation
     older than 1 year". A longer choice is sent at once.
   - While a shortening is in its grace (RS-1), a notice with the attention dot (node `History deletion pending`):
     "The history is being shortened from 1 year + summaries forever to 1 week. Nothing is deleted before <date time>; the
-    nightly maintenance of <date time> deletes per-second data before <date>, ... Undo goes back to Summaries
-    forever.", and "Undo: back to 1 year + summaries forever", which sends the previous choice. A deletion whose run is already past reads "The deletion was planned for <date time>
-    and runs at the next nightly maintenance".
+    nightly maintenance of <date time> deletes per-second data before <date>, ... Undo goes back to 1 year +
+    summaries forever.", and "Undo: back to 1 year + summaries forever", which sends the previous choice. A deletion
+    whose run is already past reads "The deletion was planned for <date time> and runs at the next nightly maintenance".
   - Recording: "On" with "Stop recording", which opens a framed question ("Stop recording? The Perfy service stops
     sampling and storing, and the agent stops ... until you turn recording on here again, also after a restart ...")
     with "Yes, stop recording" and Cancel; or "Stopped since <date time>" with the attention dot and "Turn recording
@@ -2640,7 +2746,7 @@ the licence, the changelog, the connection, the diagnostics and the installation
     change waits for its answer.
   - Not served: one line (node `History and recording state`) and nothing to click. A service of protocol 6 or
     older: the older-service sentence ("The Perfy service is older than this window (service protocol 6, window
-    protocol 7): the history and recording settings needs the upgraded service ..."); nothing is sent to it. A
+    protocol 11): the history and recording settings needs the upgraded service ..."); nothing is sent to it. A
     protocol 7 service that answers `Unavailable` (since S6 only while it starts): "The Perfy service did not give its
     settings; the window asks again shortly. The service said: ..." (#191).
     An answer that does not decode (an unknown choice code): "The service's settings could not be read: ...". While
@@ -2665,13 +2771,14 @@ the licence, the changelog, the connection, the diagnostics and the installation
   `ui_timeline` `a_gap_of_a_stop_of_recording_is_named_in_both_themes`, the hostile settings of `ui_faults`, unit
   tests in `pages::recording`, `source::trace_settings` and `source::pipe` (`os_an_older_service_is_sent_no_settings_request`,
   `os_a_service_that_does_not_serve_the_settings_says_so`).
-- Read-only view of the effective service configuration, including readers, vendor sources, the app→workload map and
-  the optional WAN speed. Apart from the history choice and the recording switch above (reader SIDs only,
+- Not built: a read-only view of the effective service configuration (readers, vendor sources, the app→workload map
+  and the optional WAN speed). Apart from the history choice and the recording switch above (reader SIDs only,
   rate-limited; ipc.md §6.2), no pipe request changes configuration; changes are admin edits of `config.toml`
   followed by `PARAMCHANGE` (ADV-03).
+
 #### 3.9.1 CHANGELOG.md
 
-Status: format and build side done (xtask, N1 track x); the window side (About button, page) is open.
+Status: done: the format and build side (xtask, N1 track x) and the window side (About's "Changelog" button).
 
 - One entry per bundled release (the MSI version), newest first. Releases up to 0.1.233 have a few summary entries by
   milestone instead of one per release; such an entry is headed with the last version of its group and its one-line
@@ -2896,9 +3003,9 @@ as general.
 - Three modes: auto (default), dark, light, mapped to egui `ThemePreference::System`, `Dark` and `Light`. Auto follows
   the Windows app theme: with a dark app theme, auto resolves to dark.
 - The preference is per user. eframe's `persistence` feature is excluded by the pinned feature list (§8), so
-  `perfy.exe` stores the preference itself in `%APPDATA%\Perfy\ui.toml` (M5: keys `theme` and `number_style`).
-- Resource colours are fixed per resource and defined for both themes. Meaning never relies on colour alone: CAPPED
-  and Low confidence are hatched, and lanes carry text labels.
+  `perfy.exe` stores the preference itself in `%APPDATA%\Perfy\ui.toml` (its keys include `theme` and `number_style`).
+- Resource colours are fixed per resource and defined for both themes. Meaning never relies on colour alone: Capped
+  and gaps are hatched, confidence is written in words with a percentage, and lanes carry text labels.
 - A test checks that `ThemePreference::System` follows an injected OS theme.
 - Status tones (BC-480, `ui::tone`): the warning colour marks what the user should look at or can act on; an
   expected or normal state (no agent in the session, no device, not configured, not built, no game for the frame
@@ -2915,7 +3022,7 @@ as general.
   | Standing | Status and reason | Tone |
   |---|---|---|
   | Reads | Ok | good |
-  | Off | `Disabled` (any reason); Unavailable with `UnexpectedSideEffect` (the broker's safety stop, which the collector forwards as Unavailable), `StopNotRecorded` (the same stop whose mark the broker could not write, DEC-173) or `DisabledByConfig` | weak; a safety stop is to look at where the user can act (its row of About's Sources table and of Components' What Perfy reads, Now's off notice) |
+  | Off | `Disabled` (any reason); Unavailable with `UnexpectedSideEffect` (the broker's safety stop, which the collector forwards as Unavailable), `StopNotRecorded` (the same stop whose mark the broker could not write, DEC-173), `DisabledByConfig` or `RecordingStopped` | weak; a safety stop is to look at where the user can act (its row of About's Sources table and of Components' What Perfy reads, Now's off notice) |
   | NotHere | `NotPresent`, `NotSupported`, `NeedsUserSession`, `NoUserLoggedOn`, `NoAgentInSession`, `BuiltWithoutFeature` | weak |
   | Passing | Degraded (any reason); `Contended`, `Transient`, `Hung`, `Panicked`, `PartRestarting` | warning |
   | Fault | every other reason (`BrokerNotRunning`, `DriverNotRunning`, `CrashLoop`, `SignatureInvalid`, `VendorRuntimeMissing`, ...) | error |
@@ -2978,8 +3085,9 @@ proposals, 2026-11-05); the shared components that read them are in `ui::kit`. T
 
 ## 5. FormatProfile and units
 
-- `FormatProfile` = decimal separator, group separator, date pattern, time pattern, time zone. Production reads it once
-  from `GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT)` and the OS time zone; tests inject it, together with the clock.
+- `FormatProfile` = decimal separator, group separator, date pattern, time pattern, time zone. Production takes the
+  separators from the number style in Settings, dates `yyyy-MM-dd`, times `HH:mm:ss` and the OS time zone
+  (`FormatProfile::production`); tests inject it, together with the clock.
 - A custom profile: en-US base with decimal comma, space as group separator, `yyyy-MM-dd`, `HH:mm:ss`; time zone
   W. Europe Standard Time (DST ends 2026-10-25, when local 02:00-03:00 occurs twice; the local axis shows the repeated
   hour). The measurement setting is U.S. (`LOCALE_IMEASURE` = 1) and is ignored: units are always SI.
@@ -2995,15 +3103,15 @@ proposals, 2026-11-05); the shared components that read them are in `ui::kit`. T
 | Power | W | 0.1 W |
 | Current | A | 0.1 A |
 | Voltage | V (mV resolution) | 1 mV |
-| Clock | GHz with 2 decimals; MHz in the Now per-core table (UIR-24) | 1 MHz |
+| Clock | GHz with 2 decimals, MHz below 1 GHz; MHz in the Now per-core table (UIR-24) | 1 MHz |
 | Display refresh rate (`session.display.refresh`) and any hertz value below 1 kHz | Hz with 2 decimals ("143.98 Hz"; BC-3161, item 408: `format::LOW_HERTZ`; the clock units gave "0 MHz"); listed in the Measurements picker under Session | 0.01 Hz |
 | Fan and pump speed | rpm | 1 rpm |
-| Energy | J | 1 mJ (deltas) |
+| Energy | J; battery values in Wh | 1 mJ (deltas) |
 | Memory, VRAM | GiB, MiB (IEC) | 1 MiB |
 | Storage capacity | GB, TB (SI) | - |
 | Storage throughput | MB/s (SI) | 1 KiB/s |
 | Network throughput | Mbit/s, Gbit/s (bit/s with SI prefixes) | 1 KiB/s |
-| Frame time, latency | ms with 1 decimal; µs below 1 ms (UIR-24) | - |
+| Frame time, latency | ms with 1 decimal; µs below 1 ms, s from 1 s (UIR-24) | - |
 
 A value written as text never has a decimal finer than its metric's resolution in the catalogue (the finest of its
 sources): a whole-kelvin NVMe temperature reads 48 °C, a whole-percent fan duty 100 %, a network rate stored in
@@ -3022,7 +3130,8 @@ repeated local hour visible.
 
 - eframe's `accesskit` feature exposes the UI to Windows UI Automation. Rule: every widget and every displayed value
   has an accessible label. AccessKit does not expose plot contents, so each plot also carries a text summary (series,
-  range, last/min/max) (proposed), and the Components and Compare pages show key values as labelled text.
+  range, last/min/max; built for Measurements, §11), and the Components and Compare pages show key values as labelled
+  text.
 - AccessKit is on from the moment an accessibility client (a screen reader, Accessibility Insights, any UI
   Automation client) asks for the tree (eframe's `InitialTreeRequested`), and on Windows it stays on until the window
   closes: accesskit_winit 0.34 drops the deactivation handler, so eframe's `AccessibilityDeactivated` never comes. The
@@ -3063,15 +3172,15 @@ repeated local hour visible.
 - Tests use `egui_kittest` with `default-features = false` (no `wgpu`, `snapshot` or `eframe` features). They find
   widgets through AccessKit queries (`get_by_label` and similar) and step the UI with the harness.
 - Harness defaults: dark and light runs; fixed window size and scale (1 pixel per point); bundled fonts only; fixed
-  step time; injected clock and `FormatProfile`; Windows as the OS *(the exact builder options available without the
-  `snapshot` feature are confirmed in M5)*.
+  step time; injected clock and `FormatProfile`; Windows as the OS (the builder options need no `snapshot`
+  feature, §11).
 - Test kinds:
   - behaviour tests with the replay `DataSource`: navigation, page content, theme switching, error states
     (`NoAgentInSession`, protocol mismatch, source `Unavailable`);
   - integration tests: the real pipe client against a console host (`perfy-collector --console --data-dir <temp>
     --pipe perfy-test-<uuid> --source replay:<trace>`), checked through AccessKit queries;
   - theme test (§4) and format tests (§5);
-  - a glyph test for °, µ, ≤ and the U+00A0 / U+202F separators *(mechanism confirmed in M5)*, and a scan of every
+  - a glyph test for °, µ, ≤ and the U+00A0 / U+202F separators (`Fonts::has_glyphs`), and a scan of every
     string literal under `crates/perfy/src/ui` against the bundled fonts (BC-370; the fonts have no arrows, so a
     change reads "old -> new").
 - No GPU pixel-snapshot tests (decision): wgpu snapshots add 57 dev crates and their images change with GPU drivers.
@@ -3109,7 +3218,7 @@ repeated local hour visible.
 5. Review the images by eye. The README embeds the dark versions right after its intro paragraph (dark theme, English).
    Keep each file under 400 KB: when one is larger, recompress it losslessly (RGB instead of the screenshot's opaque
    RGBA, zlib level 9, for example Pillow's `optimize=True`) and check that the pixels are unchanged.
-6. Refresh at M5, M6b, M7b and M10; commit screenshot updates separately from code changes.
+6. Refresh after every change with a visual impact; commit screenshot updates separately from code changes.
 
 Local feedback with live data is allowed only into the gitignored `target\screens\`, so real process names stay
 local.
@@ -3127,7 +3236,7 @@ egui_kittest = { version = "=0.37.0", default-features = false }
 | Feature | State | Reason |
 |---|---|---|
 | `accesskit` | on | screen-reader support through UI Automation; kittest queries widgets through AccessKit |
-| `clipboard` | on | "Copy the report" (Support) and the copied commands (Sensors & coverage) put text on the Windows clipboard, and text fields copy and paste; a separate feature since eframe 0.37 (item 352), forced on before |
+| `clipboard` | on | "Copy the report" (Components, "Hardware support") and the other copy buttons put text on the Windows clipboard, and text fields copy and paste; a separate feature since eframe 0.37 (item 352), forced on before |
 | `default_fonts` | on | rendering does not depend on the Windows build's fonts; needs the crate-scoped licence exceptions OFL-1.1 and Ubuntu-font-1.0 for `epaint_default_fonts` (texts in THIRD-PARTY-NOTICES and About). Loading Segoe UI at runtime was rejected because rendering would vary with the Windows build. PG-09: the bundled fonts have no Chinese, Japanese or Korean glyphs, so on a display language of those (`perfy_win::locale::ui_language`) the window appends one Windows font last to the proportional and monospace families (`ui::fonts`): `msyh.ttc` (else `simsun.ttc`), `msjh.ttc` (else `mingliub.ttc`), `YuGothM.ttc` (else `msgothic.ttc`), `malgun.ttf`, read by full path under the Windows folder (`GetSystemWindowsDirectoryW`), at most 64 MiB, and installed only when egui parses it; otherwise, and for every other language, the bundled fonts alone. The kittest harness keeps the bundled fonts |
 | `monochrome_emoji_fonts` (egui) | on | egui 0.37 moved Noto Emoji and the emoji icon font out of `default_fonts` (item 352); on, the symbols and emoji Inter lacks are drawn as before, from the same `epaint_default_fonts` crate (no other crate). A character no font has is drawn as a box (`MissingGlyphPolicy::Tofu`, set by the window) |
 | `glow` | on | OpenGL backend; keeps wgpu and its dx12/vulkan/gles/metal stack out of the tree |
@@ -3144,7 +3253,8 @@ Consequences, recorded in [../security/dependencies.md](../security/dependencies
 
 - The `clipboard` feature pulls `arboard`, `clipboard-win` and `error-code` (BSL-1.0, crate-scoped exception), and
   eframe a non-optional image/png stack; epaint pulls `vello_cpu`, `peniko`, `kurbo`, `skrifa`, `read-fonts`,
-  `harfrust` and, since 0.37, `unicode-properties`. About 117 crates build for `x86_64-pc-windows-msvc`, with 5
+  `harfrust` and, since 0.37, `unicode-properties`. 107 packages on normal edges build for `x86_64-pc-windows-msvc`,
+  with 5
   proc-macros, two `windows-sys` versions and one `windows_x86_64_msvc` crate with prebuilt import libraries (three
   and two until item 349, when `arboard` 3.7.0 moved to `windows-sys` 0.61).
 - Certification: own publisher trust in the egui release account (rerunio, UI and dev only, end date ≤ 12 months) or
@@ -3158,10 +3268,10 @@ Consequences, recorded in [../security/dependencies.md](../security/dependencies
 ## 9. URL allow-list
 
 - The UI opens a URL only from a compiled-in table of https URLs (exact scheme, host and path). The table is reviewed
-  with the code; its entries are the sources cited by advice and day-0 rules, licence texts and project pages.
+  with the code; it has one entry (below).
 - Strings from data or from the pipe (process names, inventory and EDID strings, annotations, advice text) are never
-  passed to `ShellExecute` and never rendered as links: they are plain text. Advice and evidence refer to sources by an
-  identifier that the UI maps to a table entry (proposed).
+  passed to `ShellExecute` and never rendered as links: they are plain text. The sources of advice and evidence are
+  plain text too.
 - The `links` feature is off. Item 439 is the first use: the table has one entry, the address of the "Hardware support"
   issue form (`perfy_win::helper::HARDWARE_SUPPORT_FORM`), and the one call is `perfy_win::helper::open_url`, which
   refuses any other text and calls `ShellExecuteExW` with the verb `open` (§3.8.1).
@@ -3169,7 +3279,7 @@ Consequences, recorded in [../security/dependencies.md](../security/dependencies
 ## 10. Verification and open items
 
 Verification: M5 kittest behaviour tests and UI ↔ console-host tests through AccessKit (V3); screenshots reviewed by
-eye; refreshed at M6b, M7b and M10.
+eye and refreshed after every change with a visual impact (§7).
 
 Open items and resolved inconsistencies:
 
@@ -3180,13 +3290,12 @@ Open items and resolved inconsistencies:
 3. The execution review (A7) kept UI preferences in eframe storage; eframe `persistence` is off, so Perfy stores them
    itself (§4).
 4. PA-1 and PA-12 put the app→workload map and WAN speed in Settings as editable; ADV-03 forbids configuration changes
-   over the pipe. Settings shows them read-only (§3.9).
+   over the pipe. Settings does not show them (§3.9).
 5. The Components page had no milestone in the plan (M5 lists Now, Measurements, Sensors & coverage, Settings and the Compare
    skeleton), but VR-06 includes it in the README screenshots. Built 2026-10-13 (D15, §3.6).
-6. Restart Manager shutdown handling through winit is unverified (§1); not implemented in M5.
-7. M5: the Windows user number format and the rule data of zones outside the compiled-in European table need a
-   `perfy-win` API (`GetLocaleInfoEx`, `GetDynamicTimeZoneInformation` or `SystemTimeToTzSpecificLocalTimeEx`);
-   until then the number style is a user setting and unknown zones show UTC (§11).
+6. Restart Manager shutdown handling through winit is unverified (§1); `perfy.exe` has no handling of its own.
+7. The Windows user number format is not read (it would need `GetLocaleInfoEx`): the number style is a user
+   setting. Time zones come from Windows itself (`perfy_win::tz`, PG-04, §11).
 8. M5: the Components page has no data source beyond the catalogue yet; it is shown disabled. Resolved 2026-10-13: its
    data is the inventory and the live series (§3.6).
 
@@ -3194,9 +3303,10 @@ Open items and resolved inconsistencies:
 
 Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests and `examples/gallery`).
 
-- **DataSource** (`source`): the trait mirrors wire v1 plus `top_processes`. `PipeSource` wraps
+- **DataSource** (`source`): the trait mirrors the wire requests, plus `top_processes`. `PipeSource` wraps
   `perfy_ipc::client::Client` (endpoint `Perfy.Ui.v1` with `ServerCheck::collector_service()`, or in debug builds
-  only a console host with the current-user check, from `perfy ui --pipe <name>` or the Settings developer field).
+  only a console host with the current-user check, from `perfy ui --pipe <name>` or the developer field of About's
+  Connection card).
   `TraceSource` answers from a trace in memory: catalogue, pushes up to "now" (with `with_live_span` only the frames
   that hold each series' last 15 minutes, which the window keeps, item 510), M4 envelopes with the store's
   column formula, gaps beyond two periods, injected statuses, inventory and gap causes. A `Session` connects,
@@ -3216,12 +3326,17 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   `panics_in_a_row_wait_longer_until_a_connection_stays_open`).
 - **Errors** shown as a banner and in the top line, in the user's word "service" (DEC-119; "collector" stays in
   developer-facing details only): service not running, connection refused (owner or PID check
-  failed, nothing sent), access denied (not a reader, or the name held by another account: SG3A-F01), protocol mismatch, timeout, closed, server error, and an internal error of the window's own connection code (item 289).
+  failed, nothing sent), access denied (not a reader, or the name held by another account: SG3A-F01), protocol mismatch,
+  closed, and an internal error of the window's own connection code (item 289). A timeout keeps the connection: the page
+  stays, not dimmed, with its values and a busy notice, and the request is asked again up to 3 times; after 120 s of
+  timeouts the connection is lost. A server error is read on the page that asked. After a protocol mismatch or a refused
+  access the window tries again every 60 s, after other losses with the backoff.
 - **Service down** (DEC-119, replaces the thin-barred banner of UIR-18 and the demoted last values of UIR-07): while
   the window is disconnected (any cause of `SourceError::cause`):
   - the banner spans the content width on a filled deep red (`widgets::alert_fill`) with white text, at least
     4.5:1 in both themes (unit test): a heading that names the state ("The Perfy service is not running" when
-    nothing serves the pipe or the pipe broke; "Perfy cannot reach its service", "Perfy is not allowed to read its
+    nothing serves the pipe; "The Perfy service stopped" when the pipe broke; "Perfy cannot reach its service", "Perfy
+    is not allowed to read its
     service", "This window and the Perfy service do not match" or "Perfy refused a program posing as its service"
     otherwise), the cause and what to do without repeating the heading, the countdown, "Reconnect now" (red on
     white) and the raw text under a collapsed "Details";
@@ -3230,13 +3345,14 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   - the window title reads "Perfy - service not running" ("Perfy - service unreachable", "- version mismatch",
     "- access denied" for the other causes; ASCII only), back to "Perfy" once connected; the title is sent only
     when it changes;
-  - every page except Settings is drawn at 45 % opacity, still scrollable;
+  - every page except Settings and About is drawn at 45 % opacity, still scrollable;
   - from the moment the connection is lost, the model answers no live value (`Model::live_values_shown`): Now's
-    tiles, card rows, limiter and session lines, top processes, the Sensors table and the top bar's limiter read
-    "–", and "As of" reads "No live values; last sample at ..."; the 15-minute rings (sparklines, minimum and
+    tiles, card rows, limiter and session lines, top processes, the live tables of Components and the top bar's limiter
+    read "–", and "As of" reads "No live values; last sample at ..."; the 15-minute rings (sparklines, minimum and
     maximum cells) stay as dated history;
-  - Measurements and Bottlenecks keep their last answers (dated ranges), dimmed, with a note under the range line
-    (Measurements: under its status line): "From before the disconnection. The Perfy service is not running."
+  - Measurements, Bottlenecks and Sessions & events keep their last answers (dated ranges), dimmed, with a note under
+    the range line (Measurements: under its status line; Compare has its own, "From before the disconnection"): "From
+    before the disconnection. The Perfy service is not running."
   - a page with nothing to show says so in one line, in one wording on every page (LE-28, `app::not_connected_text`):
     "Not connected: <page> needs the service" (Now, Measurements, Bottlenecks, Sessions & events, Components,
     Advice), "Connecting to the service" while connecting; Now showed its title only, and the others read "Waiting
@@ -3261,13 +3377,15 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   the HKLM `TimeZoneKeyName` mapped through a compiled-in table of European Windows zones (EU daylight rule); an
   unknown zone then falls back to UTC and Settings says so. Tests and the gallery name their zone from the table.
 - **Accessibility**: every displayed value is a node with role Unknown whose label names it
-  (`<entity>: <metric>`, for example `Memory: Used`) and whose value is the formatted text; Measurements adds one
-  summary per series (`last, min, max; gaps and causes`). Tests query `get_by_role_and_label`.
+  (`<entity>: <metric>`, for example `Memory: Used`) and whose value is the formatted text; Measurements adds one node
+  per series, "Measurements <caption>", with "last <value>, min <value>, max <value>" or "no data in this range"; gaps
+  and their causes are read per chart and for the whole page ("Gaps in range: ...", "No gaps in range"). Tests query
+  `get_by_role_and_label`.
 - **kittest harness** (`crates/perfy/tests/common`): `with_size(1280 x 900)`, `with_pixels_per_point(1.0)`,
   `with_os(Windows)`, `with_step_dt(1/60)`, `with_max_steps(16)` work without the `snapshot` feature; the theme
   comes from the app's preferences; the OS theme is injected through `RawInput::system_theme`; the glyph check
-  uses `Fonts::has_glyphs` on the proportional family (the only one the UI uses).
-- **Screenshots** (§7): Now, Measurements (range All) and Sensors & coverage, dark, UTC, 1280 x 800 pixels; PNG
+  uses `Fonts::has_glyphs` on the proportional family.
+- **Screenshots** (§7): the eight scenes of `README_SCENES`, dark, UTC; PNG
   through `eframe::icon_data::IconDataExt::to_png_bytes` (the `image` crate of the UI tree, no new dependency).
   Renders are byte-identical between runs on this machine.
 - **Application icon** (M5.9, `assets/icon/README.md`): `perfy.exe` and `perfy-agent.exe` link `assets/icon/perfy.res`
@@ -3289,13 +3407,14 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   temperatures), GPU (ADLX edge, hotspot and memory temperatures, board power, clocks, fan, VRAM in MiB or GiB, ADL
   memory controller load; each GPU a framed block titled by the inventory's `gpu.N.name` and `gpu.N.kind`, discrete
   first, with its own column headings and the PCI id in the heading's hover text; each drive of Storage likewise,
-  titled by its model and medium, BC-301), Board and fans (Super I/O inputs named after the MSI layout; the note says "Values are checked against
-  HWiNFO for this board" on a board of `nct6687::MSI_CHECKED` (MS-7E49, sensors.md §10.1) and marks the names
-  unverified on any other board, BC-287; an
+  titled by its model and medium, BC-301), Board and fans (Super I/O inputs named after the MSI layout; the note says
+  "Input names follow the layout of MSI's
+  800-series boards, checked against HWiNFO on one of them" on such a board (`support::checked_board_family`,
+  sensors.md §10.1) and marks the names unverified on any other board, BC-287; an
   unnamed input that read only 0 over the 15-minute ring is unconnected and not shown, BC-286), Cooler (AIO cooler
   coolant, pump and fan) and Frame timing (fps, frame times, vsync, present mode, and the classifier's
-  state such as "CAPPED (vsync)"); the session line shows the foreground image name (from the process rows; the
-  pipe has no process message yet), Game Mode and input. Each row shows its unit, its freshness (the latest sample
+  state such as "CAPPED (vsync)"); the session line shows the foreground image name (from the process rows,
+  `Processes`), Game Mode and Interactive. Each row shows its unit, its freshness (the latest sample
   without a value, or no sample for more than 2.5 periods; a series' period is the median of its latest 9 intervals
   between two samples, so that a 2 s Super I/O series written once per reading, one reading of which came a tick
   late, stays a 2 s series, `Live::note_gap`, BC-3048; a value flagged ESTIMATED, which only the CPU provider's
@@ -3304,17 +3423,21 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   inputs") and its source's status (accessible as
   `<caption> status`); a value undefined without activity (a disk latency without operations, the frame values
   without frames) reads as a dash with the reason in its hover text and no warning (BC-302). A card whose source
-  delivers no fresh value names the reason (`hardware sensors service not running`, `PawnIO not configured`, `no agent in this
-  session: start Perfy agent`, `no capture running`, `Frame timing is not installed`, `Hardware sensors service not installed`
-  for `pawnio` or `rmsdk` without a status entry, `not reported by this service` for another source without one). Two sources of one metric on one entity add the source to the label (`Tctl (rmsdk)`).
-- **Sensors & coverage with the vendor sources** (M5.12, `pages::sensors`, `ui::local`): an Agent card; when
+  delivers no fresh value names the reason (`hardware sensors service not running`, `PawnIO not configured`,
+  `Needs the Perfy agent`, `no capture running`, `Frame timing is not installed`, `Hardware sensors service not
+  installed`
+  for `pawnio` or `rmsdk` without a status entry, on a console host that it does not read them, `not reported by this
+  service` for another source without one). Two sources of one metric on one entity add the source's name to the label
+  (`Tctl, Ryzen Master SDK`).
+- **Vendor sources on About and Components** (M5.12, `pages::sensors`, `ui::local`): About's Agent card; when
   `Status` reports `NoAgentInSession`, a "Start Perfy agent" button starts `C:\Program Files\Perfy\perfy-agent.exe
   --supervise --replace` (the installer's Run value, checked by a test against `installer/perfy.wxs`, with
   `--replace`, AGENT-UPGRADE, item 207: an agent that runs while the service lists none, for example one a
   double-clicked upgrade left running, is asked to close and replaced) as the user, from the
   install folder, inheriting no handle of the window (`perfy_win::helper::start_program`, BC-2610; Explorer for the
   saved report starts the same way, from the Windows folder, never from the window's working folder, BC-2710); it is
-  offered only when that file exists and the window is not elevated (the agent refuses an elevated start anyway).
+  offered only when that file exists and the window is not elevated (the agent refuses an elevated start anyway), and it
+  is refused on a console host, since the started agent serves the installed service.
   The refusal (`AgentOffer::refusal`, a clause after a colon, so in lower case) says to open Perfy from a standard
   window; on the built-in Administrator account (a user SID `S-1-5-21-...-500`) without a split token, where every
   program runs elevated and there is no standard window, it says to sign in with a standard account (T4-UI,
@@ -3363,43 +3486,44 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   pending with "Another Perfy agent is starting in this session; Perfy waits for the service to list it"
   (`app::AGENT_STARTING`); listed, the note goes; not listed after 30 s, the note says the agent could not start, with
   what to do (end `perfy-agent.exe` in Task Manager, Details, or sign out and in).
-  A
-  "Vendor runtimes and drivers" card shows the trust state of the
+  Under
+  What Perfy reads on Components, "Vendor runtimes and drivers" shows the trust state of the
   System32 AMD runtimes (audited build, newer unaudited build within the signer window, missing or refused;
   DEC-101), assessed as `doctor` does without loading them, the version of System32 `nvml.dll` (HR-5: opened
   under the agent loader's link rule and folder-rights check and its version resource read, without loading it and
   without a trust verdict, which stays the agent's; "not installed" without an NVIDIA driver, a refusal in the error
   colour; also a line of the hardware report), and whether the PawnIO device opens for this
   account (TM-59, DEC-105 item 2: a refused open is the expected result; a window run as administrator does not
-  open the device, which always admits it, and its line reads "not checked", BC-2401); both are read when the page
-  first shows and on "Check again". The source table names the first four metrics of a source and the count of the
-  others (the whole list is the hover text and the accessible value). Tests and screenshots inject `FixedLocal`, so
+  open the device, which always admits it, and its line reads "not checked", BC-2401); both are read when a page
+  first needs them and on "Check again". The "Feeds" cell of About's Sources table says what a source feeds, its
+  metrics in the hover text. Tests and screenshots inject `FixedLocal`, so
   no test starts a program, reads System32 or opens a device; `hw_the_local_facts_of_this_machine` checks the real
   facts.
-- **Measurements with the vendor sources** (M5.13, `pages::history`): default charts add Tctl with the CCD
-  temperatures, the GPU temperatures and the frame rate when those series exist (one unit per chart, checked
-  against the catalogue); the picker lists every series by section with its display unit (`PPT (W)`,
+- **Measurements with the vendor sources** (M5.13, `pages::history`): the default charts
+  (`history::defaults::DEFAULT_CHARTS`) include the CPU temperatures (Tctl, CCD, package), the GPU temperatures and
+  the frame rate when those series exist (one unit per chart, checked against the catalogue); the picker lists every
+  series by section with its display unit (`PPT (W)`,
   `Frame rate (fps)`, `VRAM used (MiB, GiB)`) and is named after its label for screen readers; temperature,
   voltage and clock charts scale to their data instead of starting at zero; whole axis marks have no decimals.
-- **Wire v1 gaps** for the UI (to add with their milestones; the wire format is frozen in M5):
+- **Wire v1 gaps** for the UI (the wire format was frozen in M5; later versions added the messages):
 
-  | Need | Page | Proposed message |
+  | Need | Page | Message |
   |---|---|---|
-  | Process top-N of a tick or range (the store keeps process rows; the pipe has no request) | Now, later Sessions | `TopProcesses{from, to, by, n}` |
-  | Gap causes (the console host sends `Unknown` until the store records causes) | Measurements | none: store change |
-  | Read-only effective configuration (readers, vendor sources, app-to-workload map, WAN speed) | Settings (§3.9) | `ConfigView` |
-  | Limiter of the current workload | status line, Now | `Timeline` (M6b) or a `Now` summary |
-  | Bottlenecks lanes, episodes, events, explain | Bottlenecks + Explain | `Timeline`, `Episodes`, `Events`, `Explain` (M6b) |
+  | Process rows of the latest tick | Now | `Processes` (wire v3) |
+  | Gap causes (recorded by the store) | Measurements | none: store change |
+  | Read-only effective configuration (readers, vendor sources, app-to-workload map, WAN speed) | Settings (§3.9) | `ConfigView`, not built |
+  | Limiter of the current workload | status line, Now | the `label.*` series and `Timeline` |
+  | Bottlenecks lanes, episodes, events, explain | Bottlenecks + Explain | `Timeline`, `Explain` |
   | Sessions and their summaries | Sessions & events | `Sessions` (done: wire v4, SESSIONS-PAGE) |
-  | Advice items and evidence | Advice | `Advice` (M7b) |
-  | Statistics of two windows | Compare | `Compare` (M7b) |
-  | Starting `perfy-agent.exe` when `NoAgentInSession` | Sensors & coverage | none: client side (done in M5.12) |
+  | Advice items and evidence | Advice | `Advice` |
+  | Statistics of two windows | Compare | `Compare` |
+  | Starting `perfy-agent.exe` when `NoAgentInSession` | About | none: client side (done in M5.12) |
 
 ## 12. M7b implementation notes
 
-- Advice page (`pages::advice`, M7b.6; its layout since 252 ADVICE-PAGE in §3.7): asks the collector for `Advice`
-  when first opened and on "Refresh". Every string from the collector is escaped (`sanitize::text`); accessible
-  names are `<item id> <part>`.
+- Advice page (`pages::advice`, M7b.6; its layout since 252 ADVICE-PAGE in §3.7): asks the collector for `Advice` when
+  first opened, when opened with a result older than 10 min, and on "Refresh". Every string from the collector is
+  escaped (`sanitize::text`); accessible names are "<title>: <part>" and AutomationIds "<item id> <part>" (§3.7).
   ADVICE-BG: the service computes the advice in the background, so the header shows the result's age
   ("computed 3 min ago, at 14:00:00"); before its first result the page says "Advice is being prepared" (the
   `ADVICE_PREPARING` refusal, `ErrorKind::Preparing`, not a busy service) and asks again every 3 s; a real
@@ -3430,13 +3554,12 @@ Code: `crates/perfy/src/ui/` (library `perfy`, used by `perfy.exe`, the tests an
   (item 623, R-B-18: "Units:" is Settings' word for measurement units). The answer
   shows per metric A and B with their 95 % intervals and n (counted "4 sessions", or "4 runs" for a request with a
   label, in the Result for line and the column heads, and the length row "Session length" or "Run length"), B − A
-  with its interval, the not-comparable reasons and the checks not made, the limiter shares, and that the
-  frame-time CDF waits for M8.
+  with its interval, the not-comparable reasons and the checks not made, and the limiter shares. No frame-time
+  distribution is computed.
 - Tests of the count (`tests/ui_advice_badge.rs`, dark and light): shown on every page, singular and plural names,
   equal to the page's "n to act on" on the fixtures (an early signal counted by neither) and on seeded random results, warning colour on an Alert, hidden at 0 and before a result, follows each new result (a 2-minute clock step), gone
   at a reconnection until the new answer, absurd and empty results, and the label's fit at 1024 x 768.
 - Tests (`tests/ui_advice.rs`, dark and light; the page's since 252 in §3.7): rows, groups, early signals without purchase,
   escaping of a bidirectional override in evidence, the page without advice, Compare intervals and reasons, an
   invalid label; `tests/ui_console_host.rs` asks a replaying console host for the advice over the pipe.
-- Screenshots of the Advice and Compare pages are not refreshed yet (they are reviewed by eye and committed
-  separately, §7).
+- Screenshots of the Advice and Compare pages are among the README scenes (§7).
