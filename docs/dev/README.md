@@ -4,8 +4,7 @@ This guide describes how Perfy is built: its processes and trust boundaries, the
 crates and their dependencies, and the commands that build, check, run and package it. The end-user README is
 [../../README.md](../../README.md), and [../../AGENTS.md](../../AGENTS.md) holds the rules that every change follows.
 
-Status: v1, revised 2026-11-07 (development builds 0.1.x); resume point and item status in
-[PROGRESS.md](PROGRESS.md)
+Status: v1; resume point and item status in [PROGRESS.md](PROGRESS.md); checked against the code 2026-12-31 (0.3.485)
 
 ## 1. Before you change anything
 
@@ -62,9 +61,10 @@ flowchart LR
 ```
 
 Key: dark blue = person, blue = the system described, grey = systems that Perfy reads from; dashed border =
-optional. AMD, NVIDIA, PawnIO and the cooler come from their vendors; PresentMon is bundled, pinned and hash-checked,
-and its installer feature (Frame timing) can be left out. Perfy works entirely offline: it uses no network service,
-and its collector, broker and agent import no network DLL.
+optional. AMD, NVIDIA, PawnIO (its driver and library) and the cooler come from their vendors. PresentMon and three
+PawnIO modules are bundled, pinned and hash-checked, and their installer features (Frame timing, Hardware sensors
+service) can be left out. Perfy works entirely offline: it uses no network service, and none of its programs imports a
+network DLL.
 
 ### 2.2 Processes, accounts and trust boundaries
 
@@ -94,7 +94,7 @@ flowchart TB
 
     user -- "Uses" --> ui
     ui -- "Requests, live subscription<br/>[pipe Perfy.Ui.v1, wire protocol]" --> coll
-    agent -- "Samples, foreground, session events<br/>[pipe Perfy.Agent.v1]" --> coll
+    agent -- "GPU and cooler samples, foreground,<br/>input idle, Windows settings<br/>[pipe Perfy.Agent.v1]" --> coll
     coll -- "Reads sample and status records<br/>[pipe Perfy.Broker.v1, fixed layout]" --> broker
     broker -- "Starts, limits, reads<br/>[anonymous pipes]" --> rm
     broker -- "Starts, limits, reads<br/>[anonymous pipes]" --> pw
@@ -113,16 +113,17 @@ flowchart TB
     class db store
 ```
 
-Key: blue = Perfy processes, orange = the only code running as SYSTEM, light blue = child processes started and
+Key: blue = Perfy processes, orange = the service running as SYSTEM, light blue = child processes started and
 contained by their parent, cylinder = data store; dashed border = optional (the Broker feature, and PresentMon
 through the Frame timing feature). Each box around processes is a trust boundary, made of one account and one
-session.
+session. The broker's helpers run as SYSTEM like their parent; the only other Perfy code that does is the
+custom-action DLL `perfy_setup.dll`, while Windows Installer runs.
 
 What crosses each boundary, and how it is checked ([../design/ipc.md](../design/ipc.md)):
 
 | Pipe | Server (owner) | Allowed clients | Checks |
 |---|---|---|---|
-| `Perfy.Ui.v1` | collector (`NT SERVICE\Perfy`) | the reader's `perfy.exe` | the client checks the server's owner SID and PID before sending; the server's DACL admits the reader SID, SYSTEM and Administrators (the reader's unelevated token gets no access through Administrators); bounded decoders; read-only requests except short annotations and marks |
+| `Perfy.Ui.v1` | collector (`NT SERVICE\Perfy`) | the reader's `perfy.exe` | the client checks the server's owner SID and PID before sending; the server's DACL admits the reader SID, SYSTEM and Administrators (the reader's unelevated token gets no access through Administrators); bounded decoders; read-only requests except annotations and marks, and the history size and the recording switch, which only a configured reader may change |
 | `Perfy.Agent.v1` | collector | the reader's `perfy-agent.exe` | as above; the agent's data is untrusted input (for example the foreground is checked against the collector's own process snapshot) |
 | `Perfy.Broker.v1` | broker (SYSTEM) | the collector only | fixed-layout records; the broker writes to hardware only what reading needs, through the allow-list of `pawnio_calls.rs` (DEC-107) |
 
@@ -139,10 +140,10 @@ title: "perfy-collector: components (C4 level 3)"
 flowchart LR
     subgraph COLL["perfy-collector.exe"]
         host["<b>Host</b><br/>[host.rs, service.rs]<br/>Console or SCM entry,<br/>mitigations, start and stop"]
-        rt["<b>Runtime</b><br/>[perfy-collect: runtime, schedule]<br/>Lanes poll providers on their period;<br/>watchdog per lane"]
-        prov["<b>Providers</b><br/>[perfy-collect: providers]<br/>CPU, memory, processes, power,<br/>GPU, disk, network, inventory"]
+        rt["<b>Runtime</b><br/>[perfy-collect: runtime, schedule]<br/>Lanes poll providers on their period;<br/>watchdog for hung calls"]
+        prov["<b>Providers</b><br/>[perfy-collect: providers]<br/>CPU, memory, processes, power, GPU,<br/>disk, network, battery, own cost"]
         ext["<b>External sources</b><br/>[agent_hub.rs, broker_client.rs,<br/>frametiming.rs]<br/>Agent, broker and PresentMon data<br/>as providers"]
-        asm["<b>Assembler</b><br/>[perfy-collect: assembler]<br/>One frame per group and second"]
+        asm["<b>Assembler</b><br/>[perfy-collect: assembler]<br/>One frame per group and tick"]
         an["<b>Frame sink and online classifier</b><br/>[analytics.rs, perfy-analyze]<br/>Foreground, frame-timing target;<br/>workload, state, limiter, tags"]
         wr["<b>Writer thread</b><br/>[perfy-store: writer_thread]<br/>Stage, seal, roll up, compact"]
         ring["<b>Live ring</b><br/>[ipc/ring.rs]<br/>Last 15 min of frames and labels"]
@@ -170,9 +171,10 @@ flowchart LR
     class db,uiP ext2
 ```
 
-Key: light blue = components of the collector (with their module), grey = outside the process. Each thread passes
-its data on without waiting for a slower consumer. When the analytics queue is full, the second is dropped and
-counted, and a subscriber that falls behind the ring receives the number of frames it missed.
+Key: light blue = components of the collector (with their module), grey = outside the process. The frame sink never
+waits for the classifier or for a subscriber: when the analytics queue is full, the second is dropped and counted, and
+a subscriber that falls behind the ring receives the number of frames it missed. The sink waits only for room in the
+writer's queue (1,024 commands).
 
 ### 2.4 One second of data
 
@@ -187,24 +189,27 @@ sequenceDiagram
     participant C as Online classifier
     participant W as Writer thread
     participant R as Live ring
+    participant Q as Query pool
     participant U as perfy.exe
     P->>A: samples of the second (each lane on its period)
     A->>C: frame of the 1 s group, with the process section
     C->>C: map, idle gate, foreground check, frame-timing target
-    C->>W: frame (quantised to its series resolution)
+    C->>W: frame (the writer quantises it to each series' resolution)
     C->>R: frame
-    C->>C: classify the second (analytics thread)
+    C->>C: classify the second (analytics thread, settled 2 s later)
     C->>W: label frame
     C->>R: label frame
     R-->>U: subscription push (Now, live tails)
     W->>W: every 5 s: commit the staged rows (WAL, full sync)
-    U->>W: History or Timeline request (through the pipe server)
-    W-->>U: min/max envelopes or labels of the range
+    U->>Q: series or timeline request (through the pipe server)
+    Q->>Q: read the store through a read-only view
+    Q-->>U: min/max envelopes or labels of the range
 ```
 
-Storage stages rows every 5 s, seals them into 4-hour chunks, compacts each day at night and keeps 1-minute and
-1-hour rollups ([../design/storage.md](../design/storage.md)). [../design/analytics.md](../design/analytics.md)
-describes the classifier and its rules, and [../design/sensors.md](../design/sensors.md) and
+Storage stages rows every 5 s, seals them into 4-hour chunks (daily chunks for groups sampled more slowly than every
+1.4 s), compacts each day from 00:05 UTC of the next and keeps 1-minute and 1-hour rollups
+([../design/storage.md](../design/storage.md)). [../design/analytics.md](../design/analytics.md) describes the
+classifier and its rules, and [../design/sensors.md](../design/sensors.md) and
 [../design/metrics.md](../design/metrics.md) describe the series and their sources.
 
 ### 2.5 Security model
@@ -214,45 +219,48 @@ privilege, a named reader and read-only hardware access. Details are in
 [../design/security-architecture.md](../design/security-architecture.md) and
 [../security/threat-model.md](../security/threat-model.md).
 
-- Offline operation: the collector, broker and agent import no network DLL (`ws2_32`, `winhttp`, `wininet`,
-  `urlmon`). `cargo xtask hardening` checks every program's imports against an allow-list, and cargo-deny bans
-  networking crates.
+- Offline operation: no Perfy program imports a network DLL (`ws2_32`, `winhttp`, `wininet`, `urlmon` and others).
+  `cargo xtask hardening` checks every program's imports against an allow-list, and cargo-deny bans networking crates.
 - Processes and accounts:
 
   | Process | Runs as | Why |
   |---|---|---|
   | `perfy-collector.exe` (service `Perfy`) | the virtual account `NT SERVICE\Perfy`, not an administrator; member of Performance Monitor Users (and Performance Log Users for frame timing) | collects, stores and analyses; no privilege other than SeChangeNotifyPrivilege |
-  | `perfy-broker.exe` (service `PerfyBroker`, optional) | LocalSystem | hosts only the Ryzen Master SDK and PawnIO readers, in child processes with their privileges removed |
-  | `perfy-agent.exe` | the reader account, in its session, standard token | GPU sensors (AMD ADLX/ADL, NVIDIA NVML), the foreground application, Game Mode, the cooler; exits when started elevated or by another account |
+  | `perfy-broker.exe` (service `PerfyBroker`, optional) | LocalSystem | hosts only the Ryzen Master SDK and PawnIO readers, in child processes that keep no privilege but SeChangeNotifyPrivilege |
+  | `perfy-agent.exe` | the reader account, in its session, standard token | GPU sensors (AMD ADLX/ADL, NVIDIA NVML), the foreground application, input idle, Game Mode, BitLocker state, the displays, the cooler; exits when started elevated or by another account |
   | `perfy.exe` | the reader account, standard token | the window and the command line |
 
-- Named reader: the install records the reader SID; a staged step records the account that staged it. The UI and
-  agent pipes are owned by `NT SERVICE\Perfy` and admit the reader, SYSTEM and Administrators; the reader's
-  unelevated token gets no access through Administrators. Clients check the pipe's owner and server process before
-  they send anything (2.2). `C:\ProgramData\Perfy` is closed to users.
-- Hardware writes: the broker's PawnIO helper writes only the index and select registers that reading needs,
-  through the allow-list of `crates/perfy-broker/src/broker/pawnio_calls.rs`, each under its `Global\Access_*`
-  mutex (DEC-107, [AGENTS.md](../../AGENTS.md) section 6).
-- Vendor components: the user installs the Ryzen Master SDK and PawnIO from their publishers, and Perfy does not
-  redistribute them. Perfy checks each one before use: publisher signature, version or hash pin, and an admin-only
-  folder. A PawnIO device that a standard user can open is reported as `PawnIoExposedToNonAdmins` on Sensors &
-  coverage and by `perfy-collector doctor`.
-- Staged administrator steps: install, upgrade and uninstall use a bundle built and hashed in the user's session, a
-  bootstrap of at most 12 lines pasted into an elevated `pwsh -NoProfile` window, a staging folder under
-  `C:\ProgramData` that only SYSTEM and Administrators can write, and a result JSON. Elevated code never runs from
-  the repository or another user-writable folder ([../install.md](../install.md)). The step names are
-  `msi-install`, `msi-upgrade`, `msi-upgrade-pawnio`, `msi-uninstall` and `msi-uninstall-purge`.
+- Named reader: the install records the reader SID: the account that staged a staged install, or the signed-in user
+  who double-clicked the package. The UI and agent pipes are owned by `NT SERVICE\Perfy` and admit the reader, SYSTEM
+  and Administrators; the reader's unelevated token gets no access through Administrators. Clients check the pipe's
+  owner and server process before they send anything (2.2). `C:\ProgramData\Perfy` is closed to users.
+- Hardware writes: the broker's PawnIO helper writes only what reading needs (configuration-mode keys, index and select
+  registers, the SMBus controller's read handshake), through the allow-list of
+  `crates/perfy-broker/src/broker/pawnio_calls.rs`, each under its `Global\Access_*` mutex (DEC-107,
+  [AGENTS.md](../../AGENTS.md) section 6).
+- Vendor components: the user installs the Ryzen Master SDK and PawnIO (its driver and library) from their publishers,
+  and Perfy does not redistribute them; the package carries three pinned PawnIO modules with their licence text. Perfy
+  checks each one before use: publisher signature, version or hash pin, and an admin-only folder. A PawnIO device that a
+  standard user can open is reported as `PawnIoExposedToNonAdmins` by `perfy-collector doctor` and in the service's log;
+  the window says it on Components, in the motherboard's details.
+- Staged administrator steps: a scripted install, upgrade or uninstall uses a bundle built and hashed in the user's
+  session, a bootstrap of at most 12 lines pasted into an elevated `pwsh -NoProfile` window, a staging folder under
+  `C:\ProgramData` that only SYSTEM and Administrators can write, and a result JSON. No staged code runs from the
+  repository or another user-writable folder. The step names are `msi-install`, `msi-upgrade`, `msi-upgrade-pawnio`,
+  `msi-uninstall` and `msi-uninstall-purge`. The user can also double-click the package and use Settings > Apps
+  ([../install.md](../install.md)).
 - Redaction: by default, reports and exports redact user and computer names, profile paths, e-mail addresses, SIDs,
-  UUIDs, serial numbers, asset tags, MAC addresses and interface aliases. The foreground application is stored by
-  image name only.
+  UUIDs, MAC addresses and interface aliases; exports and hardware reports name a disk by its model, without its
+  serial number. The foreground application is stored by image name only.
 
 ### 2.6 Storage in brief
 
 The database is `C:\ProgramData\Perfy\data\perfy.db` (SQLite with its WAL), written every 5 s. The targets are at
-most 1 byte per sample (measured 0.855 B, DEC-109), 100 MB per day and 5 GB after a year
+most 1 byte per sample (0.855 B in the measurement of DEC-109, 2026-10-06), 100 MB per day and 5 GB after a year
 ([../design/storage.md](../design/storage.md)). The process counters are allow-listed for Windows 11 builds 22000,
 22621, 22631, 26100, 26200 and 26300. The service's data folder is the fixed `C:\ProgramData\Perfy\data`
-(DEC-41); no code checks the drive type, so a console host's `--data-dir` on an HDD is accepted.
+(DEC-41). A console host's `--data-dir` must be an absolute path on a local drive; whether that drive is an SSD or an
+HDD is not checked.
 
 ## 3. Codebase
 
@@ -332,8 +340,8 @@ collector, broker and agent stay free of UI crates, proc-macros and exempted cra
 | Crate | Role | Third-party crates | Notes |
 |---|---|---|---|
 | `perfy` | the window (egui pages under `src/ui/pages/`) and the command line (`src/cli/`) | `eframe` (glow), `egui`, `egui_plot` | UI only; tests drive it through AccessKit (`egui_kittest`) |
-| `perfy-agent` | per-user agent: GPU sensors, foreground app, Game Mode, cooler; supervised autostart | | runs only as the reader, with a standard token |
-| `perfy-collector` | the service and its console host: runtime wiring, classifier thread, pipe servers, `doctor`, `query` | | no vendor DLL; restricts its DLL search and sets mitigations before anything else |
+| `perfy-agent` | per-user agent: GPU sensors, foreground app, Game Mode, BitLocker state, displays, cooler; supervised autostart | | runs only as the reader, with a standard token |
+| `perfy-collector` | the service and its console host: runtime wiring, classifier thread, pipe servers, `doctor`, `query` | | no vendor DLL; turns the loader's error dialogs off, restricts its DLL search and sets its mitigations before anything else |
 | `perfy-broker` | optional LocalSystem broker and its two helpers; also the MSI custom-action DLL `perfy_setup.dll` (`src/setup/`), the MSI table lint `perfy-msi-lint` and the staged `rm_probe` | `cc` (build only, with feature `rmsdk`: C++ shim) | hardware writes only through `src/broker/pawnio_calls.rs` |
 | `perfy-collect` | runtime (lanes, schedule, watchdog), native providers, inventory, PresentMon supervision | | |
 | `perfy-analyze` | workloads, scores, limiter labels, Explain, advice rules and facts, Compare statistics | | pure: no OS access, the same code online and offline |
@@ -346,9 +354,9 @@ collector, broker and agent stay free of UI crates, proc-macros and exempted cra
 | `perfy-win` | safe wrappers over Win32 and NT APIs | `windows-sys` | the only crate with OS FFI |
 | `perfy-model` | ids, SI units, time base, flags, configuration, reason codes, logger, sanitising | | |
 | `perfy-probe` | M0b capability probe (`perfy-probe.exe`) | | |
-| `perfy-testkit` | golden files, seeded property checks, temporary directories | | standard library only |
+| `perfy-testkit` | golden files, seeded property checks, temporary directories, template fixtures that tests copy | | standard library only |
 | `perfy-elevated-tests` | the elevated test tier | | no dev-dependencies; run by the staged runner |
-| `xtask` | gate, packaging, staging, screenshots, facts, scrub and licence tools | | standard library only |
+| `xtask` | gate, packaging, staging, publishing, screenshots, facts, scrub and licence tools | | standard library only |
 
 Every third-party crate and version is listed and justified in
 [../security/dependencies.md](../security/dependencies.md).
@@ -359,26 +367,32 @@ Every third-party crate and version is listed and justified in
 Perfy/
 ├── crates/                  workspace crates (3.2)
 ├── xtask/                   cargo xtask: check, msi, stage, hardening, screenshots, facts, ...
-├── installer/               WiX source (perfy.wxs), expected-table lint data, third-party licence texts
+├── installer/               WiX source (perfy.wxs), expected tables (expected/), hashes of WiX's files,
+│                            third-party licence texts (third-party/)
 ├── scripts/
-│   ├── admin/               staged elevated steps (steps/), PerfyAdmin.psm1, behaviour tests (tests/)
-│   └── dev/                 non-elevated helpers: facts fetchers, scenarios, notifications, prechecks, tests
+│   ├── admin/               staged elevated steps (steps/), PerfyAdmin.psm1, reader-sid.ps1, tests (tests/)
+│   └── dev/                 non-elevated helpers: facts fetchers (facts/), git hooks (git-hooks/), scenarios,
+│                            installer and Sandbox tests, long-run watches, notifications, prechecks, tests (tests/)
 ├── tests/
-│   ├── fixtures/            scrubbed captures and replay traces
-│   └── machines/            the scrubbed profile of the development machine (hw tier)
-├── supply-chain/            cargo-vet audits and imports
+│   ├── fixtures/            the scrubbed replay trace of the end-to-end tests (traces/); the crates' own fixtures
+│   │                        are in their tests/ folders
+│   └── machines/            the machine profile of the hw tier: documented example and reader (the profile of the
+│                            PC that runs the tests stays outside the repository)
+├── supply-chain/            cargo-vet audits, configuration and imports
 ├── docs/
-│   ├── design/              specifications: architecture, sensors, storage, IPC, analytics, advisor, UI
-│   ├── dev/                 this guide, progress, conventions, testing, bug classes, run records
+│   ├── design/              specifications and design reviews (section 5)
+│   ├── dev/                 this guide, progress, conventions, testing, formats and records (section 5)
 │   ├── security/            threat model, dependency policy, tools, gate checklists, audits
 │   ├── decisions.md, install.md
 │   ├── hardware/            capability results of the development machine
 │   └── screenshots/         README images, rendered by cargo xtask screenshots
 ├── assets/                  application icon sources (icon/) and the cut-down fonts (fonts/)
+├── .github/                 the "Hardware support" issue form (ISSUE_TEMPLATE/)
 ├── AGENTS.md                rules for coding agents and contributors
-├── CHANGELOG.md, LICENSE
-└── deny.toml, clippy.toml, rustfmt.toml, rust-toolchain.toml, PSScriptAnalyzerSettings.psd1,
-    .cargo/config.toml, .config/nextest.toml
+├── README.md, CHANGELOG.md, LICENSE
+├── Cargo.toml, Cargo.lock   workspace members, lints and profiles; locked dependency versions
+└── deny.toml, clippy.toml, rustfmt.toml, rust-toolchain.toml, PSScriptAnalyzerSettings.psd1, .gitattributes,
+    .gitignore, .cargo/config.toml, .config/ (nextest.toml, full-tier.txt)
 ```
 
 ## 4. Build, check and run
@@ -389,10 +403,10 @@ Perfy/
   `rust-toolchain.toml`.
 - For the full gate: `cargo-nextest`, `cargo-deny`, `cargo-vet` and PSScriptAnalyzer, plus Windows PowerShell 5.1
   and PowerShell 7.
-- For the MSI: WiX 7 (`cargo xtask tools wix-fetch`, then `cargo xtask tools wix-verify`), the pinned PresentMon and
-  PawnIO modules (`cargo xtask tools presentmon-fetch`, `cargo xtask tools pawnio-modules-fetch`) and, optionally,
-  the Ryzen Master SDK headers (`PERFY_RMSDK_DIR`; without them the package has no AMD CPU sensors through the SDK,
-  item 211).
+- For the MSI: WiX 7 (`cargo xtask tools wix-fetch`, then `cargo xtask tools wix-verify`) and an installed .NET
+  runtime 8 or later that runs it, the pinned PresentMon and PawnIO modules (`cargo xtask tools presentmon-fetch`,
+  `cargo xtask tools pawnio-modules-fetch`) and, optionally, the Ryzen Master SDK headers (`PERFY_RMSDK_DIR`; without
+  them the package has no AMD CPU sensors through the SDK, item 211).
 
 [../security/tools.md](../security/tools.md) lists the versions and hashes.
 
@@ -400,20 +414,20 @@ Perfy/
 
 ```
 cargo build
-cargo xtask check        # per-commit gate, 14 steps: env pins, fmt, clippy, tests, doctests, graph,
+cargo xtask check        # per-commit gate, 15 steps: env pins, changelog, fmt, clippy, tests, doctests, graph,
                          # manifests, elevated test names, PowerShell, cargo-deny, cargo-vet, dependency count,
-                         # leakcheck, licence
+                         # leakcheck, licence; --full runs every step and test, the full tier included
 cargo xtask hardening    # release binaries: ASLR, NX, Control Flow Guard, CET, import allow-list
 cargo xtask screenshots  # the README images (docs/screenshots/); --gallery renders the UI review gallery
 cargo xtask help         # every command
 ```
 
-`cargo xtask screenshots` renders the README images (`docs/screenshots/`, dark theme, a 1280 × 800 window cropped to
-the content's height, times in UTC) from synthetic data only: a 16-core / 32-thread desktop with two GPUs and a
-placeholder game `game.exe` in the foreground.
+`cargo xtask screenshots` renders the README images (`docs/screenshots/`, dark theme, a 1280 × 800 window, 1280 × 1300
+for Advice, cropped to the content's height, times in UTC) from synthetic data only: a 16-core / 32-thread desktop with
+two GPUs and a placeholder game `game.exe` in the foreground.
 
-Tests run in tiers (default, `hw`, `elevated`, `slow`). [testing.md](testing.md) says which tier runs when and how
-to replay a property-test failure.
+Tests run in tiers (default, full, `hw`, `elevated`, `slow`). [testing.md](testing.md) says which tier runs when and
+how to replay a property-test failure.
 
 ### 4.3 Run without the service
 
@@ -425,8 +439,10 @@ cargo run -p perfy-collector -- --console --data-dir <empty folder> --pipe perfy
 cargo run -p perfy -- ui --pipe perfy-dev-1-0123abcd
 ```
 
-`--source native` samples this machine instead; the agent and broker sources appear only when those processes run
-too. `--source synthetic` generates values. The console host refuses pipe names that start with `Perfy.`.
+`--source native` samples this machine instead; the agent's sources appear once an agent connects to the pipe
+(`perfy-agent --supervise --pipe <name>`), and the broker's two sources report `DisabledByConfig` until the host is
+started with `--broker-pipe` and a console broker serves that pipe. `--source synthetic` generates values. The console
+host refuses pipe names that start with `Perfy.`.
 
 The diagnostics below read a data folder. On an installed machine `C:\ProgramData\Perfy\data` is closed to users, so
 they need an administrator there:
@@ -449,8 +465,12 @@ SHA-256. `cargo xtask stage <step> --payload <file>=<sha256>` prints the bootstr
 |---|---|
 | [../install.md](../install.md) | install, upgrade and uninstall guide |
 | [../decisions.md](../decisions.md) | decisions and their rationale |
-| [../design/](../design/) | architecture, sensors, metrics, storage, IPC, analytics, advisor, UI, security architecture |
-| [PROGRESS.md](PROGRESS.md) | resume point: status of every item and gate |
+| [../design/](../design/) | architecture, sensors, metrics, storage, IPC, analytics, advisor, UI, security architecture, hardware compatibility, CPU support, AI inference, workload coverage; the UI review of 2026-10-06 and the other reviews in `review-notes/` |
+| [PROGRESS.md](PROGRESS.md) | resume point: status of the items and gates, next steps, known limitations, pending user actions |
 | [conventions.md](conventions.md), [testing.md](testing.md), [bug-classes.md](bug-classes.md), [report-style.md](report-style.md) | code and commit conventions, test strategy, bug classes, report wording |
-| [publishing.md](publishing.md) | how a release reaches the GitHub remote: one snapshot commit per publication (`cargo xtask snapshot`), pushed by the user |
+| [storage-format.md](storage-format.md) | the on-disk format of the store and of the replay traces |
+| [msi-tests.md](msi-tests.md), [overhead.md](overhead.md), [runs/](runs/) | installer test plan and results, measured cost of Perfy's processes, records of long runs |
+| [publishing.md](publishing.md) | how main's commits reach the GitHub remote (`cargo xtask snapshot`), pushed by the user |
+| `releases.tsv`, `github-releases.txt` | versions built with their commits; versions published as GitHub releases |
 | [../security/](../security/) | threat model, dependency policy, tool provenance, gate checklists and audits |
+| [../hardware/](../hardware/) | capability results of the development PC and the ADLX and ADL dumps they cite |

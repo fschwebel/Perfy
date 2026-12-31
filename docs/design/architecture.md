@@ -5,12 +5,12 @@ optional LocalSystem broker hosting vendor hardware libraries in helper processe
 installed, upgraded and removed by one per-machine MSI. This document fixes accounts, privileges, folders and their
 security descriptors, the development console host, the installer design and the inputs for decision DD3.
 
-Status: v1 design, 2026-10-03 (from the planning phase); §7.10 records the M3b package as built (2026-10-04,
-nothing installed yet)
+Status: v1 design of 2026-10-03, built and in use; §7.10 describes the package as built; checked against the code
+2026-12-31 (0.3.485)
 
 Sources: approved plan §3-§4; detailed plan §3.0, §3.8-§3.10 and its MSI edits; security review LP-1 to LP-8 and
 ADV-01 to ADV-12 (`wf_e7219b8e-765`); MSI tooling and MSI security research (`wf_fb9cc75b-d0d`). Where they differ,
-the approved plan wins; open points are listed in §9. Related documents: [sensors.md](sensors.md),
+the approved plan wins; §9 lists the points settled at M3b. Related documents: [sensors.md](sensors.md),
 [storage.md](storage.md), [ipc.md](ipc.md), [analytics.md](analytics.md), [../decisions.md](../decisions.md),
 [../security/threat-model.md](../security/threat-model.md), [../security/gate-checklists.md](../security/gate-checklists.md),
 [../security/dependencies.md](../security/dependencies.md), [../security/tools.md](../security/tools.md).
@@ -20,8 +20,8 @@ the approved plan wins; open points are listed in §9. Related documents: [senso
 ```
 Session 0                                                 Reader session (reader SID only)
  perfy-collector  service "Perfy", NT SERVICE\Perfy   <--agent pipe---  perfy-agent --supervise (HKLM Run value)
-   no admin; Performance Monitor Users (S-1-5-32-558)                     ADLX/ADL GPU sensors, foreground app,
-   + Performance Log Users (S-1-5-32-559) with FrameTiming                input idle, Game Mode, BitLocker, tray
+   no admin; Performance Monitor Users (S-1-5-32-558)                     ADLX/ADL and NVML GPU sensors, AIO cooler,
+   + Performance Log Users (S-1-5-32-559) with FrameTiming                foreground app, input idle, Windows settings
    required privileges: SeChangeNotifyPrivilege only   <--UI pipe------  perfy (egui UI + CLI clients)
    native providers, PresentMon child (M8), SQLite writer,
    maintenance, analytics, UI and agent pipe servers
@@ -35,10 +35,11 @@ Executables: C:\Program Files\Perfy\ (admin-only)    Data: C:\ProgramData\Perfy\
 
 Rules:
 
-- SYSTEM code exists only in the optional broker and its helpers, and only while Ryzen Master or PawnIO is configured.
-  The helpers run only while a collector listens: one minute after the last one left they are stopped, and the
+- SYSTEM code exists only in the optional broker and its helpers and, while Windows Installer runs, in the custom
+  actions of `perfy_setup.dll` (§7.4). A helper starts only when its vendor folder is configured (the Ryzen Master SDK,
+  PawnIO). The helpers run only while a collector listens: one minute after the last one left they are stopped, and the
   next one starts them again (RS-3, DEC-185; [security-architecture.md](security-architecture.md) §4).
-- Vendor DLLs load only in the broker helpers (Ryzen Master SDK, PawnIOLib) and in the agent (ADLX, ADL). The
+- Vendor DLLs load only in the broker helpers (Ryzen Master SDK, PawnIOLib) and in the agent (ADLX, ADL, NVML). The
   collector loads no vendor DLL; it starts PresentMon as a child process. Loading rules: [sensors.md](sensors.md) §9.
 - No network listener, URI scheme, file association or COM activation exists. Pipes reject remote clients
   ([ipc.md](ipc.md)). No HTTP, no telemetry.
@@ -53,23 +54,26 @@ Rules:
 |---|---|---|---|
 | `perfy-collector.exe` | service `Perfy`, virtual account `NT SERVICE\Perfy`, no admin | native providers, storage, analytics, UI and agent pipe servers, broker client, PresentMon child | `windows-sys` + `windows-link`, `rusqlite` (bundled SQLite): 13 crates, no proc-macro |
 | `perfy-broker.exe` | optional service `PerfyBroker`, LocalSystem | starts `--helper rmsdk` and `--helper pawnio` children; forwards their fixed-layout records to the collector only | `windows-sys` + `windows-link` only, plus a C++ shim compiled against the user's SDK headers (feature `rmsdk`) |
-| `perfy-agent.exe` | the reader account, started by the HKLM Run value | ADLX/ADL and NVML GPU sensors, foreground app (image name only), input idle (Interactive flag), Game Mode, BitLocker state, the `.wslconfig` state, the connected displays, the Xbox Game Bar's installation, the refresh rate Windows runs the display that shows the foreground window at (item 406) and which display that is (item 466), a supported AIO cooler (M9): what the service cannot read from session 0 ([ipc.md](ipc.md) §7.2); a tray icon (`Shell_NotifyIconW`) is planned, not built | `windows-sys`, `amd-adlx` (types and vtables only; Perfy's own verified loader) |
-| `perfy.exe` | the reader account | egui UI (status, sources and health on About); CLI clients `report`, `export`, `mark`, `run` | `eframe` (glow), `egui`, `egui_plot`, `windows-sys` (about 117 crates, UI only) |
+| `perfy-agent.exe` | the reader account, started by the HKLM Run value | ADLX/ADL and NVML GPU sensors, foreground app (image name only), input idle (Interactive flag), Game Mode, BitLocker state, the `.wslconfig` state, the connected displays, the Xbox Game Bar's installation, the refresh rate Windows runs the display that shows the foreground window at (item 406) and which display that is (item 466), a supported AIO cooler (M9): what the service cannot read from session 0 ([ipc.md](ipc.md) §7.2); no tray icon is built | `windows-sys`, `amd-adlx` (types and vtables only; Perfy's own verified loader) |
+| `perfy.exe` | the reader account | egui UI (the state of the sources on Components, Perfy's health on About); CLI clients `report`, `export`, `mark`, `run` | `eframe` (glow), `egui`, `egui_plot`, `windows-sys` (107 crates on normal edges, UI only) |
 | custom-action DLL (`perfy_setup.dll`, the `[lib]` of `perfy-broker`, `src/setup/`) | inside the Windows Installer custom-action server (SYSTEM), only at first install, admin reconfigure, major upgrade and real uninstall; never on repair | installer jobs of §7.4 | `windows-sys` + `windows-link` only, static CRT |
 
 Build and binary rules (details in [../security/dependencies.md](../security/dependencies.md)):
 
-- Workspace crates: `perfy-model`, `perfy-win`, `perfy-wire`, `perfy-replay`, `perfy-collect`, `perfy-store`,
-  `perfy-analyze`, `perfy-ipc`, `perfy-gpu-amd`, `perfy-gpu-nvidia` (CP.1, DEC-123), `perfy-testkit`,
-  `perfy-elevated-tests`; the installer's custom actions are `perfy_setup.dll`, the `[lib]` of `perfy-broker`. OS FFI
-  lives only in `perfy-win`, vendor FFI only in `perfy-gpu-amd`, `perfy-gpu-nvidia` and `perfy-broker`. `unsafe` is
-  allowed only in those four crates (the custom actions' `#[unsafe(no_mangle)]` exports are in `perfy-broker`).
+- Workspace crates: the four binaries' `perfy-collector`, `perfy-broker`, `perfy-agent` and `perfy`; the libraries
+  `perfy-model`, `perfy-win`, `perfy-wire`, `perfy-replay`, `perfy-collect`, `perfy-store`, `perfy-analyze`,
+  `perfy-ipc`, `perfy-gpu-amd` and `perfy-gpu-nvidia` (CP.1, DEC-123); not shipped: `perfy-probe`, `perfy-testkit`,
+  `perfy-elevated-tests` and `xtask`. The installer's custom actions are `perfy_setup.dll`, the `[lib]` of
+  `perfy-broker`. OS FFI lives only in `perfy-win`, vendor FFI only in `perfy-gpu-amd`, `perfy-gpu-nvidia` and
+  `perfy-broker`. `unsafe` is allowed only in those four crates (the custom actions' `#[unsafe(no_mangle)]` exports
+  are in `perfy-broker`).
 - All binaries carry the product version of the MSI that installed them (§7.6).
 - Hardening on every release exe: Control Flow Guard, `/CETCOMPAT`, overflow checks, `target-cpu=x86-64-v2` (DEC-195). `main()`
   first turns the loader's error dialogs off (`perfy_win::errormode::turn_off_dialogs`, next item), then calls
   `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`. `cargo xtask hardening` verifies DYNAMIC_BASE,
-  HIGH_ENTROPY_VA, NX, GUARD_CF, CETCOMPAT and a per-exe import allow-list (collector, broker, agent: System32 DLLs and
-  the VC runtime only; never `ws2_32`, `winhttp`, `wininet`, `urlmon`).
+  HIGH_ENTROPY_VA, NX, GUARD_CF, CETCOMPAT and a per-exe import allow-list: named System32 DLLs only, no VC runtime DLL
+  (it is linked into every executable, DEC-186) and, for every binary, no network DLL (`ws2_32`, `wsock32`, `winhttp`,
+  `wininet`, `urlmon`, `dnsapi`, `webio`).
 - Error mode (item 414): with Windows' default error mode, a DLL the loader cannot map (not a valid image: a planted
   or damaged file, a vendor library's broken dependency) or an import missing when a process starts makes Windows show
   a modal dialog, and the thread waits until someone clicks; nobody does in session 0, in a helper or in a test run
@@ -158,7 +162,7 @@ Build and binary rules (details in [../security/dependencies.md](../security/dep
 
 #### 3.1.1 Service mode: implemented and pending (M3b)
 
-Written and tested non-elevated only; nothing has run as a service yet (SG2, then the staged MSI of M3b.7).
+Built, and run as a service since MSI-T1 (2026-10-04).
 
 - SCM adapter (M3b.1, `perfy_win::service`): `run_with` starts the dispatcher; `Core` is the status state machine
   without FFI (START_PENDING with checkpoint 1, RUNNING with the accepted controls, STOP_PENDING with a wait hint of
@@ -189,7 +193,9 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
   Microsoft-signed except the main image (loaded before the policy; MicrosoftSignedOnly applies to later loads).
   Test: `perfy-collector` `tests/mitigations.rs` reads the console host's policies through its process handle.
   The broker applies `BROKER_MITIGATIONS` (the same set; no Win32k disable, because its rmsdk helper would inherit
-  it: SG3B-F02, security-architecture.md §5). Not yet measured as the virtual account (M3b.7: `Get-ProcessMitigation`, SG2-16).
+  it: SG3B-F02, security-architecture.md §5). The installed service runs under the set, since a policy that does not
+  read back stops its start; no `Get-ProcessMitigation` readback of it is recorded (SG2-16,
+  [../hardware/capabilities.md](../hardware/capabilities.md) §4).
 - Start checks (M3b.3, `perfy-collector/src/startcheck.rs`), before anything else: the token holds no privilege
   other than SeChangeNotifyPrivilege (exit code 2), and the image is `C:\Program Files\Perfy\perfy-collector.exe`,
   opened without following reparse points, with one link, the file and every ancestor admin-only (the vendor
@@ -203,10 +209,10 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
   `D:P(A;OICI;FA;;;S-1-5-18)(A;OICI;FA;;;S-1-5-32-544)(A;OICI;0x001301BF;;;<Perfy SID>)` for `data` and `logs`. Any
   mismatch is the `UnsafeDirectoryAcl` event and exit code 4; nothing is created, changed or quarantined. The three
   folders stay open without delete sharing while the service runs, so they cannot be renamed or swapped after the
-  check. Reading of the §4 table, to be produced exactly by the installer (M3b): "root ACEs plus" means the SYSTEM
-  and Administrators entries plus the inheritable modify entry, without the root's read-only service entry (which
-  the modify entry includes). Tests build scratch trees with these descriptors through a test-only trust (the
-  test user as owner in place of Administrators), refused in an elevated process.
+  check. The installer creates the folders from the same definition (`perfy_model::datatree`, §4): `data` and `logs`
+  have the SYSTEM and Administrators entries plus the inheritable modify entry, without the root's read-only service
+  entry (which the modify entry includes). Tests build scratch trees with these descriptors through a test-only trust
+  (the test user as owner in place of Administrators), refused in an elevated process.
 - `config.toml` (M3b.5, `config_file::Access::AdminOnly`): the service opens the file without following reparse
   points, with one link and the expected final path, checks that its owner is SYSTEM or Administrators and that no
   other trustee holds a write right, then reads it through the same handle (no check-then-open race). A file that
@@ -224,9 +230,8 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
   .NET's `EventLogMessages.dll` in the Windows folder the OS names (`perfy_win::eventlog::expected_message_file`,
   TM-39, #145); otherwise the service logs why and keeps the file log only
   (`RegisterEventSourceW` alone would accept any name). Event ids: 3 error, 2 warning, 1 information; the single
-  insertion string is `<key>: <message>`, already redacted and sanitized. Open: the executable has no message-table
-  resource yet, so Event Viewer shows the insertion string with a "description cannot be found" preamble until the
-  M3b build adds one.
+  insertion string is `<key>: <message>`, already redacted and sanitized. The executable has no message table: .NET's
+  `EventLogMessages.dll` words every event ID as "%1", so Event Viewer shows the insertion string alone (#145).
 - Production pipe (M3b.8): after the tree check the service reads the reader SIDs from `HKLM\SOFTWARE\Perfy`
   value `ReaderSid` (`REG_SZ` or `REG_MULTI_SZ`, written by the installer; at least one user account SID, otherwise
   exit code 5) and serves `\\.\pipe\Perfy.Ui.v1` with the descriptor of [ipc.md](ipc.md) §6.1
@@ -246,7 +251,8 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
 
 ### 3.2 Broker service `PerfyBroker` (Broker feature)
 
-- LocalSystem. Installed only when Ryzen Master (M4b) or PawnIO (M9) is configured.
+- LocalSystem. Installed with the Broker feature (§7.2), which needs neither the Ryzen Master SDK (M4b) nor PawnIO
+  (M9): the helper of a vendor folder that is not configured does not start, and its source reports `NotPresent`.
 - Same required-privilege list (SeChangeNotifyPrivilege only; IOCTLs to already-running drivers need no
   SeLoadDriverPrivilege), SID type, service DACL, failure actions and preshutdown as the collector.
 - Mitigations as the collector. No Win32k disable: applied at run time it reaches the helpers, and the rmsdk helper
@@ -258,14 +264,14 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
   - mitigations EXTENSION_POINT_DISABLE, IMAGE_LOAD_NO_REMOTE, IMAGE_LOAD_NO_LOW_LABEL, IMAGE_LOAD_PREFER_SYSTEM32,
     STRICT_HANDLE_CHECKS, FONT_DISABLE, HEAP_TERMINATE, bottom-up and high-entropy ASLR, CET user shadow stacks in
     compatibility mode;
-  - PROHIBIT_DYNAMIC_CODE and Win32k disable only if M0b shows the SDK works with them (Device.dll uses ole32);
+  - PROHIBIT_DYNAMIC_CODE and Win32k disable for the pawnio helper only: the Ryzen Master SDK's `Device.dll` works with
+    neither (M0b.5), PawnIOLib needs neither (`supervisor.rs` `Launch::pawnio`);
   - never strict CFG, CET strict mode, BLOCK_NON_CET_BINARIES or BLOCK_NON_MICROSOFT_BINARIES: the AMD DLLs have
     neither GUARD_CF nor CETCOMPAT;
   - a job with KILL_ON_JOB_CLOSE, ACTIVE_PROCESS = 1, 256 MiB process memory, DIE_ON_UNHANDLED_EXCEPTION and a hard
-    CPU-rate cap.
+    CPU-rate cap of 25 % of the PC.
 - Each helper removes every privilege except SeChangeNotifyPrivilege (`AdjustTokenPrivileges` with
-  `SE_PRIVILEGE_REMOVED`) before loading vendor code. A write-restricted token is adopted if M0b proves that the
-  helpers work with it.
+  `SE_PRIVILEGE_REMOVED`) before loading vendor code. No write-restricted token is used.
 - Job limits and the child-process policy do not contain SYSTEM code. The real boundary is loading only allow-listed
   vendor code.
 - `Get-ProcessMitigation -Id` must match this matrix for every Perfy process (V9).
@@ -273,30 +279,32 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
   as `PerfyBroker` (1063 otherwise). Before anything runs it refuses its start (event, service-specific code) when
   the mitigation set did not apply (6), the token user is not SYSTEM or holds a privilege other than
   SeChangeNotifyPrivilege (2), or the image is not `C:\Program Files\Perfy\perfy-broker.exe` with one link and
-  admin-only ancestors (3); then it serves `Perfy.Broker.v1` and supervises the Ryzen Master helper; STOP, SHUTDOWN
-  and PRESHUTDOWN stop the helper (`Stop`, then the job) and the pipe; `PBT_APMRESUMEAUTOMATIC` makes the helper
+  admin-only ancestors (3); then it serves `Perfy.Broker.v1` and supervises the Ryzen Master and PawnIO helpers; STOP,
+  SHUTDOWN and PRESHUTDOWN stop the helpers (`Stop`, then the job) and the pipe; `PBT_APMRESUMEAUTOMATIC` makes them
   re-initialise. Settings in `HKLM\SOFTWARE\Perfy`, each read through the handle whose admin-only descriptor was
-  checked: `RmsdkDir` (`REG_SZ`, the SDK's `bin` folder; to be written by the installer from `RMSDK_DIR`) and
-  `RmsdkDisabled` (`REG_SZ`, written by the broker after an SDK side effect; an administrator deletes it to
-  re-enable the SDK). Events go to the source `PerfyBroker` when the installer registered it with the broker image
-  as message file (event id 3, error). The installer's Broker feature (M4b.6, §7.10) writes `RmsdkDir` from
-  `RMSDK_DIR` (accepted only when it is the pinned SDK `bin` folder), registers the `PerfyBroker` event source and
-  installs the service with the collector's settings (privileges, SID type, DACL, failure actions, preshutdown),
-  automatic start, started on install; the service accepts stop, shutdown, preshutdown and power events
-  (`host::ACCEPTED_CONTROLS`). The package's `perfy-broker.exe` is built with feature `rmsdk` (M4b.7, §7.10).
-  The console host (`--console --pipe
-  <test or dev name> [--client-sid <SID>] [--rmsdk-dir <dir>] [--duration-s <n>]`) runs the same broker for
-  development and non-elevated tests with an in-memory disabled state; its console output subscribes to the
-  broker's hub, so its helpers never idle (RS-3).
+  checked: `RmsdkDir` and `PawnioDir` (`REG_SZ`, the SDK's `bin` folder and PawnIO's folder, written by the installer)
+  and `RmsdkDisabled` and `PawnioDisabled` (`REG_SZ`, written by the broker after a side effect of the SDK or of
+  PawnIO; an administrator deletes the value to turn the source on again). Events go to the source `PerfyBroker`
+  under the collector's rule: only when it is registered with .NET's `EventLogMessages.dll` as message file (event
+  ids 1 to 5, 3 for errors: `broker/notice.rs`). The installer's Broker feature (M4b.6, §7.10) writes `RmsdkDir` from
+  `RMSDK_DIR` and `PawnioDir` from `PAWNIO_DIR` (each accepted only when it is the pinned folder), registers the
+  `PerfyBroker` event source and installs the service with the collector's settings (privileges, SID type, DACL, failure
+  actions, preshutdown), automatic start, started on install; the service accepts stop, shutdown, preshutdown and power
+  events (`host::ACCEPTED_CONTROLS`). The package's `perfy-broker.exe` has feature `rmsdk` when it was built with
+  `PERFY_RMSDK_DIR` (M4b.7, §7.10). The console host (`--console --pipe <test or dev name> [--client-sid <SID>]
+  [--rmsdk-dir <dir>] [--pawnio-dir <dir>] [--duration-s <n>]`) runs the same broker for development and
+  non-elevated tests with an in-memory disabled state; its console output subscribes to the broker's hub, so its
+  helpers never idle (RS-3).
 
 ### 3.3 Agent and UI
 
 - Both run as the reader. The agent exits at start unless its token user is a configured reader and `TokenElevation`
-  is 0; it also exits when opening the agent pipe is denied.
-- The agent's mitigation set is the subset compatible with ADLX/ADL, verified in M4a before SG3a.
+  is 0; when opening the agent pipe is denied it runs that check again (§6).
+- The agent's mitigation set (`AGENT_MITIGATIONS`) is the collector's whole set: ADLX and ADL work under it (measured
+  2026-10-04, M4a).
 - `perfy.exe` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` before creating its window, which also
-  stops glow's EGL fallback from loading a planted `libEGL.dll`. It opens URLs only from a compiled-in https
-  allow-list.
+  stops glow's EGL fallback from loading a planted `libEGL.dll`. The only address it opens is the compiled-in https
+  address of the hardware support form (`perfy_win::helper::open_url`).
 
 ## 4. Folders, files and security descriptors
 
@@ -306,7 +314,7 @@ Written and tested non-elevated only; nothing has run as a service yet (SG2, the
 | `C:\ProgramData\Perfy\` | `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;<Perfy SID>)` (service: read and traverse on the root only); owner: the creating token's default, SYSTEM or Administrators, both accepted | installer custom action, never MSI tables |
 | `C:\ProgramData\Perfy\data\`, `…\logs\` | `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;<Perfy SID>)` (modify, without WRITE_DAC or WRITE_OWNER; no read ACE of the root); owner as the root | same |
 | `C:\ProgramData\Perfy\config.toml` | `D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x120089;;;<Perfy SID>)` (service: read); owner SYSTEM or Administrators | same |
-| `HKLM\SOFTWARE\Perfy` | write: SYSTEM and Administrators only *(exact key layout fixed at M3b)* | custom action: READER_SID, RMSDK_DIR, PAWNIO_DIR; subkey `Setup` holds the rollback journal; the broker writes `RmsdkDisabled` and `PawnioDisabled` (its safety stops), which a real uninstall keeps since 484 (R475-F4): its commit deletes every other value and subkey, and the key only when neither mark is there |
+| `HKLM\SOFTWARE\Perfy` | `D:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KR;;;BU)(A;CI;KR;;;<Perfy SID>)` (write: SYSTEM and Administrators only); owner SYSTEM or Administrators | custom action: `ReaderSid`, `RmsdkDir`, `PawnioDir` (from READER_SID, RMSDK_DIR, PAWNIO_DIR); MSI Registry rows: `FrameTiming` and `StartMenuShortcut` = 1; subkey `Setup` holds the rollback journal; the broker writes `RmsdkDisabled` and `PawnioDisabled` (its safety stops), which a real uninstall keeps since 484 (R475-F4): its commit deletes every other value and subkey, and the key only when neither mark is there |
 | `C:\ProgramData\PerfyAdmin-<UTC>-<random>` | `O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` | staged admin bootstrap (§7.7) |
 
 `<Perfy SID>` is the service SID of §3.1. The SQLite database and its WAL live in `data\` ([storage.md](storage.md)),
@@ -403,23 +411,24 @@ Configuration and logs:
   1. `[storage]`: the configurable data directory (this section) and the stage interval ([storage.md](storage.md) §6,
      1-30 s, default 5 s, research value) have no key name or type in the design. Proposal: `data_dir` (absolute
      drive path) and `stage_interval_s` (integer).
-  2. `[analytics]`: the app→workload map is implemented (M8.15, keys `game`, `vr`, `build`, `ai`, `media`, `vm`,
-     `other`, `never`, each a list of image names); the optional WAN speed (analytics.md §5.6) has no key, unit or
-     range. Proposal: `wan_speed_mbit_s` (integer, Mbit/s).
+  2. `[analytics]`: the app→workload map is implemented (M8.15, keys `game`, `vr`, `build`, `ai`, `media`, `render`,
+     `vm`, `other`, `never`, each a list of image names); the optional WAN speed (analytics.md §5.6) has no key, unit
+     or range. Proposal: `wan_speed_mbit_s` (integer, Mbit/s).
   3. `[collect]`: no key is specified. Cadences are fixed per source ([sensors.md](sensors.md)); the retention is
      the history size chosen in Settings (#87, DEC-183), kept in `settings.toml` below, not in `config.toml`
-     ([storage.md](storage.md) §10). `[log]` has `level` only (M3a.9, a proposal awaiting review); the
+     ([storage.md](storage.md) §10). `[log]` has `level` only (M3a.9); the
      file size cap and the number of files kept are compiled constants (§4 "Logs").
   4. `[ipc] readers`, `[vendors] rmsdk_dir` and `pawnio_dir`: not added; these settings live only in the admin-only
      HKLM key (M3b, M4b.6; SG3B-F08).
   5. A file without `config_version` is rejected (chosen in M1a.6; the alternative is to default it to 1).
-  6. The differential test against the `toml` crate ([../dev/testing.md](../dev/testing.md), BC-17) is not done
-     because that dev-dependency is not certified ([../security/dependencies.md](../security/dependencies.md) §12);
-     hand-checked expected outputs stand in for it. It should also confirm the acceptance of a leading byte order mark.
-- Readers and vendor folders: the approved MSI design writes READER_SID, RMSDK_DIR and PAWNIO_DIR to the admin-only
-  HKLM key, which the collector reads. The pre-MSI design kept them in `config.toml` (`[ipc] readers`,
-  `[vendors] rmsdk_dir` and `pawnio_dir`, written only by the deploy script); M3b keeps one location (§9): the HKLM key
-  (`ReaderSid`, `RmsdkDir`; the broker reads `RmsdkDir` through the checked key handle).
+  6. The differential test against the `toml` crate ([../dev/testing.md](../dev/testing.md), BC-17) is not done:
+     `perfy-model` does not declare that dev-dependency
+     ([../security/dependencies.md](../security/dependencies.md) §12); hand-checked expected outputs stand in for it. It
+     should also confirm the acceptance of a leading byte order mark.
+- Readers and vendor folders: one location (§9), the admin-only HKLM key. The installer writes READER_SID, RMSDK_DIR
+  and PAWNIO_DIR there as `ReaderSid`, `RmsdkDir` and `PawnioDir`; the collector reads the first and the broker the
+  other two, each through the checked key handle. The pre-MSI design kept them in `config.toml` (`[ipc] readers`,
+  `[vendors] rmsdk_dir` and `pawnio_dir`).
 - Service settings (#87, #88, DEC-183 to DEC-185; steps S5 and S6 of
   [history-and-recording-plan-2026-11-08.md](review-notes/history-and-recording-plan-2026-11-08.md),
   `perfy-collector/src/settings_file.rs`): what the window changes through the pipe (the history size and stop
@@ -467,8 +476,8 @@ Configuration and logs:
     [ipc.md](ipc.md) §6.2-§6.3; the store events: [storage.md](storage.md) §4. A replay console host is never held.
 - Logs: own logger with levels, daily files, 14 files kept and a size cap; one record per line; every field escapes
   C0/C1 controls, bidi controls U+202A-202E and U+2066-2069, and CR/LF; user-profile paths redacted; panic hook. The
-  collector writes to `C:\ProgramData\Perfy\logs`; the agent and UI cannot write there and use a per-user folder
-  *(location fixed at M3a)*.
+  collector writes to `C:\ProgramData\Perfy\logs`; the agent cannot write there and uses the per-user folder
+  `%LOCALAPPDATA%\Perfy\logs` (§6); the UI writes no log file.
 - Logger implemented (M3a.10): `perfy_model::log` (record `<UTC ms>Z <LEVEL> <key>: <message> k=v`, message and
   fields redacted and sanitized, levels from `[log] level` and applied on reload, at most 20 records per key and
   minute with a `suppressed=<n>` count, the last 64 records kept for a target added later) and `RotatingFile`
@@ -479,22 +488,25 @@ Configuration and logs:
   (read from its status every 5 s) go to it. `EventLog` is the interface of the `Perfy` source;
   `Logger::event` reports start, stop, fatal and configuration errors to it; the service reports them with
   `ReportEventW` when the source is registered (§3.1.1, M3b.6). A panic hook logs the panic before the default hook.
-  The service's log files are opened without following reparse points (§3.1.1, M3b.6). Open: the agent's and UI's
-  per-user log folder (M4a, M5).
+  The service's log files are opened without following reparse points (§3.1.1, M3b.6).
 
 ## 5. Development console host
 
 ```
-perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|replay:<trace>] [--duration <s>] [--lossless]
-                    [--until <utc>] [--min-free-gb <n>]
+perfy-collector.exe --console --data-dir <dir> [--pipe <name>] [--broker-pipe <name>]
+                    [--source native|synthetic|none|replay:<trace>] [--replay-speed recorded|max]
+                    [--record <trace> [--record-max-mb <n>]] [--lossless [--lossless-max-gb <n>]]
+                    [--until <utc>] [--min-free-gb <n>] [--interval-s <n>] [--duration-s <n>] [--frame-target <pid>]
 ```
 
+- Without `--pipe`, the environment variable `PERFY_PIPE` names the pipe, else the host serves none.
+  `perfy-collector --help` describes every option.
 - Runs non-elevated in the user session with the same service core as the SCM entry point. The SCM dispatcher is a
   thin adapter that maps control codes to runtime events ([sensors.md](sensors.md) §14).
 - Pipe names must match `perfy-dev-<pid>-<random>` or `perfy-test-<uuid>`; names starting with `Perfy.` are refused.
   Pipe owner and DACL: the creating user plus SYSTEM ([ipc.md](ipc.md) §5).
-- The data directory gets an owner-only DACL (current user and SYSTEM), built by the same code as the production
-  descriptors.
+- The data directory is created, when it is missing, with the user's default ACL (`datadir.rs`); no owner-only DACL is
+  built.
 - Never registers services, Run values, scheduled tasks or event sources.
 - Broker-backed providers report `Unavailable{BrokerNotRunning}` while a connected broker is absent or stopped;
   providers that need privileges report their reason code. The broker's sources have four absent cases
@@ -513,8 +525,8 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   replay's end; `Layout::stop_poll`); the service has no such flag and takes two turns a second.
   The collector's client of the broker (`perfy-broker-client`) waits parked between two connection attempts and
   while recording is stopped; a change of the recording switch and the client's stop unpark it.
-- Agent supervision in tests: the supervisor takes a launcher; the console host starts the agent with plain
-  `CreateProcess` in the same session.
+- The console host starts no agent: development and tests start `perfy-agent --supervise --pipe <name>` in the same
+  session.
 - Every nextest end-to-end test uses it, with a random pipe name and a temporary data directory. Day-to-day work uses
   it; the installed service changes only through staged MSI runs (§7.7).
 - Read-only queries without the runtime (M2a.C1): `perfy-collector query --data-dir <dir> series | now | stats |
@@ -529,22 +541,23 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   through the `sanitize` module, at most 260 bytes), and `stats` shows the process blobs, bytes per
   process row and the raw and process MB per day. M2a.33: `history` labels each gap from the store events around
   it: `suspend`, `disk full`, `clock step`, or `no data` when nothing explains it. M7a.11 adds `advice [--end <utc>]`:
-  the day-0 advice D1-D9 ([advisor.md](advisor.md) §11) from the last inventory snapshot, the inventory change
-  events of 400 days, 7 days of memory and commit samples, the disk CRC counts and NVMe disks (model only, never the
-  serial) and the primary network interface over 24 h; the System log and the classifier's NET episodes are not
-  stored yet, so the stability watch and a Wi-Fi D7 report insufficient evidence.
-- Implemented so far (M2a.C3, M2a.6): `perfy-collector --console --data-dir <dir> [--source native|none]
-  [--interval-s <n>] [--duration-s <n>]`
-  creates the data directory if missing (user's default ACL for now), opens or creates the database read-write,
+  the day-0 advice D1-D19 ([advisor.md](advisor.md) §11) from the last inventory snapshot, the inventory change
+  events of 400 days, the stored memory, disk (model only, never the serial), network and power series, the System
+  log's events of 30 days (source `eventlog`) and the classifier's NET episodes (`advice_cmd.rs` lists each input and
+  its period), then the per-workload advice over the labels of the last 30 days. `timeline` lists the classifier's
+  labels with the episodes and sessions of a range, `explain <utc>` recomputes one second's label from the stored
+  data, and `compare` sets two windows of sessions or runs side by side.
+- The host (M2a.C3, M2a.6): `perfy-collector --console --data-dir <dir>` opens or creates the database read-write,
   resumes the writer (stage-row replay), registers the sample groups of the `perfy_collect::groups` table (one per
   cadence period) and the series, and runs its own writer thread: frames from a bounded queue, a status answer, and maintenance at start
   and every 60 s (`Writer::seal_due(now)`, then `Writer::run_daily` when `jobs::is_due`). A status line follows
   every interval. Ctrl+C, Ctrl+Break, console close, logoff and shutdown (`perfy_win::console`) and the line `q` on
   stdin stop it: the runtime stops, then the writer commits the pending samples. `perfy-collector/src/runtime.rs` adapts
   the `perfy_collect` runtime (lanes, watchdog, assembler) to the store thread; `--source native` (default) runs
-  the nine native providers (a provider whose factory fails is reported and left out), `--source none` runs
-  the store only (tests). Each status line ends with the provider summary. The lifecycle commands on stdin exist
-  (M2a.21): `suspend`, `resume`, `preshutdown` (stop path), `session-change` (no-op before the agent).
+  the 16 native providers of `runtime.rs` `NATIVE` (a provider whose factory fails keeps an `Unavailable` status with
+  its reason), `--source synthetic` two test series at 1 Hz, `--source none` the store only (tests). Each status line
+  ends with the provider summary. The lifecycle commands on stdin (M2a.21): `suspend`, `resume`, `preshutdown` (stop
+  path), `session-change` (prints which agent the console session has).
 - Replay (M2a.42): `--source replay:<trace> [--replay-speed recorded|max]` plays a trace file through the replay
   providers ([sensors.md](sensors.md) §14), the runtime, the store and the pipe. Frames keep their recorded UTC
   ticks: the lanes and the store's maintenance run on a clock at the replayed time (recorded pace: UTC from the first
@@ -588,8 +601,8 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
 ## 6. Agent autostart and supervision
 
 - The MSI writes one registry value under `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`: the quoted installed
-  `perfy-agent.exe` path followed by `--supervise`. The value text is fixed (no property reference); value name fixed
-  at M3b.
+  `perfy-agent.exe` path followed by `--supervise`. The value is named `Perfy`; its text is fixed (no property
+  reference).
 - Consequences of a Run value: it starts at every user's logon, the shell may delay it, the command line is limited to
   260 characters, Windows does not restart a crashed process, and the user can disable it in Startup apps.
 - `perfy-agent.exe --supervise` is a parent loop that starts the worker and restarts it with backoff after a crash. It
@@ -616,9 +629,9 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   (test `os_restart_manager_starts_the_supervisor_again_after_closing_it`: an installer's Restart Manager session,
   same user, non-elevated). Until 0.1.123 it was off and the staged upgrade 0.1.113 to 0.1.123 left no agent running
   until the next sign-in. Restart Manager restarts only applications that ran as the signed-in user and not
-  elevated; whether it restarts the agent when the installer runs as the Administrator-protection account is for the
-  staged upgrade to show (MSI-T14). A start as another account or elevated exits 5 (`REFUSED`) at the start check,
-  before any file is written (BC-191); the UI's start-agent offer stays the user's fallback.
+  elevated; when the installer runs as the Administrator-protection account it did not restart the agent (seen after
+  every staged upgrade, DEC-180), and the window starts it (below). A start as another account or elevated exits 5
+  (`REFUSED`) at the start check, before any file is written (BC-191).
 - Implemented (M4a.1, `crates/perfy-agent`): `main` restricts the DLL search, applies
   `perfy_win::process::AGENT_MITIGATIONS` and reads each back (failure: exit 1), then refuses an elevated token or
   an account that `HKLM\SOFTWARE\Perfy` `ReaderSid` does not list (the key read through one handle whose owner is
@@ -633,12 +646,12 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   access-denied open it runs the start check again: exit 5 if it fails, else a retry after 60 s doubling to 10 min
   (a console-host target: 1 s doubling to 30 s). `WM_QUERYENDSESSION` is answered TRUE; `WM_ENDSESSION`,
   `ENDSESSION_CLOSEAPP` and `WM_CLOSE` stop both (the supervisor also closes its worker: `WM_CLOSE`, then a kill
-  after 3 s), exit 0. The collector's `Shutdown{Stop}` makes the worker reconnect; `Maintenance`, `Duplicate` and
-  `RecordingStopped` (#88, also sent in place of the `HelloAck` while recording is stopped, so a sign-in start
-  loads no vendor library) end it ([ipc.md](ipc.md) §7.2). After recording is turned on again, the window that
-  turned it on starts the agent (RS-5, DEC-189); a start sent by any other pipe client (the CLI has no such
-  command) leaves it to the next sign-in. `--pipe <console pipe>` targets a console host (mutex
-  `Local\<pipe name>`, reader check by the pipe owner). Logs: standard error, and for the installed agent
+  after 3 s), exit 0. The collector's `Shutdown{Stop}` makes the worker reconnect; `RecordingStopped` (#88, also sent
+  in place of the `HelloAck` while recording is stopped, so a sign-in start loads no vendor library), `Maintenance`
+  and `Duplicate` end it ([ipc.md](ipc.md) §7.2); the collector sends only `Stop` and `RecordingStopped`. After
+  recording is turned on again, the window that turned it on starts the agent (RS-5, DEC-189); a start sent by any other
+  pipe client (the CLI has no such command) leaves it to the next sign-in. `--pipe <console pipe>` targets a console
+  host (mutex `Local\<pipe name>`, reader check by the pipe owner). Logs: standard error, and for the installed agent
   `%LOCALAPPDATA%\Perfy\logs\perfy-agent-*.log` and `perfy-agent-worker-*.log`, attached only once the start check
   passed: a refused start (exit 5) writes to standard error only and creates or touches no file (R9-F01, BC-191).
 - Waits of the agent (item 255, P-F03, BC-2975): each source thread sleeps until its source's next due time
@@ -681,9 +694,11 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   in a folder verdict becomes `<user account>`; well-known SIDs such as `S-1-5-32-545` stay). Exit 0 when the file is written, 1 when it
   cannot be (an existing file is never overwritten). It would have shown the 2026-11-08 Windows Server refusal of
   `C:\` (DEC-187) before the install.
-- When `Status` reports `NoAgentInSession`, the UI offers to start the agent as the user.
-- Shutdown: the agent and the UI exit cleanly on `WM_QUERYENDSESSION` / `WM_ENDSESSION` with `ENDSESSION_CLOSEAPP`
-  (Restart Manager), on `WM_CLOSE`, and the agent also on the collector's maintenance-stop notice (§7.6).
+- When `Status` reports `NoAgentInSession`, the UI offers to start the agent as the user. A window opened on the
+  installed service starts it once by itself when its first status says so and the Run value is not turned off in
+  Startup apps (DEC-180, `App::autostart_agent`).
+- Shutdown: the agent exits cleanly on `WM_QUERYENDSESSION` / `WM_ENDSESSION`, on `ENDSESSION_CLOSEAPP` (Restart
+  Manager) and on `WM_CLOSE`; the UI closes on `WM_CLOSE` and has no handler of its own for the end of the session.
 - This replaces the planning-phase logon scheduled task (principal = reader SID, InteractiveToken, LeastPrivilege,
   ExecutionTimeLimit PT0S, Priority 4, RestartOnFailure PT1M × 999). Those task settings still apply to the M2c capture
   task ([storage.md](storage.md) §13). The MSI security research recommended the task, registered through
@@ -698,8 +713,8 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   directory. From the first service install (M3b) on, every install, upgrade, repair and uninstall uses this MSI.
 - Per-machine (`ALLUSERS=1`, no `MSIINSTALLPERUSER`), x64 (summary Template `x64;1033`), embedded cabinet, a new
   PackageCode per build, summary Security = 2, Word Count bit 0x8 clear.
-- Directories: TARGETDIR, ProgramFiles64Folder, INSTALLFOLDER (`Perfy`) and ProgramMenuFolder only. One component per
-  exe with the exe as KeyPath.
+- Directories: TARGETDIR, ProgramFiles64Folder, INSTALLFOLDER (`Perfy`), its subfolder PAWNIOFOLDER (`pawnio`, Broker
+  feature) and ProgramMenuFolder only. One component per exe with the exe as KeyPath.
 - One non-advertised Start-menu shortcut in the all-users ProgramMenuFolder, with no arguments; its component KeyPath
   is an HKMU registry value (HKLM for a per-machine install; passes ICE38 and ICE43).
 - No per-user state: no HKCU or HKU rows, no per-user shortcut, no Startup-folder entry. Under Administrator protection
@@ -717,8 +732,7 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   prerequisite (DEC-186). 486 (R475-F2 a, decided 2026-12-06): Windows Installer runs no commit custom action while
   rollback is disabled (Microsoft Learn, Commit Custom Actions), so `PerfyPurge` would be skipped; the error action
   `PerfyRefusePurgeWithoutRollback` (after InstallValidate, which may disable rollback itself when the disk has too
-  little space for the rollback files, and before InstallInitialize; R475b-6, 2026-12-06, before CostFinalize and
-  InstallValidate; condition `REMOVE~="ALL" AND NOT
+  little space for the rollback files, and before InstallInitialize, R475b-6; condition `REMOVE~="ALL" AND NOT
   UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled`) refuses such a removal and says to remove Perfy
   without deleting its data and delete `C:\ProgramData\Perfy` by hand, or to clear the policy. A removal without the
   purge stays allowed; residual: `PerfyCommit` does not run either, so it leaves `HKLM\SOFTWARE\Perfy` with
@@ -749,7 +763,8 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
     rollback renames it back) before creating a fresh tree; unchecked, the data is reused as before. The dialog is 44
     units taller than the others for these two lines. Every text fits its control at every display scale (lint rule
     `text_fit`, item 216). Install publishes the boxes as feature states
-    (AddLocal or Remove of FrameTiming, and of Broker only while its box is shown), then EndDialog. Install is
+    (AddLocal or Remove of FrameTiming and of Broker; Broker is added only while its box is shown), then EndDialog.
+    Install is
     enabled for the signed-in user (`PERFY_UI_READER`), for a `READER_SID` given by an elevated command line, or for
     an upgrade of an installed Perfy (`WIX_UPGRADE_DETECTED`), opened from any folder (§7.5); no vendor or
     optional-component condition decides it (lint `scenarios`). Cancel ends the run.
@@ -767,7 +782,8 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   - User-interface setters (type 51, client-side, after MigrateFeatureStates, before the dialogs; no code):
     `PERFY_SENSORS_FOUND` (the SDK on an AMD CPU, or PawnIO), `PERFY_UI_READER` (`[UserSID]`, see §7.3),
     `PERFY_UI_FRAMETIMING` and `PERFY_UI_SENSORS` (the setup dialog's boxes), `PERFY_UI_CHANGE_FRAMETIMING` and
-    `PERFY_UI_CHANGE_SENSORS` (the maintenance dialog's boxes, the installed states).
+    `PERFY_UI_CHANGE_SENSORS` (the maintenance dialog's boxes, the installed states) and `PERFY_UI_BUTTON` ("Upgrade"
+    instead of "Install" over an installed Perfy).
   - Detection: AppSearch, read-only: `Platform.dll` and `Device.dll` in the literal SDK folder, depth 0
     (`PERFY_RMSDK_PLATFORM`, `PERFY_RMSDK_DEVICE`); item 211: `VendorIdentifier` of processor 0
     (`PERFY_CPU_VENDOR`), `PawnIOLib.dll` in `C:\Program Files\PawnIO` (`PERFY_PAWNIO`), `TypeOfAdminApprovalMode`
@@ -786,13 +802,14 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   - Standard dialogs: progress (ActionText, SetProgress), exit (one text per outcome, D-14), user exit, fatal error
     ("Perfy setup stopped", no rollback claim, D-07), the engine's error dialog (`ErrorDialog`), FilesInUse and
     MsiRMFilesInUse. The control events are exactly the lint's list: EndDialog; on Install and Change the feature
-    states of FrameTiming and Broker (never Core); on Change `PERFY_RECONFIGURE` and `PERFY_UI_ACTION`; on Repair
-    ReinstallMode and Reinstall ALL; on Remove `Remove ALL`; `RMShutdownAndRestart` (argument 0) published before the
-    EndDialog of MsiRMFilesInUse's "Close and continue" button; every button with several events orders them,
-    EndDialog last. No edit field, radio group or feature tree; the check boxes bind only `PERFY_UI_FRAMETIMING`,
-    `PERFY_UI_SENSORS` and `PERFY_PURGE` (the lint checks all of this). MsiRMFilesInUse (AGENT-UPGRADE, item 207, R13-F01): in a full-UI
-    run, when Restart Manager is not disabled, Windows Installer shows it instead of FilesInUse with the
-    applications that hold files to be replaced, the agent among them; Close and continue closes them through
+    states of FrameTiming and Broker (never Core); on Change `PERFY_RECONFIGURE`; on Repair ReinstallMode and
+    Reinstall ALL; on Remove `Remove ALL`; on those three buttons `PERFY_UI_ACTION`; `RMShutdownAndRestart` (argument
+    0) published before the EndDialog of MsiRMFilesInUse's "Close and continue" button; every button with several
+    events orders them, EndDialog last. No edit field, radio group or feature tree; the check boxes bind only
+    `PERFY_UI_FRAMETIMING`, `PERFY_UI_SENSORS`, `PERFY_UI_CHANGE_FRAMETIMING`, `PERFY_UI_CHANGE_SENSORS`,
+    `PERFY_START_EMPTY` and `PERFY_PURGE` (the lint checks all of this). MsiRMFilesInUse (AGENT-UPGRADE, item 207,
+    R13-F01): in a full-UI run, when Restart Manager is not disabled, Windows Installer shows it instead of FilesInUse
+    with the applications that hold files to be replaced, the agent among them; Close and continue closes them through
     Restart Manager before the files are replaced (`MSIRMSHUTDOWN` 1: those that do not respond are ended, 211b),
     Exit cancels. Close and continue also sets `PERFY_RM_TRIED`: when the engine shows the dialog again (a close
     that failed), it says so and offers Exit only, so it never loops. Without it (0.1.958 and earlier) a double-clicked
@@ -814,7 +831,7 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
 |---|---|---|
 | Core | collector service `Perfy`, agent and Run value, UI, Start-menu shortcut, event source, 558 membership | always; cannot be absent or advertised |
 | FrameTiming | PresentMon console exe 2.6.0 (2.5.1 until item 357, 2026-11-19) and its MIT licence text (M8.7), 559 membership | on; removing the feature is the PresentMon opt-out; DD2 decided (DEC-96): the user's own 559 membership is removed by a staged step once PresentMon works in the service |
-| Broker ("Hardware sensors service") | `PerfyBroker` service and helpers, the pinned PawnIO modules | off unless selected: the setup's check box (shown and checked by default when the SDK on an AMD CPU or PawnIO is found, DEC-194), Modify's Change, or an administrator's `ADDLOCAL=...,Broker` (the staged `msi-upgrade` steps, [docs/install.md](../install.md) §4). Since item 211 (D-03) it installs without the SDK: `RMSDK_DIR` is optional like `PAWNIO_DIR`, and without a command-line value the package passes the pinned SDK folder on an AMD CPU and the pinned PawnIO folder when PawnIO is installed (`SetPerfyRmsdkDefault`, `SetPerfyPawnioDefault`); `PerfyBrokerOn` accepts only the pinned folders. A component that is missing is reported by the broker (Sensors & coverage) |
+| Broker ("Hardware sensors service") | `PerfyBroker` service and helpers, the pinned PawnIO modules | off unless selected: the setup's check box (shown and checked by default when the SDK on an AMD CPU or PawnIO is found, DEC-194), Modify's Change, or an administrator's `ADDLOCAL=...,Broker` (the staged `msi-upgrade` steps, [docs/install.md](../install.md) §4). Since item 211 (D-03) it installs without the SDK: `RMSDK_DIR` is optional like `PAWNIO_DIR`, and without a command-line value the package passes the pinned SDK folder on an AMD CPU and the pinned PawnIO folder when PawnIO is installed (`SetPerfyRmsdkDefault`, `SetPerfyPawnioDefault`); `PerfyBrokerOn` accepts only the pinned folders. A component that is missing is reported in the broker's source statuses (the window's Components page) |
 
 - Feature changes are Modify's Change (DEC-194) or admin runs with `ADDLOCAL=` / `REMOVE=` and
   `PERFY_RECONFIGURE=1` (§7.3).
@@ -826,11 +843,13 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
   [../dev/msi-tests.md](../dev/msi-tests.md) §5). Custom-action conditions use feature states (valid
   after CostFinalize): `&Broker=3` (being installed), `&FrameTiming=2` (being removed), `!Broker=3` (installed).
 - `FILEADDLOCAL`, `FILEADDSOURCE` and `INSTALLLEVEL` are restricted public properties that a standard user may pass,
-  and maintenance of a per-machine product runs elevated. Whether the engine lets a standard user add an optional
-  feature (and so the LocalSystem broker or the 559 membership) is undocumented. The MSI security research recommends one non-optional
-  feature plus a separate `perfy-broker.msi`; the approved design keeps three features. MSI-T9 (standard-user
-  FILEADDLOCAL, ADDLOCAL=ALL, TRANSFORMS and PATCH attempts change nothing) must therefore pass before SG2 and SG3b;
-  otherwise the Broker feature moves to its own package.
+  and maintenance of a per-machine product runs elevated. Microsoft does not document whether the engine lets a
+  standard user add an optional feature (and so the LocalSystem broker or the 559 membership); it does (MSI-T25,
+  Sandbox run of 0.1.981), so the package refuses the change itself (`PerfyRefuseStandardUserChange` and
+  `PerfyRefuseUnreconfiguredChange`, §7.3, §7.10). The MSI security research recommended one non-optional feature plus
+  a separate `perfy-broker.msi`; the approved design keeps three features. MSI-T9 (standard-user FILEADDLOCAL,
+  ADDLOCAL=ALL, TRANSFORMS and PATCH attempts change nothing) is scripted; its state is in
+  [../dev/msi-tests.md](../dev/msi-tests.md).
 
 ### 7.3 Properties
 
@@ -842,6 +861,7 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
 | `PAWNIO_DIR` | PawnIO installation folder | Broker feature, optional (M9.12, DEC-105); `PerfyBrokerOn` accepts only the pinned folder `C:\Program Files\PawnIO` (`setup/plan.rs` `PAWNIO_DIR`) and writes `PawnioDir`; empty keeps a stored pinned value; empty with nothing stored leaves PawnIO off; verified again by the vendor loader at every helper start. The Broker feature also installs the three pinned PawnIO modules and their LGPL text into `C:\Program Files\Perfy\pawnio\` |
 | `PERFY_RECONFIGURE` | `1` = admin feature change | required by every maintenance-time custom action; set by Modify's Change; Secure since item 211 (DQ-2, DEC-194); refused in maintenance unless `AdminUser` (`PerfyRefuseStandardUserChange`, 211c) |
 | `PERFY_PURGE` | `1` = uninstall also deletes `C:\ProgramData\Perfy` | real uninstall only (the tooling research named it `PURGE_DATA`); the check box of Modify's Remove; Secure since item 211, refused in maintenance unless `AdminUser` (211c) |
+| `PERFY_START_EMPTY` | `1` = a first install sets an earlier data tree aside instead of reusing it (485, §4) | the check box Start empty of the setup dialog, or a staged install's command line; Secure; passed to `PerfyConfigure` as `fresh=`, which runs only when `NOT Installed` |
 
 - READER_SID validation (custom action): matches `^S-1-5-21-\d+-\d+-\d+-\d+$` or, for a Microsoft Entra ID account
   (item 211, D-08), `^S-1-12-1-\d+-\d+-\d+-\d+$`, each part a canonical 32-bit number; resolves with `LookupAccountSidW` to
@@ -862,9 +882,10 @@ perfy-collector.exe --console --data-dir <dir> --pipe <name> [--source native|re
 - `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure. An elevated first install passes all public
   properties to the server anyway; during later maintenance a standard user cannot pass them (the log must show
   "Ignoring disallowed property", MSI-T7). The MSI tooling research proposed `Secure='yes'` for READER_SID; the
-  security research's rule is applied instead. Item 211 (DEC-194) makes `PERFY_UI_READER`, `PERFY_RECONFIGURE` and
-  `PERFY_PURGE` Secure, so that the non-elevated client of a double-click or of Modify passes them:
-  SecureCustomProperties is `PERFY_PURGE;PERFY_RECONFIGURE;PERFY_UI_READER` and the two upgrade ActionProperty names.
+  security research's rule is applied instead. Items 211 (DEC-194) and 485 make `PERFY_UI_READER`,
+  `PERFY_RECONFIGURE`, `PERFY_PURGE` and `PERFY_START_EMPTY` Secure, so that the non-elevated client of a double-click
+  or of Modify passes them: SecureCustomProperties is
+  `PERFY_PURGE;PERFY_RECONFIGURE;PERFY_START_EMPTY;PERFY_UI_READER` and the two upgrade ActionProperty names.
   211c: the engine does not refuse a standard user's feature change: it runs the maintenance of this per-machine
   product elevated without a prompt, and MSI-T25 (Sandbox run of 0.1.981) added the broker and removed Frame timing
   as the standard account. The package refuses it itself: the error action `PerfyRefuseStandardUserChange` (type 19,
@@ -920,9 +941,8 @@ Custom actions (one first-party Rust DLL):
   before StartServices; uninstall jobs run before DeleteServices and RemoveFiles (memberships are removed by SID before
   the service is deleted). Each deferred action has a rollback twin sequenced before
   it that undoes only what this transaction journaled in `HKLM\SOFTWARE\Perfy\Setup`; a commit action clears the
-  journal. Purge runs only as a commit action. READER_SID validation runs as an immediate action before
-  InstallInitialize (immediate actions always impersonate; it reads only). Data reaches deferred actions only through
-  CustomActionData (type-51 setters).
+  journal. Purge runs only as a commit action. READER_SID validation is the first step of the deferred
+  `PerfyConfigure` (§7.10, choice 1). Data reaches deferred actions only through CustomActionData (type-51 setters).
 - Conditions (never on repair):
 
   | Action group | Condition |
@@ -936,20 +956,20 @@ Custom actions (one first-party Rust DLL):
   of the old product during a major upgrade.
 - Code rules: reads only CustomActionData and `MsiGetMode`; no environment variables, current directory, relative paths
   or temporary folders; starts no process; shows no window or message box; never touches user profiles, `%TEMP%`,
-  `C:\Windows\Temp` or `C:\Users\Public`; computes canonical paths from HKLM and fails if CustomActionData differs;
+  `C:\Windows\Temp` or `C:\Users\Public`; compares CustomActionData with the fixed canonical paths and fails if it
+  differs (§7.10, choice 4);
   never loads a DLL by bare name; no COM (the Run value removed the scheduled task); logs only through
   `MsiProcessMessage`; idempotent; `catch_unwind` at every export, returning 1603 (ERROR_INSTALL_FAILURE) on any error;
   CustomActionData and SID parsers fuzzed with ≥ 10^6 cases.
-- Binary rules: static CRT; `cargo xtask hardening` requires CFG, CETCOMPAT, ASLR and NX, exports exactly the entry points,
-  and allows imports only from kernel32, advapi32, msi, netapi32, ole32, oleaut32, ntdll, bcryptprimitives and
-  api-ms-win-* (never user32, gdi32, shell32, comctl32, ws2_32, winhttp, wininet, urlmon). Clippy `disallowed-methods`
-  forbids `std::process::Command::new`, `std::env::var` / `var_os` / `vars`, `std::env::temp_dir` and
-  `std::env::current_dir` / `set_current_dir`; `xtask check` greps for CreateProcess, ShellExecute, WinExec and
-  LoadLibrary without `LOAD_LIBRARY_SEARCH_SYSTEM32`.
-- Where the DLL executes is open (§9): the approved plan says custom actions run only from the install folder (a DLL
-  installed with the product, custom action type 17); both research results assume a Binary-table DLL (type 1;
-  deferred 3073, rollback 3329, commit 3585) that Windows Installer extracts under the admin-only
-  `C:\Windows\Installer\`.
+- Binary rules: static CRT; `cargo xtask msi` requires CFG, CETCOMPAT, ASLR and NX, exports exactly the entry points,
+  and allows imports only from kernel32, ntdll, bcryptprimitives, advapi32, msi, netapi32 and the API sets
+  `api-ms-win-core-*` and `api-ms-win-crt-*` (never user32, gdi32, shell32, ole32 or a network DLL); it also refuses
+  imported functions that start a process, open a window or a temporary folder, or change the library search
+  (`SETUP_DENIED_FUNCTIONS`). A source-scan test of the setup sources (`sources_use_no_forbidden_api`) refuses
+  `std::process`, `env::var`, `temp_dir`, `current_dir`, CreateProcess, ShellExecute, WinExec, LoadLibrary and
+  MessageBox.
+- The DLL is a Binary-table DLL (type 1; deferred 3073, rollback 3329, commit 3585) that Windows Installer extracts
+  under the admin-only `C:\Windows\Installer\` (§9 item 1).
 
 ### 7.5 Repair attack surface
 
@@ -959,14 +979,15 @@ Custom actions (one first-party Rust DLL):
   SYSTEM child processes (CVE-2023-26078, CVE-2024-38014), SYSTEM custom actions loading code from user-writable
   folders (CVE-2023-26077, CVE-2023-6080), and paths built from the repairing user's environment.
 - Perfy's controls: no table carries user-influenced data; custom actions are conditioned out of repair and non-admin
-  maintenance (§7.4); `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure, and the three secure properties
-  of item 211 (`PERFY_PURGE`, `PERFY_RECONFIGURE`, `PERFY_UI_READER`, §7.3) do nothing in a repair (every Perfy
-  custom action excludes `REINSTALL`) and are refused in a non-admin maintenance run (`PerfyRefuseStandardUserChange`;
-  refreshed for R475-F10, 2026-12-06); custom actions open no window and use no temporary
+  maintenance (§7.4); `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure, and the four secure properties
+  (`PERFY_PURGE`, `PERFY_RECONFIGURE`, `PERFY_START_EMPTY`, `PERFY_UI_READER`, §7.3) do nothing in a repair (no Perfy
+  custom action runs with `REINSTALL`); in a non-admin maintenance run the first two are refused
+  (`PerfyRefuseStandardUserChange`) and the last two are not read; custom actions open no window and use no temporary
   folder.
 - Operating-system layers, not relied upon: MS14-049 secure repair (hash of the install source checked before a
   repair); since the servicing of 2025-10-28, an elevated custom action that executes during a repair needs admin
-  authorization (CVE-2025-50173). This machine has no Windows Installer policy key exists (AlwaysInstallElevated absent).
+  authorization (CVE-2025-50173). By default, no Windows Installer policy key exists (AlwaysInstallElevated
+  absent).
 - Test oracle (MSI-T6): a standard user's `msiexec /fa {ProductCode} /qn` exits 0 without a UAC prompt, the verbose log
   shows no Perfy custom action, MsiInstaller event 11728 is logged, and configuration, ACLs and service settings are
   unchanged. Variants: `REINSTALLMODE=vamus` with the source present (files identical); source deleted (error 1612);
@@ -974,7 +995,7 @@ Custom actions (one first-party Rust DLL):
 - Repair source: staged packages run from the admin-only staging folder; a double-clicked upgrade (DEC-114, DEC-115)
   runs from whatever folder the user opened it from. After the 7-day staging cleanup, or once the user deletes the
   double-clicked package, repairs that would need the source fail with 1612, the intended fail-closed state. A
-  permanent admin-only package cache is the alternative (§9).
+  permanent admin-only package cache was the alternative (§9 item 8).
 - Repair source of a double-clicked upgrade (DEC-114, DEC-115, BC-270; M3b.17 added a guard, M3b.20 removed it).
   Analysis, from Microsoft's documentation and measurements on this machine:
   - Windows Installer adds the last successfully used source to the product's source list; by default that is the
@@ -1028,8 +1049,10 @@ Custom actions (one first-party Rust DLL):
 
 - Every binary shares one product version, so the exact-match `Hello` check on the pipes never sees mixed versions
   ([ipc.md](ipc.md) §2.3).
-- `cargo xtask msi` stamps a monotonically increasing version `0.<minor>.<build>`, so each development build upgrades
-  the previous one. Windows Installer compares only the first three fields; every release bumps one of them.
+- `cargo xtask msi` stamps the version `0.<months since 2026-09>.<commits of that month up to the packaged commit>`
+  (items 226 and 287), so a package of a later commit upgrades one of an earlier commit; two builds of one commit
+  share the version and may replace each other (AllowSameVersionUpgrades). Windows Installer compares only the first
+  three fields.
 - MajorUpgrade `Schedule=afterInstallInitialize`: the removal of the old product runs inside the new transaction and is
   rolled back if the upgrade fails (the default `afterInstallValidate` runs it outside). A `DowngradeErrorMessage`
   refuses downgrades (MSI-T5).
@@ -1037,16 +1060,15 @@ Custom actions (one first-party Rust DLL):
   reconfigures them. `sc qc`, `qprivs`, `qsidtype`, `qfailure`, `qfailureflag` and `sdshow` must be identical before
   and after. Data, READER_SID and memberships survive; the old product's unconfigure actions do not run
   (`NOT UPGRADINGPRODUCTCODE`).
-- Agent and UI are Restart Manager aware. A silent (`/qn`) install always uses Restart Manager to shut down
-  applications that hold files being replaced; the agent supervisor, its worker and the UI exit cleanly on
-  `WM_QUERYENDSESSION` / `ENDSESSION_CLOSEAPP` and `WM_CLOSE`, and the collector sends agents a maintenance-stop notice.
-  The approved design registers both for restart, so a silent upgrade needs no reboot and restarts the agent
-  afterwards. The MSI security research notes that `RmRestart` never restarts elevated applications or applications
-  not running as the logged-on user, and that a LocalSystem installer cannot restart applications in another session;
-  it recommends no restart registration and `MSIDISABLERMRESTART=1`, with the agent returning through the UI's
-  start-agent action or at the next logon. MSI-T14 (upgrade with agent and UI running: both close, exit code 0 or a
-  documented 3010, nothing restarted elevated or as another account) settles the mechanism at M3b. The agent's
-  reader and elevation check refuses a restart under the wrong account in any case.
+- Restart Manager: a silent (`/qn`) install always uses it to shut down applications that hold files being replaced.
+  The agent supervisor and its worker exit cleanly on `WM_QUERYENDSESSION` / `ENDSESSION_CLOSEAPP` and `WM_CLOSE`, the
+  UI on `WM_CLOSE` (§6). Only the agent supervisor registers for a restart (DEC-111); the package sets no
+  `MSIDISABLERMRESTART`. `RmRestart` never restarts elevated applications or applications not running as the logged-on
+  user, and under Administrator protection it did not restart the agent (DEC-180): the agent then returns when the
+  user opens the window, which starts it, or at the next sign-in. MSI-T14 (upgrade with agent and UI running: both
+  close, exit code 0 or a documented 3010, nothing restarted elevated or as another account) checks this; its state is
+  in [../dev/msi-tests.md](../dev/msi-tests.md). The agent's reader and elevation check refuses a restart under the
+  wrong account in any case.
 - Rollback: if any step fails, including a custom action returning 1603, Windows Installer restores the previous
   version (MSI-T3 uses a test-only package variant with an injected failure; the release lint rejects that variant).
 - No auto-updater: Perfy has no network access by design. An update is one staged `msiexec` run, or (DEC-114,
@@ -1068,7 +1090,8 @@ protected descriptor (aborting if it exists), copies the bundle, verifies its SH
 mismatch), extracts it and runs the staged entry script from there
 ([security-architecture.md](security-architecture.md#8-staged-admin-flow)). Nothing elevated runs from the repository, `target\`, `%TEMP%` or a profile.
 
-Staged installer wrapper (scripts proposed by the MSI research: `scripts/admin/msi-install.ps1`, `msi-uninstall.ps1`):
+Staged installer steps (`scripts/admin/steps/`: `msi-install.ps1`, `msi-upgrade.ps1`, `msi-upgrade-pawnio.ps1`,
+`msi-uninstall.ps1`, `msi-uninstall-purge.ps1`; details in §7.10):
 
 1. Validate `-ReaderSid` against `^S-1-(5-21|12-1)-\d+-\d+-\d+-\d+$` (a Microsoft Entra ID account since item 211).
 2. Re-read HKLM and HKCU `Software\Policies\Microsoft\Windows\Installer`. Abort if AlwaysInstallElevated,
@@ -1077,8 +1100,9 @@ Staged installer wrapper (scripts proposed by the MSI research: `scripts/admin/m
    Record the msi.dll version and the OS UBR in the result JSON.
 3. Run one of:
    - install or upgrade:
-     `%SystemRoot%\System32\msiexec.exe /i <staging>\perfy-<version>-x64.msi /qn /norestart /l*vx <staging>\results\msi-<op>.log READER_SID=<sid> [ADDLOCAL=Broker,FrameTiming] [RMSDK_DIR=<dir>] [PAWNIO_DIR=<dir>]`
-   - feature change: the same command with `PERFY_RECONFIGURE=1` and `ADDLOCAL=` / `REMOVE=`;
+     `%SystemRoot%\System32\msiexec.exe /i <staging>\bundle\payload\perfy-<version>-x64.msi /qn /norestart /l*vx <staging>\results\msi-<op>.log READER_SID=<sid> ADDLOCAL=Core[,FrameTiming][,Broker] [RMSDK_DIR=<dir>] [PAWNIO_DIR=<dir>]`
+     (no staged step changes the features of an installed product with `PERFY_RECONFIGURE=1`: Modify in Settings > Apps
+     does);
    - uninstall: `%SystemRoot%\System32\msiexec.exe /x {ProductCode} /qn /norestart /l*vx <staging>\results\msi-uninstall.log [PERFY_PURGE=1]`.
 4. Accept exit codes 0 and 3010 only.
 
@@ -1088,16 +1112,15 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
 
 ### 7.8 Table lint and installer tests
 
-- `cargo xtask msi` pipeline: environment pin check, re-hash of the build tool, build, ICE validation (zero errors;
-  warnings only from a reasoned allow-list), table lint, independent audit (export all tables and diff them with the
-  reviewed golden files in `installer/expected/`; extract the cabinet or an administrative image; check the SHA-256 of
-  every payload file and of the custom-action DLL against the audited release outputs; `cargo xtask hardening` on every PE
-  file; summary-information check; leakcheck), then record the MSI SHA-256 for the staged bootstrap.
-- Table lint (approved): a test reads the built MSI through `msi.dll` (read-only) and asserts exactly the expected
-  custom actions, conditions, permissions and services. Research additions: golden tables read with
-  `WindowsInstaller.Installer` `OpenDatabase(path, 0)`; a condition truth table evaluated by the real engine in a safe
-  `OpenPackage(path, 1)` session with `Session.EvaluateCondition`, one session per process; an administrative image
-  extracted with a non-elevated `msiexec /a` into `target\msi-admin\`.
+- `cargo xtask msi` pipeline: environment pin check, re-hash of the build tool, build, the hardening check of every
+  Perfy PE file, ICE validation (zero errors; warnings only from a reasoned allow-list), table lint with the audit
+  (diff of all tables with the reviewed golden file `installer/expected/tables.txt`; extraction of the cabinet; the
+  SHA-256 of every payload file and of the custom-action DLL against the release outputs; summary-information check),
+  leakcheck of the package, then the lint record with the MSI SHA-256 for the staged bootstrap.
+- Table lint: `perfy-msi-lint` (`crates/perfy-broker/src/msi_lint/`) reads the built MSI through `msi.dll` (read-only)
+  and asserts exactly the expected custom actions, conditions, permissions and services. A condition truth table is
+  evaluated by the real engine in a safe `OpenPackage(path, 1)` session with `Session.EvaluateCondition`
+  (`scripts/dev/msi-truth-table.ps1`). No administrative image (`msiexec /a`) is extracted.
 - Lint rules MSI-C1 to MSI-C21 (MSI security research; transcribed into
   [../security/gate-checklists.md](../security/gate-checklists.md)), adapted to the approved design:
   - Features: exactly Core (Level 1, DisallowAdvertise and UIDisallowAbsent; its removal alone refused by a type 19
@@ -1106,21 +1129,24 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
   - ServiceInstall: `Perfy` as in §7.4; `PerfyBroker` (LocalSystem) only inside the Broker feature.
   - Registry: HKLM rows only; exactly one Run value (the agent supervisor, fixed text); no READER_SID or PERFY_*
     reference (the research rule "no Run value" assumed a scheduled task).
-  - Custom-action types: 51 (CustomActionData setters), 19 (error) and the deferred, rollback and commit DLL types of
-    the chosen DLL location; no EXE custom actions (2/18/34/50), no script custom actions (5/6/21/22/37/38/53/54), no
-    immediate DLL actions besides READER_SID validation; actions only in InstallExecuteSequence, none in
-    InstallUISequence, AdminExecuteSequence, AdminUISequence or AdvtExecuteSequence.
+  - Custom-action types: 51 (property setters), 19 (error) and the deferred, rollback and commit DLL types of the
+    Binary-table DLL; no EXE custom actions (2/18/34/50), no script custom actions (5/6/21/22/37/38/53/54), no
+    immediate DLL action; every DLL and error action only in InstallExecuteSequence; in InstallUISequence only the
+    seven user-interface setters of §7.1 (type 51); none in AdminExecuteSequence, AdminUISequence or
+    AdvtExecuteSequence.
   - Every rollback action precedes its deferred action; purge exists only as a commit action gated by `PERFY_PURGE="1"`.
-  - Dialogs (DEC-79, DEC-114; lint rule `ui`): exactly the seven dialogs of §7.1; control types Text, PushButton,
-    Line, ProgressBar, ListBox (only FilesInUse's engine-filled `FileInUseProcess`) and one Hyperlink; no control
-    binds another property; the Hyperlink's text is exactly the fixed AMD address (another address, a second link, a
-    web address in another control or a property in the link is refused); every ControlEvent is one of the reviewed
-    `EndDialog` rows (no DoAction, property, feature-state or NewDialog event); the ControlCondition and EventMapping
-    rows are exact; the ListBox table is empty; dialogs are sequenced only as reviewed (the SDK dialog in
-    InstallUISequence under `NOT Installed`) and never in an execute sequence; the SDK detection properties appear only
-    in AppSearch and ControlCondition, and its searches are the two files in `setup/plan.rs` `RMSDK_DIR`.
+  - Dialogs (DEC-79, DEC-114, DEC-194; lint rule `ui`): exactly the nine dialogs of §7.1; control types Text,
+    PushButton, CheckBox, Line, ProgressBar, ListBox (only the engine-filled `FileInUseProcess` of the two files-in-use
+    dialogs) and one Hyperlink; only the reviewed check boxes bind another property; the Hyperlink's text is exactly
+    the fixed AMD address (another address, a second link, a property in the link, or a web address in a control other
+    than the plain-address text is refused); every ControlEvent is one of the reviewed rows (§7.1; no DoAction or
+    NewDialog event); the ControlCondition and EventMapping rows are exact; the ListBox table is empty; dialogs are
+    sequenced only as reviewed (`PerfySetupDlg` in InstallUISequence under `NOT Installed`) and never in an execute
+    sequence; the detection properties appear only in AppSearch, in ControlCondition and in the conditions of the
+    setters `SetPerfySensorsFound`, `SetPerfyUiReader`, `SetPerfyRmsdkDefault` and `SetPerfyPawnioDefault`.
   - Service SDDL uses literal SIDs and contains no `[`, `%` or `<`.
-- Test suite MSI-T1 to MSI-T16 at M3b.7: T1 install (all `sc` queries and memberships checked by SID, ProgramData SDDL
+- Test suite: [../dev/msi-tests.md](../dev/msi-tests.md) holds every case (MSI-T1 to MSI-T28) with its state. The
+  first 16: T1 install (all `sc` queries and memberships checked by SID, ProgramData SDDL
   and owner, event-source key, custom-action DLL location in the log); T2 installs that must fail closed (no
   READER_SID, non-elevated launch, standard user with `ALLUSERS=""` or `MSIINSTALLPERUSER=1`); T3 injected-failure
   rollback on a clean machine and over an existing install; T4 major upgrade; T5 downgrade refused; T6 standard-user
@@ -1131,11 +1157,11 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
   Microsoft-Windows-Kernel-Process: no child of msiexec other than its custom-action servers, no window owned by
   SYSTEM or the admin account in the user session); T16 (DEC-115) a repair after the double-clicked package was
   deleted from its folder succeeds without asking for the source (§7.5).
-- Verification hooks: V1 runs `xtask msi --check` only when `installer/` or the setup crates change, and always at
-  sub-milestone ends and gates (ICE validation needs the Windows Installer service). V6 adds the lifecycle checks
+- Verification hooks: the per-commit gate (V1) builds no package; `cargo xtask msi` runs for every package built (ICE
+  validation needs the Windows Installer service). V6 adds the lifecycle checks
   (repair, feature add and remove with service restart, upgrade n → n+1, injected rollback, uninstall with and without
   purge, cleanliness: no service, Run value, event-source key, membership of the service SID or ARP entry remains).
-  V8 leakchecks the MSI tables, summary information and payload. SG2 audits the installer source, golden tables,
+  V8: `cargo xtask msi` leakchecks the package's streams and payload. SG2 audits the installer source, golden tables,
   custom-action crate, ICE report and staged path; SG3b covers the Broker feature; SG4 the FrameTiming membership
   toggle; SG6 reruns the suite.
 - Proposed by the MSI security research, not implemented: `perfy-collector doctor` reads the Installer policies
@@ -1155,13 +1181,15 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
 
 ### 7.10 Implementation status (M3b.10-M3b.14, track M3b-MSI)
 
-Built and checked non-elevated only; nothing has been installed, repaired or uninstalled (first install: M3b.7,
-after SG2). DD3 = option A (DEC-83).
+DD3 = option A (DEC-83). The package is built and checked non-elevated. MSI-T1 first ran on 2026-10-04 (M3b.7), MSI-T4
+on 2026-10-05 (M4b.9); the state of every case is in
+[../dev/msi-tests.md](../dev/msi-tests.md).
 
 Release rule (item 27): with `--version x.y.z` the build first refuses a version that has no entry in `CHANGELOG.md`
-([ui.md](ui.md) section 3.9.1); the lint record gains a `changelog` field.
+([ui.md](ui.md) section 3.9.1); the lint record has a `changelog` field.
 
-Build: `cargo xtask msi [--version x.y.z] [--bless]` writes `target\msi\perfy-<version>-x64.msi` in seven steps:
+Build: `cargo xtask msi [--version x.y.z] [--bless | --test-variant]` writes `target\msi\perfy-<version>-x64.msi`
+(the test variant: under `target\msi\test\`) in seven steps:
 the WiX per-use check ([../security/tools.md](../security/tools.md)); a `--locked --offline` release build in the
 emptied `target\msi\cargo`, stamped with the package version and the short commit through `PERFY_PRODUCT_VERSION`
 and `PERFY_BUILD_COMMIT`, set on that build's command only (`perfy_model::build`: `--version`, About and the report
@@ -1178,8 +1206,8 @@ without the feature is refused), and of `perfy_setup.dll`
 (image flags, imports within kernel32, ntdll, bcryptprimitives, advapi32, msi, netapi32 and the API sets, no C
 runtime DLL, no denied imported function and every environment, command-line, current-directory or code-loading
 import listed with its reason in `SETUP_REASONED_IMPORTS`, exactly the 14 exports); `wix build` of `installer/perfy.wxs` (core schema, no `-ext`)
-with the version `0.<months since 2026-09>.<release of that month>` (item 227; before it `0.1.<hours since
-2026-10-01T00:00Z>`); ICE validation through `wix msi validate` (it works in
+with the version `0.<months since 2026-09>.<commits of that month>` (items 226 and 287; before item 226
+`0.1.<hours since 2026-10-01T00:00Z>`); ICE validation through `wix msi validate` (it works in
 the interactive non-elevated session; zero errors, ICE57 suppressed, ICE61, ICE69 and ICE86 warnings and the WIX1149 build
 warning accepted, each with its reason in `xtask/src/msi.rs`); the table lint; the SHA-256 of the package.
 
@@ -1187,42 +1215,43 @@ Package as built (the reviewed golden is `installer/expected/tables.txt`):
 
 | Item | As built |
 |---|---|
-| Features | Core (Level 1, attributes 24: no advertising, cannot be absent): components Collector, Agent, Ui, StartMenu. FrameTiming (Level 1; components `PresentMon` (`PresentMon-2.6.0-x64.exe` since item 357, `PresentMon-2.5.1-x64.exe` before; unversioned, the pinned SHA-256 checked by `cargo xtask msi` before packaging, by the lint on the packed bytes and by `cargo xtask stage` in the lint record, M8.7) and `PresentMonLicence` (`PresentMon-LICENSE.txt`), one file each (WIX0367); before M8 its one component `FrameTimingMarker` was the fixed value `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1, kept, so that `!FrameTiming` reflects the feature: the installed state of a feature without components is not documented and `PerfyFrameTimingOff` depends on it, C1-F04). Broker (Level 1000, off unless `ADDLOCAL=Broker`): component Broker (`perfy-broker.exe`, the `PerfyBroker` service and its event source) |
+| Features | Core (Level 1, attributes 24: no advertising, cannot be absent): components Collector, Agent, Ui, StartMenu. FrameTiming (Level 1; components `PresentMon` (`PresentMon-2.6.0-x64.exe` since item 357, `PresentMon-2.5.1-x64.exe` before; unversioned, the pinned SHA-256 checked by `cargo xtask msi` before packaging, by the lint on the packed bytes and by `cargo xtask stage` in the lint record, M8.7) and `PresentMonLicence` (`PresentMon-LICENSE.txt`), one file each (WIX0367); before M8 its one component `FrameTimingMarker` was the fixed value `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1, kept, so that `!FrameTiming` reflects the feature: the installed state of a feature without components is not documented and `PerfyFrameTimingOff` depends on it, C1-F04). Broker (Level 1000, off unless `ADDLOCAL=Broker`, the setup page's box or Modify adds it): components Broker (`perfy-broker.exe`, the `PerfyBroker` service and its event source), `PawnioLpcIo` (`LpcIO.bin`), `PawnioAmdFamily17` (`AMDFamily17.bin`), `PawnioSmbusPiix4` (`SmbusPIIX4.bin`) and `PawnioCopying` (`COPYING`), the four PawnIO files in `pawnio\` (M9.13) |
 | Services | `Perfy`: own process, auto start, error control normal + Vital, `NT SERVICE\Perfy`, no password, Arguments `--service`, KeyPath `perfy-collector.exe`. `PerfyBroker`: LocalSystem, automatic start (since M4b.6; demand start before), `--service`, Broker feature only |
 | ServiceControl | `Perfy` and `PerfyBroker` 0xA3 (start on install, stop on install and uninstall, delete on uninstall), Wait; the broker was 0xA2 (no start) until M4b.6 |
 | MsiServiceConfig | both services, events install + reinstall: SID type unrestricted, `SeChangeNotifyPrivilege` only, preshutdown 10 000 ms, failure-actions flag |
 | MsiLockPermissionsEx | both services: the §3.1 service DACL with literal SIDs (`S-1-5-18`, `S-1-5-32-544`, `S-1-5-4`, `S-1-5-6`) |
-| Registry | HKLM only: event source key (`EventMessageFile` = `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll`, REG_EXPAND_SZ, `TypesSupported` = 7, key removed on uninstall); the Broker component's `PerfyBroker` event source (the same `EventMessageFile`, `TypesSupported` = 7, removed with the component); the Run value `Perfy` = `"C:\Program Files\Perfy\perfy-agent.exe" --supervise`; the shortcut component's KeyPath `HKMU\Software\Perfy\StartMenuShortcut` = 1 (HKLM in this per-machine package) |
+| Registry | HKLM only: event source key (`EventMessageFile` = `%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll`, REG_EXPAND_SZ, `TypesSupported` = 7, key removed on uninstall); the Broker component's `PerfyBroker` event source (the same `EventMessageFile`, `TypesSupported` = 7, removed with the component); the Run value `Perfy` = `"C:\Program Files\Perfy\perfy-agent.exe" --supervise`; `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1 (component `FrameTimingMarker`); the shortcut component's KeyPath `HKMU\Software\Perfy\StartMenuShortcut` = 1 (HKLM in this per-machine package) |
 | Shortcut | one, all-users ProgramMenuFolder, target `[#PerfyExe]`, not advertised, no arguments, icon `perfy.ico` from the Icon table (M5.9) |
 | Icon | one row `perfy.ico`, the committed `assets/icon/perfy.ico` (the lint compares its SHA-256); `ARPPRODUCTICON` = `perfy.ico` for Apps and features (M5.9) |
-| Directories | TARGETDIR, ProgramFiles64Folder, INSTALLFOLDER (`Perfy`), ProgramMenuFolder; no CreateFolder table |
+| Directories | TARGETDIR, ProgramFiles64Folder, INSTALLFOLDER (`Perfy`), PAWNIOFOLDER (`pawnio` under INSTALLFOLDER), ProgramMenuFolder; no CreateFolder table |
 | Upgrade | MajorUpgrade `afterInstallInitialize` (RemoveExistingProducts at InstallInitialize + 1), MigrateFeatures, AllowSameVersionUpgrades, downgrade refused through the `NOT WIX_DOWNGRADE_DETECTED` launch condition |
 | Launch conditions | `Privileged`, `NOT RollbackDisabled OR (Installed AND REMOVE~="ALL")`, `NOT WIX_DOWNGRADE_DETECTED`, `Installed OR (VersionNT64 AND PERFY_OS_BUILD >= 22000)` (Windows 11, below; item 211, D-06: a removal is never refused, lint `launch_conditions`); no VC runtime prerequisite (DEC-186) |
 | Windows 11 check (M5.242) | AppSearch with one RegLocator: `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, value `CurrentBuildNumber`, raw (REG_SZ, read as is), 64-bit view (Type 18); it sets only `PERFY_OS_BUILD`. Windows Installer reports VersionNT 603 and WindowsBuild 9600 on Windows 10 and 11 alike (`msiexec.exe` declares Windows 8.1 compatibility only), so neither property can tell them apart. A value of digits compares as an integer; a missing or other value fails the condition, which refuses the install with "Perfy needs 64-bit Windows 11 (build 22000 or later)" |
 | VC runtime | None needed (DEC-186): every executable links the VC runtime statically and imports the Universal CRT through its API sets (the hybrid CRT); `cargo xtask hardening` refuses any `vcruntime140*` or `msvcp140*` import. DEC-86's launch condition and file search are removed, and the lint's exact sets refuse them |
-| Detection (DEC-79, DEC-114, DEC-194) | Item 211: `PERFY_CPU_VENDOR` (RegLocator `HARDWARE\DESCRIPTION\System\CentralProcessor\0` `VendorIdentifier`, raw, 64-bit view), `PERFY_PAWNIO` (`PawnIOLib.dll` in `C:\Program Files\PawnIO`, depth 0), `PERFY_ADMIN_APPROVAL` (`SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` `TypeOfAdminApprovalMode`, raw: `#2` is Administrator protection); read by the control conditions, the user-interface setters and the two folder defaults only (lint `ui`). The SDK: | AppSearch with two DrLocator rows on the literal folder `C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin` (`setup/plan.rs` `RMSDK_DIR`), depth 0, and two Signatures without version or size (`Platform.dll`, `Device.dll`); they set only `PERFY_RMSDK_PLATFORM` and `PERFY_RMSDK_DEVICE`, which only the control conditions of `PerfySetupDlg` and the setter `SetPerfySensorsFound` read (item 211). Engine check on this machine (`scripts/dev/msi-sdk-dialog.ps1`, 2026-10-06): both found, the dialog shows "found" |
-| Dialogs (DEC-79, DEC-114, DEC-194) | `PerfySetupDlg` (InstallUISequence 1297, `NOT Installed`; it replaced `PerfySdkDlg` at item 211), `PerfyMaintenanceDlg` (1298, `Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL`), the six user-interface setters (1201 to 1206, after MigrateFeatureStates), `PerfyProgressDlg` (1299, both UI sequences), `PerfyExitDlg` (-1), `PerfyUserExitDlg` (-2), `PerfyFatalErrorDlg` (-3), `PerfyErrorDlg` (`ErrorDialog`), `FilesInUse`; text styles `PerfyFont` (Segoe UI 9, `DefaultUIFont`) and `PerfyTitleFont` (Segoe UI 12 bold); 16 ControlEvent rows, all `EndDialog`; 14 ControlCondition rows (SDK found or missing, the link hidden when found or when `MsiRunningElevated`; Install enabled by `READER_SID` or by an upgrade, `WIX_UPGRADE_DETECTED`, opened from any folder, M3b.18, DEC-115; one of the texts NoReader and UpgradeHere without `READER_SID`); one Hyperlink control with the fixed AMD address; ListBox table empty; no custom action in any UI sequence |
+| Detection (DEC-79, DEC-114, DEC-194) | Item 211: `PERFY_CPU_VENDOR` (RegLocator `HARDWARE\DESCRIPTION\System\CentralProcessor\0` `VendorIdentifier`, raw, 64-bit view), `PERFY_PAWNIO` (`PawnIOLib.dll` in `C:\Program Files\PawnIO`, depth 0), `PERFY_ADMIN_APPROVAL` (`SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` `TypeOfAdminApprovalMode`, raw: `#2` is Administrator protection); read by the control conditions, the user-interface setters and the two folder defaults only (lint `ui`). The SDK: AppSearch with two DrLocator rows on the literal folder `C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin` (`setup/plan.rs` `RMSDK_DIR`), depth 0, and two Signatures without version or size (`Platform.dll`, `Device.dll`); they set only `PERFY_RMSDK_PLATFORM` and `PERFY_RMSDK_DEVICE`, which only the control conditions of `PerfySetupDlg` and the setter `SetPerfySensorsFound` read (item 211). Engine check on the development PC (`scripts/dev/msi-sdk-dialog.ps1`, 2026-10-06): both found, the dialog shows "found" |
+| Dialogs (DEC-79, DEC-114, DEC-194) | `PerfySetupDlg` (InstallUISequence 1297, `NOT Installed`; it replaced `PerfySdkDlg` at item 211), `PerfyMaintenanceDlg` (1298, `Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL`), the seven user-interface setters (1201 to 1207, after MigrateFeatureStates), `PerfyProgressDlg` (1299, both UI sequences), `PerfyExitDlg` (-1), `PerfyUserExitDlg` (-2), `PerfyFatalErrorDlg` (-3), `PerfyErrorDlg` (`ErrorDialog`), `FilesInUse`, `MsiRMFilesInUse`; text styles `PerfyFont` (Segoe UI 9, `DefaultUIFont`) and `PerfyTitleFont` (Segoe UI 12 bold); 39 ControlEvent rows (the setup page's Install sets the features by its boxes, the maintenance page's Change, Repair and Remove set `PERFY_RECONFIGURE`, `REINSTALL` or `REMOVE`); 70 ControlCondition rows (among them: the AMD texts on an AMD CPU only, the link hidden when the SDK is found or when `MsiRunningElevated`; Install enabled by `PERFY_UI_READER`, by `READER_SID` with `MsiRunningElevated`, or by an upgrade, `WIX_UPGRADE_DETECTED`, opened from any folder, M3b.18, DEC-115); six CheckBox rows; one Hyperlink control with the fixed AMD address; ListBox table empty; one Error row, the text of message 1611; the only custom actions in a UI sequence are the seven setters (type 51, no DLL) |
 
 Custom actions: `perfy_setup.dll` (the `perfy_setup` cdylib target of the `perfy-broker` package: no new crate, the
 broker's windows-sys-only graph policy, `unsafe` limited to the 14 `#[unsafe(no_mangle)]` exports, 11 until M4b.6), streamed from the
 Binary table (`PerfySetup`; §9 item 1: a commit-time purge runs after RemoveFiles, so the DLL cannot be the installed
 copy). Every export checks its run mode, reads only `CustomActionData` (strict parser, at most 1024 characters) and
 returns 0 or 1603 behind `catch_unwind`. Setters (type 51) pass `root=[CommonAppDataFolder]Perfy`,
-`install=[INSTALLFOLDER]` and `reader=[READER_SID]`; the actions compare root and install with the fixed layout and
-fail on a difference.
+`install=[INSTALLFOLDER]`, `reader=[READER_SID]` and `fresh=[PERFY_START_EMPTY]`; the actions compare root and
+install with the fixed layout and fail on a difference.
 
 | Action (type) | Sequence | Condition | Job |
 |---|---|---|---|
-| `PerfyConfigureRollback` (3329), `PerfyConfigure` (3073) | after MsiConfigureServices, before StartServices | `NOT Installed` | reader (S-1-5-21 or S-1-12-1 shape, SidTypeUser, ProfileList entry, account logged; on upgrade without READER_SID the stored value is kept as it is, its first non-blank entry validated; a non-empty READER_SID sets exactly that reader as `REG_SZ`, a list included, DEC-113, and the replaced value is journaled whole, type and data, so the rollback restores a list of readers as it was, BC-193), `HKLM\SOFTWARE\Perfy` with `D:P(A;CI;KA;;;S-1-5-18)(A;CI;KA;;;S-1-5-32-544)(A;CI;KR;;;S-1-5-32-545)(A;CI;KR;;;<Perfy SID>)` and `ReaderSid`, the data tree (§4), 558, the collector's failure actions and the read-back of every service setting |
+| `PerfyConfigureRollback` (3329), `PerfyConfigure` (3073) | after MsiConfigureServices, before StartServices | `NOT Installed` | reader (S-1-5-21 or S-1-12-1 shape, SidTypeUser, ProfileList entry, account logged; on upgrade without READER_SID the stored value is kept as it is, every entry validated; a non-empty READER_SID sets exactly that reader as `REG_SZ`, a list included, DEC-113, and the replaced value is journaled whole, type and data, so the rollback restores a list of readers as it was, BC-193), `HKLM\SOFTWARE\Perfy` with `D:P(A;CI;KA;;;S-1-5-18)(A;CI;KA;;;S-1-5-32-544)(A;CI;KR;;;S-1-5-32-545)(A;CI;KR;;;<Perfy SID>)` and `ReaderSid`, the data tree (§4), 558, the collector's failure actions and the read-back of every service setting |
 | `PerfyFrameTimingOnRollback`, `PerfyFrameTimingOn` | same | `(&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL"))` | 559, restart of a running collector |
 | `PerfyFrameTimingOffRollback`, `PerfyFrameTimingOff` | same | `(NOT Installed AND NOT (&FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")` | 559 removed (journaled), restart of a running collector; also for a new product without FrameTiming (first install, or a major upgrade whose ADDLOCAL omits it, since the old product's removal runs no Perfy action; SG4-F08), a no-op when the service SID is not a member |
 | `SetPerfyRmsdkDefault`, `SetPerfyPawnioDefault` (51), item 211 | before `SetPerfyBrokerOn` | `NOT REINSTALL AND NOT RMSDK_DIR AND PERFY_CPU_VENDOR="AuthenticAMD"`; `NOT REINSTALL AND NOT PAWNIO_DIR AND PERFY_PAWNIO` | set `RMSDK_DIR` and `PAWNIO_DIR` to the literal pinned folders when no command line gave them (the only other cells that name them, lint `rmsdk_property`) |
-| `SetPerfyReaderFromUi` (51), item 211 | before `SetPerfyConfigure` | `NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT READER_SID AND PERFY_UI_READER` | `READER_SID` from the client's secure `PERFY_UI_READER` (§7.3; lint `ui_reader`) |
+| `SetPerfyReaderFromUi` (51), item 211 | before `SetPerfyConfigure` | `NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT READER_SID AND PERFY_UI_READER AND PERFY_UI_READER=UserSID` | `READER_SID` from the client's secure `PERFY_UI_READER` (§7.3; lint `ui_reader`) |
 | `SetPerfyBrokerOn` (51), `PerfyBrokerOnRollback` (3329), `PerfyBrokerOn` (3073) | same | `(&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (...reconfigure...))` | CustomActionData `v=1;rmsdk=[RMSDK_DIR];pawnio=[PAWNIO_DIR]`; `PAWNIO_DIR`, optional, must equal the pinned PawnIO folder and is written as `PawnioDir` (journaled) after `RmsdkDir` (M9.12); the folder must equal the pinned SDK `bin` folder (empty: the stored `RmsdkDir`, itself checked; nothing stored: not configured, item 211, D-03), checked before any change; then the broker's failure actions and read-back of every setting (start type automatic); then `RmsdkDir` (`REG_SZ`) in `HKLM\SOFTWARE\Perfy`, journaled; then a running collector is restarted (it starts its broker client only when the broker service exists at its start, so an admin feature change would otherwise leave it unconnected; at a first install or upgrade it is not running yet); the rollback restores the previous value or deletes it; the engine's rollback deletes the service |
 | `PerfyBrokerOffRollback` (3329), `PerfyBrokerOff` (3073) | same | `(NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")` | admin removal of the feature, or a new product without Broker (first install, or a major upgrade that drops it, SG5-F14; nothing to remove on a first install): `RmsdkDir` and `PawnioDir` deleted (journaled, restored by the rollback); `RmsdkDisabled` and `PawnioDisabled` kept; the engine stops and deletes the service and its event source |
-| `PerfyUnconfigureRollback`, `PerfyUnconfigure` | after StopServices, before DeleteServices | `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE` | 558 and 559 removed by SID, none may remain in 544, 558 or 559; `ReaderSid` removed |
-| `PerfyPurge` (3585) | before InstallFinalize | uninstall condition `AND PERFY_PURGE="1"` | deletes a trusted tree only; otherwise keeps it and logs why |
-| `PerfyCommit` (3585) | before InstallFinalize | first install, real uninstall or reconfiguration (never REINSTALL) | clears the journal; after a real uninstall deletes `HKLM\SOFTWARE\Perfy` |
+| `PerfyUnconfigureRollback`, `PerfyUnconfigure` | after StopServices, before DeleteServices | `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE` | 558 and 559 removed by SID, none may remain in 544, 558 or 559; `ReaderSid` removed; the leftovers of the broker's helper image in `C:\Program Files\Perfy\helpers` removed (R475-F8) |
+| `PerfyPurge` (3585) | before InstallFinalize | uninstall condition `AND PERFY_PURGE="1"` | deletes a trusted tree only, then the trusted quarantine folders next to it; a tree that is not trusted or cannot be renamed aside is kept and fails the action, with the reason in the log, so Perfy stays installed (R475-F2) |
+| `PerfyCommit` (3585) | before InstallFinalize | first install, real uninstall or reconfiguration (never REINSTALL) | clears the journal; after a real uninstall deletes `HKLM\SOFTWARE\Perfy`, except the broker's safety marks `RmsdkDisabled` and `PawnioDisabled`: a key that holds one stays with the marks only (484) |
+| `PerfyRefusePurgeWithoutRollback` (19) | 1401, after InstallValidate | `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled` | no code: ends a removal that would delete the recorded data while the `DisableRollback` policy is set, before anything changes (MSI-T23) |
 | `PerfyRefuseCoreRemoval` (19) | after CostFinalize, before InstallValidate | `Installed AND NOT REMOVE~="ALL" AND (&Core=2)` | no code: ends a maintenance run that would remove Core alone (`REMOVE=Core`, or every feature named instead of `ALL`) with "Perfy's core feature cannot be removed on its own; uninstall Perfy instead." (C1-F03: UIDisallowAbsent binds only the selection UI, and the uninstall actions are keyed on `REMOVE~="ALL"`, so such a run would delete the services and keep the memberships, `ReaderSid` and the key) |
 | `PerfyRefuseUnreconfiguredChange` (19, M4b.10, SG4-F09) | after `PerfyRefuseCoreRemoval`, before InstallValidate | `Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (FrameTiming or Broker added or removed)`, the feature terms `((&F=3) AND NOT (!F=3))` and `((&F=2) AND (!F=3))` | no code: ends a maintenance run that would add or remove FrameTiming or Broker while their custom actions, keyed on `PERFY_RECONFIGURE="1"`, do not run. The engine truth table showed `ADDLOCAL=Broker` alone installing the LocalSystem service without `RmsdkDir`, failure actions or read-back, and `REMOVE=FrameTiming` alone keeping the 559 membership; a standard user's `ADDLOCAL=Broker` (MSI-T9) is ended the same way |
 | `PerfyRefuseStandardUserChange` (19, 211c, MSI-T25) | after `PerfyRefuseCoreRemoval`, before `PerfyRefuseUnreconfiguredChange` | `Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker))` (233 characters; the column holds 255, ICE03) | no code: ends a maintenance run of a user who is not an administrator that passes `PERFY_RECONFIGURE` or `PERFY_PURGE` or changes the state of any feature, Core included (214: any action state other than the installed one, so a Core-only removal is refused by the package too, not only by the engine's error 1730; the engine runs it elevated without a prompt: MSI-T25 of 0.1.981 added the broker as a standard user); its message points to Change components in Perfy's window (§7.3) |
@@ -1271,16 +1300,17 @@ Choices made while building, which differ from or settle the text above (SG2 rev
 
 Lint (`perfy-msi-lint`, `msi.dll` opened read-only): exact table set and the forbidden tables (SG2-29); summary
 information (SG2-17); Property table (SG2-18); features and their components (SG2-19); one Binary row whose SHA-256
-equals the built DLL (SG2-20); the CustomAction table, types 51, 3073, 3329 and 3585 only (SG2-21); no custom action
-outside InstallExecuteSequence (SG2-22); the exact conditions, rollback twins right before their actions and the
-placement around the service actions (SG2-23 textually, SG2-24); ServiceInstall, the collector component's KeyPath,
-ServiceControl, MsiServiceConfig, MsiLockPermissionsEx with literal SIDs (SG2-25 to SG2-27); Registry rows (SG2-28);
-directories, files and the shortcut (SG2-14, SG2-30); a scan of every string for `[%`, per-user folder properties,
-`[SourceDir]`, `[OriginalDatabase]`, `[CURRENTDIRECTORY]`, `[SetupExeDir]`, `C:\Users`, `[LogonUser]` and `[UserSID]`
-(SG2-31; the favorites, recent, send-to, templates, pictures, net-hood and print-hood folders added by C1-F07); the
-exact `_Streams` set (the embedded cabinets, `Binary.PerfySetup`, the summary information) and no `_Storages` entry
-(C1-F07); launch conditions and the
-upgrade rows; the embedded cabinet expanded with System32 `expand.exe` and compared file by file with the build
+equals the built DLL (SG2-20); the CustomAction table, types 19, 51, 3073, 3329 and 3585 only (SG2-21); no custom
+action outside InstallExecuteSequence except the seven user-interface setters (SG2-22); the exact conditions, rollback
+twins right before their actions and the placement around the service actions (SG2-23 textually, SG2-24);
+ServiceInstall, the collector component's KeyPath, ServiceControl, MsiServiceConfig, MsiLockPermissionsEx with literal
+SIDs (SG2-25 to SG2-27); Registry rows (SG2-28); directories, files and the shortcut (SG2-14, SG2-30); a scan of every
+string for `[%`, per-user folder properties, `[SourceDir]`, `[OriginalDatabase]`, `[CURRENTDIRECTORY]`, `[SetupExeDir]`,
+`C:\Users`, `[LogonUser]` and `[UserSID]` (SG2-31; the favorites, recent, send-to, templates, pictures, net-hood and
+print-hood folders added by C1-F07; `[LogonUser]` is allowed only in the setup page's text that names the account,
+`[UserSID]` only in the setter `SetPerfyUiReader`, item 211); the exact `_Streams` set (the embedded cabinets,
+`Binary.PerfySetup`, `Icon.perfy.ico`, the summary information) and no `_Storages` entry (C1-F07); launch conditions and
+the upgrade rows; the embedded cabinet expanded with System32 `expand.exe` and compared file by file with the build
 (SG2-32 without `msiexec /a`); FindRelatedProducts, LaunchConditions and MigrateFeatureStates unconditional in
 InstallExecuteSequence before InstallValidate (C1-F02: a `/qn` install runs no UI sequence); and the golden
 comparison of every table, which fails on any text difference and reports it row by row with the table's name,
@@ -1293,9 +1323,10 @@ campaigns of this change (`cargo nextest run --profile slow -p perfy-broker --li
 a reference): 3 passed, 8.0 s.
 
 Lint record (D-F01, C1-F05): step 7 reads the package before and after the lint and requires the same SHA-256, then
-writes `target\msi\<package>.lint.json` (package, SHA-256, commit, `clean` or `dirty` for the build inputs, lint
-`ok` or `blessed`, the golden's SHA-256, the VC runtime pin, `broker_features: rmsdk` (M4b.7), the SHA-256 of
-every payload file). `cargo xtask stage`
+writes `target\msi\<package>.lint.json` (package, SHA-256, commit, `clean` or `dirty` for the build inputs, the
+`changelog` result, lint `ok` or `blessed`, the golden's SHA-256, `broker_features` (`rmsdk`, M4b.7, or `none`), the
+releases of the bundled PresentMon and PawnIO modules with their pinned SHA-256, the SHA-256 of every payload file).
+`cargo xtask stage`
 refuses an `.msi` payload (by name or compound-file signature) without such a record for that exact file, from the
 current commit, with a clean tree and `lint: ok`; the `--payload` hash must match as before. R475-F1 (2026-12-06):
 the commit and the tree state are read before the build and again at step 7, and no record is written when either
@@ -1306,36 +1337,34 @@ window compiles in and the package binds, and a test scans the sources for any o
 VC runtime: DEC-86's prerequisite (a pinned `vcruntime140.dll` version, its System32 file search and launch
 condition) was removed by DEC-186; the executables carry the VC runtime. The Windows 11 check
 was verified in a non-installing `OpenPackage` session (M5.242, 2026-10-06, package 0.1.135): after AppSearch, `PERFY_OS_BUILD` was 26200 on
-this machine and the condition true; the same session's evaluator reads "22000" as true, and "21999", "19045", an
+the development PC and the condition true; the same session's evaluator reads "22000" as true, and "21999", "19045", an
 empty value and "abc" as false. Windows 10 itself is a plan line of the MSI-T suite.
 
-Pending (not done in this track):
+The condition truth table is evaluated by the engine (SG2-23, M4b.11: `scripts/dev/msi-truth-table.ps1`, record in
+[../dev/msi-tests.md](../dev/msi-tests.md) §5). Step 7 of the build runs leakcheck on the package's tables, summary
+and payload (V8, SG6-10).
 
-- the condition truth table evaluated by the engine (SG2-23): done at M4b.11 (`scripts/dev/msi-truth-table.ps1`,
-  record in [../dev/msi-tests.md](../dev/msi-tests.md) §5);
-- the administrative image (`msiexec /a`, SG2-32) and leakcheck of the package tables, summary and payload (V8,
-  SG6-10);
+Not built:
+
+- the administrative image (`msiexec /a`, SG2-32);
 - the V1 hook (`cargo xtask msi` in the per-commit gate when `installer/` or the setup code changes);
 - a staged step that runs the test-only injected-failure package for MSI-T3 (the package exists: `cargo xtask msi
   --test-variant` builds it into `target\msi\test\`, a deferred action with an entry point the DLL does not export
   fails the transaction after `PublishProduct`; the lint refuses it by its markers `PERFY_TEST_VARIANT` and
   `PerfyTestInjectedFailure`, and no lint record is written, so `cargo xtask stage` refuses it; SG2-42, C1-F01);
-- a message-table resource in `perfy-collector.exe` (Event Viewer shows the "description cannot be found" preamble
-  until then, §3.1.1);
-- `perfy-agent --supervise` (the agent is a stub: the Run value starts it and it exits with code 2);
-- the collector's check of the `HKLM\SOFTWARE\Perfy` DACL (`PAWNIO_DIR` done at M9.12, `RMSDK_DIR` at M4b.6);
 - reproducible PE builds (`/Brepro`): payload hashes change with every build, so the audit compares the package with
   the build it came from;
-- the .NET runtime of WiX: 8.0.31 until 2026-11-10, then .NET 10 with roll-forward (decided, §8.1).
+- the move of WiX to .NET 10 with roll-forward (§8.1).
 
-SG2 review list (M3b-MSI): the 11 exports and `crates/perfy-broker/src/setup/` (data, plan, tree, jobs, system,
-lib); `build.rs` (static C runtime link arguments); the privileged tables in `installer/expected/tables.txt` line by
-line; the new unsafe code of `perfy-win`: `msi.rs` (19 blocks, plus 14 in its test fixture), `svcsetup.rs` (24),
-`regsetup.rs` (10), `groups.rs` (7), `fsobj.rs` (3, the no-follow rename), `account.rs` (1), and `scm.rs`'s
-`wide_ptr` now crate-visible; `xtask` `tools.rs` and `msi.rs` (WiX started with a cleared environment); the ICE57
-suppression and the accepted warnings; the unsigned `wix.dll` (tools.md).
+SG2 review list (M3b-MSI, 2026-10-04): the 11 exports of that date and `crates/perfy-broker/src/setup/` (data, plan,
+tree, jobs, system, lib); `build.rs` (static C runtime link arguments); the privileged tables in
+`installer/expected/tables.txt` line by line; the new unsafe code of `perfy-win`: `msi.rs` (19 blocks, plus 14 in its
+test fixture), `svcsetup.rs` (24), `regsetup.rs` (10), `groups.rs` (7), `fsobj.rs` (3, the no-follow rename),
+`account.rs` (1), and `scm.rs`'s `wide_ptr` now crate-visible; `xtask` `tools.rs` and `msi.rs` (WiX started with a
+cleared environment); the ICE57 suppression and the accepted warnings; the unsigned `wix.dll` (tools.md).
 
-Staged install steps (M3b.7; SG2-39, SG2-40; written after the SG2 review, not yet run):
+Staged install steps (M3b.7; SG2-39, SG2-40; the install first ran as MSI-T1; the state of the
+uninstall cases is in msi-tests.md):
 
 - `scripts/admin/steps/msi-install.ps1`, `msi-uninstall.ps1` and `msi-uninstall-purge.ps1`: thin entry scripts over
   `PerfyAdmin.psm1` (region "MSI install and uninstall"); the usual preconditions (exit code 2: `-NoProfile`
@@ -1368,13 +1397,14 @@ Staged install steps (M3b.7; SG2-39, SG2-40; written after the SG2 review, not y
   reported before the start checks); the install folder holds exactly perfy-collector.exe, perfy-agent.exe and
   perfy.exe (plus PresentMon-2.6.0-x64.exe, 2.5.1 before item 357, and PresentMon-LICENSE.txt with FrameTiming since
   M8.7, and
-  perfy-broker.exe with Broker) with the SHA-256 of the lint record; the service's registry configuration (type, start, error control,
-  quoted image path with `--service`, `NT SERVICE\Perfy`, SID type 1, SeChangeNotifyPrivilege only, preshutdown
-  10 s, RESTART 5/30/60 s with a one-day reset, non-crash flag, no command, no reboot message, no delayed start);
-  the service DACL from `sc.exe sdshow`; the data tree's owners and exact DACLs; memberships (558 yes, 559 with
-  FrameTiming, 544 never); `ReaderSid`, no `Setup` subkey and the key's protected DACL; without Broker no `RmsdkDir`
-  and no `PawnioDir` (SG5-F14); the Run value; the event source; one product. The raw output of `sc.exe qc`, `qsidtype`, `qprivs`, `qfailure`, `qfailureflag`, `sdshow` and
-  `showsid` is recorded for the review (the checks read the registry, not this localized text).
+  perfy-broker.exe and the four files of `pawnio\` with Broker) with the SHA-256 of the lint record; the service's
+  registry configuration (type, start, error control, quoted image path with `--service`, `NT SERVICE\Perfy`, SID type
+  1, SeChangeNotifyPrivilege only, preshutdown 10 s, RESTART 5/30/60 s with a one-day reset, non-crash flag, no command,
+  no reboot message, no delayed start); the service DACL from `sc.exe sdshow`; the data tree's owners and exact DACLs;
+  memberships (558 yes, 559 with FrameTiming, 544 never); `ReaderSid`, no `Setup` subkey and the key's protected DACL;
+  without Broker no `RmsdkDir` and no `PawnioDir` (SG5-F14); the Run value; the event source; one product. The raw
+  output of `sc.exe qc`, `qsidtype`, `qprivs`, `qfailure`, `qfailureflag`, `sdshow` and `showsid` is recorded for the
+  review (the checks read the registry, not this localized text).
 - After an uninstall: no Perfy service, membership, `HKLM\SOFTWARE\Perfy`, Run value, event source, install folder
   or product; the data root kept, or gone after a purge.
 - `scripts/admin/reader-sid.ps1` prints the reader SID in the user's own non-elevated window and refuses an elevated
@@ -1386,8 +1416,8 @@ Staged install steps (M3b.7; SG2-39, SG2-40; written after the SG2 review, not y
   the file, data-tree (TEMP fixture), service-configuration and machine-state checks with each deviation, and both
   whole steps under `-WhatIf` (including a policy stop before msiexec and zero or two products refused).
 
-Staged upgrade with the Broker feature (M4b.9; MSI-T4, SG3b-03 to SG3b-05, SG3b-07, SG3b-09, SG3b-10; written
-before SG3b, not yet run): `scripts/admin/steps/msi-upgrade.ps1` over `Invoke-PerfyMsiUpgradeStep`. Preconditions
+Staged upgrade with the Broker feature (M4b.9; MSI-T4, SG3b-03 to SG3b-05, SG3b-07, SG3b-09, SG3b-10; first run
+2026-10-05): `scripts/admin/steps/msi-upgrade.ps1` over `Invoke-PerfyMsiUpgradeStep`. Preconditions
 (exit code 2) as for the install, plus exactly one installed Perfy product, `Device.dll` and `Platform.dll` in the
 pinned SDK folder, and no `\\.\pipe\Perfy.Broker.v1` while `PerfyBroker` is not running (SG3B-F11: a process holding
 the name would make the new broker refuse its start and the upgrade roll back; the name is found in the pipe listing
@@ -1409,8 +1439,8 @@ window." or "Perfy agent: not restarted. Open Perfy from the Start menu, which s
 click Start Perfy agent on its Now page (or sign in again)." (DEC-180). The routine upgrade records no
 frame-timing evidence: SG4 C4 is the separate optional step below;
 the module renders property values with a space in msiexec's documented `NAME="value"` form
-(`ConvertTo-PerfyMsiexecArgumentLine`, no double quote allowed in any value; not tested against msiexec itself, so the
-first staged run is that test, SG3B-F13: a different parse gives a value that `PerfyBrokerOn` refuses, and the upgrade
+(`ConvertTo-PerfyMsiexecArgumentLine`, no double quote allowed in any value; the staged upgrades are its test against
+msiexec itself, SG3B-F13: a different parse gives a value that `PerfyBrokerOn` refuses, and the upgrade
 rolls back with 1603) and runs that line unchanged
 (`Invoke-PerfyProcess -ArgumentLine`). After it: both services' runtime (the collector as `NT SERVICE\Perfy`, the
 broker running as LocalSystem; DEC-121: no fixed 20 s settle, `Wait-PerfyServiceStarted` waits up to 20 s for the
@@ -1514,27 +1544,29 @@ that fails at every start no longer keeps the helper from Running); the wait kee
 state for 25 s before it ends (`$script:PawnioHoldMilliseconds`: a DIMM bus that fails at the start is held
 about 20 s later), so the step takes up to 25 s more when the PawnIO helper runs.
 
-Still needed before the bootstrap is printed: the MSI-T cases of §7.8 that are plan lines in
-[../dev/msi-tests.md](../dev/msi-tests.md), the engine truth table (SG2-23), the SG2 sign-off, and the expected duration
-stated with the bootstrap.
+The MSI-T cases of §7.8 that are still to be scripted or run are listed in
+[../dev/msi-tests.md](../dev/msi-tests.md); the expected duration of a staged step is stated with its bootstrap.
 
 ## 8. DD3 inputs: MSI build tool (decided at M3b)
 
-DD3 chooses between (a) WiX Toolset 7.0.0, used at build time only, pinned and signature- and hash-verified, and (b)
-Perfy's own MSI authoring through Windows' `msi.dll`. Facts below come from the MSI research of 2026-10-03; items not
-marked "verified locally" were taken from published sources.
+DD3 chose between (a) WiX Toolset 7.0.0, used at build time only, pinned and signature- and hash-verified, and (b)
+Perfy's own MSI authoring through Windows' `msi.dll`. Decided on 2026-10-04: (a) (DEC-83). The build uses WiX 7.0.1
+since 2026-11-19 (item 356); its version, size, hashes, signatures and checks are in
+[../security/tools.md](../security/tools.md), "WiX Toolset 7.0.1", and pinned in `xtask/src/tools.rs`. This chapter
+keeps the inputs of the decision: the facts below come from the MSI research of 2026-10-03, and the statements about
+what Perfy does are today's. Items not marked "verified locally" were taken from published sources.
 
 ### 8.1 WiX Toolset 7.0.0
 
 - **Release and support**: v7.0.0 published 2026-04-06 (tag `v7.0.0` → commit
-  `b8977d6f88e7b68e000bac226a2814f236770570`; the tag is unsigned). No 7.0.x patch and no v8 yet. v6.0.2 (2025-08-28)
+  `b8977d6f88e7b68e000bac226a2814f236770570`; the tag is unsigned). v6.0.2 (2025-08-28)
   receives security fixes only until 2027-02-05 (the previous major is supported for 10 months after the next one
   ships); v3, v4 and v5 left community support on 2026-02-06. `wixtoolset/wix` has no published security advisory;
   `wixtoolset/issues` has three from 2024 (GHSA-jx4p-m4wm-vvjg, GHSA-rf39-3f98-xr7r, GHSA-7wh2-wxc7-9ph5), covering
   Burn bundles (CVE-2024-24810, fixed in 4.0.4 and 3.14.0) and RemoveFolderEx following junctions (CVE-2024-29188,
   fixed in 4.0.5 and 3.14.1). A fork advisory, GHSA-g4v6-69p6-q3p4, concerns Burn using `C:\Windows\Temp` as SYSTEM.
   Perfy uses none of these components.
-- **Form used**: the NuGet .NET tool package `wix` 7.0.0: 4,584,451 bytes, net8.0 only, RollForward=Major; contains
+- **Form used**: the NuGet .NET tool package `wix`; of 7.0.0: 4,584,451 bytes, net8.0 only, RollForward=Major; contains
   wix.dll with a wix.exe apphost, WixToolset.Core*.dll, wixnative.exe, mergemod.dll, `cubes\darice.cub`,
   `cubes\mergemod.cub` and NuGet client libraries; licence file `OSMFEULA.txt`; SHA-512 (base64)
   `4GbdoDWjm0QmBLyJ8PPiknXomjI5vHat4H27AB6NNGzFpbEhN9Xw0kiPQokZ3zH8F1RcjvDSn8yGDXwKxlW8Tg==`; published
@@ -1548,9 +1580,9 @@ marked "verified locally" were taken from published sources.
   with no revenue, owes no fee; reassess if Perfy ever earns money. MS-RL obligations attach only to files containing
   WiX code; a core-schema MSI without WixUI, extension or DTF custom actions embeds none.
 - **EULA enforcement**: every `wix` command except `help`, `version` and `eula` fails with WIX7015 unless the EULA is
-  accepted. Perfy would pass `-acceptEula wix7` per invocation (no state left). Not used: the MSBuild property
+  accepted. The xtask passes `-acceptEula wix7` per invocation (no state left). Not used: the MSBuild property
   `AcceptEula=wix7`, and `wix eula accept wix7`, which writes `%USERPROFILE%\.wix\wix7-osmf-eula.txt`. Accepting is a
-  decision, recorded in [../decisions.md](../decisions.md) before the first use.
+  decision, recorded in [../decisions.md](../decisions.md) (DEC-83).
 - **Pinning and verification**: NuGet cannot hash-pin WiX (a local tool manifest stores only the version;
   `packages.lock.json` covers PackageReference packages only; MSBuild SDK packages never enter the lock file). Pinning
   therefore uses four checks:
@@ -1562,28 +1594,31 @@ marked "verified locally" were taken from published sources.
      signature, record that and rely on the hash and the repository signature; `Get-AuthenticodeSignature` on every
      extracted `.dll` and `.exe` must show one valid signer;
   4. a SHA-256 list of every extracted file.
-  Acquisition, once, in user context through an audited `xtask tools wix-fetch`: download
-  `https://api.nuget.org/v3-flatcontainer/wix/7.0.0/wix.7.0.0.nupkg` with System32 `curl.exe` and a generic
-  User-Agent, extract with System32 `tar.exe` to a dedicated folder (as built: `%LOCALAPPDATA%\Perfy-tools\wix-7.0.0`,
-  §7.10; NuGet does not re-verify packages already in its global folder), record hashes, signer fingerprints and the
-  source commit in [../security/tools.md](../security/tools.md). Weaker alternative: a local tool manifest with a
+  Acquisition, once per version, in user context through `cargo xtask tools wix-fetch`: it downloads
+  `https://api.nuget.org/v3-flatcontainer/wix/7.0.1/wix.7.0.1.nupkg` with System32 `curl.exe` and a generic
+  User-Agent, checks its SHA-256 and signatures, and extracts it with System32 `tar.exe` to a dedicated folder
+  (`%LOCALAPPDATA%\Perfy-tools\wix-7.0.1`; NuGet does not re-verify packages already in its global folder). The
+  hashes, signer fingerprints and source commit are recorded in [../security/tools.md](../security/tools.md) and the
+  list of point 4 in `installer/wix-7.0.1.sha256`; `cargo xtask msi` compares every file with it before each build
+  (`cargo xtask tools wix-verify` runs that check alone). Weaker alternative: a local tool manifest with a
   repository `nuget.config` (cleared sources, nuget.org only, `signatureValidationMode=require`, trustedSigners with
   owner `wixtoolset`, dedicated globalPackagesFolder) plus the same hash checks.
-- **Invocation**:
-  `C:\Program Files\dotnet\dotnet.exe <tool>\tools\net8.0\any\wix.dll build -acceptEula wix7 -arch x64 -d Version=<x.y.z> -bindpath bin=<release dir> -intermediatefolder target\msi\obj -o target\msi\perfy-<version>-x64.msi installer\Perfy.wxs`
-  with no `-ext`, then `wix.dll msi validate -acceptEula wix7`. Absolute paths only, no PATH lookup, no
-  `dotnet tool run`. The xtask refuses to run if DOTNET_STARTUP_HOOKS, DOTNET_ADDITIONAL_DEPS, DOTNET_SHARED_STORE,
-  DOTNET_ROOT or DOTNET_ROOT_X64 is set, and sets DOTNET_CLI_TELEMETRY_OPTOUT=1 and DOTNET_NOLOGO=1 for every
-  `dotnet` call (CLI telemetry includes a hashed MAC address).
+- **Invocation**: `C:\Program Files\dotnet\dotnet.exe <tool>\pkg\tools\net8.0\any\wix.dll build -arch x64
+  -d Version=<x.y.z> -bindpath bin=<folder> -bindpath icon=<folder> -intermediatefolder target\msi\obj
+  -pdbtype none -o target\msi\perfy-<version>-x64.msi installer\perfy.wxs -acceptEula wix7`
+  with no `-ext`, then `wix.dll msi validate` with the same EULA option. Absolute paths only, no PATH lookup, no
+  `dotnet tool run`. The xtask refuses to run WiX if one of the variables that change what the .NET host loads is set
+  (`DOTNET_HOOK_VARIABLES` in `xtask/src/tools.rs`: among others DOTNET_STARTUP_HOOKS, DOTNET_ADDITIONAL_DEPS,
+  DOTNET_SHARED_STORE, DOTNET_ROOT, DOTNET_ROLL_FORWARD and the CORECLR and COR profiler variables), starts it with a
+  cleared environment, and sets DOTNET_CLI_TELEMETRY_OPTOUT=1 and DOTNET_NOLOGO=1 for every `dotnet` call (CLI
+  telemetry includes a hashed MAC address).
 - **Validation**: WiX ships `darice.cub`, so neither Orca nor MsiVal2 is needed (their Microsoft-signed installers are
   in the Windows SDK x86 bin folder but not installed; no `.cub` file on disk; verified locally). `wix msi validate`
   runs the ICEs through the Windows Installer service and fails (WIX0216 / WIX0217) in non-interactive, non-elevated
-  sessions. The research proposes proving once, in M0.5, that it works in the interactive standard session under
-  Administrator protection, with a throwaway MSI.
-- **.NET runtime**: the tool targets net8.0 with RollForward=Major. The installed .NET versions
-  were checked locally. .NET 8 support ends 2026-11-10; .NET 10 is LTS until 2028-11-14, current patch 10.0.12 /
-  SDK 10.0.401. Options: update .NET 10 (admin step) and run WiX with `DOTNET_ROLL_FORWARD=LatestMajor`, or use 8.0.31
-  until 2026-11-10 (decided).
+  sessions. It works in the interactive non-elevated session under Administrator protection (§7.10).
+- **.NET runtime**: the tool targets net8.0 with RollForward=Major and runs on the installed runtime 8.0.34
+  (2026-11-19). .NET 8 support ended on 2026-11-10; .NET 10 is LTS until 2028-11-14. Moving WiX to .NET 10 (an admin
+  step to update it, then the roll-forward) is open ([../security/tools.md](../security/tools.md)).
 - **Settings that need a custom action with any tool**:
   - Failure actions 5 s / 30 s / 60 s: Microsoft documents MsiServiceConfigFailureActions as "not working as expected"
     and recommends a custom action; WiX v7 still emits warning WIX1149 for this table family; WiX's
@@ -1596,7 +1631,7 @@ marked "verified locally" were taken from published sources.
   - The tooling research also proposes applying every `ChangeServiceConfig2W` setting (privileges, SID type,
     preshutdown, failure actions, non-crash flag) from the custom action with read-back; the security research keeps
     MsiServiceConfig for the settings it supports, with the reinstall event so that a repair re-applies them. §7.4
-    follows the approved "native tables wherever possible"; M3b confirms with the first install (§9).
+    follows the approved "native tables wherever possible", with a read-back of every setting (§9 item 2).
 - **What the WiX core schema covers natively**: ServiceInstall with `Account='NT SERVICE\Perfy'` and no Password,
   ServiceControl, PermissionEx (writes MsiLockPermissionsEx; MSI 5.0, checked by ICE104; full descriptor including
   owner; SDDL cannot reference properties), RegistryKey with `ForceDeleteOnUninstall`, Shortcut, MajorUpgrade,
@@ -1633,6 +1668,8 @@ marked "verified locally" were taken from published sources.
 
 ## 9. Open points for M3b
 
+Every point is decided; the list keeps the question, the paragraphs after it what is built.
+
 1. Custom-action DLL location: installed with the product and run from the install folder (approved plan), or
    streamed from the Binary table and extracted under `C:\Windows\Installer\` (both research results). The lint types
    and the uninstall sequencing (before RemoveFiles) follow the choice.
@@ -1646,23 +1683,23 @@ marked "verified locally" were taken from published sources.
    (pre-MSI design); one location only.
 6. Static CRT (`+crt-static`) for the collector and the broker in addition to the custom-action DLL, so that no
    VCRUNTIME140 import can resolve through the user-writable machine PATH entry until the M0b.4 fix; the Ryzen Master
-   shim would then move to `/MT` (decided).
+   shim would then move to `/MT`.
 7. `perfy-collector --install` / `--uninstall`: kept as a development and test path over the shared setup library, or
-   removed so that the MSI is the only installation path (decided).
+   removed so that the MSI is the only installation path.
 8. Repairs after the 7-day staging cleanup: fail closed with 1612 (research recommendation), or a permanent admin-only
-   package cache (decided).
+   package cache.
 9. Install UI: basic progress only (research recommendation), or a small hand-authored dialog to confirm READER_SID and
    features.
 
-As built at M3b.14 (§7.10), for confirmation at SG2: item 1 the Binary table (a commit-time purge runs after
-RemoveFiles); item 2 MsiServiceConfig plus the custom action's failure actions and full read-back; item 3 a feature;
-item 4 the engine default until MSI-T14; item 5 the HKLM key (`ReaderSid`); item 6 static CRT for the custom-action
-DLL only; item 9 basic UI only.
+As built (§7.10): item 1 the Binary table (a commit-time purge runs after RemoveFiles); item 2 MsiServiceConfig plus
+the custom action's failure actions and full read-back; item 3 a feature; item 4 no `MSIDISABLERMRESTART`, only the
+agent's supervisor registers for a restart (DEC-111, §6); item 5 the HKLM key (`ReaderSid`, `RmsdkDir`,
+`PawnioDir`); item 6 below; item 7 removed: the collector has no such options and the MSI is the only installation
+path; item 8 fail closed with 1612 (§7.5); item 9 own dialogs, which confirm the reader account and the features
+(DEC-194).
 
-Item 6 decided (DEC-86, 2026-10-04; replaced by DEC-186 on 2026-11-08: static VC runtime, the UCRT
-from Windows, no prerequisite): the collector, broker, agent and UI keep the dynamic VC runtime;
-`perfy_setup.dll` stays `+crt-static`. The package enforces the runtime as a prerequisite through a launch condition
-(§7.10). Reasons: the images resolve their imports from System32 only (`/DEPENDENTLOADFLAG:0x800`) and System32 is
-admin-only, so a planted `vcruntime140.dll` elsewhere is never loaded; the UCRT and the VC runtime keep receiving
-Microsoft's servicing; the original reason for a static CRT (a VCRUNTIME140 import resolving through the
-user-writable machine PATH entry) was closed by SG1-F10 and the M0b.4 PATH fix.
+Item 6 (DEC-186, 2026-11-08; it replaced DEC-86 of 2026-10-04, which kept the dynamic VC runtime as a prerequisite):
+every executable links the VC runtime statically (`+crt-static`, `.cargo/config.toml`) and takes the UCRT from
+Windows, `perfy_setup.dll` is fully static, and the package has no VC runtime prerequisite. The images resolve their
+imports from System32 only (`/DEPENDENTLOADFLAG:0x800`), and System32 is admin-only; the UCRT keeps receiving
+Microsoft's servicing.
