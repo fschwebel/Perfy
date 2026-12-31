@@ -4,13 +4,11 @@ Perfy's CPU code, labels and advice assume the development PC's processor (two C
 temperature sources). This design extends them to every Ryzen desktop family and to Intel Core 12th-14th generation
 and Core Ultra 200S: topology groups from CPU sets (P-cores, E-core clusters, CCDs), Intel temperatures, throttle
 reasons and power limits read through PawnIO IntelMSR (`read_msr` only), family-aware tags and advice, and a test plan
-built on synthetic layouts and a fake IntelMSR module. Two machine-specific defaults in the classifier are wrong on
-other CPUs today (CS-F01, CS-F02).
+built on synthetic layouts and a fake IntelMSR module.
 
-Status: design, 2026-10-15 (goal of 2026-10-15: support more hardware, especially non-3D Ryzen and Intel CPUs,
-taking into account their specificities, with relevant advice). Not implemented. Decisions CS-D1 to CS-D8
-(§10) carry a recommendation each; the implementation tracks of §9 follow the recommendations until another
-option is picked.
+Status: design of 2026-10-15, built (PROGRESS.md #59, #60): topology groups, labels, classifier, advice and the
+IntelMSR lane. The IntelMSR module has no pin yet, so no release loads it (CP.2 gate). Decisions CS-D1 to CS-D8
+(§10) were built as recommended and are not confirmed; checked against the code 2026-12-31 (0.3.485)
 
 ## 1. Scope, sources and constraints
 
@@ -37,9 +35,9 @@ option is picked.
     Quality of Service levels for threads (EcoQoS, foreground), Game Mode; from knowledge *(unverified wording)*.
 - Constraints (AGENTS.md §6, §7, §15): no hardware purchase (C-D6 testers first); read-only hardware access through
   the compile-time allow-list (DEC-107); Perfy never writes an MSR and never calls a module's write function; no new
-  privileged code runs elevated or as a service before a diff security review and its gate; nothing in this design
-  runs elevated tonight; every new source reports Supported, Not supported (reason) or Untested (L1) and its failure
-  leaves every other source working.
+  privileged code runs elevated or as a service before a diff security review and its gate; no IntelMSR read has
+  run on hardware (the module is not pinned); every new source reports Supported, Not supported (reason) or Untested
+  (L1) and its failure leaves every other source working.
 
 ### 1.1 Server processors
 
@@ -137,7 +135,8 @@ Minimum Assured Power (12th and 13th generation; the i5-1235U's page lists none,
 
 ## 2. Findings in the current code
 
-Assumptions that hold on the development PC's processor and give wrong results elsewhere. Each is fixed by the track named.
+Findings in the code of 2026-10-15 (commit `bee42283`; the line numbers are of that commit): assumptions that hold
+on the development PC's processor and give wrong results elsewhere. All four are fixed, each by the track named.
 
 ### CS-F01 The 200 W PPT prior applies to every CPU (Major)
 
@@ -252,7 +251,7 @@ Values are product specifications from knowledge *(unverified)*, except the 9950
 | PDH `Processor Information` | per logical processor, per core, per group | same; `Processor Frequency` may report one nominal clock for both core types, so the E-cores' actual frequency may be wrong *(unverified; tester check T3)* | group aggregates follow the new groups (§5.1) |
 | `GetSystemCpuSetInformation` | parked flags, EfficiencyClass 0, LastLevelCacheIndex per CCD | parked flags, EfficiencyClass per core, one LastLevelCacheIndex | the class is kept per core and per group (facts, §5.2) |
 | `GetLogicalProcessorInformationEx` | dies, L3 per CCD | one die *(likely)*, L2 per E-core cluster, L3 shared | L2 records used for E-core clusters |
-| EMI | `RAPL_Package0_PKG`, one `_CORE` channel per core | `RAPL_Package0_PKG`, `_PP0` (all cores), `_PP1` (iGPU) and `_DRAM` (tester check T1, 2026-11-11: a Core i5-8250U laptop); possibly `_PSYS`; no per-core channel | channels parsed by suffix; PP0 writes `cpu.power.cores` on the package; PP1 writes `cpu.power.graphics`; DRAM writes `cpu.power.dram` (item 221); unknown suffixes are listed in `doctor` and not stored |
+| EMI | `RAPL_Package0_PKG`, one `_CORE` channel per core | `RAPL_Package0_PKG`, `_PP0` (all cores), `_PP1` (iGPU) and `_DRAM` (tester check T1, 2026-11-11: a Core i5-8250U laptop); possibly `_PSYS`; no per-core channel | channels parsed by suffix; PP0 writes `cpu.power.cores` on the package (when no core channel exists); PP1 writes `cpu.power.graphics`; DRAM writes `cpu.power.dram` (item 221); unknown suffixes are listed in `doctor` and on the Hardware support card and not stored |
 | PDH `% Performance Limit`, `Performance Limit Flags` | 100 and 0 in every sample here (SMU limits are invisible) | unknown *(tester check T4)* | recorded (§4.3) for Explain and tester reports only; no tag uses them until T4 |
 | CPUID (user mode, `perfy_win::cpu::identity`) | vendor, family, model | same | new inventory keys `cpu.vendor`, `cpu.family`, `cpu.model`, `cpu.stepping` |
 
@@ -261,10 +260,10 @@ Values are product specifications from knowledge *(unverified)*, except the 9950
 AMD (AMDFamily17, unchanged module): the CCD offsets of §3.2 for Zen 2, Zen 3 and Zen 4 desktop, each added only after
 the offset is checked at the source and against HWiNFO by a tester (T8).
 
-Intel (IntelMSR module, new). The module exposes `ioctl_read_msr` (input: the MSR address; output: the 64-bit value)
-and write functions for six MSRs (compatibility.md §3.2); Perfy's allow-list names `ioctl_read_msr` only, with the
-addresses below. The function name and its input layout are *(unverified)* until the module's source is read at the
-diff review.
+Intel (IntelMSR module; not pinned yet, so the helper never loads it, §4.4). The module exposes `ioctl_read_msr` (input:
+the MSR address; output: the 64-bit value) and write functions for six MSRs (compatibility.md §3.2); Perfy's allow-list
+names `ioctl_read_msr` only, with the addresses below. The function name and its input layout are *(unverified)* until
+the module's source is read at the diff review.
 
 | MSR | Name | Scope | Bits read | Meaning | Gate |
 |---|---|---|---|---|---|
@@ -289,11 +288,11 @@ diff review.
 
 - Not read: APERF/MPERF (PDH gives actual frequency), `MSR_PKG_ENERGY_STATUS` (EMI gives energy), `MSR_PLATFORM_INFO`
   0xCE (not needed), PL4 and the OC mailbox (write-related), graphics and ring limit reasons 0x6B0/0x6B1.
-- Model list: the broker loads IntelMSR only on vendor `GenuineIntel`, family 6, models 97h, 9Ah (Alder Lake), B7h, BAh,
-  BFh (Raptor Lake), C5h, C6h (Arrow Lake) *(model numbers unverified)*; any other Intel model gets the architectural
-  thermal MSRs (0x19C, 0x1B1) only, behind their CPUID bits, and `Untested`. It does not read 0x198, whose VID field
-  is model-specific, and without either CPUID bit it reads no MSR and its lane is absent (N3B-F04). Whether PawnIO
-  turns the general-protection fault of an MSR a model lacks into an error is a CP.2 gate item
+- Model list: the IntelMSR lane exists only on vendor `GenuineIntel`. Family 6 models 97h, 9Ah (Alder Lake), B7h,
+  BAh, BFh (Raptor Lake), C5h, C6h (Arrow Lake) *(model numbers unverified)* get the seven MSRs; any other Intel
+  model gets the architectural thermal MSRs (0x19C, 0x1B1) only, behind their CPUID bits, and `Untested`. It does not
+  read 0x198, whose VID field is model-specific, and without either CPUID bit it reads no MSR and its lane is absent
+  (N3B-F04). Whether PawnIO turns the general-protection fault of an MSR a model lacks into an error is a CP.2 gate item
   ([../security/gate-checklists.md](../security/gate-checklists.md) §13, CP2G-05). AMDFamily17 and
   SmbusPIIX4 are AMD-only (vendor `AuthenticAMD`, Hygon not admitted; AMDFamily17's SMN reads for families
   17h-1Ah): on another vendor neither is loaded, and the helper never waits for the PCI or SMBus mutex, whose devices
@@ -302,7 +301,7 @@ diff review.
 - Per-core reads: `read_msr` has no CPU argument; the IOCTL runs in the calling thread *(likely)*. The helper keeps one
   reader thread, sets its group affinity to one logical processor (the first of each core in rank order, §5.2 core
   rank), confirms `GetCurrentProcessorNumberEx` before and after the read, and discards the value when either differs
-  (SOURCE_ERROR for that core, counted in `doctor`); the group and the number come from one
+  (SOURCE_ERROR for that core); the group and the number come from one
   `GetCurrentProcessorNumberEx` call (N3B-F07, fixed by CP2-07 on 2026-11-01). After each cycle the affinity is
   restored to the thread's affinity before the lane's first pin; a restore that fails keeps the cycle's samples, is
   counted (bit 7 of the devices line's mask) and is tried again after the next cycle (N3B-F02).
@@ -332,15 +331,15 @@ Names follow [metrics.md](metrics.md) §1 (domain, quantity, qualifiers; a limit
 | `cpu.temp.core` | core | °C | 1 °C | -40 °C to 200 °C | gauge | `pawnio` | Intel: TjMax − 0x19C readout, when bit 31 is set; the E-cores of one cluster may share one sensor *(unverified)* |
 | `cpu.temp.limit` | pkg | °C | 1 °C | -40 °C to 200 °C | gauge | `pawnio` | Intel: TjMax − TCC offset (0x1A2) |
 | `cpu.throttle` | pkg | count | 1 | any finite | state | `pawnio` | bitmask in Perfy's encoding (below), OR of the package and every core read in the tick |
-| `cpu.pl1.limit` | pkg | W | 0.125 W | 0 W to 1e9 W | gauge | `pawnio` | 0x610 PL1 when enabled; absent when disabled |
-| `cpu.pl2.limit` | pkg | W | 0.125 W | 0 W to 1e9 W | gauge | `pawnio` | 0x610 PL2 when enabled |
+| `cpu.pl1.limit` | pkg | W | 0.125 W | 0 W to 10 000 W | gauge | `pawnio` | 0x610 PL1 when enabled; absent when disabled |
+| `cpu.pl2.limit` | pkg | W | 0.125 W | 0 W to 10 000 W | gauge | `pawnio` | 0x610 PL2 when enabled |
 | `cpu.pl1.time` | pkg | s | 1 ms | 0 s to 1e9 s | gauge | `pawnio` | Tau |
 | `cpu.voltage.core` | core | V | 0.001 V | 0 V to 3 V | gauge | `pawnio` | Intel VID from 0x198 (new entity form and source of an existing metric) |
-| `cpu.temp.ccd` | ccd | °C | 0.125 °C | -40 °C to 200 °C | gauge | `pawnio` | existing row, now also Zen 2-4 desktop (§3.2) |
+| `cpu.temp.ccd` | ccd | °C | 0.125 °C | -40 °C to 200 °C | gauge | `pawnio` | existing row; Zen 2-4 desktop once their layouts are checked (§3.2) |
 | `cpu.power.graphics` | pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | Intel PP1 (iGPU) |
 | `cpu.energy.graphics` | pkg | J | 1 mJ | 0 J to 30000 J | delta | `emi` | Intel PP1 energy per tick |
 | `cpu.power.cores` | ccd, pkg | W | 0.1 W | 0 W to 3000 W | gauge | `emi` | existing row; on Intel the package value is PP0, no group value |
-| `cpu.performance.limit` | pkg | 1 | 0.1 % | 0 % to 105 % | gauge | `pdh-cpu` | `% Performance Limit`, minimum over the logical processors |
+| `cpu.performance.limit` | pkg | 1 | 0.1 % | -5 % to 105 % | gauge | `pdh-cpu` | `% Performance Limit`, minimum over the logical processors |
 | `cpu.performance.limit.flags` | pkg | count | 1 | any finite | state | `pdh-cpu` | `Performance Limit Flags`, OR over the logical processors (bits undocumented) |
 
 `cpu.throttle` bits (append-only; a reason is set when any source of it reads 1 in the tick):
@@ -360,15 +359,16 @@ Names follow [metrics.md](metrics.md) §1 (domain, quantity, qualifiers; a limit
 The broker wire format gains append-only `BoardGroup` codes (`perfy-wire/src/broker.rs`): 7 `IntelPackage` (index 0
 package temperature, 1 temperature limit, 2 throttle mask as an exact integer below 2^24, 3 PL1, 4 PL2, 5 Tau), 8
 `IntelCoreTemperature` and 9 `IntelCoreVoltage` (index = core rank, at most `BOARD_VALUES` = 24 cores; cores beyond are
-absent and `doctor` says so). This is a wire-format change: security review of the diff (AGENTS.md §6).
+absent, and the PawnIO helper's devices line gives their number after `msr=<cores>+`). A wire-format change takes a
+security review of the diff (AGENTS.md §6).
 
 ### 4.4 Allow-list entries (read only)
 
 In `crates/perfy-broker/src/broker/pawnio_calls.rs`:
 
 - `Module::IntelMsr` (pins.rs): the official signed `IntelMSR.bin` of the PawnIO modules release, bound by size and
-  SHA-256 like the other modules. The pin is taken from the official release file at the gate (it needs the file,
-  which this machine does not have tonight); until then the module is `Unavailable{NotPinned}` and nothing is loaded.
+  SHA-256 like the other modules. The pin is taken from the official release file at the gate and has not been
+  taken: the lane's device is absent (`NotPinned`) and nothing is loaded.
   The window learns whether the pin exists from `perfy_model::board::intel_msr::MODULE_PINNED` (false until then;
   the pin commit sets it to true, and the broker test `the_window_knows_whether_intel_msr_is_pinned` keeps the two
   equal, CP2-08A).
@@ -378,24 +378,25 @@ In `crates/perfy-broker/src/broker/pawnio_calls.rs`:
 - `FUNCTIONS` gains `ioctl_read_msr` for IntelMSR only; the SG5-03 test extends to "IntelMSR calls name only
   `ioctl_read_msr`, with an address in {0x198, 0x19C, 0x1A2, 0x1B1, 0x606, 0x610, 0x64F}", and a new test asserts that
   no `Call` names `ioctl_write_msr` or any other IntelMSR function.
-- `Bus` is replaced by `Option<Bus>` for the call's mutex: IntelMSR calls take none (§4.2).
-- `SmnRegister::ccd(offset, n)` accepts the offsets 0x154 and 0x308 (enum `CcdLayout { Zen2Zen3, Zen4Zen5 }`), and
-  `zen_thermal::ccd_offset` gains the rows of §3.2 once each is checked (T8).
-- The module documentation table at the top of the file gains the IntelMSR rows; "Never called" gains every IntelMSR
+- `Call::bus` returns `Option<Bus>` for the call's mutex: IntelMSR calls take none (§4.2).
+- `SmnRegister::ccd(offset, n)` accepts the offset 0x308 only. `zen_thermal::CCD_LAYOUTS` (`perfy-model`) lists
+  the layouts of §3.2 with a `checked` flag (only Zen 5 desktop is set); `ccd_offset` returns a checked one. The
+  0x154 offset joins the allow-list when its layout is checked (T8).
+- The module documentation table at the top of the file holds the IntelMSR row; "Never called" names every IntelMSR
   write function.
 
 ### 4.5 Capability states
 
-| Source | State on a CPU it does not serve | Reason |
+| Source | State on a CPU it does not serve | What says why |
 |---|---|---|
-| IntelMSR | Not supported on AMD | `VendorNotSupported` |
-| IntelMSR, model outside the list | architectural thermal MSRs only (0x19C, 0x1B1; no 0x198, N3B-F04), Untested; without their CPUID bits no MSR and the lane absent | `ModelNotChecked` |
-| IntelMSR, PawnIO absent or module not pinned | Unavailable | existing broker reasons, `NotPinned` |
-| AMDFamily17 | Not supported on Intel | `VendorNotSupported` |
-| AMDFamily17, CCD layout unknown | Tctl only | `CcdLayoutNotChecked` |
-| SmbusPIIX4 on Intel | Not supported: not loaded, the SMBus mutex never waited for (N3B-F03); Intel DIMMs are CP.4 (SmbusI801) | `VendorNotSupported` |
-| EMI, unknown channel names | Supported with the known channels stored; the unknown names in the inventory fact `emi.unknown_channels` and on the Hardware support card; `doctor` does not list them yet (next step 66) | none: a reason code is a wire value, so `UnknownChannels` was not added (N3 track A, CS-A3) |
-| Ryzen Master SDK on Intel | Not supported | `VendorNotSupported` |
+| IntelMSR | no lane on a vendor other than `GenuineIntel` | the devices line has no `msr=` part |
+| IntelMSR, model outside the list | architectural thermal MSRs only (0x19C, 0x1B1; no 0x198, N3B-F04); without their CPUID bits no MSR and the lane absent | the Hardware support card: power limits, limit reasons and core voltages not read on this model |
+| IntelMSR, PawnIO absent or module not pinned | no IntelMSR reading | the lane's device detail starts with `NotPinned`; the Hardware support card says that this version does not load the module |
+| AMDFamily17 | not loaded on a vendor other than `AuthenticAMD`, or outside families 17h-1Ah | the lane's device detail names the vendor or the family |
+| AMDFamily17, CCD layout unknown or not checked | Tctl only | the Hardware support card |
+| SmbusPIIX4 on Intel | not loaded, the SMBus mutex never waited for (N3B-F03); Intel DIMMs are CP.4 (SmbusI801) | the lane's device detail |
+| EMI, unknown channel names | Supported with the known channels stored | the inventory fact `emi.unknown_channels`, on the Hardware support card and in `doctor`; no reason code (N3 track A, CS-A3) |
+| Ryzen Master SDK on Intel | no value (an AMD runtime) | the source's status; the Hardware support card asks an Intel CPU for the IntelMSR reads instead |
 
 ## 5. Topology, groups and labels
 
@@ -482,8 +483,7 @@ beyond them is classified without its facts.
   efficiency classes: on a Ryzen AI 9 HX 370 a Zen 5 CCX with 16 MiB of L3 and a Zen 5c CCX with 8 MiB *(from
   knowledge)*) has no V-Cache CCD, so no `x3d_misplaced` and no X3D step; groups without kind facts keep the relative
   rule. Open: the same part reported in one efficiency class gives two `ccd` groups whose L3s still
-  differ; applying the 64 MiB bound of the marks to placement too is the amendment of CS-D3 that waits for the
-  user's confirmation.
+  differ; applying the 64 MiB bound of the marks to placement too would amend CS-D3 and is not decided.
 - D13 on a part with two core types that is not Intel (PG-05) uses neutral names, "two types of core", "the faster
   cores" and "the slower cores", at Medium: the effect of Game Mode and the power plan on AMD's two core types is
   known from Intel's hybrid parts only. The final labels of AMD's two core types are open question Q5 (platform
@@ -498,9 +498,9 @@ beyond them is classified without its facts.
 
 ### 6.1 Family-aware inputs (mapper, signals, inventory)
 
-- Per-class busy: `SecondInput.cpu.class_busy[class]`, the LP-weighted mean of `cpu.busy` over the groups of each
-  EfficiencyClass (from the group facts); `p_unparked_share`, the share of P-core logical processors unparked. Present
-  only on hybrid parts.
+- Per-class busy (`tags::hybrid_busy`): the LP-weighted mean of `cpu.busy` over the groups of the highest
+  EfficiencyClass (P) and over the others (E), and the share of P-core logical processors unparked, from the
+  per-group busy and unparked values and the group facts. Present only on hybrid parts.
 - Group kinds: `Inventory::ccds[i].kind` and `efficiency_class`; `vcache` unchanged.
 - Package temperature and its limit: AMD `cpu.tctl` and `cpu.htc.limit` (SDK) or the facts table's TjMax (§7.5);
   Intel `cpu.temp.package` and `cpu.temp.limit`. A limit outside 50-150 °C is ignored and the next source taken;
@@ -517,14 +517,13 @@ beyond them is classified without its facts.
 | `ppt_limit`, `tdc_limit`, `edc_limit` | unchanged (SDK) | never (no SDK) |
 | `probable_power_limit` | no SDK: the plateau rule of §6.3 | no PL1/PL2 data: the plateau rule |
 | `thermal_limit` | Tctl ≥ cHTC (else facts TjMax) − 2 °C for ≥ 3 samples [P] | `cpu.throttle` bit 0 in ≥ 3 of the last 5 samples [P]; without the broker, never |
-| `clock_deficit` | unchanged (needs the M10 learner) | same |
-| `parked_ccd` | unchanged | same condition; Explain says "parked cores" |
+| `clock_deficit` | clock below 0.9 × the episode's first 10 s (COOLING-REF, DEC-152) | same |
+| `parked_ccd` | unchanged | same condition; Explain gives the unparked processors and the ready threads |
 | `x3d_misplaced` | only with a V-Cache CCD (unchanged) | never (no V-Cache CCD) |
 
 ### 6.3 New tags
 
-Tag codes are append-only (analytics.md §6); the new codes follow the last code in `label.rs` when this work lands
-(DEC-150 may add codes first), in the order of this table.
+Tag codes are append-only (analytics.md §6); these are codes 38 to 43 of `label.rs`, in the order of this table.
 
 | Tag | Resource | Condition | Provenance |
 |---|---|---|---|
@@ -555,12 +554,12 @@ Tag codes are append-only (analytics.md §6); the new codes follow the last code
 
 ### 6.4 Explain
 
-Explain lines name the group by its label of §5.3 ("E-cores busy 0.62 ≥ 2 × P-cores 0.18 for 34 s (inferred)
-[P]"), name the bit that set a measured tag ("the processor reported PL1 limiting in 4 of 5 samples"), and say
-"inferred" for the plateau rule and for a PL1 or PL2 hit inferred from package power ("the processor reported a
-power limit without naming it, with package power within 3 % of PL1, in 5 of the last 5 samples (inferred)",
-N3C-F07). Without the SDK and the broker, an Intel CPU's missing source is the broker's IntelMSR reads, not the
-Ryzen Master SDK (N3C-F10). Item 116: an Intel CPU never misses the SDK, whose series exist wherever the broker
+Explain lines name the group ("the game in the foreground with E-cores busy 0.62 >= 2 x P-cores 0.18, P-cores
+60 % unparked, for 34 s (inferred) [P]"), name the bit that set a measured tag ("the processor reported PL1 limiting in
+4 of 5 samples"), and say "inferred" for the plateau rule and for a PL1 or PL2 hit inferred from package power ("the
+processor reported a power limit without naming it, with package power within 3 % of PL1, in 5 of the last 5 samples
+(inferred)", N3C-F07). Without the SDK and the broker, an Intel CPU's missing source is the broker's IntelMSR reads, not
+the Ryzen Master SDK (N3C-F10). Item 116: an Intel CPU never misses the SDK, whose series exist wherever the broker
 service is installed, running or not, and give only errors there; it misses the IntelMSR reads when they have no
 series, as "this build of Perfy does not include it" whatever the broker's state while the module has no pin
 (§4.4), or when their samples gave no usable value over the 300 s up to the second. Item 546: the line names them
@@ -590,11 +589,11 @@ holds them with PawnIO's other reads, and what they read as Components says it.
 
 | ID | Inputs | Fires when | Texts (examples of form) |
 |---|---|---|---|
-| D5 (scope) | unchanged | unchanged; on a single-CCD X3D or 9950X3D2: not applicable | "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no CCD preference, so there is nothing to set. Confidence high: the L3 size of the only CCD is 96 MiB." |
-| D1 (Intel microcode) | `cpu.vendor`, `cpu.name`, `cpu.model`, `cpu.microcode`; facts: the fixed revision for 13th and 14th generation desktop parts with ≥ 65 W base power (lower bound, DEC-113) | an affected model runs a microcode below the fixed revision (Warning) | "The processor runs microcode 0x125, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time: update the BIOS to a version with this microcode. Confidence high: the model is on Intel's list and the revision is read from Windows." *(revision numbers and list unverified; CS-D6)* |
-| D12 iGPU memory | `gpu.<i>.kind`, `gpu.<i>.vram` (dedicated segment of the integrated GPU), `memory.<i>.size`, `mem.total`; telemetry: the integrated GPU's 3D, video codec and compute use over 7 days (249) | an integrated GPU reserves ≥ 1 GiB [P]; with a discrete GPU present, each engine read < 1 % of ≥ 1 h of active time and use on fewer than 2 days [P]: advice at medium confidence at most; integrated GPU in use (any engine, or recurring use): information; never "turn off" on a laptop (249) | Unused (item 387: the texts of advisor.md D12 since items 249 and 383): "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM: this memory is set aside at start-up, and the integrated graphics did almost no 3D, video or compute work in 7 days (3D 0.1 %, video 0 %, compute 0 % of 9.0 h of active time). Confidence medium: the reservation is read from the graphics driver and the use is measured, but whether a program or a screen needs the integrated graphics later is not known." Step: "Set the integrated graphics memory option in the BIOS (often called UMA Frame Buffer Size on AMD boards, DVMT Pre-Allocated on Intel boards) to its minimum. If no screen is connected to the board's video outputs, you can turn the integrated graphics off instead." In use without a card: "The integrated graphics use 2.0 GiB of RAM reserved at start-up and borrow more as programs need it: memory in dual channel at its rated speed matters more for them than for a graphics card (see Memory profile and Memory slot population). Nothing to change." |
-| D13 hybrid scheduling setup | `cpu.hybrid`, `power.plan`, `game_mode`; `power.mode` when the agent reports it (next step 4); 249: the GAME seconds of the labels and `power.ac` | hybrid part and (plan Power saver, or Game Mode off): Info; information when the labels show no game; Power saver or Best power efficiency on a laptop mostly on battery: a note (249); item 410: Power settings (D18) checks the plan, the power mode and Energy saver on every PC and does not repeat D13's plan and mode steps where D13 gives them ([advisor.md](advisor.md) D18) | Item 387 (the texts of advisor.md D13 since item 383, T2-35): "Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence high: read from the Windows settings." Step: "Turn Game Mode on in Settings, Gaming, Game Mode." Ok: "Game Mode is on and the Balanced plan is active: Windows can keep games on the P-cores. Nothing to change." |
-| D14 Intel power-limit configuration | `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time`, lock bit (broker); facts: the model's default profile (§7.5), else its base power (PL1) and maximum turbo power (PL2) (249); REL-F09 (item 403): the K models whose default PL1 Intel's documents do not give (`cpus::PL1_DEFAULT_UNDOCUMENTED`: Core i9-12900K, Core Ultra 5 245K, 7 265K and 9 285K) have no PL1 figure | broker data present: PL1 above the profile's PL1 or the base power, or PL2 above the profile's PL2 or the maximum turbo power (≥ 4000 W reads as "no limit", medium confidence from the register alone): Info, Warning on the 13th and 14th generation models of D1; on the K models without a documented default PL1, PL1 is not judged (reviews give PL1 = PL2 = the maximum turbo power as Intel's default for them; Intel's 12th generation datasheet 655258 and its Core Ultra 200S briefing give none, read 2026-11-22): PL1 above the base power with PL2 within the maximum turbo power gives insufficient evidence and no step, with the missing fact "Intel's default PL1 for the <model>"; PL2 above the maximum turbo power or a missing limit still advises, the figure naming PL2 only; without broker data: not applicable (no "insufficient evidence" card, CS-D7) | "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is 253 W for both (Performance profile, Intel, 2024): without a limit the processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence high: read from the processor." Without a documented default PL1 (403): "The board sets PL1 and PL2 (the long- and short-duration power limits) to 241 W; Intel's documents give no default PL1 for the Core i9-12900K to compare PL1 with, and PL2 is within its maximum turbo power, 241 W." ([advisor.md](advisor.md) D14) |
+| D5 (scope) | unchanged | unchanged; on a single-CCD X3D or 9950X3D2: not applicable | "V-Cache is on every core of the Ryzen 7 9800X3D: Windows needs no core preference, so there is nothing to set." Confidence high; the reason gives the L3 size of the chiplet, read from Windows or from the specification. |
+| D1 (Intel microcode) | `cpu.vendor`, `cpu.name`, `cpu.model`, `cpu.microcode`; facts: the fixed revision for 13th and 14th generation desktop parts with ≥ 65 W base power (lower bound, DEC-113) | an affected model runs a microcode below the fixed revision (Warning) | "The processor runs microcode 0x125, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time" *(revision numbers and list unverified, so the confidence is lowered; CS-D6)* |
+| D12 iGPU memory | `gpu.<i>.kind`, `gpu.<i>.vram` (dedicated segment of the integrated GPU), `memory.<i>.size`, `mem.total`; telemetry: the integrated GPU's 3D, video codec and compute use over 7 days (249) | an integrated GPU reserves ≥ 1 GiB [P]; with a discrete GPU present, each engine read < 1 % of ≥ 1 h of active time and use on fewer than 2 days [P]: advice at medium confidence at most; integrated GPU in use (any engine, or recurring use): ok; never "turn off" on a laptop (249) | Unused (item 387: the texts of advisor.md D12 since items 249 and 383): "The integrated graphics reserve 2.0 GiB of the 32.0 GiB of RAM: this memory is set aside at start-up, and the integrated graphics did almost no 3D, video or compute work in 7 days (3D 0.1 %, video 0 %, compute 0 % of 9.0 h of active time). Confidence medium: the reservation is read from the graphics driver and the use is measured, but whether a program or a screen needs the integrated graphics later is not known." Step: "Set the integrated graphics memory option in the BIOS (often called UMA Frame Buffer Size on AMD boards, DVMT Pre-Allocated on Intel boards) to its minimum. If no screen is connected to the board's video outputs, you can turn the integrated graphics off instead." In use without a card: "The integrated graphics use 2.0 GiB of RAM reserved at start-up and borrow more as programs need it: memory in dual channel at its rated speed matters more for them than for a graphics card (see Memory profile and Memory slot population). Nothing to change." |
+| D13 hybrid scheduling setup | `cpu.hybrid`, `power.plan`, `game_mode`; `power.mode`, which nothing writes yet (LAP-D4); 249: the GAME seconds of the labels and `power.ac` | hybrid part and (plan Power saver, or Game Mode off): Info; information when the labels show no game; Power saver or Best power efficiency on a laptop mostly on battery: a note (249); item 410: Power settings (D18) checks the plan, the power mode and Energy saver on every PC and does not repeat D13's plan and mode steps where D13 gives them ([advisor.md](advisor.md) D18) | Item 387 (the texts of advisor.md D13 since item 383, T2-35): "Game Mode is off on a processor with P-cores and E-cores: Microsoft says Game Mode helps keep a game's frame rate steady, and it may help Windows keep the game's threads on the P-cores (unverified). Confidence high: read from the Windows settings." Step: "Turn Game Mode on in Settings, Gaming, Game Mode." Ok: "Game Mode is on and the Balanced plan is active: Windows can keep games on the P-cores. Nothing to change." |
+| D14 Intel power-limit configuration | `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time`, `cpu.throttle` (broker); facts: the model's default profile (§7.5), else its base power (PL1) and maximum turbo power (PL2) (249); REL-F09 (item 403): the K models whose default PL1 Intel's documents do not give (`cpus::PL1_DEFAULT_UNDOCUMENTED`: Core i9-12900K, Core Ultra 5 245K, 7 265K and 9 285K) have no PL1 figure | broker data present: PL1 above the profile's PL1 or the base power, or PL2 above the profile's PL2 or the maximum turbo power (≥ 4000 W reads as "no limit", medium confidence from the register alone): Info (a Warning on the 13th and 14th generation models of D1 only once a facts review confirms Intel's list and profiles, `cpus::INTEL_FACTS_CONFIRMED`, not done); on the K models without a documented default PL1, PL1 is not judged (reviews give PL1 = PL2 = the maximum turbo power as Intel's default for them; Intel's 12th generation datasheet 655258 and its Core Ultra 200S briefing give none, read 2026-11-22): PL1 above the base power with PL2 within the maximum turbo power gives insufficient evidence and no step, with the missing fact "Intel's default PL1 for the <model>"; PL2 above the maximum turbo power or a missing limit still advises, the figure naming PL2 only; without broker data: not applicable (no "insufficient evidence" card, CS-D7) | "The board sets PL1 and PL2 to 4095 W, no effective power limit; Intel's default for the Core i9-13900K is 253 W for both (Performance profile, Intel, 2024): without a limit the processor draws as much power as its cooling and temperature allow, and on this generation Intel advises its default profile for stability. The limits are BIOS settings; Perfy does not change them. Confidence high: read from the processor." Without a documented default PL1 (403): "The board sets PL1 and PL2 (the long- and short-duration power limits) to 241 W; Intel's documents give no default PL1 for the Core i9-12900K to compare PL1 with, and PL2 is within its maximum turbo power, 241 W." ([advisor.md](advisor.md) D14) |
 
 ### 7.3 Telemetry rules
 
@@ -602,12 +601,12 @@ Evidence minima of advisor.md §6.1 apply; below the minimum each item is an ear
 
 | Rule | Inputs | Fires when | Steps and texts |
 |---|---|---|---|
-| GAME.ecores (new) | `ecore_misplaced` share of GAME seconds; per-group frequencies in those seconds; `game_mode`, `power.plan`, Game Bar listing when known | ≥ 5 % of GAME seconds [P] | Title "Game threads ran on the E-cores". Summary: "In 18 % of 6.2 h of gaming over 4 days, the game's busy threads ran on the E-cores while the P-cores were mostly idle: E-cores run at a lower clock and do less work per clock, so frames took longer in those moments. Moving the game back to the P-cores can speed up those moments by up to the speed difference of the two core types; their clocks alone differed by 29 % (5.4 GHz against 4.2 GHz). Confidence medium: the placement is inferred from the load of each core group." Steps, in order: (1) turn on Game Mode (only if off); (2) in Xbox Game Bar, tick "Remember this is a game" while the game runs (only if Windows does not list it, or as a check when unknown); (3) use the Balanced power plan, and a power mode other than "Best power efficiency" (only if not already). 249 (AR-09): no "keep the game in the foreground" step, since the tag counts the seconds the game had the foreground; the item needs the processor (CPU_1T or CPU_ALL dominant) to limit ≥ 5 % of the gaming time as well, and names the games. Note, information: "Some boards can turn the E-cores off; this lowers the speed of builds and other multithreaded work, and Perfy does not advise it." Implemented (N3A-F12, kept by the decision of 2026-10-15): the summary names no clock difference of the two core types, since the per-group clocks are not among the inputs of the telemetry rules (`WorkloadTelemetry`). D-17 (item 391): the label rollups count the seconds with `ecore_misplaced` while CPU_1T or CPU_ALL is dominant; the item fires on ≥ 5 % of GAME seconds of that overlap and says "the processor limited the frames in N of that time" ([advisor.md](advisor.md) §6.2); with a rollup stored before the overlap in the window, the two shares above. |
-| GAME.cpu1t (family wording) | unchanged, plus `ccd_split_game` | unchanged | X3D: unchanged. AMD two CCDs without V-Cache: note "In 40 % of the main-thread-limited time the game's threads ran on both CCDs: threads on different CCDs exchange data through the I/O die, which is slower than within one CCD. Windows and the AMD chipset driver usually keep a game on the first CCD; nothing to set in Perfy. Confidence low: inferred from the load of each CCD." Implemented (N3A-F10, kept by the decision of 2026-10-15): the share is of the gaming time, not of the main-thread-limited time, with no minimum (any `ccd_split_game` second gives the note), and the note keeps "Confidence low" for the inference while the item has its own confidence. Intel hybrid with GAME.ecores firing: the step "see Game threads ran on the E-cores" comes first. Every family: the main-thread settings step (H1-09). |
-| X.cooling (family wording) | `thermal_limit` share of CPU-bound time, days; Tctl or package temperature peaks; limit; per-family facts | unchanged (≥ 20 % on ≥ 3 days) | AMD Zen 4 and Zen 5 without V-Cache: "In 31 % of 2.4 h of all-core load over 3 days, the processor held 95 °C, the temperature up to which it boosts by design (AMD): at that temperature it runs at the clock its cooling allows, 4.9 GHz here against 5.4 GHz in the first seconds. A cooler that removes more heat raises that clock, by at most the difference seen in the first seconds. Confidence high: ..." X3D: TjMax from the SDK (89 °C on 7000 X3D). Intel: "In 22 % of 1.9 h of all-core load over 3 days, the processor reached its maximum temperature (TjMax 100 °C) and slowed itself to stay below it (it reported thermal limiting): ... Confidence high: the processor reported the reason." Steps (all): cooler mount and paste, fan curves, case airflow, then a cooler with more capacity. Intel note when D14 fires: "The board sets no power limit (see Power limits): the processor heats up to its maximum before any power limit applies." Implemented (N3A-F12, kept by the decision of 2026-10-15): one summary for every family, that the cooler could not remove the heat fast enough, with the family's facts in a note (advisor.md states the same). |
-| X.power (new) | `pl1_limit`, `pl2_limit`, `ppt_limit`, `probable_power_limit` shares of CPU-bound time, days (a second at several of them counts once, N3A-F01); limits; frequencies at the start and on the plateau | ≥ 20 % of CPU-bound time on ≥ 3 days [P] | Title "Power limit sets the all-core clock". Intel: "In 26 % of 3.1 h of all-core load over 4 days, the processor held its package power at 125 W, its long-term limit (PL1), after up to 56 s at 253 W (PL2): the power limit, not the cooling, set the clock (4.9 GHz against 5.5 GHz at the start). Confidence high: the processor reported PL1 limiting." Ceiling (N3A-F08): with the broker's PL1 below Intel's figure for the model (its default profile, else its maximum turbo power): "A higher PL1, up to Intel's default profile for the Core i9-13900K, would let long all-core work run up to the clock of its first seconds, with more heat and power." (N3V-F09: when PL2 held most, "A higher PL2, up to ..., would let all-core work run faster within the short-term time window (Tau), with more heat and power."); at or above it: "PL1 is already at or above Intel's default profile for the Core i9-13900K: Perfy describes no higher limit."; without the reading or the model: none. The inferred limit on Intel (N3V-F07, no broker reads): "A higher power limit, up to Intel's default profile for the Core i9-13900K, would let long all-core work run faster, with more heat and power, if the board's limit is below it (Perfy reads the board's limits through PawnIO)."; with a reading, the PL1 texts above. Steps: (1) nothing to change if the speed is acceptable; (2) information: PL1 and PL2 are BIOS settings; Intel's default profile for this processor (13th and 14th generation; else its maximum turbo power) is the upper bound Perfy describes; on 13th and 14th generation only, staying within it is Intel's advice for stability; Perfy does not change them. AMD with the SDK: "... at its power allowance (PPT 142 W) ...; Precision Boost Overdrive raises this allowance; it is a BIOS or Ryzen Master option whose stability the user checks, and Perfy does not change it." Inferred (plateau): the same texts with "probably" and confidence at most medium, and no PL1 or PPT value named. Inferred without a temperature reading in at least 90 % [P] of its seconds (no Ryzen Master SDK or PawnIO; the plateau rule takes a missing temperature for one below the limit; N3A-F03, decided 2026-10-15): "a power or temperature limit probably held the all-core clock: ... its temperature was not read, so Perfy cannot tell the two apart", confidence low, the ceiling names a higher power limit and a cooler that removes more heat, and a note names the temperature sources. |
-| X.vrm (new) | `prochot` seconds and days | ≥ 60 s on ≥ 2 days [P] | Title "The board slowed the processor". "On 3 days, for 4 min in all, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: this usually means the voltage regulators around the socket were too hot, or the board reached its own current limit. Check the airflow over the heatsinks next to the processor socket; a BIOS update can change the board's limits. Confidence high: the processor reported the signal." |
-| BUILD.cpu (family wording, socket, N3A-F04) | unchanged, plus the socket of the facts table's row (§7.5) | unchanged | With the 9950X3D's AM5 line-up fact: unchanged. Otherwise the purchase names a category only when the facts table lists a processor of the same vendor with more cores for the same socket: "a processor with more cores for the same socket (AM5)", on Intel "(LGA1700; E-cores also speed up builds)" when those processors are hybrid. When the processor has the most cores of its socket (7950X, 9950X, 5950X, i9-13900K, i9-14900K, Core Ultra 9 285K): no purchase, and the note "Perfy's table of processors lists none with more cores than the Ryzen 9 7950X for its socket (AM5), so no CPU purchase is advised." (N3V-F03) A processor outside the table (socket unknown): no purchase, and a note that the table does not list it. A server processor (§1.1): no purchase, and a note that the table lists it for its figures and that a virtual machine's processor count is its size. The row's provenance (offline knowledge) is the item's source; never a model name beyond the line-up fact. |
+| GAME.ecores (new) | `ecore_misplaced` share of GAME seconds; `game_mode`, `power.plan`, the power source of those seconds, Game Bar listing when known | the processor limited the frames while the game ran on the E-cores in ≥ 5 % of GAME seconds [P] (D-17, item 391); with a rollup stored before the overlap was counted, both shares ≥ 5 % (249) | Title "Game threads ran on the E-cores". Summary: the share of the gaming time with the game's busy threads on the E-cores while the P-cores were mostly idle, the games, the share of that time in which the processor limited the frames, and that E-cores run at a lower clock and do less work per clock. It names no clock difference of the two core types (N3A-F12, decision of 2026-10-15): the per-group clocks are not among the inputs of the telemetry rules. Steps: (1) turn on Game Mode (only if off); (2) in Xbox Game Bar, tick "Remember this is a game" (only if Windows does not list it, or as a check when unknown); (3) select the Balanced power plan, and a power mode other than "Best power efficiency" (only if not already; on a laptop for the time plugged in, and no such step when the game's E-core time was on battery, G-08). No "keep the game in the foreground" step (249, AR-09). Note: "Some boards can turn the E-cores off; this lowers the speed of builds and other multithreaded work, and Perfy does not advise it." |
+| GAME.cpu1t (family wording) | unchanged, plus `ccd_split_game` | unchanged | X3D: unchanged. AMD two CCDs without V-Cache: a note "In 40 % of the gaming time the game's threads ran on both core groups (CCDs) of the processor: threads on different groups exchange data more slowly than within one group. Windows puts the busiest threads on the fastest cores first, and a game with more busy threads than one group holds runs on both: nothing to change. Confidence low: inferred from the load of each group." The share is of the gaming time, with no minimum (any `ccd_split_game` second gives the note), and the item keeps its own confidence (N3A-F10). Intel hybrid with GAME.ecores firing: the step "See Game threads ran on the E-cores first" comes first. Every family: the main-thread settings step (H1-09). |
+| X.cooling (family wording) | `thermal_limit` share of CPU-bound time, days; Tctl or package temperature peaks; limit; per-family facts | unchanged (≥ 20 % on ≥ 3 days) | AMD Zen 4 and Zen 5 without V-Cache: "In 31 % of 2.4 h of all-core load over 3 days, the processor held 95 °C, the temperature up to which it boosts by design (AMD): at that temperature it runs at the clock its cooling allows, 4.9 GHz here against 5.4 GHz in the first seconds. A cooler that removes more heat raises that clock, by at most the difference seen in the first seconds. Confidence high: ..." X3D: TjMax from the SDK (89 °C on 7000 X3D). Intel: "In 22 % of 1.9 h of all-core load over 3 days, the processor reached its maximum temperature (TjMax 100 °C) and slowed itself to stay below it (it reported thermal limiting): ... Confidence high: the processor reported the reason." Steps (all): cooler mount and paste, fan curves, case airflow, then a cooler with more capacity. Intel note when D14 fires: "The board sets power limits above Intel's figure (see Power limits): the processor reaches its maximum temperature before a power limit applies." Implemented (N3A-F12, kept by the decision of 2026-10-15): one summary for every family, that the cooler could not remove the heat fast enough, with the family's facts in a note (advisor.md states the same). |
+| X.power (new) | `pl1_limit`, `pl2_limit`, `ppt_limit`, `probable_power_limit` shares of the time with all cores busy, days (a second at several of them counts once, N3A-F01); limits | ≥ 20 % of that time on ≥ 3 days [P] | Title "Power limit sets the all-core clock". Summary: "In 26 % of the 3 h during which all its cores were busy, the processor held its package power at its long-term limit (PL1): the power limit, not the cooling, set the clock. This is how the processor is designed to run long all-core work: it holds its power at the limit set for it." (PL2 and PPT have their own wording; with the temperature limit reached on the same days, "a power or temperature limit set the clock", REL-F15.) Ceiling on Intel (N3A-F08): with the broker's PL1 below Intel's figure for the model, a higher PL1 up to that figure; at or above it, "PL1 is already at or above ...: Perfy describes no higher limit."; without the reading or the model, none. A higher PL2 is named when PL2 held most (N3V-F09). The inferred limit on Intel without broker reads (N3V-F07) names a higher power limit up to Intel's figure, if the board's limit is below it. Notes: nothing to change if the all-core speed is acceptable; on Intel, PL1 and PL2 are BIOS settings, Intel's figure for the model is the upper bound Perfy describes and Perfy does not change them (on 13th and 14th generation, staying within the default profile is Intel's advice for stability); on AMD with a measured PPT, "Precision Boost Overdrive, a BIOS or Ryzen Master option, raises this allowance. AMD's warranty does not cover a processor run beyond its specifications, which this option does, and the PC needs a stability test after the change. Perfy does not change it." Inferred (plateau): "probably", confidence at most medium, and no PL1 or PPT value named. Inferred without a temperature reading in at least 90 % [P] of its seconds (N3A-F03, decided 2026-10-15): "a power or temperature limit probably held the all-core clock: ... its temperature was not read, so Perfy cannot tell the two apart", confidence low, the ceiling names both changes and a note names the temperature sources. A laptop gets the PC maker's limits and performance mode instead (§1.2). |
+| X.vrm (new) | `prochot` seconds with all cores busy, days | ≥ 60 s in all (advice with 30 s or more on each of 2 days) [P] | Title "The board slowed the processor". "On 3 days, for up to 4 min in all while the processor was busy, the board told the processor to slow down (PROCHOT) while the processor itself was below its maximum temperature: the board's voltage regulators were too hot or the board reached its own current limit; Perfy cannot tell heat from a current limit." Steps: check the airflow over the heatsinks next to the processor socket; a BIOS update can change the board's limits (on a laptop: its power adapter and battery, and dust in the vents). A note: Perfy reads this signal from Intel processors only. |
+| BUILD.cpu (family wording, socket, N3A-F04) | unchanged, plus the socket of the facts table's row (§7.5) | unchanged, and a bound of at least 10 % more speed (DEC-204) | With the 9950X3D's AM5 line-up fact: unchanged. Otherwise the purchase names a category only when the facts table lists a processor of the same vendor with more cores for the same socket: "a processor with more cores for the same socket (AM5)", on Intel "(LGA1700; E-cores also speed up builds)" when one of those processors is hybrid. When the processor has the most cores of its socket (7950X, 9950X, 5950X, i9-13900K, i9-14900K, Core Ultra 9 285K): no purchase, and the note "Perfy's table of processors lists none with more cores than the Ryzen 9 7950X for its socket (AM5), so no CPU purchase is advised." (N3V-F03) A processor outside the table (socket unknown): no purchase, and a note that the table does not list it. A server processor (§1.1): no purchase, and a note that the table lists it for its figures and that a virtual machine's processor count is its size. A laptop: no purchase. The row's provenance is the item's source; never a model name beyond the line-up fact. |
 
 ### 7.4 What stays information only
 
@@ -624,14 +623,15 @@ Evidence minima of advisor.md §6.1 apply; below the minimum each item is an ear
 `perfy_analyze::advice::cpus` (track C), compiled in, one row per model token found in `cpu.name`: vendor,
 generation, socket (AM4, AM5, LGA1700, LGA1851; N3A-F04: each desktop socket's processor with the most cores has a
 row; LGA3647 for the server rows of §1.1; BGA for the laptop rows of §1.2, listed there),
-P-cores, E-cores, threads, CCDs, V-Cache layout (`none`, `only_ccd`, `one_of_two`, `every_ccd`), TjMax
+P-cores, E-cores, threads, CCDs, V-Cache layout (`VCache::None`, `OnlyCcd`, `OneOfTwo`, `EveryCcd`), TjMax
 °C, AMD TDP and PPT W, Intel base and maximum turbo power W and Tau s, Intel default profile PL1/PL2 (13th and 14th
 generation), Thermal Velocity Boost, iGPU class, the D1 microcode group; each row with source class, as-of date
 2026-10-15 and the caveat "offline knowledge, not checked at the vendor page" until a facts refresh. Product
 specifications describe released parts and do not expire (CS-D8); default-profile and microcode facts follow the
 lower-bound and 120-day rules of advisor.md §6.4.
 
-Rows for the first version *(all values unverified)*:
+Rows of the first version *(all values unverified)*; `advice/cpus.rs` is the full list, which also holds other
+desktop X3D parts, the Core i5-14600K and the laptop rows of §1.2:
 
 | Model | Socket | Cores | L3 | Limits | TjMax | iGPU |
 |---|---|---|---|---|---|---|
@@ -666,7 +666,8 @@ names (§7.2) carry their sockets as well: the Zen 3 X3D parts AM4, the others A
 ### 8.1 Synthetic layouts
 
 Fixtures in `crates/perfy-collect/tests/fixtures/cpu/<name>.txt`, one per CPU, built from the specifications of §3.1
-*(layouts unverified until a tester report, T2)*:
+*(layouts unverified until a tester report, T2)*; an eighth, `ryzen-9-9950x3d`, is a measured
+layout:
 
 | Fixture | Cores | LPs | Classes | L2 groups | L3 | Dies | Vendor, family, model |
 |---|---|---|---|---|---|---|---|
@@ -678,11 +679,11 @@ Fixtures in `crates/perfy-collect/tests/fixtures/cpu/<name>.txt`, one per CPU, b
 | `ryzen-7-9800x3d` | 8 with SMT | 16 | all 0 | 1 MiB each | 96 MiB | 1 | AuthenticAMD, 1Ah, 44h |
 | `ryzen-5-8600g` | 6 with SMT | 12 | all 0 | 1 MiB each | 16 MiB | 1 | AuthenticAMD, 19h, 75h |
 
-- Format: a header line `vendor=... family=0x.. model=0x.. name="..."`, then one line per core:
-  `core lps=0,1 class=1 l2=0 l3=0 die=0`, plus per-LP `parked` and `scheduling_class` columns. A builder in
-  `perfy-collect` test code turns it into `perfy_win::cpu::Topology` and the CPU-set records; a second builder writes
-  the raw `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` and `SYSTEM_CPU_SET_INFORMATION` byte buffers, so the parsers of
-  `perfy-win` are tested on the same layouts.
+- Format: a header line `cpu vendor=... family=0x.. model=0x.. stepping=0x.. name="..."`, `cache l2|l3 id=...
+  kib=...` lines, then one line per core: `core lps=0,1 class=1 l2=0 l3=0 die=0`, plus per-LP `parked` and `sched`
+  fields. A builder in `perfy-collect` test code turns it into `perfy_win::cpu::Topology` and the CPU-set records; a
+  second builder writes the raw `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` and `SYSTEM_CPU_SET_INFORMATION` byte buffers,
+  so the parsers of `perfy-win` are tested on the same layouts.
 - Goldens (`tests/golden/cpu-layout-<name>.txt`): entity keys, groups, group facts (§5.2), series descriptions.
 - Property test (`perfy_testkit::check`): any permutation of the LP order of a fixture gives the same groups (up to
   numbering by lowest LP) and the same class per core; random hybrid layouts (1-4 classes, 0-8 clusters, HT on any
@@ -724,14 +725,16 @@ Fixtures in `crates/perfy-collect/tests/fixtures/cpu/<name>.txt`, one per CPU, b
   drop of 3 % gives nothing; F20 game across both CCDs of a 7950X gives `ccd_split_game` and never `x3d_misplaced`;
   F21 PROCHOT without thermal gives `prochot`. Regression for CS-F01: an Intel all-core load at 240 W without limit
   data and with steady clocks gives no power tag.
-- Advice goldens per fixture inventory (`crates/perfy-analyze/tests/fixtures/advice/<cpu>.txt`): D1, D5, D12, D13 and
-  D14 for each of the seven CPUs; telemetry rule goldens from synthetic rollups for GAME.ecores, X.power, X.vrm and the
-  family wording of X.cooling and GAME.cpu1t.
+- Advice goldens per fixture inventory (`crates/perfy-analyze/tests/fixtures/advice/cpu-<name>.txt`, golden
+  `tests/golden/advice-cpu-<name>.txt`): D1, D5, D12, D13 and D14 for each CPU (the seven, the 9950X3D2 and a Xeon);
+  telemetry rule goldens from synthetic rollups for GAME.ecores, X.power, X.vrm and the family wording of X.cooling and
+  GAME.cpu1t.
 - Wording tests: `wording_problems` empty for every new text; for every Intel fixture no text contains "CCD", "SMT",
   "V-Cache" or "X3D"; for every non-X3D fixture no text contains "V-Cache", "X3D" or the D5 configuration step; no text
   contains a number next to "Curve Optimizer", "PBO", "PL1" or "PL2" as an instruction (a list of forbidden forms in
   `words::problems`).
-- Window tests (egui_kittest, AccessKit queries): for each fixture's keys and facts, the group labels of §5.3, no
+- Window tests (egui_kittest, AccessKit queries; `crates/perfy/tests/ui_cpu_families.rs`): for the keys and facts
+  of each of its CPUs, the group labels of §5.3, no
   "CCD" on Intel, V-Cache marks only as §5.4, five distinct group colours on the 13900K, one group shown as "All
   cores", every page rendering with the group facts missing or absurd.
 
@@ -756,6 +759,8 @@ T3 to T9 need readings or the broker.
 | T10 | PDH `Processor Information` instance names on a machine with two NUMA nodes or more than 64 logical processors, the scheme the provider chose (PG-07), and the processor groups that each NUMA node record of `GetLogicalProcessorInformationEx(RelationAll)` lists (N4-COL-12: a node over two groups must list both for the node schemes to map the second group) | `cpu.busy` of every processor |
 
 ## 9. Implementation plan (2026-10-15 night)
+
+The plan as written on 2026-10-15; it was carried out (PROGRESS.md #59, #60), and §1 to §8 describe the result.
 
 Four tracks with disjoint file ownership, each in its own worktree and target directory (AGENTS.md §5). The
 orchestrator alone edits `docs/dev/PROGRESS.md` and the root `Cargo.toml`, integrates with cherry-pick and runs the
@@ -851,23 +856,24 @@ before each commit.
 | CS-D3 | V-Cache mark on a single-CCD X3D | (a) absolute L3 threshold (≥ 64 MiB, AMD only) for marks, relative rule for placement; (b) no mark without a second CCD | (a): the user sees the V-Cache fact; placement logic stays strict |
 | CS-D4 | `MSR_CORE_PERF_LIMIT_REASONS` 0x64F | (a) read on the model list, failure per MSR handled; (b) not read: only the architectural power-limitation bit | (a): it is the only register that names PL1 and PL2; a model without it degrades to (b) |
 | CS-D5 | Per-core VID from 0x198 | (a) read and store `cpu.voltage.core` per core; (b) not read | (a), low cost, read only; decoding marked unverified until T5 |
-| CS-D6 | D1 Intel microcode check | (a) facts row with Intel's fixed revision and affected list, lower bound; (b) no Intel microcode check | (a), with the revision and list confirmed at a facts refresh (network step) before the item is shown as Warning; until then Info with "(unverified)" in the evidence; since 250 (ADVICE-FACTS) D1 gives a microcode fix one severity, Warning, on both vendors, the unverified fact lowering the confidence instead |
+| CS-D6 | D1 Intel microcode check | (a) facts row with Intel's fixed revision and affected list, lower bound; (b) no Intel microcode check | (a); the revision and list are not confirmed at a facts review (a network step): since 250 (ADVICE-FACTS) D1 gives a microcode fix one severity, Warning, on both vendors, the unverified fact lowering the confidence; D14 stays Info until then |
 | CS-D7 | D14 without broker data | (a) not applicable; (b) insufficient evidence card | (a): most Intel users will not install PawnIO; an always-present "insufficient evidence" card is noise |
 | CS-D8 | Expiry of CPU specification facts | (a) never (released specifications do not change); (b) 90 days like other product facts | (a); default profiles and microcode keep the lower-bound rules |
 
 ## 11. Next steps
 
-1. Step 0: catalogue rows and reserved tag names (§9.0).
-2. Tracks A, B, C, D as §9.
-3. CP.2 gate for track B before any staged elevated run: the checklist of
+1. Done: step 0, catalogue rows and reserved tag names (§9.0); the broker-read rows are still marked
+   `Planned("CS")` in `metrics.rs`.
+2. Done: tracks A, B, C, D as §9.
+3. Open: CP.2 gate for track B before any staged elevated run: the checklist of
    [../security/gate-checklists.md](../security/gate-checklists.md) §13 (CP2G-01 to CP2G-12: the module's and the
    driver's MSR semantics, the IntelMSR pin from the official release, the staged Intel batch, a security review of
    the diff, the processor check and the restore with more than 64 logical processors).
-4. The effective power mode: the collector's `power` source stores it as `power.effective_mode`
+4. The effective power mode is built: the collector's `power` source stores it as `power.effective_mode`
    (`EFFECTIVE_POWER_MODE_V2`, LAP-03, sensors.md §18; LAP-T16 keeps it in the collector unless session 0 never
-   reports Game Mode). The power-mode setting fact `power.mode` that D13 and GAME.ecores read is LAP-09, after the
-   choice of its source (LAP-D4, DEC-164).
-5. Facts refresh with network (after approval): CPU specifications, Intel default profiles, the Raptor
+   reports Game Mode). Open: the power-mode setting fact `power.mode` that D13 and GAME.ecores read (LAP-09, after
+   the choice of its source, LAP-D4, DEC-164); nothing writes it.
+5. Open: facts refresh with network (after approval): CPU specifications, Intel default profiles, the Raptor
    Lake microcode revision and list; remove the *(unverified)* marks that it confirms.
 6. Tester reports T1-T9 (C-D7), first T2 and T5 on a Raptor Lake or Arrow Lake machine, T8 on a Zen 3 or Zen 4
    machine.

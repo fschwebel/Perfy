@@ -4,17 +4,19 @@ What the workload rules of [analytics.md](analytics.md) §4 recognise today, by 
 reads process image names and parent links only (no command lines, no window titles: AGENTS.md §8), so a tool is
 recognised by its image name or by running inside the process tree of a recognised one.
 
-Status: measured 2026-11-03 against `crates/perfy-analyze/src/workload.rs` at 57d4f216 (CLASSIFIER_VERSION 9). The
-gaps are closed by DEC-172 ([decisions.md](../decisions.md)): the BUILD extension and the RENDER workload of
-analytics.md §4, the RENDER items of [advisor.md](advisor.md) §6, and CLASSIFIER_VERSION 10. "Today" in the tables
-below means before DEC-172.
+Status: the tables give the lists of `crates/perfy-analyze/src/workload.rs` at CLASSIFIER_VERSION 20. DEC-172
+([decisions.md](../decisions.md)) added the BUILD extension and the RENDER workload of analytics.md §4 and the RENDER
+items of [advisor.md](advisor.md) §6. Image names were read from their sources on the dates given in §1, §6 and §7;
+checked against the code 2026-12-31 (0.3.485).
 
 ## 1. Method
 
-- "Today" is read in the code: `BUILD_EXACT` (`cl`, `link`, `lld-link`, `rustc`, `cargo`, `msbuild`, `ninja`,
-  `cmake`), the `clang*` prefix, `Tree::in_tree` (a process counts when it or an ancestor in the same second's
-  snapshot is a build tool), and the rule order VR, GAME, BUILD, AI, VM, MEDIA, OTHER. Image names are compared as
-  lower-case stems without `.exe` (`signals::image_stem`).
+- "Today" is read in the code: `BUILD_EXACT` (94 stems), the prefixes `clang`, `gcc-`, `g++-` and `ghc-`, the
+  suffixes `-gcc` and `-g++`, `RENDER_EXACT` (34 stems), `Tree::in_tree` (a process counts when it or an ancestor in
+  the same second's snapshot is listed; BUILD and RENDER count such trees), and the rule order VR, GAME, BUILD,
+  RENDER, AI, VM, MEDIA, OTHER. Image names are compared as lower-case stems without `.exe` (`signals::image_stem`).
+  A prefix or suffix never matches an installer, updater or uninstaller. The `[analytics]` map and `perfy run` labels
+  come before the lists.
 - Coverage classes:
   - **direct**: the image itself is on a seed list;
   - **tree**: counted only while it runs under a recognised tool (for example `nmake` under `msbuild`); missed when
@@ -23,7 +25,7 @@ below means before DEC-172.
     exists in the snapshot; missed unless the image itself is listed;
   - **none**: never counted.
 - Image names: **verified** with the source named in the table (vendor documentation, a vendor forum, or the tool's
-  installed files); **unverified** where no public vendor source was read in this pass. Unverified names are proposed only
+  installed files); **unverified** where no public vendor source was read in this pass. Unverified names are listed only
   where a wrong name is harmless (it matches nothing).
 - Local checks (read-only, named commands and named install paths of a development install, 2026-11-03) confirmed
   the names marked verified. Under the .NET SDK a `dotnet build` runs in `dotnet.exe` (no `MSBuild.exe` image), and
@@ -33,67 +35,67 @@ below means before DEC-172.
 
 | Workload | Recognised by | Known misses |
 |---|---|---|
-| VR | `OVRServer_x64` Video Codec share ≥ 5 % | other runtimes (SteamVR, Virtual Desktop, ALVR): map them `vr`; closed by #200 for streaming and #202 for wired headsets (§7) |
-| GAME | Game Mode clause, a `game` mapping, or the presenting fallback (foreground, ≥ 30 fps or the low-fps variants, dGPU 3D ≥ 30 %, not a browser or player) | any 3D application that presents in the foreground, such as Blender's viewport or Unreal Editor, also passes the fallback after 10 s (read in the code: only browsers and players are excluded) |
-| BUILD | ≥ 50 % of the listed processes' CPU time in the 8 exact stems, `clang*`, or their trees | §3 |
-| AI | top VRAM or CPU consumer is `ollama*`, `llama-*`, `LM Studio*`, `lms`, `koboldcpp*`, or `python*` with dGPU Compute ≥ 20 % | §6 (#200) |
+| VR | a streaming runtime's Video Codec share ≥ 5 %, or a compositor's dGPU 3D or Compute share ≥ 1 % for 5 s (§7) | §7 |
+| GAME | Game Mode clause, a `game` mapping, or the presenting fallback (foreground, ≥ 30 fps or the low-fps variants, dGPU 3D ≥ 30 %, not a browser, player or rendering program) | any other 3D application that presents in the foreground, such as Unreal Editor, also passes the fallback after 10 s |
+| BUILD | ≥ 50 % of the listed processes' CPU time in the build tools of §3 or their trees | §3 |
+| RENDER | a rendering program of §4 or its tree holds ≥ 50 % of the CPU time on ≥ 25 % of the logical processors (at least 2), or uses ≥ 50 % of Compute, ≥ 80 % of 3D for 30 s or ≥ 20 % of Video Codec | §4 |
+| AI | the top VRAM or CPU consumer is an inference runtime, or `python*` with dGPU Compute ≥ 20 % | §6 (#200) |
 | VM | `vmmem`, `VmmemWSL` ≥ 50 % of CPU time | out of scope here |
 | MEDIA | a browser or player keeps Video Codec ≥ 5 % with 3D < 20 % | encoders are not players: §4 |
-| OTHER | anything else | every renderer and encoder of §4 |
+| OTHER | anything else | - |
 
 ## 3. Build tools
 
 | Ecosystem | Images (stem) | Today | Name check |
 |---|---|---|--- |
 | Rust | `cargo`, `rustc` | direct | verified |
-| Rust | `rustdoc`, `clippy-driver`, `cargo-clippy`, `rust-lld` | tree (under `cargo`/`rustc`) | verified |
+| Rust | `rustdoc`, `clippy-driver`, `cargo-clippy`, `rust-lld` | direct | verified |
 | MSVC | `cl`, `link` | direct | verified |
-| MSVC | `lib`, `cvtres`, `rc`, `mt`, `midl`, `ml`, `ml64` | tree | verified (`ml` unverified) |
-| MSVC | `mspdbsrv` (PDB server shared by `cl` and `link`) | detached once its starting `cl` exits | verified |
+| MSVC | `lib`, `cvtres`, `rc`, `mt`, `midl`, `ml`, `ml64` | direct | verified (`ml` unverified) |
+| MSVC | `mspdbsrv` (PDB server shared by `cl` and `link`) | direct (it outlives its starting `cl`) | verified |
 | MSBuild | `msbuild` | direct | verified |
-| MSBuild | `msbuildtaskhost` | tree | verified |
-| .NET | `vbcscompiler` (Roslyn compiler server, where C# compiles) | detached (observed on a run) | verified (run) |
-| .NET | `csc`, `vbc` | tree | verified (`vbc` unverified) |
+| MSBuild | `msbuildtaskhost` | direct | verified |
+| .NET | `vbcscompiler` (Roslyn compiler server, where C# compiles) | direct (it outlives its starter) | verified (run) |
+| .NET | `csc`, `vbc` | direct | verified (`vbc` unverified) |
 | .NET | `dotnet build` (`dotnet.exe` root and MSBuild nodes) | none: `dotnet` also runs every .NET app | verified (run) |
 | CMake, Ninja | `cmake`, `ninja` | direct | verified |
-| make family | `make`, `mingw32-make`, `gmake`, `nmake`, `jom` | tree (`nmake` under MSBuild/CMake); none from a shell | unverified (`nmake` ships with MSVC) |
-| Meson, Bazel, Buck2 | `meson`, `bazel`, `bazelisk`, `buck2` | none; Bazel's server is a detached `java.exe` | unverified |
-| GCC / MinGW | `gcc`, `g++`, `c++`, `cc1`, `cc1plus`, `collect2`, `lto1`, `lto-wrapper`, `as`, triplet forms `*-gcc`, `*-g++` | tree (under `ninja`/`cmake`); none under `make` or a shell | unverified |
+| make family | `make`, `mingw32-make`, `gmake`, `nmake`, `jom` | direct | unverified (`nmake` ships with MSVC) |
+| Meson, Bazel, Buck2 | `meson`, `bazel`, `bazelisk`, `buck2` | direct; Bazel's server, a detached `java.exe`, is none | unverified |
+| GCC / MinGW | `gcc`, `g++`, `c++`, `cc1`, `cc1plus`, `collect2`, `lto1`, `lto-wrapper`, `as`, triplet forms `*-gcc`, `*-g++` | direct | unverified |
 | LLVM | `clang*`, `lld-link` | direct | verified (`lld-link`) |
-| LLVM | `lld`, `ld.lld`, `ld64.lld`, `wasm-ld` | tree | verified (`ld.lld`, `wasm-ld` in the Rust toolchain) |
-| Linkers | `ld`, `ld.bfd`, `ld.gold`, `mold` | tree | unverified |
-| Go | `go` (spawns `compile`, `link`, `asm`, `cgo` from `pkg\tool`) | none for `go`; `link` matches BUILD by name; `compile` none | unverified (pkg.go.dev documents `go tool compile` and `go tool link`, not the file names) |
-| Java | `javac` | none | unverified |
+| LLVM | `lld`, `ld.lld`, `ld64.lld`, `wasm-ld` | direct | verified (`ld.lld`, `wasm-ld` in the Rust toolchain) |
+| Linkers | `ld`, `ld.bfd`, `ld.gold`, `mold` | direct | unverified |
+| Go | `go` (spawns `compile`, `link`, `asm`, `cgo` from `pkg\tool`) | `go` direct, `compile`, `asm` and `cgo` tree under `go`; `link` direct | unverified (pkg.go.dev documents `go tool compile` and `go tool link`, not the file names) |
+| Java | `javac` | direct | unverified |
 | Java/Kotlin | Gradle, Maven, `kotlinc`: `.bat`/`.cmd` scripts that start `java.exe`; the Gradle and Kotlin daemons are long-lived `java.exe` processes | none; `java` is an ambiguous host (§5) | verified: Gradle daemon is `java.exe` with class `GradleDaemon`, Kotlin daemon is a separate JVM ([Kotlin docs](https://kotlinlang.org/docs/gradle-compilation-and-caches.html)) |
-| CUDA | `nvcc`, `ptxas`, `nvlink` | tree (CUDA's MSBuild integration); none standalone | verified ([nvcc docs](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html): `ptxas`, `nvlink`, host compiler `cl.exe`) |
-| CUDA | `cicc`, `cudafe++`, `fatbinary` | tree | unverified |
-| Shaders | `fxc`, `dxc` | tree | verified |
-| Shaders | `glslc`, `glslangvalidator` | tree | unverified |
-| Unreal Engine | `shadercompileworker` (started by the editor), `unrealbuildtool` | none (UBT counted only for the `cl` it starts) | verified ([Epic: UBT](https://dev.epicgames.com/documentation/unreal-engine/unreal-build-tool-in-unreal-engine), [Epic: shader compile](https://dev.epicgames.com/documentation/unreal-engine/debugging-the-shader-compile-process-in-unreal-engine)) |
-| Unity | `il2cpp`, `bee_backend` | none (their `clang`/`cl` children count) | verified ([Unity IL2CPP](https://docs.unity.cn/Manual/scripting-backends-il2cpp.html), [Unity incremental pipeline](https://docs.unity3d.com/2022.3/Documentation/Manual/incremental-build-pipeline.html)) |
-| Distributed | `buildconsole` (IncrediBuild), `xgconsole` | none; the compilers it runs locally still count by name | verified ([IncrediBuild BuildConsole](https://incredibuild.atlassian.net/wiki/x/AoCLT); `xgConsole` "still supported") |
-| Caching | `sccache` (its server is detached and parents the compilers), `ccache`, `buildcache` | tree only for `ccache`; `sccache` server none | verified for the sccache server behaviour ([sccache README](https://docs.rs/crate/sccache/0.17.0/source/README.md)); names unverified |
+| CUDA | `nvcc`, `ptxas`, `nvlink` | direct | verified ([nvcc docs](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html): `ptxas`, `nvlink`, host compiler `cl.exe`) |
+| CUDA | `cicc`, `cudafe++`, `fatbinary` | direct | unverified |
+| Shaders | `fxc`, `dxc` | direct | verified |
+| Shaders | `glslc`, `glslangvalidator` | direct | unverified |
+| Unreal Engine | `shadercompileworker` (started by the editor), `unrealbuildtool` | direct | verified ([Epic: UBT](https://dev.epicgames.com/documentation/unreal-engine/unreal-build-tool-in-unreal-engine), [Epic: shader compile](https://dev.epicgames.com/documentation/unreal-engine/debugging-the-shader-compile-process-in-unreal-engine)) |
+| Unity | `il2cpp`, `bee_backend` | direct | verified ([Unity IL2CPP](https://docs.unity.cn/Manual/scripting-backends-il2cpp.html), [Unity incremental pipeline](https://docs.unity3d.com/2022.3/Documentation/Manual/incremental-build-pipeline.html)) |
+| Distributed | `buildconsole` (IncrediBuild), `xgconsole` | direct | verified ([IncrediBuild BuildConsole](https://incredibuild.atlassian.net/wiki/x/AoCLT); `xgConsole` "still supported") |
+| Caching | `sccache` (its server is detached and parents the compilers), `ccache`, `buildcache` | direct | verified for the sccache server behaviour ([sccache README](https://docs.rs/crate/sccache/0.17.0/source/README.md)); names unverified |
 | Caching | `distcc` | no native Windows build (MSYS2/Cygwin only) | - |
-| Zig | `zig` | none | unverified |
-| Swift | `swiftc`, `swift-frontend`, `swift-build` | none | unverified |
-| Haskell | `ghc`, `ghc-<version>`, `cabal`, `stack` | none | unverified |
-| OCaml | `ocamlopt`, `ocamlopt.opt`, `ocamlc`, `ocamlc.opt`, `dune` | none | unverified |
-| Delphi | `dcc32`, `dcc64` | none (tree under MSBuild) | unverified |
-| Qt | `moc`, `uic`, `rcc`, `qmake` | tree | unverified |
-| Protobuf | `protoc` | tree (often under a `cargo` build script) | unverified |
-| Packagers | `makensis`, `iscc` (Inno Setup), `wix`, `makeappx` | none | verified (`makeappx`); others unverified |
+| Zig | `zig` | direct | unverified |
+| Swift | `swiftc`, `swift-frontend`, `swift-build` | direct | unverified |
+| Haskell | `ghc`, `ghc-<version>`, `cabal`, `stack` | direct | unverified |
+| OCaml | `ocamlopt`, `ocamlopt.opt`, `ocamlc`, `ocamlc.opt`, `dune` | direct | unverified |
+| Delphi | `dcc32`, `dcc64` | direct | unverified |
+| Qt | `moc`, `uic`, `rcc`, `qmake` | direct | unverified |
+| Protobuf | `protoc` | direct | unverified |
+| Packagers | `makensis`, `iscc` (Inno Setup), `wix`, `makeappx` | direct | verified (`makeappx`); others unverified |
 | Node/JS | `tsc`, webpack, Vite (in `node.exe`), `esbuild` | none; `node` is ambiguous | - |
 
-Gap count (rows whose images are not direct today): 33 of 38 rows. By coverage class: 15 rows tree only (missed
-when started from a shell or an IDE), 3 detached (`mspdbsrv`, `VBCSCompiler`, the sccache server), 15 none. The ones that cost the most
-build time on a developer PC are the detached .NET compiler server (C# compile time is in `VBCSCompiler`), make-
-and shell-driven GCC builds, Go, Unreal's shader compiles and Unity's IL2CPP.
+Not covered: builds that run in `java.exe` (Gradle, Maven, `kotlinc` and their daemons, Bazel's server), `dotnet
+build` apart from its compiler server and the tools it starts that are listed, and JavaScript bundlers (`node`,
+`esbuild`). `distcc` has no native Windows build and is not listed.
 
 ## 4. Renderers and encoders
 
-No rule recognises rendering or encoding today: a CPU render is OTHER, and an application that presents in the
-foreground with dGPU 3D ≥ 30 % for 10 s becomes GAME (read in the code). The RENDER workload of
-[analytics.md](analytics.md) §4 adds them (DEC-172).
+The RENDER workload of [analytics.md](analytics.md) §4 (DEC-172) recognises these programs and their trees
+(`RENDER_EXACT`) by measured load (§2); a second that passes no test stays RENDER for up to 10 s while a process of
+the last passing second still runs. A rendering program is never a GAME candidate of the presenting fallback.
 
 | Application | Images (stem) | Kind | Name check |
 |---|---|---|--- |
@@ -118,8 +120,8 @@ foreground with dGPU 3D ≥ 30 % for 10 s becomes GAME (read in the code). The R
 | SVT-AV1 | `svtav1encapp` | batch | verified ([SVT-AV1 man page](https://www.mankier.com/1/SvtAv1EncApp)) |
 | Kdenlive, Shotcut | `melt`, `qmelt` (the MLT renderer they start) | batch | unverified |
 
-Gap count: 20 applications, all none today (0 recognised). 17 have at least one verified image name; 3 (V-Ray
-Standalone, x264/x265, MLT) have unverified names only.
+All names of the table are listed except `blender-launcher`, Maya's `Render` (it counts under a listed `maya` or
+`mayabatch` parent), `UnrealEditor` and `UnrealEditor-Cmd` (§5).
 
 ## 5. What stays out, and why
 
@@ -178,7 +180,7 @@ Research of 2026-11-11 (vendor documentation, logs and issue threads; no vendor 
 | Runtime and headsets | Encoding image | Compositor image | Helpers (members only) | Sources |
 |---|---|---|---|---|
 | SteamVR: Valve Index, the HTC Vive family, Bigscreen Beyond, PlayStation VR2 (PC adapter), Pimax and Varjo in SteamVR mode, Windows Mixed Reality headsets through the Oasis driver; Steam Link, ALVR, iVRy | `vrserver.exe` (the streaming drivers load into it) | `vrcompositor.exe` | `vrserver`, `vrmonitor`, `vrwebhelper`, `vrdashboard`, `vrstartup`, `steamtours` (SteamVR Home) | [ALVR troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting); [the compositor pipe](https://forums.developer.nvidia.com/t/closing-pipe-steamvr-namespace-because-it-was-broken-from-the-other-end-in-steamvr-logs/185543); [device sleep states](https://github.com/ValveSoftware/openvr/wiki/Device-sleep-states); [Oasis](https://www.uploadvr.com/oasis-steamvr-driver-revives-windows-mr-headsets-on-windows-11/) |
-| Meta PC runtime: Rift CV1, Rift S, Quest Link, Air Link | `OVRServer_x64.exe` | `OVRServer_x64.exe` *(inferred: Meta documents "the runtime compositor")* | `OVRRedir`, `OculusDash`; `OVRServiceLauncher` keeps the runtime running with no headset | [Meta HUD](https://developers.meta.com/horizon/documentation/native/pc/dg-hud/); [VR focus](https://developers.meta.com/horizon/documentation/native/pc/dg-vr-focus/) |
+| Meta PC runtime: Rift CV1, Rift S, Quest Link, Air Link | `OVRServer_x64.exe` | `OVRServer_x64.exe` *(inferred: Meta documents "the runtime compositor")* | `OVRRedir`, `OculusDash` (`OVRServiceLauncher`, not listed, keeps the runtime running with no headset) | [Meta HUD](https://developers.meta.com/horizon/documentation/native/pc/dg-hud/); [VR focus](https://developers.meta.com/horizon/documentation/native/pc/dg-vr-focus/) |
 | Pimax Play, native mode (Crystal, Dream Air, 8K/5K) | none | `pi_server.exe` *(inferred: it owns the direct-mode display and the distortion map)* | `Pimax Play.exe`, `PiServiceLauncher.exe` (not listed) | [CustomHeadsetOpenVR #13](https://github.com/sboys3/CustomHeadsetOpenVR/issues/13); [AMF #599](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/issues/599) |
 | Varjo Base (Aero, XR-3, XR-4) | none | `VarjoCompositor.exe` | `VarjoHMDServer`, `VarjoProcessServer` | [Varjo support](https://support.varjo.com/hc/en-us/headset-does-not-render-the-image-when-i-start-application-as-an-administrator); [Analytics window](https://support.varjo.com/hc/en-us/analytics-window) |
 | Virtual Desktop, its VDXR runtime included | `VirtualDesktop.Streamer.exe` | `VirtualDesktop.Streamer.exe` *(inferred)* | `VirtualDesktop.Service.exe` (not listed) | [UploadVR on VDXR](https://www.uploadvr.com/virtual-desktops-vdxr-runtime/) |
