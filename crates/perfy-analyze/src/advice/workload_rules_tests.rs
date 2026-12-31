@@ -1537,7 +1537,7 @@ fn product_names_disappear_when_the_cpu_fact_expires() {
     let i = item(&section(&valid, Workload::Build).items, RuleKey::BuildCpu).unwrap();
     assert!(i.notes.iter().any(|n| n.contains("9950X3D2")));
     assert_eq!(i.sources.len(), 1);
-    let expired = eval(NOW + 120 * DAY);
+    let expired = eval(NOW + 365 * DAY);
     let i = item(&section(&expired, Workload::Build).items, RuleKey::BuildCpu).unwrap();
     assert!(
         i.notes.iter().all(|n| !n.contains("9950X3D2")),

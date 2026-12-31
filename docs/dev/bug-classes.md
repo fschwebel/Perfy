@@ -26546,3 +26546,20 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   package's lint (`msi_lint::rules`).
 - **Instances**: item 707, 2026-12-31, fixed: the setup's maintenance page, both refusals of a standard user, and the
   build message of `cargo xtask msi` that named the removed page Sensors & coverage.
+
+### BC-3986 A fact with an expiry date that no step before the date looks at
+
+- **Class**: a fact compiled into the program carries a validity, and nothing tells the developer that the date comes
+  near: a release goes out with a few days left, and the program then leaves the fact out for everyone.
+- **Seen in**: the check of the documents against the code, 2026-12-31: a graphics card's memory bandwidth and the
+  processor line-up, both as of 2026-10-03, were valid until 2027-01-01.
+- **Search**: every `Fact::new` without `.fixed()` or `.valid_for(...)`, and the `as_of` lines of the files in
+  `crates/perfy-analyze/data`, with the day on which each expires or stops confirming "current".
+- **Prevention**: a figure that cannot change after the product's release is `Fact::fixed`; the others are checked again
+  before each release package. A check of the package build that names the facts about to expire is next step 724.
+- **Regression test**: default tier, perfy-analyze
+  `advice::facts::tests::a_graphics_cards_memory_specification_does_not_expire`,
+  `advice::rules::facts_tests::fixed_specifications_do_not_expire_and_release_facts_keep_their_age`.
+- **Instances**:
+  - item 709, 2026-12-31, fixed: the memory specification is fixed, the line-up checked again as of 2026-12-31.
+  - Open (next step 724): the BIOS facts of 2026-10-06 confirm "current" until 2027-02-03.

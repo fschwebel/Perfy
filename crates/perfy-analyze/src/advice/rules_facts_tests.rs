@@ -66,7 +66,8 @@ fn fixed_specifications_do_not_expire_and_release_facts_keep_their_age() {
         "{}",
         facts.memory[0].provenance()
     );
-    assert!(facts.gpus.iter().all(|f| !f.is_fixed() && !f.valid_on(far)));
+    assert!(facts.gpus.iter().all(|f| f.is_fixed() && f.valid_on(far)));
+    assert!(facts.cpus.iter().all(|f| !f.is_fixed() && !f.valid_on(far)));
     // D2 still names the official speed years later.
     let s = snap(&[
         ("cpu.name", "AMD Ryzen 9 9950X3D 16-Core Processor"),

@@ -92,7 +92,7 @@ As of: 2026-10-04 (data window 2026-09-04T12:00:00Z to 2026-10-04T12:00:00Z UTC)
   - telemetry label.role.cpu\_all: all cores limited 70 % of compiling time
   - telemetry data period: 1.0 h of compiling in 4 builds on 2 days, 2026-10-03 to 2026-10-04
 - Sources:
-  - fact cpu line-up: AMD product pages; AMD \(Computex 2026\); press, as of 2026-10-03, valid until 2027-01-01
+  - fact cpu line-up: AMD product pages; AMD \(Computex 2026\); press, as of 2026-12-31, valid until 2027-03-31
 - Notes:
   - Purchase advice waits until Perfy has enough data on this workload.
 

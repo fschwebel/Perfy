@@ -287,7 +287,7 @@ pub fn advice() -> AdviceReply {
          5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.",
     )];
     build.sources = vec![l(
-        "fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01",
+        "fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-12-31, valid until 2027-03-31",
     )];
     build.notes = vec![l(
         "Purchase advice waits until Perfy has enough data on this workload.",

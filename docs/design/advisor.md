@@ -2298,8 +2298,9 @@ X.memory's token rate, GAME.gpupower's 1-3 %); the window's label above it is ne
 
 The platform and product facts are compiled into Perfy (`advice::facts`, `advice::cpus`, `data/boards.tsv` and
 `data/oem.tsv`), each with an as-of date and its source, and valid for 90 days (`VALID_DAYS`) unless this section says
-otherwise. Fixed specifications (250, AR-10: a processor's official memory speed, a disk model's SMR recording, a
-board's slot preference) do not change after the product's release, so they do not expire (`Fact::fixed`; the provenance
+otherwise. Fixed specifications (250, AR-10: a processor's official memory speed, a graphics card's memory (item
+709), a disk model's SMR recording, a board's slot preference) do not change after the product's release, so they do not
+expire (`Fact::fixed`; the provenance
 says "a fixed specification"). An expired fact is not used: the item says that it expired, or lists it as missing. BIOS
 releases and fixed microcode revisions are lower bounds instead (DEC-113): a fact means "a release at least this new
 (version V, date D) existed on the as-of date" and never expires. Rule D1 uses it as follows:
@@ -2798,10 +2799,10 @@ Entity names are identifier-free labels (GPU vendor and device id, disk model, i
   A game is "not listed" when its not-listed
   seconds are at least its listed ones; the Game Bar step is given when one misplaced game is not listed, the check
   when a listing is unknown, nothing when every one is listed.
-- Platform facts added for these rules: the RX 9070 VRAM bandwidth (640 GB/s), the 9950X3D line-up and the AM5 horizon
-  (as of 2026-10-03, 90 days), and the boards' memory capacity from `data/boards.tsv` (730 days,
-  `boards::CAPACITY_DAYS`). The line-up's product names appear only while its fact is valid; after that a note says that
-  it expired.
+- Platform facts added for these rules: the RX 9070 VRAM bandwidth (640 GB/s, a fixed specification), the 9950X3D
+  line-up and the AM5 horizon (as of 2026-12-31, 90 days), and the boards' memory capacity from `data/boards.tsv` (730
+  days, `boards::CAPACITY_DAYS`). The line-up's product names appear only while its fact is valid; after that a note
+  says that it expired.
 - Tests: unit tests per rule (`workload_rules_tests.rs`); goldens `tests/golden/workload-advice-*.txt` for a generalised
   week of the development PC, early signals and no data; property tests: shuffled inputs give the same
   text, and on random summaries no early signal carries a purchase or a confidence above Low, every item cites

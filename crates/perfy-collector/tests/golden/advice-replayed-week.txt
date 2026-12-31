@@ -34,9 +34,9 @@ BUILD: 10 sessions, 0.8 h on 5 days, mean confidence 0.99 (High)
     Free fixes:
       1. Use a compiler cache for repeated builds (sccache, ccache or buildcache): none was among the programs with 5 % or more of the builds' CPU time, so Perfy cannot tell whether one is in use; skip this step if it is.
     Sources:
-      - fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-10-03, valid until 2027-01-01
+      - fact cpu line-up: AMD product pages; AMD (Computex 2026); press, as of 2026-12-31, valid until 2027-03-31
     Notes:
-      - The 9950X3D is the top Zen 5 AM5 part; the 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) has the same memory specification and is a sidegrade. AMD supports AM5 through 2029.
+      - No AM5 processor has more cores than the 9950X3D; the 9950X3D2 (192 MB L3, 200 W, launched 2026-04-22) has the same cores and memory specification and is a sidegrade. AMD supports AM5 through 2029.
       - No CPU purchase is advised: wait for the next generation on the same socket.
       - Not advised yet: every core limited compiling for 10 min or more on 0 days; advice needs 3 days. A single evening or burst is not a pattern.
       - Early signal: shown as information until it recurs.

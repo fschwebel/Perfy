@@ -219,7 +219,7 @@ impl GpuSpec {
     }
 }
 
-/// Where a CPU stands in its socket's line-up (advisor.md §6.2 BUILD: "the top Zen 5 part").
+/// Where a CPU stands in its socket's line-up (advisor.md §6.2 BUILD). It changes with every launch, so it expires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CpuPosition {
     /// Matched as a substring of the inventory `cpu.name`.
@@ -269,13 +269,15 @@ impl PlatformFacts {
         PlatformFacts::default()
     }
 
-    /// The facts of advisor.md §3 and §6.4, as of 2026-10-03 (valid until 2027-01-01), and the D9 slot
-    /// preference as of 2026-10-04 (valid until 2027-01-02). The GPU and CPU line-up facts serve the telemetry
-    /// rules (§6). The retail board facts (BIOS releases and capacities) come from the committed
-    /// `data/boards.tsv`, the OEM system facts from `data/oem.tsv` (tests check that both parse whole).
+    /// The facts of advisor.md §3 and §6.4. The specifications (memory speed, SMR models, the D9 slot preference, a
+    /// graphics card's memory) are fixed and do not expire; the microcode fix is a lower bound; the CPU line-up, as
+    /// of 2026-12-31, is valid until 2027-03-31 and has to be checked again before that. The graphics card and CPU
+    /// line-up facts serve the telemetry rules (§6). The retail board facts (BIOS releases and capacities) come from
+    /// the committed `data/boards.tsv`, the OEM system facts from `data/oem.tsv` (tests check that both parse whole).
     pub fn builtin() -> PlatformFacts {
         let as_of = Date::new(2026, 10, 3).unwrap_or_else(|| Date::from_days(0));
         let slots_as_of = Date::new(2026, 10, 4).unwrap_or_else(|| Date::from_days(0));
+        let line_up_as_of = Date::new(2026, 12, 31).unwrap_or_else(|| Date::from_days(0));
         let (bios, boards) = boards::facts(&boards::parse(boards::BOARDS_TSV).unwrap_or_default());
         PlatformFacts {
             bios,
@@ -311,16 +313,17 @@ impl PlatformFacts {
                 as_of,
                 "AMD product page; ADLX IADLXGPU3 VRAMBandwidth",
                 None,
-            )],
+            )
+            .fixed()],
             cpus: vec![Fact::new(
                 CpuPosition {
                     cpu: "9950X3D".to_owned(),
-                    line_up: "The 9950X3D is the top Zen 5 AM5 part; the 9950X3D2 (192 MB L3, 200 W, launched \
-                              2026-04-22) has the same memory specification and is a sidegrade."
+                    line_up: "No AM5 processor has more cores than the 9950X3D; the 9950X3D2 (192 MB L3, 200 W, \
+                              launched 2026-04-22) has the same cores and memory specification and is a sidegrade."
                         .to_owned(),
                     socket: "AMD supports AM5 through 2029.".to_owned(),
                 },
-                as_of,
+                line_up_as_of,
                 "AMD product pages; AMD (Computex 2026); press",
                 None,
             )],
@@ -408,10 +411,11 @@ mod tests {
     #[test]
     fn facts_expire_ninety_days_after_their_as_of_date() {
         let facts = PlatformFacts::builtin();
-        let f = facts.gpus.first().expect("fact");
-        assert_eq!(f.expires().to_string(), "2027-01-01");
-        assert!(f.valid_on(Date::new(2027, 1, 1).expect("valid")));
-        assert!(!f.valid_on(Date::new(2027, 1, 2).expect("valid")));
+        let f = facts.cpus.first().expect("fact");
+        assert_eq!(f.as_of.to_string(), "2026-12-31");
+        assert_eq!(f.expires().to_string(), "2027-03-31");
+        assert!(f.valid_on(Date::new(2027, 3, 31).expect("valid")));
+        assert!(!f.valid_on(Date::new(2027, 4, 1).expect("valid")));
         // 250 (AR-10): a fixed specification (an SMR model) does not expire.
         let smr = facts
             .smr
@@ -511,10 +515,17 @@ mod tests {
         assert!(gpu.matches("1002:7550"));
         assert!(gpu.matches(" 1002:7550 "));
         assert!(!gpu.matches("1002:13C0"), "the integrated GPU");
-        assert_eq!(
-            facts.cpus.first().expect("fact").expires().to_string(),
-            "2027-01-01"
-        );
+    }
+
+    #[test]
+    fn a_graphics_cards_memory_specification_does_not_expire() {
+        // 709: the bandwidth of the video memory was dropped from the advice 90 days after its as-of date.
+        let facts = PlatformFacts::builtin();
+        assert!(!facts.gpus.is_empty());
+        for f in &facts.gpus {
+            assert!(f.is_fixed(), "{}", f.value.name);
+            assert!(f.valid_on(Date::new(2030, 1, 1).expect("valid")));
+        }
     }
 
     #[test]
