@@ -1,13 +1,13 @@
 # Sensors: sources, placement, probing and collector runtime
 
-This document lists every sensor source Perfy reads on the development PC (an AMD processor, board and graphics
-card): where it runs (collector, agent or broker helper), what it needs and how often it is read. It also fixes
-the vendor code loading rules, the M0b probe protocol, the collector runtime and threading model, the time base, entity
-identity and the status reason codes.
+This document lists every sensor source Perfy reads: where it runs (collector, agent or broker helper), what it
+needs and how often it is read. "This machine" and "here" are the development PC (an AMD processor, board and
+graphics card). It also fixes the vendor code loading rules, the M0b probe protocol, the collector runtime and
+threading model, the time base, entity identity and the status reason codes.
 
-Status: v1 design, 2026-10-03 (from the planning phase); §5.7 NVML added for CP.1, 2026-10-10 (untested on NVIDIA
-hardware); §17 estimated whole-PC power added, 2026-10-14; §18 power source and battery added, 2026-11-01 (LAP-03 to
-LAP-05; laptop paths tested on fakes, untested on a laptop)
+Status: v1 design, 2026-10-03 (from the planning phase); §5.7 NVML added for CP.1, 2026-10-10 (stored series not
+checked on NVIDIA hardware); §17 estimated whole-PC power added, 2026-10-14; §18 power source and battery added,
+2026-11-01 (LAP-03 to LAP-05; not checked as the service on a laptop); checked against the code 2026-12-31 (0.3.485)
 
 Sources: approved plan §4.3; detailed plan §3.1-§3.2, §3.10; research tracks windows-native, cpu-ryzen-master, gpu-amd,
 sensors-thirdparty and critic (`wf_79bd1fb9-077`); design review A3, A4, A8, VR-08, VR-11 (`wf_e72bb429-52a`); security
@@ -20,8 +20,10 @@ Values measured on this machine during planning are marked "measured"; anything 
 
 - Placement: **C** = collector (`NT SERVICE\Perfy`, Session 0), **A** = agent (reader account, user session),
   **B** = broker helper (SYSTEM, `perfy-broker` child).
-- M0b probes every native source as the user and as the real virtual account (§13). A source that fails under the
-  service account moves to the agent, never into the broker unless admin rights are truly required (R7).
+- M0b probed every native source as the user and as the real virtual account (§13): each one works as the service
+  account with its group memberships ([capabilities.md](../hardware/capabilities.md) §2), so none moved. A new
+  source that fails under the service account goes to the agent, never into the broker unless admin rights are
+  truly required (R7).
 - OS FFI lives only in `perfy-win`; vendor FFI only in `perfy-gpu-amd` and `perfy-gpu-nvidia` (agent) and
   `perfy-broker`.
 - Providers never fail the collector: a missing prerequisite gives `Unavailable{reason}` (§16).
@@ -47,39 +49,42 @@ Values measured on this machine during planning are marked "measured"; anything 
   read figures) is inside its run-to-run spread (0.4 to 2.2 ms on a loaded PC).
 - Units are SI regardless of `LOCALE_IMEASURE`. Storage resolutions per quantity: [storage.md](storage.md) §9. Metric
   names, units, kinds and resolutions per series: [metrics.md](metrics.md).
-- Budget (V5): mean ≤ 15 ms CPU per second (1.5 % of one core, DEC-81), p95 ≤ 20 ms/s, < 100 MB private bytes per process. Self-cost
-  covers the collector, PresentMon, the agent, the broker and the helpers. Estimate from probes of individual APIs:
-  4-6 ms CPU per second with 1 Hz process sampling. Measured end to end in M2/M3 with `QueryProcessCycleTime` over all
-  Perfy processes, divided by a TSC frequency calibrated against QPC, cross-checked with `GetProcessTimes` over at
-  least 10 min, under idle (S1) and compile (S2) conditions. PresentMon has its own budget: ≤ 1.5 % of one core at
-  60 Hz (M8).
+- Budget (V5): mean ≤ 15 ms CPU per second (1.5 % of one core, DEC-81), p95 ≤ 20 ms/s, < 100 MB private bytes per
+  process. Measured on the console host with every native provider (`perfy-collector/tests/overhead.rs`,
+  [overhead.md](../dev/overhead.md)): `QueryProcessCycleTime` divided by a TSC frequency calibrated against QPC,
+  cross-checked with `GetProcessTimes` over 10 min, idle (S1) and compiling (S2). The stored self-cost series
+  (source `collector`) cover the collector's own process; the other Perfy processes are measured in the soak records.
+  PresentMon has its own budget: ≤ 1.5 % of one core at 60 Hz (M8).
 
 ## 2. Provider table
 
 | Domain | Source | Key metrics (SI) | Needs | Cadence | Where | M |
 |---|---|---|---|---|---|---|
-| CPU load, clocks | PDH `Processor Information(*)` | % time, utility, privileged, DPC, interrupt; % performance; MHz; % performance limit and flags; parking; C-states | 558 membership (PDH from a service) | 1 Hz | C | M2a |
-| CPU queue, threads | NtQuerySystemInformation (NtQSI) class 5 (shared snapshot) and class 2 | ready threads per CPU, per-thread time, context switches | none | 1 Hz | C | M2a |
-| CPU power | Energy Meter Interface (EMI) IOCTLs on amdppm; fallback PDH `Energy Meter` | package and 16 core energies (J), power (W; not PPT) | none (device DACL grants Everyone read) | 1 Hz | C | M2a |
+| CPU load, clocks | PDH `Processor Information(*)` | % time, utility, privileged, DPC, interrupt; % performance; MHz; % performance limit and flags; parked flag from CPU sets | 558 membership (PDH from a service) | 1 Hz | C | M2a |
+| CPU queue, threads | NtQuerySystemInformation (NtQSI) class 5 and class 2 | ready threads per CPU, per-thread time, context switches | none | 1 Hz | C | M2a |
+| CPU power | Energy Meter Interface (EMI) IOCTLs on the processor driver's meter | package, core, graphics and DRAM energies where reported (J), power (W; not PPT) | none (device DACL grants Everyone read) | 1 Hz | C | M2a |
 | CPU topology | `GetLogicalProcessorInformationEx`, `GetSystemCpuSetInformation` | CCD / core / SMT map, L3 per CCD, parked flags | none | start; parked flags 1 Hz | C | M2a |
-| CPU temperature, limits | Ryzen Master Monitoring SDK `GetCPUParameters` via C++ shim | Tctl, PPT/TDC/EDC value and limit, cHTC, Vcore/VSoC, per-core MHz, FCLK P0, Fmax | admin (LocalSystem helper), SDK driver running | ≤ 1 Hz | B | M4b |
-| Memory | PDH `Memory`, `Paging File`; NtQSI class 80, class 5 (Memory Compression) | available, commit and limit, pages input/s, repurposed/s, standby lifetime, compression | none | 1 Hz | C | M2a |
-| Processes | NtQSI class 5 (+ class 88 once per process) | CPU and thread time, working set, private bytes, I/O bytes; top-8 union per resource | none | 1 Hz | C | M2a |
-| GPU load, VRAM | PDH `GPU Engine`, `GPU Adapter Memory`, `GPU Process Memory`; D3DKMT adapter, segment and node queries | utilisation per engine class, dedicated / shared / non-local bytes, evicted bytes | none *(Session 0 verified at M0b)* | 1 Hz | C (A if Session 0 fails) | M2b |
+| CPU temperature, limits | Ryzen Master Monitoring SDK `GetCPUParameters` via C++ shim | Tctl, PPT/TDC/EDC value and limit, cHTC limit, Vcore/VSoC | admin (LocalSystem helper), SDK driver running | ≤ 1 Hz | B | M4b |
+| Memory | PDH `Memory`, `Paging File`; `GlobalMemoryStatusEx` (total); NtQSI class 5 (Memory Compression) | available, commit and limit, pages input/s, repurposed/s, standby lifetime, compression | none | 1 Hz | C | M2a |
+| Processes | NtQSI class 5 | CPU and thread time, working set, private bytes, I/O bytes; top-8 union per resource | none | 1 Hz | C | M2a |
+| GPU load, VRAM | PDH `GPU Engine`, `GPU Adapter Memory`, `GPU Process Memory`; D3DKMT adapter, segment and node queries | utilisation per engine class, dedicated / shared / non-local bytes | none (Session 0 verified at M0b) | 1 Hz | C | M2b |
 | GPU fallback | D3DKMT `ADAPTERPERFDATA`, `WDDM_2_7_CAPS` | temperature; HAGS state | none | 1 Hz; caps at start | C | M2b |
-| GPU sensors | ADLX (own loader, `amd-adlx` vtables), history mode | usage, clocks, edge / hotspot / memory temperature, board power, fan, VRAM, voltage | user session | 1 Hz samples, history read every 1-5 s | A | M4a |
+| GPU sensors | ADLX (own loader, `amd-adlx` vtables), current sample | usage, clocks, edge / hotspot / memory temperature, board power, fan, VRAM, voltage; power and hotspot limits | user session | 1 Hz; limits every 60 s | A | M4a |
 | NVIDIA GPU sensors | NVML (`nvml.dll` of the driver; own declarations; signer and version range) | utilisation (GPU, memory controller), clocks, die temperature, board power, fan %, VRAM used, P-state, clock-event reasons, PCIe generation, width and throughput | user session; NVIDIA driver | 1 Hz | A | CP.1 |
-| GPU extras | ADL Overdrive8 PMLog shared memory | memory and VR temperatures, fan %, throttler bitmap, throttle %, memory activity, PCIe speed and lanes | user session | 1 Hz | A | M4a |
+| GPU extras | ADL PMLog query (`ADL2_New_QueryPMLogData_Get`) | memory activity | user session | 1 Hz | A | M4a |
 | Disks | PDH `PhysicalDisk(*)` mapped to `disk/<model>/<serial>` | busy, read / write latency, queue, bytes/s, IOPS | none | 1 Hz | C | M2b |
-| Disk health | storage IOCTLs on zero-access handles | temperatures, wear, TB written, errors, UDMA CRC count, NVMe thermal-throttle counters | none | NVMe 30 s; HDD 10-60 min; spun-down HDD skipped | C (slow lane) | M2b |
+| Disk health | storage IOCTLs on zero-access handles | temperatures, wear, TB written, errors, UDMA CRC count, NVMe thermal-throttle counters | none | NVMe 30 s; ATA 10 min; spun-down HDD skipped | C (slow lane) | M2b |
 | Disk fill level | `GetDiskFreeSpaceExW` on the fixed volumes of each disk (§6.3) | used share and free bytes of the disk's volumes | none | 60 s | C (slow lane) | SSD-FILL, 419 |
-| Network | `GetIfTable2` / `GetIfEntry2`; WLAN `rssi`, `channel_number`, `interface_state` only; TCP retransmits | rx / tx bytes, errors, PHY rate, RSSI | none | 1 Hz | C (Wi-Fi: A if needed) | M2b |
+| Network | `GetIfTable2` / `GetIfEntry2`; WLAN `rssi`, `interface_state` only | rx / tx bytes, errors, discards, link speed, RSSI | none | 1 Hz | C | M2b |
 | Power state (§18) | effective-power-mode registration (version 2, kept for the provider's life); `GetSystemPowerStatus` | effective power mode, Energy saver | none | 1 Hz | C (slow lane of its own) | LAP-03 |
 | Battery (§18) | `GetSystemPowerStatus`, `CallNtPowerInformation(SystemBatteryState)`; battery class `QUERY_TAG` and `QUERY_INFORMATION` on `GUID_DEVICE_BATTERY` | AC line, charge, remaining energy, charge or discharge rate; design and full-charge capacity, cycles | none (read access to the battery device *(not measured as the service)*) | 5 s; static information every 10 min | C (slow lane of its own) | LAP-04 |
-| Inventory, changes | SMBIOS, PCIe link, BAR size, EDID, power scheme and mode, microcode, pagefile, `.wslconfig` hash, versions, HAGS, VBS/HVCI, PATH ACL hygiene, batteries, chassis, lid, Modern Standby, Windows build; BitLocker shell property | snapshots and change events | none | start, resume, hourly, device change | C (+A) | M2b / M7a |
+| Thermal zones (§19) | PDH `Thermal Zone Information(*)` | ACPI zone temperatures (`board.temp.zone`) | none (read as the service on a PC with a zone *(not measured)*) | 5 s | C (slow lane of its own) | 241 |
+| System log (§20) | `EvtQuery` on the System channel, seven events by provider and ID | hardware errors, crashes, driver resets, low virtual memory (events, no series) | read access to the System channel | 5 min | C (slow lane of its own) | 409 |
+| Inventory, changes | SMBIOS, BAR size, EDID, power scheme, microcode, pagefile, `.wslconfig` hash, HAGS, VBS/HVCI, PATH ACL hygiene, network adapters, PCI and USB devices, batteries, chassis, lid, Modern Standby, Windows build; BitLocker shell property | snapshots and change events | none | start, resume, hourly, device change | C (+A) | M2b / M7a |
 | Frame timing | PresentMon 2.6.0 console child | frame time, GPU busy, CPU busy / wait, display latency | Performance Log Users (FrameTiming feature) | per frame, reduced per second | C | M8 |
-| Board, fans, DIMMs | PawnIO: LpcIO, AMDFamily17, SmbusPIIX4 | VRM / chipset / system temperatures, 14 voltages, 8 fans, Tctl and per-CCD temperatures, DIMM temperatures (SPD / EXPO data: not in v1, DEC-105 Q3) | admin (PawnIO device), installed PawnIO | 1 Hz *(unverified)*; SPD5118 temperatures 2-5 s | B | M9 |
-| Cooler | the supported AIO cooler's HID interface, passive read only (DEC-105 Q6) | coolant °C, pump and fan rpm and duty | HID access in the user session | 1-2 s | A *(unverified)* | M9 |
+| Board, fans, DIMMs | PawnIO: LpcIO, AMDFamily17, SmbusPIIX4 | VRM / chipset / system temperatures, 15 voltages, 8 fans, Tctl and per-CCD temperatures, DIMM temperatures (SPD / EXPO data: not in v1, DEC-105 Q3) | admin (PawnIO device), installed PawnIO | CPU 1 s; Super I/O 2 s; DIMMs 5 s | B | M9 |
+| Cooler | the supported AIO cooler's HID interface, passive read only (DEC-105 Q6) | coolant °C, pump and fan rpm and duty | HID access in the user session | 1 s | A | M9 |
+| User session | `GetLastInputInfo`, the foreground process, Game Mode, Windows' game list ([ipc.md](ipc.md) §7.2) | input in the last 60 s, foreground image, Game Mode on, foreground listed as a game | user session | 1 s; Game Mode and the game list 30 s | A | M4a |
 | Display refresh (active) | the foreground window's monitor (`MonitorFromWindow`, `GetMonitorInfoW`), the active display path of that source (`QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`, `DisplayConfigGetDeviceInfo`) and its `targetInfo.refreshRate` ([ipc.md](ipc.md) §7.2, agent protocol 6) | the refresh rate Windows runs the display that shows the foreground window at, Hz (`session.display.refresh`); the EDID in the inventory gives only the monitor's preferred timing | user session (the service in session 0 is refused) | the window and its monitor looked at every second; read at a change and every 5 s | A | 406 |
 | Display of the foreground window | the same monitor's source name, matched against the sources of the connected displays' paths (`connected()`'s list and order, agent protocol 7), from the same read as the rate (`perfy_win::display::showing`, item 483) | the index of that display in the inventory's display list, virtual monitors left out (`session.display.index`, 0 is `display.0`), so the GAME advice reads that display's facts (item 483: resolved to its monitor, `display.<i>.monitor`, in the inventory snapshot of its second) | user session | with each refresh read | A | 466 |
 
@@ -99,10 +104,12 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   number in the group) (PG-07, `cpu::InstanceMap::choose`); a name that maps no processor is ignored *(unverified on
   machines with several groups or nodes: tester check T10)*.
 - Counters: `% Processor Time`, `% Processor Utility`, `% Privileged Time`, `% DPC Time`, `% Interrupt Time`,
-  `% Processor Performance`, `Actual Frequency`, `Performance Limit Flags`, `% Performance Limit`, `Parking Status`,
-  `% C1 Time`, `% C2 Time`, `% C3 Time` *(final list fixed at M2a)*.
-- Stored granularity (storage size control): per logical processor only `% Processor Time` and `Parking Status`; per
-  core `Actual Frequency` (maximum of the two SMT siblings); every other counter per CCD and total.
+  `% Processor Performance`, `Processor Frequency` and, where the PC has them, `% Performance Limit` and
+  `Performance Limit Flags`. `Actual Frequency`, `Parking Status` (parking comes from the CPU sets, §3.2) and the
+  `% C1 Time` to `% C3 Time` counters are not read.
+- Stored granularity (storage size control): per logical processor only the busy share and the parked state; per
+  core the actual frequency (maximum of the two SMT siblings) and the effective clock; every other value per CCD
+  and total.
 - The first collection returns `PDH_CSTATUS_INVALID_DATA` for rate counters (0xC0000BBA for arrays, 0xC0000BC6 for
   single counters); every later sample checks the CStatus of each item.
 - The `\System` object is never used: any of its counters costs 2-8 ms per collection because the whole object is
@@ -112,7 +119,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `Processor Frequency` is the nominal 4300 MHz; an effective clock comparable to HWiNFO = `Actual Frequency` ×
   `% Processor Time` / 100. `% Performance Limit` stayed at 100 and `Performance Limit Flags` at 0 in every sample
   (flag bits undocumented); PPT, TDC, EDC and thermal limiting happen in the SMU and are not visible here.
-- Fallback: NtQSI class 8 (buffer exactly 48 bytes × 32 processors), 83 or 108 (21-38 µs).
+- No fallback is built. NtQSI class 8 (buffer exactly 48 bytes × 32 processors), 83 or 108 (21-38 µs) would give
+  the times without PDH.
 - Cost: 0.36 ms per collection for 12 counters × 34 instances (measured).
 - Implemented (M2a, `providers::cpu`, source `pdh-cpu`): 7 counters (`% Processor Time`, `% Processor Utility`,
   `% Privileged Time`, `% DPC Time`, `% Interrupt Time`, `% Processor Performance`, `Processor Frequency`); series
@@ -120,8 +128,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `cpu.freq.effective` (maximum over the SMT siblings of actual × busy) per core; `cpu.busy`, `cpu.utility`,
   `cpu.privileged`, `cpu.dpc`, `cpu.interrupt`, `cpu.performance` (Ratio, 0.001) and `cpu.freq.actual` (Hz, 1 MHz)
   per CCD and package, as means over their logical processors. The factory performs the baseline collection; the
-  first sample after construction or resume is invalid with RESET. `% C1-C3 Time` are not stored. `sample()` takes 0.9-1.1 ms median in a debug build (measured, including
-  `GetSystemCpuSetInformation`).
+  first sample after construction or resume is invalid with RESET. `% C1-C3 Time` are not stored. `sample()` takes
+  0.9-1.1 ms median in a debug build (measured, including `GetSystemCpuSetInformation`).
 - Busy and aggregates (M2a.8): `cpu.busy` comes from the raw `% Processor Time` data (`PdhGetRawCounterArrayW`:
   idle time and timestamp, 100 ns): busy = 1 − Δidle / Δtime, clamped to 0-1 with CLAMPED. Idle time is accounted
   at timer-tick granularity: on nearly idle processors it exceeds the elapsed time (measured: 9 % of items at 300 ms
@@ -155,11 +163,13 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   fixture of this layout and the `hw_` test against this machine). Synthetic layouts of seven other CPUs and their
   goldens: `crates/perfy-collect/tests/fixtures/cpu/`, `tests/golden/cpu-layout-<name>.txt` (unverified until a
   tester report, T2).
-- `GetSystemCpuSetInformation`: Parked bit (bit 0 of AllFlags) every tick; SchedulingClass (undocumented) recorded.
-- 3D V-Cache optimizer: `HKLM\SYSTEM\CurrentControlSet\Services\amd3dvcache\Preferences` read at start. Game Mode,
-  which switches the driver to cache preference and parks CCD1, comes from
-  `PowerRegisterForEffectivePowerModeNotifications` (`EFFECTIVE_POWER_MODE_V2`) in the agent; whether the notification
-  works in Session 0 is *(unverified)*.
+- `GetSystemCpuSetInformation`: Parked bit (bit 0 of AllFlags) every tick; SchedulingClass (undocumented) is parsed
+  and not used.
+- 3D V-Cache optimizer: the inventory reads the state of the `amd3dvcacheSvc` service and of the `amd3dvcache` driver
+  (`x3d.*`, §12); the driver's `Preferences` key is not read. Game Mode, which switches the driver to cache
+  preference and parks CCD1, shows in the effective power mode (`PowerRegisterForEffectivePowerModeNotifications`,
+  `EFFECTIVE_POWER_MODE_V2`), which the collector reads in session 0 (§18); the agent reads the user's Game Mode
+  setting (`HKCU\Software\Microsoft\GameBar`, `AutoGameModeEnabled`).
 
 ### 3.3 CPU power (EMI)
 
@@ -175,20 +185,23 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 - Conversion: J = pWh × 3.6e-9; W = ΔE / Δt with Δt from AbsoluteTime; a counter decrease sets RESET. Derived:
   CCD0 cores W, CCD1 cores W, non-core W = package − Σ cores.
 - RAPL package power is not PPT: its scope (cores only, or including the I/O die) is undocumented for family 1Ah
-  model 44h. M0b.5 records the RAPL / PPT ratio.
-- Fallback: PDH `Energy Meter` (Energy in pWh, Power in mW averaged per interval, Time in ms; `_Total` reads 0).
+  model 44h. The RAPL / PPT ratio measured on 2026-10-04 was 0.98 at idle and 0.97 under load
+  ([capabilities.md](../hardware/capabilities.md) §5).
+- No fallback is built. PDH `Energy Meter` gives the same energies (Energy in pWh, Power in mW averaged per interval,
+  Time in ms; `_Total` reads 0); only `perfy-probe` and `rm_probe` read it.
 - Implemented (M2a, `providers::power`, source `emi`): per channel `cpu.power.package` / `cpu.power.core` (W, 0.1 W)
   and `cpu.energy.package` / `cpu.energy.core` (J per tick, Delta, 1 mJ, counter bits 64); `cpu.power.cores` per CCD
   and package; `cpu.power.noncore` per package. RAPL core N of package P is the N-th core of that package in
   topology order. The first sample after construction or resume, a decrease of energy or time, and the tick after a
   failed measurement are invalid with RESET or SOURCE_ERROR, never zero.
 - Channels by suffix (cpu-support.md §4.1, CS-A3): `RAPL_Package<P>_PP0` (Intel, all cores; seen with `_PKG`,
-  `_PP1` and `_DRAM` on a Core i5-8250U laptop, tester check T1, 2026-11-11) gives `cpu.power.cores` of the package when no core channel of that package exists, and
-  `cpu.power.noncore` = package − PP0; it has no energy series. `RAPL_Package<P>_PP1` (Intel integrated graphics)
-  gives `cpu.power.graphics` (W) and `cpu.energy.graphics` (J per tick, 64-bit counter) on the package. On Intel no
-  core group gets a power value. `RAPL_Package<P>_DRAM` (the memory) gives `cpu.power.dram` and `cpu.energy.dram`
-  on the package (item 221). Any other name (`_PSYS`, another driver's naming) gets no series; the
-  inventory lists it as `emi.unknown_channels` (section 12). Here every channel is known (`hw_` test).
+  `_PP1` and `_DRAM` on a Core i5-8250U laptop, tester check T1, 2026-11-11) gives `cpu.power.cores` of the package when
+  no core channel of that package exists, and `cpu.power.noncore` = package − PP0; it has no energy series.
+  `RAPL_Package<P>_PP1` (Intel integrated graphics) gives `cpu.power.graphics` (W) and `cpu.energy.graphics` (J per
+  tick, 64-bit counter) on the package. On Intel no core group gets a power value. `RAPL_Package<P>_DRAM` (the memory)
+  gives `cpu.power.dram` and `cpu.energy.dram` on the package (item 221). Any other name (`_PSYS`, another driver's
+  naming) gets no series; the inventory lists it as `emi.unknown_channels` (section 12). Here every channel is known
+  (`hw_` test).
 - Latency (measured at M2a, release build): reading the 16 meters takes 0.7-1.5 ms median on an idle machine but
   8-29 ms median and up to 106-214 ms at worst while other builds load the CPU; single meters stall for 10-114 ms.
   This exceeds the fast-lane soft budget (20 ms). Decision (M2a.7): the provider runs at 1 s on a slow lane of its
@@ -204,7 +217,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 
 - SDK: the public "AMD Ryzen Master Monitoring SDK" 3.1.1.5478, installed by the user under AMD's EULA. Perfy never
   ships its DLLs, driver or headers. A full SDK that a board vendor's utility may install is not used (its
-  licence requires an agreement signed with AMD); a machine variable such as `AMDRMSDKPATH` may point to it and is never read.
+  licence requires an agreement signed with AMD); a machine variable such as `AMDRMSDKPATH` may point to it and is never
+  read.
 - Call: `GetCPUParameters` only; no `GetPMTableData` (the public SDK 3.1.1.5478 headers declare neither it nor an
   `RMRONLYSDK` switch, M0b.3). Fields, with -1 meaning not
   available: `eMode`; per-core effective frequencies (`stFreqData`, `EffectiveFreqData`); `dPeakCoreVoltage(_1)`,
@@ -233,7 +247,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     (the state event `rmsdk: Running: Tctl of 0 dropped again: ...`, once per field, within the budget of the
     helper's statuses; follow-up review N1, N2) and takes over. The SDK's failures come in runs (a run counts once
     however long it lasts) and the development PC's data holds no run of zeros right after a record of readings,
-    so its garbage un-learns nothing; a CPU that reads a field as 0 at times loses at most those 10 runs, then its garbage zeros in that field pass as before;
+    so its garbage un-learns nothing; a CPU that reads a field as 0 at times loses at most those 10 runs, then its
+    garbage zeros in that field pass as before;
   - the supervisor learns from the samples it publishes with the same rules, and passes the fields to each helper
     start (`--reported <bits> --unlearned <bits>`, decimal bits of the six stored readings, no field in both; no
     wire change); a hold (below) forgets its field only (follow-up review L1), so that the start ending the hold
@@ -303,7 +318,7 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
      single other limit from 0 to below 1 is dropped, and one below 0 refuses the record at step 4;
   3. a limit above the ceiling of its unit refuses the record: 10 000 W for the PPT limit, 10 000 A for the TDC and
      EDC limits, 200 °C for the cHTC limit. A limit is a setting, and "unlimited" settings read high (the store's
-     limit range goes to 1e9, DEC-125), so the PPT ceiling is ten times the highest setting found, the PPT limit of
+     ranges end at the same ceilings), so the PPT ceiling is ten times the highest setting found, the PPT limit of
      1 000 W that boards set for PBO limits "Motherboard" *(forum reports)*, and the TDC and EDC ceiling is the same
      number in amperes (10 000 W at 1 V; no TDC or EDC setting of PBO "Motherboard", nor the range a BIOS accepts
      for manual limits, is documented). Limits rarely change, so a ceiling below a real setting would refuse every
@@ -373,25 +388,27 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `sizeof(EffectiveFreqData) == 40` (`uLength` and four array pointers, `dFreq`, `dState`, `dCurrentFreq`,
   `dCurrentTemp`), `sizeof(CPUParameters) == 192` and every field offset; a header of another flavour fails the build
   instead of shifting fields (the planning value of 24 bytes does not match the public SDK). Built with
-  `cl.exe /EHsc /std:c++17 /guard:cf`, dynamic CRT, `/CETCOMPAT` at link. Every export is wrapped in `try/catch` and
+  `cl.exe /EHsc /std:c++17 /guard:cf`, `/MT` (the VC runtime linked in, the UCRT from Windows, DEC-186), `/CETCOMPAT`
+  at link. Every export is wrapped in `try/catch` and
   SEH. `GetPlatform` is looked up under both export names (`GetPlatform`, `?GetPlatform@@YAAEAVIPlatform@@XZ`); the
   public SDK declares it `extern "C"`.
   SDK-owned arrays are copied at once. Feature off: `Unavailable{BuiltWithoutFeature}`. `--all-features` is never used.
-- Runtime sequence (helper):
+- Runtime sequence (the broker makes steps 1, 2, 4 and 6, the helper steps 3, 5 and 7):
   1. SDK folder from the admin-only `RMSDK_DIR` setting ([architecture.md](architecture.md) §7.3), never from
      environment variables.
-  2. Pre-flight: the SDK driver service recorded at M0b for the allow-listed SDK build must exist, be RUNNING, and have
+  2. Pre-flight: the SDK driver service pinned for the allow-listed SDK build must exist, be RUNNING, and have
      an admin-only ImagePath whose file SHA-256 is allow-listed; otherwise `DriverNotRunning` and the SDK is never
-     initialised (DD1 decides whether an audited script may register the driver).
-  3. `CoInitializeEx`, then `CoInitializeSecurity(O:SYG:SYD:(A;;0x1;;;SY), -1, NULL, NULL,
+     initialised (DD1: Perfy only reports it, no script registers the driver).
+  3. Privileges removed; `CoInitializeEx`, then `CoInitializeSecurity(O:SYG:SYD:(A;;0x1;;;SY), -1, NULL, NULL,
      RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_DISABLE_AAA | EOAC_NO_CUSTOM_MARSHAL, NULL)`
      before any vendor DLL; a later call by the SDK gets `RPC_E_TOO_LATE`.
   4. Snapshot `EnumServicesStatusExW(SERVICE_DRIVER | SERVICE_WIN32)` and the driver's service key.
-  5. Load Device.dll, then Platform.dll, through §9; `Init` once.
+  5. Preload `wkscli.dll` from System32; load Device.dll, then Platform.dll, through §9; `Init` once. The loaded
+     modules are audited then and every 10 minutes.
   6. Second snapshot: any new service or changed ImagePath or Start value kills the helper, persists
      `rmsdk = Disabled{UnexpectedSideEffect}` and writes an event-log error.
-  7. Poll at most once per second (AMD guidance, to avoid loading the SMU); re-initialise after resume
-     (`EnablePowerMonitorFromResume` if the public SDK exposes it *(unverified)*). Each `GetCPUParameters` runs while
+  7. Poll at most once per second (AMD guidance, to avoid loading the SMU); un-initialise and initialise again after
+     a resume (`EnablePowerMonitorFromResume` is not called). Each `GetCPUParameters` runs while
      `Global\Access_PCI` is held (DEC-107 D3 B, SG5-F06; 100 ms wait, a timeout skips the sample and retries after
      250 ms; security-architecture.md §6). A skip that the retry recovers sends no status; `Contended` goes out
      from the second skip in a row (item 495: with a board vendor's service holding the mutex about every 2.5 s,
@@ -425,24 +442,24 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   field; the VDD TDC/EDC, PPT, cHTC (95 °C), Fmax and FCLK values are reported.
 - Why a separate SYSTEM helper: the SDK needs admin rights, and Device.dll imports `CreateServiceW`, `StartServiceW`,
   `OpenSCManagerW`, `RegSetValueExW`, `CoInitializeSecurity`, `CoCreateInstance` and `CoSetProxyBlanket`.
-- Stock limits (to be read at runtime; the board's BIOS may override them): PPT 200 W, TDC 160 A, EDC 225 A, Tj 95 °C, Fmax
-  5550 MHz on CCD0 and 5750 MHz on CCD1. The SDK has never run on this CPU (R1); M0b.5 records which fields return -1.
-- Two Ryzen Master drivers run here: V29 from the board vendor utility's SDK folder and V32 from System32 (installed by AMD Software).
-  The allow-list records the driver that the public SDK uses (R2).
+- Stock limits (the board's BIOS may override them; the values in force are read at runtime): PPT 200 W, TDC 160 A,
+  EDC 225 A, Tj 95 °C, Fmax 5550 MHz on CCD0 and 5750 MHz on CCD1.
+- Two Ryzen Master drivers exist: V29 from a board vendor utility's SDK folder and V32 from System32 (AMD Software
+  brings it). The public SDK uses V32 (`AMDRyzenMasterDriverV32`), the only one allow-listed.
 
 ## 4. Memory and processes
 
 ### 4.1 Memory
 
-- PDH `\Memory`: `Available Bytes`, `Committed Bytes`, `Commit Limit`, `% Committed Bytes In Use`, `Pages Input/sec`,
-  `Page Reads/sec`, `Pages Output/sec`, `Transition Pages RePurposed/sec`, the three Standby Cache counters (Reserve,
-  Normal Priority, Core), `Modified Page List Bytes`, `Free & Zero Page List Bytes`,
-  `Long-Term Average Standby Cache Lifetime (s)` *(exact list fixed at M2a)*; `\Paging File(_Total)\% Usage`.
+- PDH `\Memory`: `Available Bytes`, `Committed Bytes`, `Commit Limit`, `Page Faults/sec`, `Pages Input/sec`,
+  `Pages Output/sec`, `Transition Pages RePurposed/sec`, the three Standby Cache counters (Reserve, Normal Priority,
+  Core), `Modified Page List Bytes`, `Free & Zero Page List Bytes`,
+  `Long-Term Average Standby Cache Lifetime (s)`; `\Paging File(*)\% Usage` (instance `_Total`).
 - NtQSI class 80 (SystemMemoryListInformation, 176 bytes, unprivileged): zero, free and modified pages, standby pages
   per priority 0-7, cumulative repurposed pages per priority. Standby Reserve = priorities 0-4, Normal = 5, Core = 6-7
-  (matches PDH, measured).
+  (matches PDH, measured). Only `perfy-probe` reads it; the provider takes these values from PDH.
 - Memory compression: working set of the `Memory Compression` process from the class-5 snapshot.
-- Fallback: `GlobalMemoryStatusEx`, `GetPerformanceInfo`.
+- No fallback is built; `GlobalMemoryStatusEx` gives `mem.total` only.
 - Physical pressure and commit pressure are separate signals (scores in [analytics.md](analytics.md) §5.2). This
   machine shows commit pressure (peak 99.6 % of the commit limit) with 19-35 GB available (measured).
 - Implemented (M2a, `providers::memory`, source `pdh-mem`, entity `mem`): `mem.total` (`GlobalMemoryStatusEx`,
@@ -463,9 +480,9 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 
 ### 4.2 Processes and threads
 
-- NtQSI class 5 (SystemProcessInformation) once per tick, shared through `TickCtx` by the process, ready-queue and
-  compression metrics: all processes including protected ones and other users', 2.8 ms for 386 processes and about
-  9,100 threads (measured).
+- NtQSI class 5 (SystemProcessInformation) once per tick, read by the process provider for the process,
+  ready-queue and compression metrics: all processes including protected ones and other users', 2.8 ms for 386
+  processes and about 9,100 threads (measured).
 - Cost (M2a.7, release build, 100 calls, 370-420 processes and 8,600-9,100 threads, measured while five other
   builds ran): the kernel call is CPU-bound (thread CPU time from `QueryThreadCycleTime` equals wall time) and
   dominates. Before (fresh 1 MiB buffer per call, owned parse with one `Vec` per process): min 2.2-3.1 ms, median
@@ -483,16 +500,15 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   `perfy-probe` runs it on every build (`nt::check_own_layout`: a snapshot taken by the probe on its own thread)
   and writes the fact `layout_check` of `os.version` beside `layout_allowed`: `passed`, `failed: <check>` (the
   check's stable name, such as `threads-owned`) or `not read: <error>`.
-- Identity: (PID, CreateTime); parent tree. The image path comes from class 88 (SystemProcessIdInformation) once per
-  new instance, converted from the NT path with `QueryDosDevice`. The collector never calls `OpenProcess` on user
-  processes: the default process DACL grants only the user, SYSTEM and the logon SID.
-- Fields: user, kernel and cycle time; working set and private working set; private page count; I/O operation and
-  transfer counts (file, network and device, not disk-only); handles; parent PID; session; per-thread time deltas
-  every second (single-thread saturation).
+- Identity: (PID, CreateTime); parent tree. The image name comes from class 5, never the path. The process provider
+  never calls `OpenProcess`: the default process DACL grants only the user, SYSTEM and the logon SID.
+- Fields read: user and kernel time; working set; private page count; I/O transfer counts (file, network and device,
+  not disk-only); handles (stored as the system total); parent PID; session; per-thread time deltas every second
+  (single-thread saturation).
 - Stored: the per-second union of the top 8 processes per resource; every second while ACTIVE, every 10 s while IDLE
   ([storage.md](storage.md) §5).
 - Per-process GPU data comes from PDH (§5.2). Per-process disk and network attribution through ETW is backlog B2.
-- Fallback: PDH `Process V2(*)` (instances `name:pid`; 6.6 ms per collection, measured).
+- No fallback is built (PDH `Process V2(*)`, instances `name:pid`, costs 6.6 ms per collection, measured).
 - Implemented (M2a.8, `providers::process`, source `nt-proc`, 1 s): one provider owns the snapshot, so it is not
   shared through `TickCtx`. The class-2 counters are read just before it, and intervals come from the monotonic
   clock read right after it. Thread baselines (item 259, P-F16): the previous time of each thread is kept per
@@ -528,9 +544,9 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   ranked for it, for the GPU below 1 % of the busiest class, `GPU_RANK_MIN` [P]; ties to the lower PID), at most
   32 rows, plus an "other" bucket (process count, CPU time, private bytes, I/O bytes of the rest). A row holds PID,
   CreateTime, parent PID, image name, CPU time delta (100 ns), working set, private bytes, I/O read and write byte
-  deltas, thread count, the busiest thread's share and ID, the saturated threads and the GPU engine use. The
-  image name comes from class 5, decoded once per instance; the class-88 path is not read, because full paths
-  can contain user names (DEC-80: image names only).
+  deltas, thread count, the busiest thread's share and ID, the saturated threads, the session, the two `perfy run`
+  marks and the GPU engine use. The image name comes from class 5, decoded once per instance; the class-88 path is
+  not read, because full paths can contain user names (DEC-80: image names only).
 - Runtime channel (M2a.30): the row types live in `perfy_model::process` (`ProcessRow`, `OtherBucket`,
   `ProcessTick`, `ProcessSection`). `sample()` writes its `ProcessTick` with `FrameWriter::put_processes`; the
   lane sends it with its report; the assembler bounds it (at most `MAX_ROWS` = 32 rows: rows beyond are folded
@@ -538,19 +554,19 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   as the `ProcessSection` of the frame of that tick (one provider per group and tick; a second section, a
   section whose report comes after its frame closed, and a section whose frame is not emitted are counted in
   `dropped_process_sections`). The supervisor hands it to `FrameSink::processes` just before `FrameSink::frame`
-  of the same group and tick; the default sink drops it, and the console host's sink queues it for the writer
-  thread (`FrameSender::send_processes`, M2a.31). Analytics will read it there (M6).
+  of the same group and tick; the default sink drops it, and the sink of the service and of the console host gives
+  it to the analytics and queues it for the writer thread (`FrameSender::send_processes`, M2a.31).
 - Store (M1b.20, [storage.md](storage.md) §5-§7): `proc_image` and `proc_instance` interning with the parent
-  instance, process rows in stage rows (format version 1) and `proc_block` blobs at seal. Still needed:
-  - store: `proc_day` aggregates and retention (done, M1b.21: [storage.md](storage.md) §10);
-  - sparse rule: the ACTIVE/IDLE decision is the analytics idle gate, which needs the whole frame, so the provider
-    emits every second and the writer keeps every row while ACTIVE and only ticks on a 10 s grid while IDLE. Store
-    side done (M1b.22): the writer reads the keep hint `ProcessSection::activity`. Missing input: the collector
-    does not run the idle gate (`perfy-analyze`, analytics.md §8 a) on live frames yet, so the runtime sends
-    `Unknown` and every second is stored; the host sets the hint once the gate runs (M6);
-  - GPU engine use per process: collected (M8.12, below), stored and read by the classifier (M8.13);
-  - perfy-replay: the trace record for process rows is done (M2a.40, trace format version 2; version 3 adds the
-    GPU engine use, M8.12); still needed: the wire format for live per-process views.
+  instance, process rows in stage rows and `proc_block` blobs at seal, `proc_day` aggregates and retention
+  ([storage.md](storage.md) §10).
+  - Sparse rule: the ACTIVE/IDLE decision is the analytics idle gate, which needs the whole frame, so the provider
+    emits every second and the writer keeps every row while ACTIVE and only ticks on a 10 s grid while IDLE. The
+    collector's analytics runs the gate (`perfy-analyze`, analytics.md §8 a) on the live frames and sets the keep
+    hint `ProcessSection::activity`; without analytics the hint is `Unknown` and every second is stored.
+  - GPU engine use per process: collected (M8.12, below), stored and read by the classifier (M8.13).
+  - perfy-replay: process rows are trace records since trace format version 2 (M2a.40); version 3 adds the GPU
+    engine use, 4 the foreground application, 5 the session and 6 the `perfy run` marks. Live per-process views
+    use `perfy_wire::processes::ProcessSnapshot` ([ipc.md](ipc.md)).
 - GPU engine use per process (M8.12, `providers::process_gpu`): the process provider reads
   `\GPU Engine(*)\Utilization Percentage` (a provider-free query: the object loads no Perflib DLL) through the
   collection it shares with the GPU provider (below), which it makes
@@ -641,10 +657,10 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 
 ### 5.2 PDH GPU counters (collector)
 
-- Sets: `GPU Engine` (`Utilization Percentage`, `Running Time`); `GPU Adapter Memory` (`Dedicated Usage`,
-  `Shared Usage`, `Total Committed`); `GPU Local Adapter Memory` (`Local Usage`); `GPU Non Local Adapter Memory`
-  (`Non Local Usage`); `GPU Process Memory` (`Dedicated Usage`, `Shared Usage`, `Local Usage`, `Non Local Usage`,
-  `Total Committed`). Memory values are bytes.
+- Sets read: `GPU Engine` (`Utilization Percentage`; `Running Time` for the instance names only); `GPU Adapter
+  Memory` (`Dedicated Usage`, `Shared Usage`); `GPU Process Memory` (`Local Usage`, `Non Local Usage`). Memory values
+  are bytes. `GPU Local Adapter Memory`, `GPU Non Local Adapter Memory` and the `Total Committed` counters are not
+  read.
 - Engine instance grammar:
   `pid_<pid>_luid_0x<High:08X>_0x<Low:08X>_phys_<idx>_eng_<nodeOrdinal>_engtype_<name>`. The name may contain spaces
   and digits, so everything after `_engtype_` is the name; `eng_N` equals the D3DKMT node ordinal. Adapter memory
@@ -685,19 +701,20 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 - Per-process memory includes cross-process shared allocations, so process values are never summed. The dGPU adapter
   `Shared Usage` baseline is not zero (1.79 GB measured): spill detection uses per-process trends.
 - Instance churn: about 470-900 engine instances; one wildcard query; 0.44-0.56 ms per collection (measured).
-- Session 0 behaviour is verified at M0b (R3, R7); on failure the provider moves to the agent.
+- The counters answer in session 0 as the service account (M0b, [capabilities.md](../hardware/capabilities.md) §2).
 - Implementation (M2b.1, `perfy_collect::providers::gpu::factory`, source `pdh`): per hardware GPU `gpu.util` (busiest
   engine) and `gpu.util.{3d,compute,copy,video_codec,other}` (ratio, 0.001), `gpu.vram.dedicated` and `gpu.vram.shared`
   (bytes, 1 MiB). Engine type names are classified ignoring case, spaces and instance digits (`High Priority 3D` is 3D,
   `Video Decode 1` and `Video Codec 0` are video_codec, `Video JPEG`, `Security` and `Timer` are other); a class is its
   busiest engine. Only classes with an engine on the adapter are described (M2b.8), from the `GPU Engine(*)\Running
   Time` instance names (a raw counter, valid after one collection) read by a one-off query at construction and after
-  `DeviceChange`; an adapter without any engine instance then gets every class. Both GPUs of this machine have all five
-  classes. Video decode and encode share `video_codec` because AMD's VCN engines do both. `Running Time` is read only
-  for its instance names. An adapter without engine instances (no process uses it) reads 0; the first sample after
-  start, resume or device change is invalid with RESET (BC-02). An unknown LUID in an instance name re-enumerates the
-  adapters (at most every 30 ticks); an adapter found then but not described is added and described again (BC-460: the
-  device notification can come before the adapter is listed); LUIDs that still match no adapter are ignored.
+  `DeviceChange`; an adapter without any engine instance then gets every class. The graphics card and the integrated
+  GPU of this machine (since switched off) had all five classes. Video decode and encode share `video_codec` because
+  AMD's VCN engines do both. `Running Time` is read only for its instance names. An adapter without engine instances (no
+  process uses it) reads 0; the first sample after start, resume or device change is invalid with RESET (BC-02). An
+  unknown LUID in an instance name re-enumerates the adapters (at most every 30 ticks); an adapter found then but not
+  described is added and described again (BC-460: the device notification can come before the adapter is listed); LUIDs
+  that still match no adapter are ignored.
 - Per-process GPU memory (AI.1, [ai-inference.md](ai-inference.md) §3): the same provider reads `GPU Process
   Memory` `Local Usage` and `Non Local Usage` (instances `pid_<pid>_luid_…_phys_N`) and stores, per hardware GPU, the
   two processes with the most memory resident there (local + non-local; ties to the lower PID) as
@@ -716,22 +733,25 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   10.4 GiB were in use. The processes' `Local Usage` sums to less than the adapter's, but nothing shows that the
   difference is memory that no process holds (it may be evicted or not resident). Memory that a WSL or VM GPU
   workload holds stays in the adapter's total and in no Windows process; the counters of this section cannot say how
-  much, and nothing is stored for it. The metric stays in the catalogue, never written, until the window no longer
-  labels it (a window test requires every label to name a catalogue metric); its registration is then removed.
+  much, and nothing is stored for it. The metric catalogue holds no such series.
 
 ### 5.3 D3DKMT statistics and fallback
 
-- `D3DKMTQueryStatistics`: adapter, segment and node queries only (segment `BytesCommitted`, `BytesResident`,
-  `Memory.TotalBytesEvicted`, `TotalBytesEvictedByPriority[]`) as spill evidence. Per-process statistics need a
-  process handle and the function is documented as "Reserved for system use"; per-process GPU data comes from PDH only.
-- `ADAPTERPERFDATA` is a fallback: Temperature (units of 0.1 °C; plausible on the dGPU) and FanRPM (0 rpm is valid:
+- `D3DKMTQueryStatistics` (adapter and segment queries: `BytesCommitted`, `BytesResident`, `TotalBytesEvicted`) is
+  not read by the collector: `gpu.vram.evicted`, the spill evidence it would give, is in the catalogue as planned and
+  has no provider. Only `perfy-probe`, the ADLX dump example and a hardware test call it. Per-process statistics need
+  a process handle and the function is documented as "Reserved for system use"; per-process GPU data comes from PDH
+  only.
+- `ADAPTERPERFDATA` gives the temperature without a vendor library, and the reference of the agent's cross-check
+  (§5.6): Temperature (units of 0.1 °C; plausible on the dGPU) and FanRPM (0 rpm is valid:
   zero-rpm fan mode at idle). Power, MemoryFrequency, node Frequency and Voltage are zero or implausible on RDNA 4 with
   this driver and are ignored. The iGPU reports plausible temperature, clocks and a Power value in tenths of a percent
   (basis undocumented).
 - Implementation (M2b.1, `perfy_collect::providers::gpu::temperature_factory`, source `d3dkmt`): `gpu.temp` (°C, 0.1)
   for each GPU that answers ADAPTERPERFDATA; 0 is the "not reported" sentinel (invalid, BC-08); any other value is
   kept, and one outside the metric's plausible range is flagged IMPLAUSIBLE (DEC-125; it was a source error above
-  150 °C). The `adlx` cross-check never uses an implausible D3DKMT temperature as its reference. A failed query reopens the adapters (at most every 30 ticks), since a handle may predate a TDR.
+  150 °C). The `adlx` cross-check never uses an implausible D3DKMT temperature as its reference. A failed query reopens
+  the adapters (at most every 30 ticks), since a handle may predate a TDR.
 - Settle time of the collector's D3DKMT calls (item 261, candidate S-F01 of the audit of 2026-11-15;
   `perfy_collect::providers::gpu_settle`): the temperature read ran once per GPU and second whatever the outcome
   of the read before, and every provider enumerated the adapters at each device change, also while a display
@@ -806,11 +826,11 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   D3DKMT reference, real adapters of this PC with a D3DKMT temperature; they are capped at 64
   (`agent_gpu::MAX_COMPARED`, a number of such adapters no PC has). Past the cap, states that are not excluded go
   before excluded ones, undeclared GPUs before declared ones within each group, the one closest to the end of its
-  hold first, so an agent cannot evict an exclusion by declaring other GPUs. The known-GPU enumeration that judges an agent's GPU declaration
-  (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it could judge yet is
-  judged again at the agent's next message. GPUs of an older listing are accepted for now only within 64 s of the
-  first failed or postponed enumeration since the last one that succeeded (the longest settle time, the time of
-  the failing call and the hub's next attempt), a window of the hub that no declaration or connection restarts;
+  hold first, so an agent cannot evict an exclusion by declaring other GPUs. The known-GPU enumeration that judges an
+  agent's GPU declaration (`agent_hub`) goes through the gate as well; a declaration that no enumeration made for it
+  could judge yet is judged again at the agent's next message. GPUs of an older listing are accepted for now only within
+  64 s of the first failed or postponed enumeration since the last one that succeeded (the longest settle time, the time
+  of the failing call and the hub's next attempt), a window of the hub that no declaration or connection restarts;
   after it they are withdrawn ([ipc.md](ipc.md) §7.3). The doctor command's one-off `adapter_rows`
   read stays outside the gate.
 
@@ -828,32 +848,32 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     `IADLXGPUMetrics3` (≥ 1.5): GPUFanDuty (%).
   The Metrics1/2/3 and Support1/2/3 vtables are hand-added; deriving them from the AMD-licensed headers is a licence
   grey zone to settle before any publication.
-- Mode: history. `StartPerformanceMetricsTracking` (reference-counted), `SetSamplingInterval` in ms (default 1000; legal
-  range from `GetSamplingIntervalRange`), `SetMaxPerformanceMetricsHistorySize` in s, `GetGPUMetricsHistory(gpu,
-  startMs, stopMs)` with ms-before-now arguments; read every 1-5 s. ADLX timestamps are mapped to QPC at read time.
-- Every metric is checked with its `IsSupported*` call; the support mask is logged once per GPU. RDNA 4 support
-  (M0b.6, [capabilities.md](../hardware/capabilities.md) §6): 12 of 16 metrics on the graphics card; board power present,
-  chip power, intake temperature and the NPU metrics absent; memory temperature supported without a range (a supported
-  metric may have no range). ADLX "MB" is MiB (M0b.6, against D3DKMT bytes); values are stored in bytes.
+- Mode: current sample (`GetCurrentGPUMetrics`, below). ADLX's history mode (`StartPerformanceMetricsTracking`,
+  reference-counted, and `GetGPUMetricsHistory`) is not used, because it changes a driver state.
+- Every metric is checked with its `IsSupported*` call; the supported metrics are logged per GPU at each open. RDNA 4
+  support (M0b.6, [capabilities.md](../hardware/capabilities.md) §6): 12 of 16 metrics on the graphics card; board power
+  present, chip power, intake temperature and the NPU metrics absent; memory temperature supported without a range (a
+  supported metric may have no range). ADLX "MB" is MiB (M0b.6, against D3DKMT bytes); values are stored in bytes.
 - In a service, ADLX ≥ 1.4 is limited and returns `ADLX_ORPHAN_OBJECTS` after logoff (R3), hence the agent. ADLX is
   re-initialised after resume.
 - Two AMD driver branches ship different runtimes (RDNA 4: ADLX 1.5.0.124 / ADL 7.26.10.1609; RDNA 2 iGPU: 1.4.0.121 /
   7.25.10.1590); the System32 copy depends on install order.
 - Implemented (M4a.3): the agent's `gpu` source (`perfy-agent/src/gpu.rs` over `perfy_gpu_amd::monitor`) opens ADLX as
-  the dump does (verified file with the driver-store link rule, DEC-93; pinned hash, version and catalog signer; VC
-  runtime from System32; module audit after loading and after `ADLXInitialize`), once per session, when `Configure`
-  allows it (`[vendors] adlx = auto`). **Current-sample mode, not history mode**: `GetCurrentGPUMetrics` once per
-  `gpu_interval_ms` (1 s), so nothing is tracked or set in the driver (`StartPerformanceMetricsTracking` is a
-  reference-counted driver state shared with AMD Software); the QPC time of the read goes with the values. The
-  declaration lists, per GPU, the metrics of the closed `AgentMetric` set whose `IsSupported*` is true and the others
-  with `NotSupported`; chip power, intake temperature, NPU and shared memory are logged only (the iGPU's chip power
-  reads an implausible 57-161 W, capabilities.md §6). Units to SI: % to ratio, MHz to Hz, MiB to bytes, mV to V. A
-  refused runtime is the source status with its reason (retried every 10 minutes), a failed read reopens after 5 s,
-  a read whose GPU list (PnP ids, in order) differs from the one at open reopens after 1 s, doubling to 60 s while
-  the mismatch repeats (SG3AR-F03), a resume (`PBT_APMRESUMEAUTOMATIC` to the worker's window) reopens. The collector's `adlx` provider
-  (`perfy-collector/src/agent_gpu.rs`) writes the console session agent's values (series `gpu.util`, `gpu.clock`,
-  `gpu.clock.memory`, `gpu.temp`, `gpu.temp.hotspot`, `gpu.temp.memory`, `gpu.power.board`, `gpu.fan.speed`,
-  `gpu.fan.duty`, `gpu.vram.used`, `gpu.voltage`, source `adlx`), registered when the declaration changes; each
+  the dump does (verified file with the driver-store link rule, DEC-93; catalog signer and version window, the audited
+  hashes only marking a known build, DEC-101 D1; VC runtime from System32; module audit after loading, after
+  `ADLXInitialize` and every 10 minutes), once per session, when `Configure` allows it (`[vendors] adlx = auto`).
+  **Current-sample mode, not history mode**: `GetCurrentGPUMetrics` once per `gpu_interval_ms` (1 s), so nothing is
+  tracked or set in the driver (`StartPerformanceMetricsTracking` is a reference-counted driver state shared with AMD
+  Software); the QPC time of the read goes with the values. The declaration lists, per GPU, the metrics of the closed
+  `AgentMetric` set whose `IsSupported*` is true and the others with `NotSupported`; chip power, intake temperature, NPU
+  and shared memory are logged only (the iGPU's chip power reads an implausible 57-161 W, capabilities.md §6). Units to
+  SI: % to ratio, MHz to Hz, MiB to bytes, mV to V. A refused runtime is the source status with its reason (retried
+  every 10 minutes), a failed read reopens after 5 s, a read whose GPU list (PnP ids, in order) differs from the one at
+  open reopens after 1 s, doubling to 60 s while the mismatch repeats (SG3AR-F03), a resume (`PBT_APMRESUMEAUTOMATIC` to
+  the worker's window) reopens. The collector's `adlx` provider (`perfy-collector/src/agent_gpu.rs`) writes the console
+  session agent's values (series `gpu.util`, `gpu.clock`, `gpu.clock.memory`, `gpu.temp`, `gpu.temp.hotspot`,
+  `gpu.temp.memory`, `gpu.power.board`, `gpu.fan.speed`, `gpu.fan.duty`, `gpu.vram.used`, `gpu.voltage`,
+  `gpu.power.limit`, `gpu.temp.hotspot.limit`, source `adlx`), registered when the declaration changes; each
   reading is written once, at the first tick that finds it, the next ticks write nothing while it is within one
   interval plus 0.8 s, and it is STALE after that (item 309, ING-12, DEC-223; before, values were written again
   until two intervals plus 0.5 s). The agent keeps each GPU's ADLX timestamp (`IADLXGPUMetrics::TimeStamp`, ms)
@@ -877,23 +897,29 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
   the iGPU); edge temperatures equal to D3DKMT's (31 and 53 °C), used VRAM equal to PDH dedicated usage (2.25 GiB,
   3.0 MiB).
 
+- Limits (#79, `gpu::caps_of`): `gpu.power.limit` is the board power limit in effect, from the ADLX manual power tuning
+  getters (`GetPowerLimit`, `GetPowerLimitRange`: a percentage, converted with the maximum of the board-power sensor's
+  range; read at open and every 60 s, never set); `gpu.temp.hotspot.limit` is the maximum of the hotspot sensor's
+  range. Both are sent with every read; a GPU without one declares it unsupported, and after a failed re-read no power
+  limit is sent until a good one.
+
 ### 5.5 ADL Overdrive8 PMLog (agent, M4a)
 
 - `atiadlxx.dll` from System32 (7.26.20.1616 audited, driver 32.0.32015.7029); hand-written FFI from the MIT-licensed
-  ADL headers: `ADL2_Main_Control_Create` / `Destroy`, adapter enumeration, `ADL2_Overdrive8_PMLog_ShareMemory_Support`,
-  `_Start(iSampleRate ms, sensor list)`, `_Read`, `_Stop` (`ADL2_New_QueryPMLogData_Get` is deprecated).
+  ADL headers: `ADL2_Main_Control_Create` / `Destroy`, adapter enumeration and `ADL2_New_QueryPMLogData_Get`, which
+  reads the driver's current sensor table.
 - Sensors (ADL_PMLOG ids): THROTTLER_STATUS (35, bitmap of throttling in the last period);
   THROTTLE_PERCENTAGE_TEMP_GFX, TEMP_MEM, TEMP_VR, POWER, TDC, VMAX (52-57); INFO_ACTIVITY_MEM (20); BUS_SPEED (40);
   BUS_LANES (41); BUS_CURR_MAX_SPEED (58); TEMPERATURE_MEM, VRVDDC, VRMVDD (9-11); edge and hotspot temperatures (8,
   27); FAN_RPM, FAN_PERCENTAGE (14, 15); GFX_VOLTAGE (21); ASIC_POWER (23); BOARD_POWER (73); TEMPERATURE_INTAKE (74).
-  Each sensor's supported flag is checked; RDNA 4 support *(unverified: M0b.6 verified `atiadlxx.dll` but had no
-  ADL FFI to load it)*.
-- Use: throttle reasons for the GPU power and thermal tags, memory and VR temperatures, PCIe link state.
+  Each sensor's supported flag is checked; RDNA 4 support: [capabilities.md](../hardware/capabilities.md) §6.
+- Use: `INFO_ACTIVITY_MEM` only (below).
 - Source of the FFI (M4a.6, SG3a-06): the MIT headers `include/adl_defines.h`, `adl_structures.h` and `adl_sdk.h` of
   `GPUOpen-LibrariesAndSDKs/display-library` at commit `84c881cb2136f04287eb3af12de00a9e2867aa9e` (ADL SDK 18.1,
   2025-04-11), recorded in [../security/dependencies.md](../security/dependencies.md) §11; no header is committed. ADL
   18.1 deprecates `ADL2_New_QueryPMLogData_Get` in favour of the `ADL2_Overdrive8_PMLog_ShareMemory_*` functions,
-  which start and stop logging in the driver (a driver state change) and need a D3DKMT device handle.
+  which start and stop logging in the driver (a driver state change) and need a D3DKMT device handle, so Perfy does
+  not use them.
 - Implemented (M4a.7, M4a.8): `perfy_gpu_amd::adl` (own minimal FFI: `ADL2_Main_Control_Create` with a bounded
   allocation callback, `ADL2_Main_Control_Destroy`, `ADL2_Adapter_NumberOfAdapters_Get`,
   `ADL2_Adapter_AdapterInfo_Get`, `ADL2_New_QueryPMLogData_Get`; counts capped at 64 adapters and 256 sensors; layouts
@@ -906,8 +932,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
 
 ### 5.6 Trust in agent GPU data
 
-Agent hardware series are cross-checked against the D3DKMT temperature and the PDH engine data; on disagreement they
-are marked Degraded and excluded from advice ([ipc.md](ipc.md) §7.3).
+Agent GPU series are cross-checked against the D3DKMT temperature; on disagreement they are written invalid, so
+analytics and advice do not use them ([ipc.md](ipc.md) §7.3).
 
 Implemented (M4a.3, temperature only): the `adlx` provider compares each GPU's edge temperature with D3DKMT's
 `ADAPTERPERFDATA` temperature of the same GPU; after 10 consecutive seconds more than 10 °C apart, every value of that
@@ -923,7 +949,8 @@ agent cannot pass by leaving it out; the verdict is kept in the agent hub and th
 follows it (SG3A-F02). The `adlx` provider judges every GPU of the declaration, also one declared with the ADL
 metric only, and each provider writes the values of a GPU without a verdict of the last 2.5 s invalid with
 SOURCE_ERROR, so no agent value is used unjudged (SG3AR-F01). A GPU for which D3DKMT has no temperature has nothing
-to compare and its values are used. An NVIDIA GPU is judged the same way with its NVML die temperature (§5.7). The PDH engine comparison (ADLX usage against `gpu.util`) is not implemented *(open: busy-engine and ADLX usage differ by
+to compare and its values are used. An NVIDIA GPU is judged the same way with its NVML die temperature (§5.7). The PDH
+engine comparison (ADLX usage against `gpu.util`) is not implemented *(open: busy-engine and ADLX usage differ by
 definition; a threshold needs load measurements)*.
 
 ### 5.7 NVML (agent, CP.1)
@@ -943,8 +970,8 @@ definition; a threshold needs load measurements)*.
 - Declarations (C-D1): written by hand from NVIDIA's public NVML API Reference (2026-09-09; numeric values the current
   pages do not print from the archived R535 reference); no header text is used or committed, so NVIDIA's header
   disclaimer does not apply ([dependencies.md](../security/dependencies.md) §11). 24 read-only symbols (22 before item
-  411) resolved with `GetProcAddress`, with the documented fallbacks: `nvmlInit_v2` to `nvmlInit`, the `_v2` count and handle pair to the
-  unversioned pair (never mixed), `nvmlDeviceGetFanSpeed_v2` to `nvmlDeviceGetFanSpeed`,
+  411) resolved with `GetProcAddress`, with the documented fallbacks: `nvmlInit_v2` to `nvmlInit`, the `_v2` count and
+  handle pair to the unversioned pair (never mixed), `nvmlDeviceGetFanSpeed_v2` to `nvmlDeviceGetFanSpeed`,
   `nvmlDeviceGetCurrentClocksEventReasons` to the deprecated `nvmlDeviceGetCurrentClocksThrottleReasons`. Versioned
   structures whose version encoding the documentation does not state are avoided: `nvmlDeviceGetMemoryInfo` (v1) and
   `nvmlDeviceGetTemperature` (deprecated, kept for binary compatibility) instead of their `_v2`/`V` forms.
@@ -980,8 +1007,8 @@ definition; a threshold needs load measurements)*.
   `LIBRARY_NOT_FOUND`, `NOT_FOUND`: `NotPresent`; `NO_PERMISSION`: `NeedsElevation`; any other code: `Transient`).
 - Implemented (CP.1): crate `perfy-gpu-nvidia` (agent only, DEC-123); the agent's `nvidia` source has the ADLX
   source's lifecycle (refusal or absence retried every 10 minutes, a failed read or a changed device count reopens
-  after 5 s, module audit every 10 minutes, a resume reopens); after a foreign-module refusal whose module came with NVML
-  (absent before the process's first NVML load attempt, so a module an earlier session left behind still counts,
+  after 5 s, module audit every 10 minutes, a resume reopens); after a foreign-module refusal whose module came with
+  NVML (absent before the process's first NVML load attempt, so a module an earlier session left behind still counts,
   R26c-F03, T5-F05; when the listing before that first attempt fails, the open is refused as `Transient` before
   NVML is loaded and retried, N1r2b-I03)
   and stays loaded once NVML is unloaded, NVML is not opened again while it stays; the
@@ -997,16 +1024,18 @@ definition; a threshold needs load measurements)*.
   own, "<vendor>: DisabledByConfig: " without a detail, so that the window shows it off rather than Ok (item 339,
   BC-3030): with a running vendor the status is `Degraded` to carry it, with the off vendor's reason only when no
   other vendor has a part; with vendors that do not run, it follows their parts in `Unavailable`; with every vendor
-  off it stays `Disabled`. The module audits are process-wide: every vendor's audit accepts the files any vendor verified
-  and loaded, and modules directly in the driver-store folder of such a file (§9 step 7, R26-F01, R26-F02). `[vendors] adlx` (`Configure.gpu`) switches both vendors until
-  `Configure` gains a switch of its own. The collector's `nvml` provider writes the series and follows the `adlx`
-  provider's verdicts; the judge uses the NVML die temperature of an NVIDIA GPU (§5.6). Tests: a first-party fake
-  `nvml.dll` (`perfy-gpu-nvidia/examples/fake_nvml`, a current and an older driver) with scripted values,
-  NOT_SUPPORTED per field, missing `_v2` symbols and initialisation failures, loaded in test builds only
-  (`vendor::load_test_dll`, feature `test-dll`); the production loader refuses it. `perfy-agent --probe-nvml <file>`
-  writes one redacted JSON report (every field of every GPU with its call duration, the loader's verdict, the
-  resolved symbols, the process modules after `nvmlInit_v2` or at a module-audit refusal, by folder and name) for
-  the first run on real hardware. Status: untested on NVIDIA hardware ([compatibility.md](compatibility.md) §7).
+  off it stays `Disabled`. The module audits are process-wide: every vendor's audit accepts the files any vendor
+  verified and loaded, and modules directly in the driver-store folder of such a file (§9 step 7, R26-F01, R26-F02).
+  `[vendors] adlx` (`Configure.gpu`) switches both vendors until `Configure` gains a switch of its own. The collector's
+  `nvml` provider writes the series and follows the `adlx` provider's verdicts; the judge uses the NVML die temperature
+  of an NVIDIA GPU (§5.6). Tests: a first-party fake `nvml.dll` (`perfy-gpu-nvidia/examples/fake_nvml`, a current and an
+  older driver) with scripted values, NOT_SUPPORTED per field, missing `_v2` symbols and initialisation failures, loaded
+  in test builds only (`vendor::load_test_dll`, feature `test-dll`); the production loader refuses it.
+  `perfy-agent --probe-nvml <file>` writes one redacted JSON report (every field of every GPU with its call duration,
+  the loader's verdict, the resolved symbols, the process modules after `nvmlInit_v2` or at a module-audit refusal, by
+  folder and name). Status: the probe read a Tesla T4 on 2026-11-09 (every field but the fan, which a passive card does
+  not have); the stored `nvml` series have not been checked against another tool on NVIDIA hardware, and the window
+  marks them unchecked (`support::NVIDIA_READINGS_CHECKED`; [compatibility.md](compatibility.md) §7).
 - The window's view of the runtime (HR-5, `perfy::ui::local::nvml_runtime`): Components' "Vendor runtimes
   and drivers" lines and the hardware report (`perfy report --hardware`) show the file version of System32
   `nvml.dll`, opened under the agent loader's link rule and folder-rights check and its version resource read,
@@ -1021,14 +1050,14 @@ definition; a threshold needs load measurements)*.
 
 - PDH `PhysicalDisk(*)`: instances `N X:` (`0 D:`, `1 C:`, `_Total`), N = disk number. Counters: `% Idle Time`,
   `Avg. Disk sec/Read`, `Avg. Disk sec/Write`, `Current Disk Queue Length`, `Disk Read Bytes/sec`,
-  `Disk Write Bytes/sec`, `Disk Reads/sec`, `Disk Writes/sec` *(list fixed at M2b)*; busy = 100 − `% Idle Time` on
+  `Disk Write Bytes/sec`, `Disk Reads/sec`, `Disk Writes/sec`; busy = 100 − `% Idle Time` on
   disks with a seek penalty (see the busy rule below for the others).
 - Mapping disk number to device through a zero-access handle on `\\.\PhysicalDriveN`: `IOCTL_STORAGE_GET_DEVICE_NUMBER`
   (0x2D1080), `IOCTL_STORAGE_QUERY_PROPERTY` (0x2D1400) with StorageDeviceProperty (0), StorageAdapterProperty (1) and
   StorageDeviceSeekPenaltyProperty (7); volumes through `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS` (0x560000). Entity
   `disk/<model>/<serial>`; PDH disk numbers are remapped whenever the instance set changes. Serial numbers are read at
   runtime and never committed.
-- Equivalent source: `IOCTL_DISK_PERFORMANCE` deltas (1-2 µs per disk, unprivileged).
+- Equivalent source, not used: `IOCTL_DISK_PERFORMANCE` deltas (1-2 µs per disk, unprivileged).
 - Implementation (M2b.2, `perfy_collect::providers::disk::factory`, source `pdh`): per disk `disk.busy` (ratio, 0.001,
   busy rule below), `disk.{read,write}.bytes` (B/s, 1 KiB/s), `disk.{read,write}.ops` (1/s, 0.1),
   `disk.{read,write}.latency` (s, 1 µs; invalid when no operation completed) and `disk.queue` (count, 1). Model =
@@ -1059,16 +1088,17 @@ definition; a threshold needs load measurements)*.
 
 - Zero-access handles: these IOCTLs do not depend on the device DACL, so no privilege is needed (measured).
 - NVMe:
-  - StorageDeviceTemperatureProperty (52) and the adapter variant (51): 3 sensors, warning 84 °C, critical 88 °C;
+  - StorageDeviceTemperatureProperty (52) and the adapter variant (51): 3 sensors, warning 84 °C, critical 88 °C on
+    the development PC's drive; read by `perfy-probe` only, the provider takes the temperature from the health log;
   - SMART / Health log 0x02 through StorageDeviceProtocolSpecificProperty (50) or the adapter variant (49), ProtocolType
     3 (NVMe), DataType 2 (log page), value 2, length 512: critical warning, composite temperature (K), available spare
     and threshold, percentage used, data units read and written, power-on hours, power cycles, unsafe shutdowns, media
     errors, Thermal Management Temperature 1/2 transition counts and total times, warning and critical composite
     temperature times;
-  - StorageDeviceEnduranceProperty (62);
+  - StorageDeviceEnduranceProperty (62) is not read;
   - cost 0.65 ms (temperature), 0.34 ms (log) (measured); cadence 30 s.
 - SATA HDD:
-  - StorageDeviceTemperatureProperty (warning 60 °C);
+  - StorageDeviceTemperatureProperty (warning 60 °C), read by `perfy-probe` only;
   - ATA Device Statistics log 0x04 through the protocol-specific query (ATA = 2, log page = 2): page 0 (the list of
     supported pages) first, then page 1 (power-on hours, resets, sectors written and read), page 5 (current and
     highest temperature) and page 7 (Solid State Device Statistics: the Percentage Used Endurance Indicator, a SATA
@@ -1077,19 +1107,19 @@ definition; a threshold needs load measurements)*.
   - `IOCTL_STORAGE_PREDICT_FAILURE` (0x2D1100, FILE_ANY_ACCESS): PredictFailure plus SMART READ DATA attributes 5
     (reallocated), 9 (power-on hours), 12 (power cycles), 194 (temperature), 197 (pending), 198 (uncorrectable), 199
     (UDMA CRC errors: a nonzero count on the development HDD; advice alerts only on an increase);
-  - cost 22.1 ms (temperature) and 77.4 ms (SMART): blocking device commands, so they run on the slow lane; temperature
-    every 60 s *(research proposal)*, SMART every 10-60 min; skipped when `GetDevicePowerState` reports the disk off.
-    Whether these queries wake a spun-down disk is *(unverified)*.
+  - cost 22.1 ms (temperature) and 77.4 ms (SMART): blocking device commands, so they run on the slow lane, every
+    10 min; skipped when `GetDevicePowerState` reports the disk off. Whether these queries wake a spun-down disk is
+    *(unverified)*.
 - Not available unprivileged: `SMART_GET_VERSION` / `SMART_RCV_DRIVE_DATA`, ATA and SCSI pass-through,
   `MSFT_StorageReliabilityCounter`, `MSStorageDriver_FailurePredictStatus`, the SATA adapter temperature (error 1117),
   the UnsafeShutdownCount property (61).
 - Implementation (M2b.9, `perfy_collect::providers::disk_health`): two slow-lane providers on the entity of the PDH
   disk provider (`disk/<model>/<serial>`, disk numbers re-resolved at every sample), using only the existing read-only
   control codes (`IOCTL_STORAGE_QUERY_PROPERTY`, `IOCTL_STORAGE_PREDICT_FAILURE`):
-  - source `nvme`, every 30 s (group 2), health log 0x02: `disk.temp` (composite, K − 273, the convention of nvme-cli and smartctl *(unverified)*, BC-315), `disk.wear`
-    (percentage used), `disk.spare`, `disk.critical_warning` (state), `disk.media_errors` and
-    `disk.unsafe_shutdowns` (lifetime counts, gauges), `disk.written` (bytes per tick from the data units, delta) and
-    `disk.throttle.time` (TMT1 + TMT2 seconds per tick, delta of 32-bit counters);
+  - source `nvme`, every 30 s (group 2), health log 0x02: `disk.temp` (composite, K − 273, the convention of nvme-cli
+    and smartctl *(unverified)*, BC-315), `disk.wear` (percentage used), `disk.spare`, `disk.critical_warning` (state),
+    `disk.media_errors` and `disk.unsafe_shutdowns` (lifetime counts, gauges), `disk.written` (bytes per tick from the
+    data units, delta) and `disk.throttle.time` (TMT1 + TMT2 seconds per tick, delta of 32-bit counters);
   - source `ata`, every 10 min (group 6), on SATA and ATA buses: `disk.temp` (statistics page 5, else the low byte of
     SMART 194), `disk.reallocated` (SMART 5), `disk.pending` (197), `disk.uncorrectable` (198) and
     `disk.crc_errors` (199), raw values as gauges, and `disk.wear` (statistics page 7's Percentage Used Endurance
@@ -1111,15 +1141,15 @@ definition; a threshold needs load measurements)*.
     had a budget of its own and a call could reach 80 s. A read still out at its deadline is asked to be
     given up (`perfy_win::device::cancel_synchronous_io`, `CancelSynchronousIo`, on a thread of its own,
     `perfy-disk-cancel`, one request at a time per read) and, when it has not returned 250 ms later, left to its
-    thread: the disk's series are source errors, the other disks are read, and no other read of that disk is started until the one that is out returns (it is asked again to give up at each tick),
-    also when the disk leaves the enumeration and comes back meanwhile: its slot is kept aside with the read until
-    that returns (BC-2201; before, each removal and return of a hung disk left one more blocked thread). The
-    request can block as long as the read does: measured on 2026-12-29 on a synchronous read of a named pipe, only
-    for requests made as the read starts (18 of 8,341 runs, and none of 3,532 with the first request at least
-    20 ms later); not seen, nor excluded, on a disk. Until both have returned, the disk is not read again. So a
-    drive that does not answer its health read holds at most two threads, not the lane, and at most 32 reads are
-    out at once per provider: 64 threads in all, one per disk number probed. A read that panics is an error of its
-    disk.
+    thread: the disk's series are source errors, the other disks are read, and no other read of that disk is started
+    until the one that is out returns (it is asked again to give up at each tick), also when the disk leaves the
+    enumeration and comes back meanwhile: its slot is kept aside with the read until that returns (BC-2201; before, each
+    removal and return of a hung disk left one more blocked thread). The request can block as long as the read does:
+    measured on 2026-12-29 on a synchronous read of a named pipe, only for requests made as the read starts (18 of 8,341
+    runs, and none of 3,532 with the first request at least 20 ms later); not seen, nor excluded, on a disk. Until both
+    have returned, the disk is not read again. So a drive that does not answer its health read holds at most two
+    threads, not the lane, and at most 32 reads are out at once per provider: 64 threads in all, one per disk number
+    probed. A read that panics is an error of its disk.
     The enumeration of the disks (an open and a descriptor query per disk number) has no deadline *(open)*;
   - a series is described per drive, from what one read of the drive offered when it was found (BC-2870): an ATA
     drive whose SMART data lacks an attribute, or that gives no temperature in statistics page 5 or SMART 194, and an
@@ -1188,17 +1218,18 @@ definition; a threshold needs load measurements)*.
 
 ## 7. Network
 
-- Discovery: `GetIfTable2` at start and on `NotifyIpInterfaceChange`; only HardwareInterface rows are kept.
+- Discovery: `GetIfTable2` at start, on a device change and every 5 ticks; only HardwareInterface rows are kept.
 - Per tick: `GetIfEntry2` per interface (about 25 µs; `MIB_IF_ROW2`): in and out octets, errors, discards, receive and
   transmit link speed (the Wi-Fi PHY rate changes constantly). 64-bit deltas.
 - Identity: `net/<InterfaceGuid>`; never ifIndex or PDH `Network Interface` instance names (description-based,
   escaped, with `_2` … `_5` suffixes; that set also costs 1.15 ms for 7 counters and its `Output Queue Length` is
   always 0).
-- TCP retransmitted segments, system-wide *(source API fixed at M2b)*.
-- WLAN (`WlanQueryInterface`): only the `wlan_intf_opcode_rssi`, `wlan_intf_opcode_channel_number` and
-  `wlan_intf_opcode_interface_state` opcodes, which are not location-gated. Never `current_connection`, scans, BSS lists
-  or `WLAN_NOTIFICATION_SOURCE_MSM` notifications (they need the wiFiControl capability). The Wi-Fi provider moves to
-  the agent if Session 0 fails at M0b.
+- TCP retransmitted segments, system-wide: not implemented. `net.tcp.retransmits` is in the catalogue as planned; only
+  `perfy-probe` calls `GetTcpStatisticsEx2`.
+- WLAN (`WlanQueryInterface`): only the `wlan_intf_opcode_rssi` and `wlan_intf_opcode_interface_state` opcodes (and
+  `wlan_intf_opcode_channel_number` in `perfy-probe`), which are not location-gated. Never `current_connection`,
+  scans, BSS lists or `WLAN_NOTIFICATION_SOURCE_MSM` notifications (they need the wiFiControl capability). The calls
+  answer in session 0 as the service account (M0b).
 - Not in v1: per-process network data (ETW Microsoft-Windows-Kernel-Network, keywords IPv4 0x10 and IPv6 0x20;
   backlog B2).
 - Implementation (M2b.3, `perfy_collect::providers::net`): `factory` (source `iphlp`) describes hardware interfaces that
@@ -1210,12 +1241,12 @@ definition; a threshold needs load measurements)*.
   new LUID is followed. With nothing described the source is reported absent (`Unavailable{NotPresent}`, "no connected
   hardware network interface") on every tick and the provider keeps running, never Ok without series. A described
   interface that goes down writes invalid samples without a flag, never zeros. It writes per interface `net.rx` and
-  `net.tx` (B/s, 1 KiB/s; octet deltas over the tick's QPC interval), `net.{rx,tx}.{errors,discards}` (count per tick, Delta, 64-bit counters) and `net.link.{rx,tx}` (B/s,
-  125 B/s = 1 kbit/s; 0 and `u64::MAX` are "unknown"). A first read, a resume or a failed read gives RESET; a counter
-  decrease is a reset of that series (BC-05). `wlan_factory` (source `wlan`) writes `net.wifi.rssi` (dBm, 1) for the
-  connected WLAN interfaces (rebuilt on `DeviceChange` and reconciled with `WlanEnumInterfaces` every 5 ticks, as
-  above; absent with "no connected WLAN interface" when none is described); other states are invalid without a
-  flag. Rates are stored in B/s; the UI shows bit/s. TCP retransmits are not implemented yet.
+  `net.tx` (B/s, 1 KiB/s; octet deltas over the tick's QPC interval), `net.{rx,tx}.{errors,discards}` (count per tick,
+  Delta, 64-bit counters) and `net.link.{rx,tx}` (B/s, 125 B/s = 1 kbit/s; 0 and `u64::MAX` are "unknown"). A first
+  read, a resume or a failed read gives RESET; a counter decrease is a reset of that series (BC-05). `wlan_factory`
+  (source `wlan`) writes `net.wifi.rssi` (dBm, 1) for the connected WLAN interfaces (rebuilt on `DeviceChange` and
+  reconciled with `WlanEnumInterfaces` every 5 ticks, as above; absent with "no connected WLAN interface" when none is
+  described); other states are invalid without a flag. Rates are stored in B/s; the UI shows bit/s.
 - Kind (item 419, `providers::net::kind`, written by the inventory as `net.<i>.kind`, §12): from the row's `Type` (the
   IANA `ifType`) and `PhysicalMediumType` (Microsoft Learn, "MIB_IF_ROW2 structure (netioapi.h)", read 2026-11-23):
   `wifi` for an IEEE 802.11 interface (71) or a wireless LAN medium (1, 9), decided first since a wireless LAN
@@ -1243,8 +1274,8 @@ definition; a threshold needs load measurements)*.
     session of that name, so a session left by a crash is reclaimed; AMD Software's own PresentMon runs as
     `RSXTraceSession` and is never touched;
   - `--output_stdout`;
-  - never `--restart_as_admin`;
-  - the GPU research also uses `--v2_metrics` and `--qpc_time` *(final argument list fixed at M8)*.
+  - `--qpc_time`, so that rows carry the QPC time;
+  - never `--restart_as_admin`; `--v2_metrics` is not used.
 - Output rows are joined to the collector's (PID, CreateTime) snapshot; PresentMon's process names are ignored. Rows
   with the wrong column count or non-numeric fields are dropped and counted. PresentMon filters by PID only, so the
   capture binds its target to (PID, CreateTime) and the agent's session (SG4-F02, `frametiming::check`): a fresh
@@ -1254,8 +1285,8 @@ definition; a threshold needs load measurements)*.
   the watched PID with the QPC time read before the call, or the check's own when there is none since the previous
   handover (rows read after that time wait for the next handover; one snapshot per tick instead of two,
   docs/dev/overhead.md §5); rows read before a snapshot that no longer holds the key are dropped and counted
-  (`frame.capture.rejected`), the child is stopped, and the key is never started again. The sink drops the debounced target at once when the second's
-  rows show its PID with another CreateTime.
+  (`frame.capture.rejected`), the child is stopped, and the key is never started again. The sink drops the debounced
+  target at once when the second's rows show its PID with another CreateTime.
 - Parser (M8.3, `perfy_collect::frametiming::csv`): PresentMon (2.5.1 and 2.6.0, the same `Console.cpp`) writes its
   standard output as UTF-16LE with a byte-order mark when it is a file (captured) and as single bytes when it is a
   pipe, as the collector's is (measured 2026-11-19 with `--help`, whose standard error goes through the same code);
@@ -1269,18 +1300,20 @@ definition; a threshold needs load measurements)*.
   of CPU busy, CPU wait, GPU busy, display latency (CPU busy + time from Present() to display) and input-to-photon
   latency, fps = frames / summed intervals (at most 10 000, SG4-F24), dropped = frames never displayed, and the most
   frequent present mode and sync interval. Campaign: 10^5 cases per commit, 10^6 in the `slow` tier (68 s here).
-- Per-frame metrics (ms): frame time, CPUBusy, CPUWait, GPULatency, GPUTime, GPUBusy, GPUWait, VideoBusy, display
-  latency, AnimationError. GPUBusy is the time during which at least one GPU engine executes work from the target
-  process. With HAGS on (§5.1) GPU busy is about 0.5 ms too large when GPU-bound. Whether AMD AFMF frames are visible is
-  *(unverified)*. Per-second reduction and the CAPPED rules: [analytics.md](analytics.md) §7.2.
-- ETW allows up to 8 sessions per manifest-based provider; `RSXTraceSession` already uses one. A member of
-  Performance Log Users can stop `Perfy_PM` (denial of service only); DD2 (M8) decides whether the reader may be one.
-- VR: PresentMon sees DXGI presents, not compositor or headset submission; VR frame data is the M8 spike (B6).
+- Perfy reads the 12 columns above; PresentMon's other metrics (GPULatency, GPUTime, GPUWait, VideoBusy,
+  AnimationError) are not read. GPUBusy is the time during which at least one GPU engine executes work from the
+  target process. With HAGS on (§5.1) GPU busy is about 0.5 ms too large when GPU-bound. Whether AMD AFMF frames are
+  visible is *(unverified)*. Per-second reduction and the CAPPED rules: [analytics.md](analytics.md) §7.2.
+- ETW allows up to 8 sessions per manifest-based provider; `RSXTraceSession` already uses one. Code running as a
+  member of Performance Log Users can stop `Perfy_PM` (denial of service only); a staged step removes the reader's
+  account from that group (DD2, DEC-96).
+- VR: PresentMon sees DXGI presents, not compositor or headset submission; no VR frame data is read (the M8 spike,
+  B6, is open).
 - Supervisor (M8.4, `perfy_collect::frametiming`): `child` starts the verified executable (`PinnedLauncher`: `<install
-  folder>\PresentMon-2.6.0-x64.exe` (`pin::FILE_NAME`) through `vendor::verify_pinned` and `VerifiedFile::while_held`; `HeldFile::while_held` is private, so only a file
-  that passed steps 1 to 5 can be started, R26c-F01; `child::spawn` takes a `VerifiedFile`, not a path, and the
-  tests' unverified start `child::spawn_unverified_for_tests` is refused in release builds and called only from test
-  files, R2-F04) with the fixed
+  folder>\PresentMon-2.6.0-x64.exe` (`pin::FILE_NAME`) through `vendor::verify_pinned` and `VerifiedFile::while_held`;
+  `HeldFile::while_held` is private, so only a file that passed steps 1 to 5 can be started, R26c-F01; `child::spawn`
+  takes a `VerifiedFile`, not a path, and the tests' unverified start `child::spawn_unverified_for_tests` is refused in
+  release builds and called only from test files, R2-F04) with the fixed
   arguments `--process_id <pid> --output_stdout --session_name <name> --stop_existing_session --qpc_time`, in its job
   with the mitigation words (security-architecture.md §5); session names are only `Perfy_PM`, `Perfy_PM_<pid>` or
   `perfy-test-...` (SG4-04; `perfy_win::etw::session_allowed`, which `etw::stop_session` applies itself and
@@ -1313,15 +1346,15 @@ definition; a threshold needs load measurements)*.
   window is the foreground and the target keeps presenting (GAME-FOCUS, analytics.md §4), unless the app map maps
   it away; it stops 5 s after the last second it was held, at once when the check finds it gone (checked every
   second while the child runs, also without frames), its PID reused, or the session check fails (the reporting
-  agent is of another session, or the target's row is outside the agent's session; R17-F02). The stop is logged with the reasons of
-  those seconds and their counts (no foreground, another foreground, the session check, a map, another candidate;
-  BC-295); `[vendors] presentmon = "off"`
+  agent is of another session, or the target's row is outside the agent's session; R17-F02). The stop is logged with the
+  reasons of those seconds and their counts (no foreground, another foreground, the session check, a map, another
+  candidate; BC-295); `[vendors] presentmon = "off"`
   names no target, at start and from the second after a reload that sets it (SG4-F13; the console host's explicit
   `--frame-target` does not read it). The foreground
-  comes from the active session's agent (M8.11, M8.18): the agent reports the foreground process's PID, CreateTime and image name (no
-  path, DEC-80); the collector takes the row of that (PID, CreateTime) among the second's process rows and refuses
-  the report when the row's image name differs (counted, logged with image names only), when the row is not in
-  the agent's own session (the session of its pipe client), is in session 0, or is a system process of the session
+  comes from the active session's agent (M8.11, M8.18): the agent reports the foreground process's PID, CreateTime and
+  image name (no path, DEC-80); the collector takes the row of that (PID, CreateTime) among the second's process rows
+  and refuses the report when the row's image name differs (counted, logged with image names only), when the row is not
+  in the agent's own session (the session of its pipe client), is in session 0, or is a system process of the session
   (`dwm.exe`, `csrss.exe`, `winlogon.exe`, `fontdrvhost.exe`, `LogonUI.exe`, `consent.exe`; M8.19; each process row
   carries its session from the class-5 snapshot, not stored, trace format version 5); the sink checks the session
   again on the target candidate before handing it to the capture (TM-81); a withheld candidate is counted and
@@ -1332,9 +1365,11 @@ definition; a threshold needs load measurements)*.
   stored
   (`Online::annotate`; stored since M8.13), so the classifier and the target rule read the stored foreground
   (offline = online). The rule names a target without user configuration for a foreground process using the 3D
-  engine at least 30 % that is not a browser or media player (per-process GPU use, M8.12); the agent's Game Mode
+  engine of a discrete GPU at least 30 % that is not a browser or media player (per-process GPU use, M8.12) nor in
+  the process tree of a rendering program (DEC-172); the agent's Game Mode
   value is the per-user setting, not Game Mode being active (DEC-100 item 8), so it names no target (removed from the
-  rule at SG4-F04, DEC-106 D2). The console host captures only a fixed process (`--frame-target <pid>`, session `Perfy_PM_<pid>`) with the same installed, verified file.
+  rule at SG4-F04, DEC-106 D2). The console host captures only a fixed process (`--frame-target <pid>`, session
+  `Perfy_PM_<pid>`) with the same installed, verified file.
 - Measured non-elevated (M8.4, M8.9, `hw_presentmon_*`, a token in Performance Log Users):
   PresentMon 2.5.1 under the production job and mitigations captures a WPF test window (D3D9, "Composed: Copy with
   GPU GDI") at 60.0 fps with no dropped row; its CPU over a capture of 12 to 15 s, start included, is 0.31 % to
@@ -1359,8 +1394,10 @@ definition; a threshold needs load measurements)*.
   skipped; in one of two runs another `powershell.exe` had more CPU time in some seconds, so resolving the image
   name alone (what the agent reported before M8.18) would have named that instance there; since M8.18 the test
   checks that the agent's report (PID, CreateTime, image name) names the window's row in every second.
-- Tests: parser on captured output; elevated run against a test app presenting frames with vsync off; after killing
-  the child, capture resumes; budget measured at 60 Hz.
+- Tests: the parser on captured output and against a reference parser (`tests/presentmon_csv.rs`); the supervisor
+  against a fake PresentMon (`tests/frametiming_child.rs`); the real PresentMon, non-elevated, on a test window at
+  60 Hz with its budget and the reclaimed session (`tests/presentmon_hw.rs`, `hw` tier); the installed service in
+  the staged `frame-timing-evidence` step.
 
 ## 9. Vendor code loading
 
@@ -1386,16 +1423,17 @@ Platform.dll):
    `WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4` (no network retrieval), state
    action VERIFY then CLOSE; the leaf signer subject is checked through `WTHelperProvDataFromStateData`: ADLX and ADL =
    Microsoft Windows Hardware Compatibility Publisher (catalog), NVML = NVIDIA Corporation (embedded), Ryzen Master SDK
-   = Advanced Micro Devices, PawnIOLib = namazso, PresentMon = Intel. An unsigned vendor file is accepted only by hash, with a written acceptance.
-6. While the handle is held: `LoadLibraryExW(path, LOAD_LIBRARY_SEARCH_SYSTEM32)` (imports never resolve from the vendor folder; SG1-F04),
-   or `CreateProcessW(lpApplicationName = path)` with `PATH=%SystemRoot%\System32;%SystemRoot%`, the install folder as
-   working folder and a handle list; then the handle is closed.
+   = Advanced Micro Devices, PawnIOLib = namazso, PresentMon = Intel. An unsigned vendor file is accepted only by hash,
+   with a written acceptance.
+6. While the handle is held: `LoadLibraryExW(path, LOAD_LIBRARY_SEARCH_SYSTEM32)` (imports never resolve from the vendor
+   folder; SG1-F04), or `CreateProcessW(lpApplicationName = path)` with `PATH=%SystemRoot%\System32;%SystemRoot%`, the
+   install folder as working folder and a handle list; then the handle is closed.
 7. After loading, `GetModuleFileNameW` equals the verified path, and an `EnumProcessModules` audit finds nothing
-   outside System32, WinSxS, the install folder and the verified vendor files (exact paths; `vendor::audit_modules`); otherwise fail closed and write an
-   event. The verified files are those the caller names plus every file this process verified and still holds
-   loaded, whoever loaded it (R26-F01: the agent's AMD and NVIDIA sources share one process), and modules lying
-   directly in the driver-store folder of such a file (a folder of one of its other names, enumerated and checked
-   admin-only at verification under the driver-store link rule; no other driver-store folder, R26-F02).
+   outside System32, WinSxS, the install folder and the verified vendor files (exact paths; `vendor::audit_modules`);
+   otherwise fail closed and write an event. The verified files are those the caller names plus every file this process
+   verified and still holds loaded, whoever loaded it (R26-F01: the agent's AMD and NVIDIA sources share one process),
+   and modules lying directly in the driver-store folder of such a file (a folder of one of its other names, enumerated
+   and checked admin-only at verification under the driver-store link rule; no other driver-store folder, R26-F02).
 
 Rules:
 
@@ -1407,8 +1445,7 @@ Rules:
   and version, without a pinned hash (ADV-06). The driver installs each as a hard link to its driver-store copy (2
   names), which step 2 refuses; `vendor::Links::DriverStore` (M0b.6, for the SG3a decision) accepts other names only
   under `System32\DriverStore\FileRepository` and checks their folders in step 3.
-  Test (M4): the catalog-signed DLL is accepted; an unsigned copy, a wrong
-  version or a user-writable folder is refused.
+  The tests accept the catalog-signed DLL and refuse an unsigned copy, a wrong version and a user-writable folder.
 - Failure reasons: `SignatureInvalid`, `HashNotAllowListed`, `VersionNotAllowListed`, `UnsafeDirectoryAcl`,
   `VendorRuntimeMissing` (§16).
 - Tests: M0b.3 unit tests for reparse points, hard links, ancestor ACLs and share modes; V9 planted DLL, reparse point,
@@ -1417,12 +1454,12 @@ Rules:
 
 ## 10. Board, fans and DIMMs: PawnIO (broker helper `pawnio`, M9)
 
-- Prerequisite: the user installs PawnIO 2.2.0 before M9, without the "expose the device to non-administrators" option
-  (by default only administrators can open the device). PawnIO under HVCI is not verified (R10): M9
-  starts with a capability check.
+- Prerequisite: the user installs PawnIO 2.2.0, without the "expose the device to non-administrators" option (by
+  default only administrators can open the device); without it the `pawnio` source is Unavailable and everything else
+  keeps working. PawnIO under HVCI is not verified (R10).
 - Licences: driver GPL-2.0-or-later with an exception for programs that use only its IOCTL interface or LGPL code;
   PawnIOLib LGPL-2.1-or-later, loaded at runtime; modules LGPL-2.1. The signed driver runs only modules signed by the
-  PawnIO author, so Perfy ships the official signed modules (0.2.11 at research time) unmodified, as separate files,
+  PawnIO author, so Perfy ships the official signed modules (release 0.2.11) unmodified, as separate files,
   with the LGPL text and a source link (`xtask licence` enforces it). Perfy never ships modified or new modules.
 - PawnIOLib exports: `pawnio_version`, `pawnio_open`, `pawnio_load(handle, blob, size)`,
   `pawnio_execute(handle, ioctl_name, in, in_count, out, out_count, returned)`, `pawnio_close` (HRESULT variants). One
@@ -1431,34 +1468,36 @@ Rules:
 - Modules used:
   - **LpcIO** (Super I/O; mutex `Global\Access_ISABUS.HTP.Method`): Nuvoton NCT6687D-R with MSI firmware (chip ID
     0xD5, revision 0x92; LibreHardwareMonitor layout "NCT6687DR" for MSI B840/B850/B860/X870/Z890 boards).
-    Configuration port 0x2E or 0x4E *(which one: M9)*. Monitor registers through the I/O base: page register
+    Configuration port 0x2E, else 0x4E. Monitor registers through the I/O base: page register
     base+4, index base+5, data base+6. Register map, names and factors: §10.1.
     The detection reads the chip ID word at slot 0x2E, and at slot 0x4E when 0x2E held no NCT6687; since item 429
     (HRS-5) the broker writes both words as one Information event of its own id (4), `pawnio: Super I/O chip IDs
     0x2E=<v> 0x4E=<v>`, at a detection (a helper start, a `Resume`, a detection after a refused image or after an
-    abandoned bus mutex; never once per cycle) that reads other words than the last line written, whatever chip answered, so that supporting another board starts from its chip ID: `<v>` is `0x` and
-    four upper-case hex digits (`0xD592` for the NCT6687D-R above, `0xD802` for another chip), `none` when no chip
-    answered the entry key (0xFFFF or 0x0000), `-` for a slot not probed (0x4E after an NCT6687 at 0x2E). The text
-    has at most 42 characters (50 with `pawnio: `) and no other fact. It adds no hardware access: the words are those the detection
-    already read, the calls and their order are unchanged (the keys, the index writes and the reads of §7 of the
-    security architecture), and 0x4E is not probed when 0x2E held an NCT6687. The helper carries the text to the
-    broker in a `Running` status after its start's (when the supervisor's status bucket is full again, 1 s later; a `Resume`
-    that comes sooner detects up to 1 s later, with the same calls), which the supervisor writes as the event, within a budget of 30 an hour that is silent when used up, and does not publish; a `Resume` before the line was sent replaces it; the wire is unchanged.
-    A start with nothing to read (no NCT6687 and no other device, as on an Intel PC whose board has another chip) sends
+    abandoned bus mutex; never once per cycle) that reads other words than the last line written, whatever chip
+    answered, so that supporting another board starts from its chip ID: `<v>` is `0x` and four upper-case hex digits
+    (`0xD592` for the NCT6687D-R above, `0xD802` for another chip), `none` when no chip answered the entry key (0xFFFF
+    or 0x0000), `-` for a slot not probed (0x4E after an NCT6687 at 0x2E). The text has at most 42 characters (50 with
+    `pawnio: `) and no other fact. It adds no hardware access: the words are those the detection already read, the calls
+    and their order are unchanged (the keys, the index writes and the reads of §7 of the security architecture), and
+    0x4E is not probed when 0x2E held an NCT6687. The helper carries the text to the broker in a `Running` status after
+    its start's (when the supervisor's status bucket is full again, 1 s later; a `Resume` that comes sooner detects up
+    to 1 s later, with the same calls), which the supervisor writes as the event, within a budget of 30 an hour that is
+    silent when used up, and does not publish; a `Resume` before the line was sent replaces it; the wire is unchanged. A
+    start with nothing to read (no NCT6687 and no other device, as on an Intel PC whose board has another chip) sends
     the line as a `Starting` status before its `Unavailable` (`NotSupported`), and the supervisor writes it the same
     way, so the hardware report names that chip (review R476a, R476-A1).
   - **AMDFamily17** (families 17h-1Ah, `AuthenticAMD` only, so not Hygon, and not loaded on another family, N4-BRK-02;
     mutex `Global\Access_PCI` for SMN):
-    `read_smn` for Tctl and per-CCD temperatures (the Ryzen Master SDK has no per-CCD temperature); `read_msr` is limited to an allow-list that includes the AMD
-    energy counters 0xC0010299, 0xC001029A and 0xC001029B (32-bit, wraps after about 65 kJ). `write_msr` is never used.
+    `ioctl_read_smn` for Tctl and per-CCD temperatures (the Ryzen Master SDK has no per-CCD temperature). The
+    module's MSR functions (`ioctl_read_msr`, `ioctl_write_msr`) are never called: the CPU's energy counters come from
+    EMI (§3.3).
   - **SmbusPIIX4** (mutex `Global\Access_SMBUS.HTP.Method`; `AuthenticAMD` only: on another vendor the module is
     not loaded and the mutex is never waited for, N3B-F03; Intel DIMMs are CP.4, SmbusI801): AMD SMBus controller
     PCI 1022:790B revision 0x71 (0x51 or
-    later is required for memory-mapped access). DDR5 SPD5118 hubs at 0x50-0x57 (DIMMA2 / DIMMB2 probably 0x51 / 0x53
-    *(unverified)*); device ID MR0:MR1 = 0x51 0x18; temperature MR49:MR50 (0x31): °C = sign_extend(reg >> 2, 11 bits) ×
+    later is required for memory-mapped access). DDR5 SPD5118 hubs at 0x50-0x57 (0x51 and 0x53 on this machine,
+    2026-10-10); device ID MR0:MR1 = 0x51 0x18; temperature MR49:MR50 (0x31): °C = sign_extend(reg >> 2, 11 bits) ×
     0.25; MR26 bit 0 disables the sensor; MR11 selects one of 8 pages of 128 bytes of stored SPD data. Temperatures
-    every 2-5 s; the stored SPD data (EXPO profile) is not read in v1, since it needs MR11 writes (DEC-105 Q3). Whether BIOS 1.A50 allows runtime SPD-hub
-    access is *(unverified)*.
+    every 5 s; the stored SPD data (EXPO profile) is not read in v1, since it needs MR11 writes (DEC-105 Q3).
   - **IntelMSR** (`GenuineIntel` only; no mutex, cpu-support.md §4.2; not pinned yet, so the helper never loads it
     and its lane stays absent, `msr=none` on the devices line): `ioctl_read_msr` of seven MSRs (0x198 VID, 0x19C core
     thermal status, 0x1A2 temperature target, 0x1B1 package thermal status, 0x606 power units, 0x610 package power
@@ -1496,13 +1535,15 @@ Rules:
     the handles open. Waits are bounded, so a user holding a mutex only causes `Contended`.
   - No SPD5118 page register write in v1 (DEC-105 Q3).
   - Injected mutex names are allowed only with a fake bus in tests, never on real hardware.
-- Exposure check: at start and in `doctor`, the non-admin collector tries to open the PawnIO device. Success gives the
-  warning `PawnIoExposedToNonAdmins` and blocks SG5 until PawnIO is reinstalled without that option.
-- Hardware safety: no hardware writes beyond the register selections that reading needs (DEC-105 Q3); no SMU commands; no fan control; Perfy never
-  installs drivers. The port writes that select Super I/O index and page registers for reading are to be stated
-  explicitly at SG5. Contention with board vendor utilities, AMD Software and HWiNFO (R6) is handled by the mutexes, timeouts and
-  reads at ≤ 1 Hz.
-- Implemented (M9.1-M9.10, not run elevated yet; security-architecture.md §6.1): the helper detects the NCT6687D
+- Exposure check: the non-admin collector at its start, `doctor` and the window (Sensors & coverage) try to open the
+  PawnIO device. Success gives the warning `PawnIoExposedToNonAdmins`, which asks for PawnIO to be reinstalled without
+  that option (gate item SG5-01).
+- Hardware safety: no hardware writes beyond those that reading needs (DEC-105 Q3, DEC-107); no SMU commands; no fan
+  control; Perfy never installs drivers. Every write is listed per call in
+  `crates/perfy-broker/src/broker/pawnio_calls.rs` and in security-architecture.md §7. Contention with board vendor
+  utilities, AMD Software and HWiNFO (R6) is handled by the mutexes, timeouts and reads at ≤ 1 Hz.
+- Implemented (M9.1-M9.10; read by the broker since 0.1.143, DEC-116; security-architecture.md
+  §6.1): the helper detects the NCT6687D
   (chip ID word 0xD5xx, monitor device 0x0B, a stable base address) and reads the registers of the MSI profile
   (`perfy_model::board::nct6687::MSI`, §10.1: 11 temperatures at 0x100-0x114, 15 voltages with the board
   dividers (number 13 is not read), 8 fan speeds at 0x140, 0x142 and 0x154-0x15E, 2 duties at 0x160-0x161; 70
@@ -1536,16 +1577,16 @@ Rules:
   register whose bits 31-21 are
   all 0 and an SPD5118 temperature word of 0x0000 are absent (ING-06); at the CPU's detection such a Tctl leaves the
   CPU unknown (`ccd=?`), detected again at the next cycles, and after 30 such detections in a row (30 s,
-  `TCTL_UNFILLED_LIMIT`) absent until the next start or `Resume` (security review of item 309, L3). Each two-byte input's high byte is read
-  again after its low byte, and an input whose two high-byte reads differ, or whose second read was not made, is
-  absent for the cycle (ING-10, `nct6687::untorn`: the EC updates a value between two of the helper's reads, so the
-  bytes can come from two values; +12 V read 11.904 V and 12.264 V between readings of 12.096 V and 12.072 V on
-  2026-11-14 and 2026-11-15, one high-byte step of 16 mV x12, and a fan speed can tear by 256 rpm). Cost: one EC
-  read per two-byte input, 104 reads a cycle on the MSI layout instead of 70 (about 624 port calls instead of 420
-  when the EC is idle; at the 10.2 µs per call measured for P-F04, about 1.0 ms/s more of the helper's kernel time,
-  and the ISA mutex held about 6.4 ms a cycle instead of 4.3 ms, 5.0 ms before item 309), 65 on the generic layout. A cycle's
-  reads stop at 1 800 budgeted calls (`SUPERIO_CYCLE_CALLS`), which only a controller busy for more than 12 polls
-  before every read reaches; the values read are sent, as when the controller stays busy. A Super I/O
+  `TCTL_UNFILLED_LIMIT`) absent until the next start or `Resume` (security review of item 309, L3). Each two-byte
+  input's high byte is read again after its low byte, and an input whose two high-byte reads differ, or whose second
+  read was not made, is absent for the cycle (ING-10, `nct6687::untorn`: the EC updates a value between two of the
+  helper's reads, so the bytes can come from two values; +12 V read 11.904 V and 12.264 V between readings of 12.096 V
+  and 12.072 V on 2026-11-14 and 2026-11-15, one high-byte step of 16 mV x12, and a fan speed can tear by 256 rpm).
+  Cost: one EC read per two-byte input, 104 reads a cycle on the MSI layout instead of 70 (about 624 port calls instead
+  of 420 when the EC is idle; at the 10.2 µs per call measured for P-F04, about 1.0 ms/s more of the helper's kernel
+  time, and the ISA mutex held about 6.4 ms a cycle instead of 4.3 ms, 5.0 ms before item 309), 65 on the generic
+  layout. A cycle's reads stop at 1 800 budgeted calls (`SUPERIO_CYCLE_CALLS`), which only a controller busy for more
+  than 12 polls before every read reaches; the values read are sent, as when the controller stays busy. A Super I/O
   temperature or voltage input without a name in §10.1, and a fan header's speed, become a series only once they
   read a value other than 0 (item 309, ING-01 and ING-03): the register pair of an unconnected input reads 0x00 0x00
   (0 °C, 0 V) and an empty header 0 rpm, and on the development board temp4 to temp15, vin13 and the headers fan0,
@@ -1593,11 +1634,12 @@ Rules:
   names and
   dividers of the MSI profile were checked against HWiNFO at the staged batch of 2026-10-06 (§10.1); the DR
   variant's system-fan registers and the inputs added then are checked at the next batch
-  (security-architecture.md §6.2). The SPD/EXPO data read (page register writes) is not implemented and not part of v1 (DEC-105 Q3).
-- Optional read-only bridge (M9): HWiNFO shared memory (mapping `Global\HWiNFO_SENS_SM2`, mutex
-  `Global\HWiNFO_SM2_MUTEX`; header signature `HWiS` when active, `DEAD` when inactive; parsed with the element sizes
-  of the header; key = sensor ID, instance, reading ID). The free version stops shared memory after 12 h and is for
-  non-commercial use; Perfy never toggles its setting or restarts HWiNFO.
+  (security-architecture.md §6.2). The SPD/EXPO data read (page register writes) is not implemented and not part of v1
+  (DEC-105 Q3).
+- Not built: an optional read-only bridge to HWiNFO's shared memory (mapping `Global\HWiNFO_SENS_SM2`, mutex
+  `Global\HWiNFO_SM2_MUTEX`; header signature `HWiS` when active, `DEAD` when inactive; element sizes from the
+  header; key = sensor ID, instance, reading ID). The free version stops shared memory after 12 h and is for
+  non-commercial use.
 
 ### 10.1 NCT6687D register map (MSI 800-series)
 
@@ -1623,8 +1665,9 @@ layout common; SMBIOS error 0x00000005`, or `no board product in SMBIOS`; N3). E
 with the generic layout (`nct6687::GENERIC`, below); a board whose product cannot be read, or whose product names an
 800-series chipset without an MS code (N2), is read with the inputs both layouts share (`nct6687::COMMON`: the
 temperatures, +12 V, +5 V, CPU_FAN1 and PUMP_SYS1, no system fan; security review of item 309, L2), since the
-generic system-fan registers read 0 on an 800-series board while its fans turn. On any board outside the family (an MSI 600-series board, for example) the names
-stay marked unverified, and Components' Hardware support counts that as a limitation (BC-287).
+generic system-fan registers read 0 on an 800-series board while its fans turn. On any board outside the family (an MSI
+600-series board, for example) the names stay marked unverified, and Components' Hardware support counts that as a
+limitation (BC-287).
 
 Sources (facts only, no code taken): LibreHardwareMonitor `Nct677X.cs`, `SuperIOHardware.cs` and `LpcIO.cs` at
 commit 65a16ef5 (MPL-2.0): chip ID 0xD592 on an MSI B840/B850/B860/X870/Z890 board is "NCT6687DR", the chip-level
@@ -1701,8 +1744,8 @@ reported, "after" the same register image decoded by the corrected table (golden
 - Models (one vendor's USB HID devices, vendor-defined HID interface; the `MODELS` list of the cooler module of
   `perfy_model::board`, with each model's product ID and name): five product IDs of the supported AIO cooler family
   whose status reports share the layout below. The agent opens the first listed one it finds and names it by its
-  product ID; it never opens another product of that vendor. Each model is marked unverified; one of the listed
-  models was measured (below), and one is listed by liquidctl only.
+  product ID; it never opens another product of that vendor. One of the listed models was measured (below); the
+  other four are *(unverified)*, one of them listed by liquidctl only.
 
   Sources (facts only, no code taken): liquidctl's driver and guide for these coolers (GPL-3.0), and the Linux
   hwmon driver for them with its documentation (GPL-2.0). They give
@@ -1715,26 +1758,25 @@ reported, "after" the same register image decoded by the corrected table (golden
   names the cooler family without a model (the agent's Ok state carries no model).
 - Not supported: the family's older models send their status only after an initialisation command
   (same sources), and Perfy sends nothing to a cooler (DEC-105 Q6, DEC-107).
-- Read in user mode without a driver; placement A *(unverified: M9 decides whether Session 0 HID access works)*.
-  Measured without the cooler vendor's software running *(unverified alongside it)*.
-- Protocol (from LibreHardwareMonitor's logic for these coolers, MPL-2.0; no liquidctl code, which is GPL-3.0)
-  *(unverified)*: write `0x10 0x01` (firmware query) and `0x74 0x01` (status request; neither is sent in v1, see
-  below); parse the `0x75 0x01` report:
+- Read in user mode without a driver, in the agent (placement A); HID access from session 0 was not tried. Measured
+  without the cooler vendor's software running *(unverified alongside it)*.
+- Protocol (from LibreHardwareMonitor's logic for these coolers, MPL-2.0; no liquidctl code, which is GPL-3.0): other
+  tools write `0x10 0x01` (firmware query) and `0x74 0x01` (status request); Perfy sends neither (see below). It
+  parses the `0x75 0x01` and `0x75 0x02` reports:
   coolant temperature in bytes 15-16 (°C and tenths), pump rpm 17-18, pump duty 19, fan rpm 23-24, fan duty 25.
 - Passive read only in v1 (DEC-105 Q6): nothing is sent to the cooler. The interface is opened with read access
   only, the HID layer has no write path and Perfy has no encoder of cooler commands (SG5-F07, SG5-F21); source
   scans check the agent, the HID layer and the cooler decoder; no setting changes.
-- Cadence 1-2 s. Data are agent hardware series and follow [ipc.md](ipc.md) §7.3.
-- Measured on one of the listed models on 2026-10-05 as the user, read only: one vendor-defined collection (usage page 0xFF00,
-  usage 1; input, output and feature reports of 64 bytes); the cooler sends a status report by itself about every 300 ms, with the
-  report ID 0x75 first and 0x02 second (not the 0x75 0x01 answer of the status request); the offsets above decode
-  it to 38.2-38.6 °C coolant, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %. The placement A holds (no driver,
-  the user's session).
+- Cadence 1 s. Data are agent hardware series and follow [ipc.md](ipc.md) §7.3.
+- Measured on one of the listed models on 2026-10-05 as the user, read only: one vendor-defined collection (usage page
+  0xFF00, usage 1; input, output and feature reports of 64 bytes); the cooler sends a status report by itself about
+  every 300 ms, with the report ID 0x75 first and 0x02 second (not the 0x75 0x01 answer of the status request); the
+  offsets above decode it to 38.2-38.6 °C coolant, pump 1530-1560 rpm at 35 %, fan 671 rpm at 35 %.
 - Implemented (M9.9): the agent's cooler source reads those reports passively and writes nothing to the cooler
   (it drains the buffered reports every 100 ms while the interface is open; without a cooler it wakes only to open
-  again, 1 s doubling to 60 s, item 255); once a second it sends `Cooler{qpc, values}` (agent protocol 2) and its state as `CoolerStatus`; the collector's
-  cooler provider writes `cooler.temp.coolant`, `cooler.pump.speed`, `cooler.pump.duty`, `cooler.fan.speed` and
-  `cooler.fan.duty` on the cooler's chip entity.
+  again, 1 s doubling to 60 s, item 255); once a second it sends `Cooler{qpc, values}` (agent protocol 2) and its state
+  as `CoolerStatus`; the collector's cooler provider writes `cooler.temp.coolant`, `cooler.pump.speed`,
+  `cooler.pump.duty`, `cooler.fan.speed` and `cooler.fan.duty` on the cooler's chip entity.
 - A speed of 0xFFFF and a duty of 0xFF decode as absent (the all-ones "no reading" of a header without a fan,
   BC-08; D32, DEC-137, without a confirming capture: the user does not unplug the fan); a coolant whose tenths
   byte is not 0-9 (0xFF 0xFF for a missing probe) is absent too. A report with a coolant of 0.0 °C and a pump at
@@ -1750,32 +1792,34 @@ reported, "after" the same register image decoded by the corrected table (golden
 ## 12. Inventory and change events
 
 - Sources:
-  - SMBIOS through `GetSystemFirmwareTable('RSMB')`, types 0, 1, 2, 3, 4, 9, 16 and 17 (BIOS vendor, version and date;
-    board; chassis; CPU socket, cores and threads; slots; memory array; DIMMs with part number and speed). SMBIOS shows
-    the JEDEC speed (4800 MT/s), not the EXPO rating; the module manufacturer ID is at offset 0x2C of type 17 (the
-    string reads "Unknown" here). The rated speed comes from the part-number decoder (M7a); the SPD data (§10) is not read in v1 (DEC-105 Q3).
-  - PCIe link: `CM_Get_DevNode_PropertyW` with `DEVPKEY_PciDevice_CurrentLinkSpeed`, `CurrentLinkWidth`,
-    `MaxLinkSpeed`, `MaxLinkWidth` on endpoints (bridges expose none; whether the value is refreshed live is
-    *(unverified)*).
-  - GPU BAR size (Smart Access Memory), EDID / DisplayID maximum refresh and VRR range, display mode *(sources fixed at
-    M2b)*.
-  - Power scheme (`PowerGetActiveScheme`) and effective power mode (`PowerRegisterForEffectivePowerModeNotifications`,
-    version 2).
-  - Microcode revision (registry `Update Revision`), pagefile configuration, driver and Windows versions, HAGS (§5.1),
-    VBS / HVCI state, amd3dvcache preferences, VRAM sizes (§5.1).
-  - PATH hygiene: machine PATH directories writable by non-admins (D8; the staged
-    `fix-path-acl.ps1` of M0b.4 protects one).
+  - SMBIOS through `GetSystemFirmwareTable('RSMB')`, types 0, 1, 2, 3, 4 and 17 (BIOS vendor, version and date;
+    system; board; chassis type; processor name; DIMMs with part number and speed). SMBIOS shows the JEDEC speed
+    (4800 MT/s), not the EXPO rating; the module manufacturer ID at offset 0x2C of type 17 is not read (the
+    manufacturer string reads "Unknown" here). The rated speed comes from the part-number decoder
+    (`perfy_analyze::advice::part`); the SPD data (§10) is not read in v1 (DEC-105 Q3).
+  - PCIe link: not in the inventory. Only `perfy-probe` reads it (`CM_Get_DevNode_PropertyW` with
+    `DEVPKEY_PciDevice_CurrentLinkSpeed`, `DEVPKEY_PciDevice_CurrentLinkWidth`, `DEVPKEY_PciDevice_MaxLinkSpeed` and
+    `DEVPKEY_PciDevice_MaxLinkWidth` on endpoints; bridges expose none; whether the value is refreshed live is
+    *(unverified)*). The live link of an NVIDIA card is a series of the `nvml` source (§5.7).
+  - GPU BAR size (Smart Access Memory) from the device's memory ranges, the monitors' EDID (preferred mode, refresh
+    rates, VRR range).
+  - Power scheme (`PowerGetActiveScheme`). The effective power mode is a series, not a fact (§18).
+  - Microcode revision (registry `Update Revision`), pagefile configuration, Windows version, HAGS (§5.1),
+    VBS / HVCI state, the AMD 3D V-Cache service and driver, VRAM sizes (§5.1). The graphics driver's version is not
+    recorded.
+  - PATH hygiene: machine PATH directories writable by non-admins (D8; the staged `fix-path-acl.ps1` corrects one).
   - Agent (A): BitLocker protection per volume from the shell property `System.Volume.BitLockerProtection` through a
     minimal `IPropertyStore` COM vtable (`Win32_EncryptableVolume` needs admin), each volume read on its own: a
     volume whose read fails keeps the value last sent for it, or is sent as not read (protection 255, the wire's
     `Volume::NOT_READ`, which the inventory writes `not known`), and the others keep their states (item 460; one
-    failing volume lost every volume's state); the `.wslconfig` hash, which lives in the user profile *(placement
-    confirmed at M2b)*.
+    failing volume lost every volume's state); the `.wslconfig` hash, which lives in the user profile (item 222);
+    Game Mode, the Xbox Game Bar and the connected displays.
 - Snapshots are taken at start, at resume, hourly and on device-change events and stored as inventory snapshots.
-- Change events (M7a): BIOS version and date, microcode; configured memory speed and voltage (EXPO); GPU BAR size; GPU
-  driver and Adrenalin version; chipset and amd3dvcache drivers; Windows build, power plan, HAGS, VBS/HVCI; pagefile
-  settings, `.wslconfig` hash, display mode and refresh; Ryzen Master SDK and PawnIO installs. They appear as Timeline
-  markers and in Sessions & events, and feed Compare and the day-0 advice D1-D9. Change events stay per key; device
+- Change events (M7a): one per key that changes between two stored snapshots (BIOS, microcode, memory, GPU, disk,
+  network and display facts, the amd3dvcache driver, Windows build, power plan, HAGS, VBS/HVCI, pagefile,
+  `.wslconfig` hash and the other keys below), except the `platform` and `usb` keys and `net.virtual_count`, whose
+  changes are stored with the snapshot only (R430-F04, `perfy_model::inventory::is_untimed`). They appear as Timeline
+  markers and in Sessions & events, and feed Compare and the day-0 advice. Change events stay per key; device
   keys are positions in one snapshot (a removed device moves the later ones down one index), so the consumers that
   compare a device at two times pair the devices by a serial-free identity, not by index ([advisor.md](advisor.md)
   §4, #85).
@@ -1794,13 +1838,13 @@ reported, "after" the same register image decoded by the corrected table (golden
   burst (SG3A-F03: triggers that keep coming cannot postpone it). The console host learns of a resume from its own
   suspend and resume notification, the service from the SCM power event `PBT_APMRESUMEAUTOMATIC`, which reaches the
   host as its `resume` command; both request the snapshot (item 462: before 2026-12-06 the service's command did
-  not, so its next snapshot came from a device notice or the hourly one). A burst with agent facts in it gives a snapshot at most once per
-  10 minutes (SG3AR-F02: an agent that toggles Game Mode stores at most 144 snapshots a day); facts that change
-  within the 10 minutes are taken by the next snapshot, at the end of the interval or earlier at a resume, device
-  change or hourly snapshot. The thread sends each snapshot to the writer, which stores it only when its facts changed,
-  with one `InventoryChange` event per key ([storage.md](storage.md) §4). Every source is read without a privilege;
-  a failing source gives a `<prefix>.error` item, except the GPU part during a settle time of the D3DKMT calls,
-  which keeps the GPU facts read last, with `gpu.error` "not read since ..." once its bounded retries have ended
+  not, so its next snapshot came from a device notice or the hourly one). A burst with agent facts in it gives a
+  snapshot at most once per 10 minutes (SG3AR-F02: an agent that toggles Game Mode stores at most 144 snapshots a day);
+  facts that change within the 10 minutes are taken by the next snapshot, at the end of the interval or earlier at a
+  resume, device change or hourly snapshot. The thread sends each snapshot to the writer, which stores it only when its
+  facts changed, with one `InventoryChange` event per key ([storage.md](storage.md) §4). Every source is read without a
+  privilege; a failing source gives a `<prefix>.error` item, except the GPU part during a settle time of the D3DKMT
+  calls, which keeps the GPU facts read last, with `gpu.error` "not read since ..." once its bounded retries have ended
   without a read (§5.3). Keys:
   - `display.count`, `display.<i>.{connection,monitor,edid,name,mode,refresh_rates,vertical_range,vrr}`: the
     displays connected now when the signed-in user's agent reports them (item 223, ipc.md §7.2: active display
@@ -1813,10 +1857,10 @@ reported, "after" the same register image decoded by the corrected table (golden
     lists, or a service list of no display, keeps the last display facts until a display is listed again
     (item 448: a monitor in DisplayPort's deep standby leaves Windows' list, which wrote a `Display ... removed`
     and `added` pair at each standby; a desktop is never without a display, and a laptop's lid closed is the
-    same case). EDID from each monitor's `Device Parameters` key: PNP manufacturer and product code, preferred detailed timing,
-    the refresh rates of every detailed timing (base block and CTA-861 extensions), the range limits, and a VRR range
-    when a "range limits only" descriptor spans more than 10 Hz (the amdgpu DisplayPort rule); HDMI and DisplayID VRR
-    blocks are not parsed *(open)*. The EDID serial fields are never read. `edid` is `absent` for a monitor without
+    same case). EDID from each monitor's `Device Parameters` key: PNP manufacturer and product code, preferred detailed
+    timing, the refresh rates of every detailed timing (base block and CTA-861 extensions), the range limits, and a VRR
+    range when a "range limits only" descriptor spans more than 10 Hz (the amdgpu DisplayPort rule); HDMI and DisplayID
+    VRR blocks are not parsed *(open)*. The EDID serial fields are never read. `edid` is `absent` for a monitor without
     a hardware key or without an `EDID` value, `invalid` when it does not parse; an EDID read that failed otherwise
     gives `display.<i>.error` and no other key for that monitor (BC-2840). These keys describe the monitor: `mode` is
     its preferred timing, not the mode Windows runs. The rate Windows runs the display that shows the foreground window
@@ -1826,7 +1870,7 @@ reported, "after" the same register image decoded by the corrected table (golden
     the list of its second; `display.<i>.monitor` names the monitor at that position in the snapshot of that time, which
     the GAME advice finds in today's list (item 483), and the classifier reads the facts of the snapshot in effect at
     the second (item 482).
-  - `gpu.count`, `gpu.<i>.{device,vram,bar_max,resizable_bar,kind}`: hardware render adapters (§5.1; compute-only
+  - `gpu.count`, `gpu.<i>.{device,name,vram,bar_max,resizable_bar,kind}`: hardware render adapters (§5.1; compute-only
     adapters such as an NPU are not counted, NPU-EXCLUDE), indexed in the order of their entity keys
     (`inventory::gpu_facts`), dedicated VRAM
     (D3DKMT), the largest memory range of the allocated configuration (`CM_Get_First_Log_Conf`, `ResType_Mem` and
@@ -1836,9 +1880,9 @@ reported, "after" the same register image decoded by the corrected table (golden
     adapter has no non-local budget (the DXGI rule for the non-local segment group). A desktop sets no hybrid flag
     (here 0x230B and 0x2303); the non-local budget is 0 on the integrated GPU and 45.6 GiB on the graphics card.
     `unknown` when neither query answers.
-For the classifier
-    (M6b, [analytics.md](analytics.md) §3.1): `gpu.<i>.{kind,dedicated_bytes,hags}`: `kind` as below, the
-    exact dedicated segment size and `WDDM_2_7_CAPS` bit 1 (`on`, `off`).
+    `name` is the adapter name its driver registers (UIR-23). For the classifier (M6b,
+    [analytics.md](analytics.md) §3.1): `gpu.<i>.{kind,dedicated_bytes,hags}`: `kind` as above, the exact dedicated
+    segment size and `WDDM_2_7_CAPS` bit 1 (`on`, `off`).
   - `disk.count`, `disk.<i>.{model,class}` (M6b): the model text of each physical disk's entity key (never its
     serial number) and its class: `nvme` on the NVMe bus, else `ssd` or `hdd` from the seek penalty, `unknown`
     when that cannot be read (zero-access handles on `\\.\PhysicalDrive0` to `63`).
@@ -1856,8 +1900,9 @@ For the classifier
     drive (`DRIVE_REMOTE` is left out first, BC-74); whether `GetDriveTypeW` itself opens the root of an unusual
     mapping (a `subst` of a UNC path) is not documented by Microsoft, and the service does not see per-logon
     mappings (R21-F02). A letter whose extents cannot be read is left out. A hung volume driver stack blocks the
-    inventory thread, and a service stop waits for its join, as the `\.\PhysicalDriveN` probes on the same thread
-    already do (R21-F01, accepted). Removable-drive letters enter the local inventory history, as `disk.count` and
+    inventory thread, as the `\\.\PhysicalDriveN` probes on the same thread can (R21-F01, accepted); a service stop
+    waits at most 5 s for it (`inventory::STOP_WAIT`), then leaves the thread to end with the process.
+    Removable-drive letters enter the local inventory history, as `disk.count` and
     `disk.<i>.model` already do (R21-F03, accepted). Letters only: no volume label,
     serial number, GUID or mounted-folder path. Indexed keys, so their first appearance writes no change event
     ([storage.md](storage.md) §4 new-field rule).
@@ -1872,12 +1917,12 @@ For the classifier
     INF "should list only the settings that the associated device supports"; the enumerated values 1 to 10 are 10
     Mbps half and full duplex (1, 2), 100 Mbps (3, 4), 1.0 Gbps (5, 6), 10, 20, 40 and 100 Gbps full duplex (7 to
     10), 0 is Auto Negotiation, and other speeds are given "directly in Mbps", at least 1 000. The values are the
-    names under `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\<nnnn>\Ndi\Params\*SpeedDuplex\enum`;
-    the driver key `<nnnn>` is found from the interface's
-    `Control\Network\{4d36e972-...}\{guid}\Connection` value `PnPInstanceId` and that device's `Enum\<id>` value
-    `Driver`, each checked before it names a key (the id: 1 to 200 printable characters, no empty segment, no
-    backslash at either end; the driver key: the network class and 4 or 5 digits; otherwise `error`). Reads use
-    `perfy_win::reg::hklm_strings` (`KEY_QUERY_VALUE`; the class and `Enum` keys grant read to Users and the
+    names under `<nnnn>\Ndi\Params\*SpeedDuplex\enum` of the class key
+    `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}`; the driver key `<nnnn>` is
+    found from the interface's `Control\Network\{4d36e972-...}\{guid}\Connection` value `PnPInstanceId` and that
+    device's `Enum\<id>` value `Driver`, each checked before it names a key (the id: 1 to 200 printable characters, no
+    empty segment, no backslash at either end; the driver key: the network class and 4 or 5 digits; otherwise `error`).
+    Reads use `perfy_win::reg::hklm_strings` (`KEY_QUERY_VALUE`; the class and `Enum` keys grant read to Users and the
     connection key to Everyone, measured non-elevated 2026-11-23; *(not measured as the service)*, which already
     reads `Enum` keys for the EDID). The registry module
     reads named values only, so the values 1 to 10 and the IEEE 802.3 rates from 1 Gbit/s to 800 Gbit/s given
@@ -1951,20 +1996,23 @@ For the classifier
   - `wsl.config`: `sha256:<hex>` of `%USERPROFILE%\.wslconfig` (at most 1 MiB), `absent`, `too large`,
     `unreadable` (something is there but was not read), `not checked` (the bounded read did not happen: not done
     within 5 s, an earlier read still waiting, no read thread, or an open error that does not show a file there;
-    BC-2840), or `no user profile` for a profile under the Windows folder (the service account; the agent reads it at M3+ *(open)*). Read at each
-    snapshot only: the Advice refresh (LC-06) does not read it again (N3L-F07), and the Inputs paragraph says so.
-  - `path.entries`, `path.writable`, `path.service_writable`, `path.missing`, `path.<nnn>.{dir,acl}`: each machine `Path` directory (expanded)
-    checked with the vendor loader's admin-only policy (owner and every write entry SYSTEM, Administrators or
-    TrustedInstaller): `admin-only`, `writable by non-admins: <trustee> (<mask>)`, `writable by service accounts only: <service SIDs>`
-    (owner trusted and every other writer an administrator: informational, not advice D8), `missing` or `unreadable`; SIDs of
-    local or domain accounts are written as "a local or domain account", user-profile folders as `X:\Users\<user>`.
-    A `missing` entry also gets `path.<nnn>.parent`, its nearest existing parent folder (absent when no ancestor
-    exists), and `path.<nnn>.parent_acl`, who may create a subfolder there (`secdesc::subfolders_only_by_admins`:
-    add-subfolder, WRITE_DAC, WRITE_OWNER, GENERIC_ALL or GENERIC_WRITE on the folder itself, or an untrusted
-    owner; no volume-root exception): `admin-only`, `creatable by non-admins: <trustee> (<mask>)`,
-    `creatable by service accounts only: <service SIDs>`, `unreadable: <reason>` or `no existing parent folder`
-    (M7a.13, DEC-85). On Windows 11 the `C:\` root grants Authenticated Users "create folders" (`(A;;LC;;;AU)`), so a
-    missing folder directly or deeper under it is `creatable by non-admins: Authenticated Users (0x00000004)`; on
+    BC-2840), or `no user profile` for a profile under the Windows folder (the service account). The signed-in user's
+    agent reads the file every 10 min and its state replaces the service's (item 222, ipc.md §7.2). The service reads
+    it at each snapshot only: the Advice refresh (LC-06) does not read it again (N3L-F07), and the Inputs paragraph
+    says so.
+  - `path.entries`, `path.writable`, `path.service_writable`, `path.missing`, `path.<nnn>.{dir,acl}`: each machine
+    `Path` directory (expanded) checked with the vendor loader's admin-only policy (owner and every write entry SYSTEM,
+    Administrators or TrustedInstaller): `admin-only`, `writable by non-admins: <trustee> (<mask>)`,
+    `writable by service accounts only: <service SIDs>` (owner trusted and every other writer an administrator:
+    informational, not advice D8), `missing` or `unreadable`; SIDs of local, domain or Entra ID accounts are written as
+    "a local or domain account", other SIDs that may identify someone as "an account Perfy does not name" (item 447),
+    user-profile folders as `X:\Users\<user>`. A `missing` entry also gets `path.<nnn>.parent`, its nearest existing
+    parent folder (absent when no ancestor exists), and `path.<nnn>.parent_acl`, who may create a subfolder there
+    (`secdesc::subfolders_only_by_admins`: add-subfolder, WRITE_DAC, WRITE_OWNER, GENERIC_ALL or GENERIC_WRITE on the
+    folder itself, or an untrusted owner; no volume-root exception): `admin-only`, `creatable by non-admins: <trustee>
+    (<mask>)`, `creatable by service accounts only: <service SIDs>`, `unreadable: <reason>` or `no existing parent
+    folder` (M7a.13, DEC-85). On Windows 11 the `C:\` root grants Authenticated Users "create folders" (`(A;;LC;;;AU)`),
+    so a missing folder directly or deeper under it is `creatable by non-admins: Authenticated Users (0x00000004)`; on
     Windows Server the same right goes to Users (`(A;CI;LC;;;BU)`). The admin-only check of an existing volume root
     counts only the rights that can replace an existing entry (delete child, WRITE_DAC, WRITE_OWNER, GENERIC_WRITE,
     GENERIC_ALL; DEC-188), so it passes both.
@@ -1979,9 +2027,10 @@ For the classifier
       numbers, asset tags and the system UUID are never read): `bios.{vendor,version,date}` (type 0; the
       `mm/dd/yyyy` release date written as `yyyy-mm-dd`, any other form kept as is),
       `system.{manufacturer,product,sku}` (type 1 Manufacturer, Product Name and SKU Number, the SKU from SMBIOS
-      2.4; the OEM system keys of the platform facts, [advisor.md](advisor.md) §6.4; version, serial, UUID and
-      family are not read), `board.{manufacturer,product}` (type 2), `cpu.name` (type 4 Processor Version of the first populated socket), `memory.slots` (type 17
-      count), `memory.count` (populated devices) and, per populated device in table order,
+      2.4 and on a Dell system only, whose catalogue key it is, R14-F03; the OEM system keys of the platform facts,
+      [advisor.md](advisor.md) §6.4; version, serial, UUID and family are not read),
+      `board.{manufacturer,product}` (type 2), `cpu.name` (type 4 Processor Version of the first populated socket),
+      `memory.slots` (type 17 count), `memory.count` (populated devices) and, per populated device in table order,
       `memory.<i>.{locator,bank,type,size,speed,configured_speed,configured_voltage,manufacturer,part_number}`
       (`DIMMA2`, `P0 CHANNEL A`, `DDR5`, `32 GiB`, `4800 MT/s`, `1100 mV`; extended size and speed fields
       honoured; unknown values (0, 0xFFFF) give no key), and per device, populated or not,
@@ -2037,7 +2086,7 @@ For the classifier
       `battery.source` while the power manager reports a system battery (`driver` when the battery driver gave a
       battery's information, `power manager` when it gave none: the window then still shows the battery); the battery
       reads run under the inventory's bounded wait (5 s) with one waiting place of their own, apart from the file
-      reads' two (N4-W2C-02), and `battery.error` names a listing or interface that could not be read, `timed out`,
+      reads' places (N4-W2C-02), and `battery.error` names a listing or interface that could not be read, `timed out`,
       or, while an earlier read that never returned holds the place, `an earlier battery read is still waiting` (no
       read is started then). Full-charge capacity and cycles are series of the
       `battery` source, not facts. `system.chassis`: the SMBIOS type 3 chassis type (byte 0x05 without the lock bit)
@@ -2076,11 +2125,12 @@ For the classifier
       `NT SERVICE\Perfy`), so one read-only SCM query of the service `VantageService` (Lenovo Vantage Service)
       gives `oemtool.lenovo.vantage`: the file version of the service image, `present`, or `absent`. HP Image
       Assistant runs from the folder it is extracted to and is not looked for. Failures give `oemtool.error`
-      (Program Files folders unreadable, or a tool not checked) and `oemtool.service_error` (SCM query). Path sources, read 2026-10-06: the
-      Dell Command | Update 5.x Reference Guide (`%Program Files (x86)%\Dell\CommandUpdate`, `dcu-cli.exe`); the
-      Lenovo CDRT System Update FAQ (`C:\Program Files (x86)\Lenovo\System Update\tvsu.exe`) and Commercial
-      Vantage FAQ (`Restart-Service -Name VantageService`); for HP Support Assistant only HP Support Community
-      posts *(unverified: HP's support pages did not load)*. The other Program Files folder is checked as well.
+      (Program Files folders unreadable, or a tool not checked) and `oemtool.service_error` (SCM query). Path sources,
+      read 2026-10-06: the Dell Command | Update 5.x Reference Guide (`%Program Files (x86)%\Dell\CommandUpdate`,
+      `dcu-cli.exe`); the Lenovo CDRT System Update FAQ (`C:\Program Files (x86)\Lenovo\System Update\tvsu.exe`) and
+      Commercial Vantage FAQ (`Restart-Service -Name VantageService`); for HP Support Assistant only HP Support
+      Community posts *(unverified: HP's support pages did not load)*. The other Program Files folder is checked as
+      well.
     - `vbs.state`, `hvci.state`: the running state from the kernel's code-integrity options
       (`NtQuerySystemInformation` class 103 `SystemCodeIntegrityInformation`; no WMI in the collector, BC-28):
       `running` when Isolated User Mode, the VBS secure kernel, runs (`CODEINTEGRITY_OPTION_HVCI_IUM_ENABLED`) and
@@ -2094,19 +2144,21 @@ For the classifier
       value), never a placeholder under `game_mode` or `bitlocker.` (advice D5 would read it as "off", D1 as a
       BitLocker state). The agent writes `game_mode` (`on`, `off`), `bitlocker.<drive letter>` and, since item 395,
       `game_bar` (`present`, `absent`, `unknown`: a package query of the user's, `GetPackagesByPackageFamily`, so the
-      collector writes no key for it) ([advisor.md](advisor.md) §11).
+      collector writes no key for it) ([advisor.md](advisor.md) §11). Its `.wslconfig` state replaces `wsl.config`
+      and its connected displays the `display.*` family (above).
     - Measured here 2026-10-04 after M2b.26 (hw test): 99 items in 3.5 ms; BIOS 1.A50 dated 2025-02-14, microcode
       `0x0B404027`, 2 of 4 slots with 32 GiB DDR5 modules at 4800 MT/s and 1100 mV, the V-Cache
       service running (automatic) and driver 1.0.0.12 running, the graphics card
       `discrete` and the integrated GPU `integrated`.
   - Measured here 2026-10-04 (hw test): 61 items in 1.8-2.3 ms; two known monitors (the same model, 60 Hz, range
-    limits 30-75 Hz without the "range limits only" flag, so no VRR range); the graphics card's BAR 16 GiB for 15.8 GiB of
-    dedicated VRAM (Resizable BAR on) next to the integrated GPU (256 MiB); 2 of 15 PATH directories writable by
+    limits 30-75 Hz without the "range limits only" flag, so no VRR range); the graphics card's BAR 16 GiB for 15.8 GiB
+    of dedicated VRAM (Resizable BAR on) next to the integrated GPU (256 MiB); 2 of 15 PATH directories writable by
     non-admins (Authenticated Users, and a service SID with full control).
 
 ## 13. M0b probe protocol
 
-Goal: a provider placement table based on evidence, before M2 hard-codes it (R7).
+Goal: a provider placement table based on evidence, before M2 hard-codes it (R7). Done on 2026-10-03 and 2026-10-04;
+the runs and results are in [capabilities.md](../hardware/capabilities.md) §1-§3.
 
 1. **Native probe as the user** (M0b.2): Claude runs the probe executable non-elevated. Every C-placed source of §2 is
    called once: PDH sets (`Processor Information`, `Memory`, `Paging File`, `GPU Engine`, `GPU Adapter Memory`,
@@ -2123,8 +2175,8 @@ Goal: a provider placement table based on evidence, before M2 hard-codes it (R7)
    LOCAL SERVICE is not a valid stand-in: the Perflib ACL and `StartTrace` grant LocalService explicitly but not
    service SIDs.
 3. **`rm_probe`** (same batch, as SYSTEM from the staging folder): SDK and DLL versions, export name, which
-   `CPUParameters` fields return -1, the real PPT / TDC / EDC / cHTC limits, 60 s idle and 60 s under a 32-thread load at
-   1 Hz with `\Energy Meter(RAPL_Package0_PKG)\Power` logged to an invariant-culture CSV (RAPL / PPT ratio), driver
+   `CPUParameters` fields return -1, the real PPT / TDC / EDC / cHTC limits, 60 s idle and 60 s under a 32-thread load
+   at 1 Hz with `\Energy Meter(RAPL_Package0_PKG)\Power` logged to an invariant-culture CSV (RAPL / PPT ratio), driver
    pre-flight, service diff, COM security preset, mitigation compatibility (PROHIBIT_DYNAMIC_CODE, Win32k disable),
    write-restricted token.
 4. **ADLX and ADL dump as the user** (M0b.6): per GPU, the ADLX `IsSupported` map and sampling-interval range, one
@@ -2145,10 +2197,10 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   when a prerequisite is missing; the host then registers `perfy_collect::provider::Unstarted` for the source (no
   series, the factory's reason and detail at every call), so the source is listed in the `Status` reply as
   Unavailable with its reason instead of being missing (SIDE-01): `wlan` without a WLAN interface, `nvme` or `ata`
-  without such a drive, `emi` without an energy meter, `presentmon` without the FrameTiming feature. Not yet for
-  `rmsdk` and `pawnio` without the broker service (BrokerNotRunning is a failure in the window's Sources table while
-  the Broker feature is optional; a decision for the user). Errors are hand-written enums implementing
-  `std::error::Error`.
+  without such a drive, `emi` without an energy meter, `presentmon` without the FrameTiming feature. `rmsdk` and
+  `pawnio` are not listed when the service manager says that the broker service is not installed (BrokerNotRunning
+  is a failure in the window's Sources table while the Broker feature is optional); when that query fails, both are
+  listed (item 619). Errors are hand-written enums implementing `std::error::Error`.
 - Replay (`--source replay:<trace>`, [../dev/testing.md](../dev/testing.md) §5): `perfy-replay::replay::ReplaySource`
   (M2a.R2) yields the frames of a trace in tick order and keeps a `ManualClock` at the replayed time, for tests
   that step through a trace without the runtime. The collector plays a trace through the production path with
@@ -2167,33 +2219,35 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   `replay_through_the_runtime_gives_back_the_trace`). During such a replay the writer thread runs its maintenance
   at start only (BC-2890): a pass on its 60 s wall-clock interval, as of the replay clock, sealed blocks and ran the
   daily job ahead of the label frames still queued, so a replay slowed by load stored fewer labels. A corrupt record
-  ends the replay after the frames before it. The console host's side (clocks, data directory rule, stop at the end) is in
-  [architecture.md](architecture.md) §5 (M2a.42); recording a run to a trace (`--record`, M2a.44), scrubbing it
+  ends the replay after the frames before it. The console host's side (clocks, data directory rule, stop at the end) is
+  in [architecture.md](architecture.md) §5 (M2a.42); recording a run to a trace (`--record`, M2a.44), scrubbing it
   (M2a.45) and the committed end-to-end fixture (M2a.46) are in [../dev/testing.md](../dev/testing.md) §5.
 - Threads (std only, no async runtime):
 
   | Thread | Role |
   |---|---|
   | SCM handler | only forwards control codes as runtime events; never blocks |
-  | fast lane (1 Hz) | PDH, NtQSI 2/5/80/88, `GetIfEntry2`, CPU sets; `TickCtx` computes shared snapshots once per tick |
-  | slow lanes (one thread each) | storage health, inventory; EMI at 1 s (§3.3); the power state at 1 s and the battery at 5 s (§18) |
+  | fast lane (1 Hz) | PDH, NtQSI 2 and 5, D3DKMT, `GetIfEntry2`, WLAN, CPU sets, self-cost, and the providers that write the agent's, the broker's and PresentMon's values |
+  | slow lanes (one thread each) | NVMe and ATA health; disk fill level; EMI at 1 s (§3.3); the power state at 1 s and the battery at 5 s (§18); the thermal zones at 5 s (§19); the System log every 5 min (§20) |
+  | inventory | the snapshots of §12, on a thread of its own (`perfy-inventory`), not a lane |
   | external sources | broker records, agent samples and PresentMon rows arrive QPC-stamped |
   | assembler | joins each tick with a 300 ms grace, sets LATE and STALE, feeds the live ring, analytics and the writer |
   | writer | owns the only SQLite write connection ([storage.md](storage.md) §6) |
-  | maintenance | seal, compaction, rollups, retention in small transactions |
+  | maintenance | seal, compaction, rollups, retention in small transactions, on the writer thread between frames |
   | pipe servers | one accept thread per pipe, one thread per connection, at above-normal priority, bounded counts, overlapped I/O with timeouts |
   | query pool | 4 threads at above-normal priority (below normal starved under full load, STRESS-Q); a job whose caller timed out is dropped unrun; SQLite interrupt on timeout |
 
 - Ticks are aligned to whole UTC seconds; missed ticks are skipped, never replayed.
-- Budgets: fast-lane soft budget 20 ms (logged), hard limit 2 s; slow lanes 30 s. On a hard timeout the watchdog marks
-  the provider `Unavailable{Hung}`, abandons its thread and restarts the lane without it (≤ 3 retries with backoff).
+- Budgets: fast-lane soft budget 20 ms (logged), hard limit 2 s; a slow lane's hard limit is twice its period, from 2 s
+  to 60 s. On a hard timeout the watchdog marks the provider `Unavailable{Hung}`, abandons its thread and restarts the
+  fast lane without it (3 restarts with backoff, then one per 10 min, BC-682).
   With more than 4 abandoned threads the collector exits, and the SCM failure actions restart it.
-- `catch_unwind` wraps every provider call (`sample()`, `on_event()`, `describe()`; `Unavailable{Panicked}`, the provider
-  is called again after a backoff of 1 s doubling to 30 s with a `Resume` and a new `describe()`, after 5 restarts
-  without a quiet 10 min once per 10 min, never given up for good (BC-682); AGENTS.md §15), every call into the host's
-  frame sink (a panic there is a refused frame; after 10 in a row the sink is given up and the host exits, or stays up
-  degraded after repeated exits, while the runtime offers it one frame per 10 min and takes it back when one is taken)
-  and every Windows callback (a panic unwinding through an `extern "system"` callback aborts the process). The
+- `catch_unwind` wraps every provider call (`sample()`, `on_event()`, `describe()`; `Unavailable{Panicked}`, the
+  provider is called again after a backoff of 1 s doubling to 30 s with a `Resume` and a new `describe()`, after 5
+  restarts without a quiet 10 min once per 10 min, never given up for good (BC-682); AGENTS.md §15), every call into the
+  host's frame sink (a panic there is a refused frame; after 10 in a row the sink is given up and the host exits, or
+  stays up degraded after repeated exits, while the runtime offers it one frame per 10 min and takes it back when one is
+  taken) and every Windows callback (a panic unwinding through an `extern "system"` callback aborts the process). The
   watchdog's hard limit applies to every provider call: `sample()` gets the lane's limit, `on_event()`, `describe()`
   and the restart call at least 10 s (device re-enumeration). A provider marked Hung comes back once its call
   returns: its old thread exits and it is restarted on a lane of its own after the restart backoff, at most 5 times
@@ -2220,8 +2274,9 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   - Suspend: writer flush with acknowledgement.
   - Resume: gap event, RESET on the first deltas, provider re-initialisation (Ryzen Master, ADLX).
   - Hold and Release: the user's "stop recording" (#88, DEC-184); runtime commands, never delivered to a provider.
-  - Sources: under the SCM, SERVICE_CONTROL_POWEREVENT, TIMECHANGE, SESSIONCHANGE and PARAMCHANGE; in the console host,
-    `PowerRegisterSuspendResumeNotification` and stdin test commands.
+  - Sources: under the SCM, SERVICE_CONTROL_POWEREVENT, SESSIONCHANGE and PARAMCHANGE (`service::ACCEPTED`); in the
+    console host, `PowerRegisterSuspendResumeNotification` and stdin test commands; in both, the lanes detect a clock
+    step themselves (§15).
   - Sleep tests use Start → Power → Sleep, never `rundll32` (it hibernates
     when hibernation is enabled).
 - Implementation (M2a.2-M2a.5, `perfy-collect` modules `groups`, `register`, `schedule`, `assembler`, `runtime`):
@@ -2263,12 +2318,15 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   - Clock (M2a.10): `perfy_collect::schedule::QpcClock` reads the raw QPC and `GetSystemTimePreciseAsFileTime`
     (`perfy_win::clock`); the console host uses it.
   - Restart backoff (M2a.12, no design value): the fast lane restarts 1 s, 2 s, then 4 s (doubling, capped at
-    30 s) after each abandonment, on the monotonic clock; meanwhile its other providers turn STALE.
+    30 s) after each abandonment, on the monotonic clock, and once per 10 min after 3 restarts; meanwhile its other
+    providers turn STALE.
   - Stop (M2a.13): lanes still in a call 2 s after the stop request are abandoned (`abandoned_at_stop`, also
     counted in `abandoned_threads`), so a slow provider stuck below its 60 s hard limit does not hold the stop.
   - Failed start (BC-2917): when a lane or the supervisor thread cannot be spawned, `start_with` stops and joins
     the lanes it had already started (same stop flag, wake and 2 s limit as `stop()`) and returns the spawn's
-    error; nothing is left sampling, and a lane abandoned after the limit is logged to the sink. A `RuntimeHandle` dropped without `stop()` stops and joins the same way, except while the thread panics (it only raises the stop flag, so a stalled store cannot keep the process from exiting).
+    error; nothing is left sampling, and a lane abandoned after the limit is logged to the sink. A `RuntimeHandle`
+    dropped without `stop()` stops and joins the same way, except while the thread panics (it only raises the stop flag,
+    so a stalled store cannot keep the process from exiting).
   - Suspend and resume (M2a.14): `RuntimeEvents` (from `RuntimeHandle::events()`) sends events from any
     thread and wakes the lanes; `send_and_wait(Suspend, timeout)` returns once the pending frames are in the
     sink, `LifecycleRecord::Suspended` is recorded and `FrameSink::flush` returned (the acknowledgement). No tick
@@ -2311,8 +2369,8 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     `send_and_wait(Suspend, 1.5 s)` and `send(Resume)`; the registration lives in the runtime handle
     (`keep_alive`) and is dropped first at stop.
   - Device and configuration changes (M2a.16): after delivering `DeviceChange` or `ConfigChanged`, a lane calls
-    `describe()` again (a panic makes the provider `Unavailable{Panicked}` until its restart) and sends the result to the
-    supervisor ahead of its next report. Series whose description is unchanged keep their id; new ones are
+    `describe()` again (a panic makes the provider `Unavailable{Panicked}` until its restart) and sends the result to
+    the supervisor ahead of its next report. Series whose description is unchanged keep their id; new ones are
     registered through `FrameSink::register_series` (default: refused, the series is left out and logged), so
     registration stays on the host's single write owner and precedes the first frame holding the series;
     removed series are no longer written; a series id already written by another provider is not taken.
@@ -2330,10 +2388,10 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     by the lanes' gate. `send_and_wait(DeviceChange)` waits for the events queued before it only.
   - Live ring (M3a.4): the console host's sink feeds it after the writer's queue when `--pipe` is given
     ([ipc.md](ipc.md) §6.5).
-  - Not yet done: the SCM source (the console host's sink flushes and registers through the writer thread since
-    M2a.18).
-- Self-cost series: CPU, memory and I/O of the collector, of its children through job-object accounting, of the agent
-  (reported over its pipe), and of the broker and helpers.
+  - The service's SCM controls send the host the same commands as the console's (`perfy-collector` `service.rs`): a
+    suspend waits for the sink's flush within 1.8 s (`SUSPEND_HOLD`).
+- Self-cost series: CPU and memory of the collector. Its children (except PresentMon's CPU, `frame.capture.cpu`), the
+  agent, the broker and the helpers have no self-cost series.
   - Implementation (M2b.12, `perfy_collect::providers::self_cost`, fast lane, 1 s): entity `sys`, source
     `collector` (the other processes get their own source names): `self.cpu.time` (delta, s, 1 µs: the increase of
     `QueryProcessCycleTime` over the TSC frequency, calibrated against QPC over the awake time since the provider
@@ -2351,8 +2409,7 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
     `self.relabel.done`, `self.relabel.pending`, `self.relabel.pause` and `self.relabel.time_left` (analytics.md
     §11.3, DEC-170). The frame-capture child's
     `frame.capture.cpu` uses the same calibration. One
-    sample costs 0.07 ms (median of 50, debug build, measured 2026-10-04). Children, I/O and the other processes are
-    not covered yet *(open)*.
+    sample costs 0.07 ms (median of 50, debug build, measured 2026-10-04). I/O is not covered *(open)*.
 - Logging: no per-tick logging; status-transition logs are rate-limited.
 
 ## 15. Time base and entity identity
@@ -2361,8 +2418,8 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   source's own clock (for example EMI AbsoluteTime), never from wall-clock deltas.
 - Cross-process samples carry raw QPC values, which are consistent machine-wide; vendor timestamps (ADLX ms) are mapped
   to QPC at read time.
-- Clock steps: SERVICE_CONTROL_TIMECHANGE, or a per-tick check |ΔUTC − ΔQPC| > 1 s, raises `TimeStep` and re-aligns
-  the grid. Timestamps stay strictly increasing per group: after a backward step, ticks are dropped until UTC passes
+- Clock steps: a per-tick check |ΔUTC − ΔQPC| > 1 s raises `TimeStep` and re-aligns the grid. Timestamps stay strictly
+  increasing per group: after a backward step, ticks are dropped until UTC passes
   the last stored timestamp; a forward step leaves a gap. M2a.33: a step detected by a lane is reported once to the
   sink as `LifecycleRecord::TimeStep { at, delta_us }`, from the first lane that sees it. Item 464 (2026-12-06):
   every lane that wakes after a step detects it, a revived provider's lane of its own included (it was a second
@@ -2370,15 +2427,16 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   moved together since the step reported last (|ΔUTC − ΔQPC| ≤ 0.5 s, within the hour after it), and a new step,
   of any size, moves them apart (comparing step sizes would drop a second step of the same size). The console host
   stores it as a `TimeStep` event without a group, so `history` labels a gap it explains as a clock step
-  ([storage.md](storage.md) §5). TIMECHANGE (SCM) joins with the service host.
+  ([storage.md](storage.md) §5). The service does not accept SERVICE_CONTROL_TIMECHANGE: the per-tick check covers it.
 - Session = (boot time, service start).
-- Time and locale are injected (`Clock`, `FormatProfile`); tests use a manual clock and never sleep. DST ends on
-  2026-10-25 here; UTC storage is unaffected.
+- Time and locale are injected (`Clock`, `FormatProfile`); tests use a manual clock and never sleep. A change to or
+  from daylight saving time does not affect the stored UTC times.
 - Entity keys:
 
   | Kind | Key | Notes |
   |---|---|---|
-  | CPU | `cpu/pkg0[/ccdN[/coreN[/lpN]]]` | from topology |
+  | System, memory | `sys`, `mem` | one each |
+  | CPU | `cpu/pkgP[/ccdN[/coreN[/lpN]]]` | from topology |
   | GPU | `gpu/<PnP instance id>` | LUID only as a per-boot join key |
   | Disk | `disk/<model>/<serial>` | PDH disk numbers remapped when the instance set changes; without serial: `no-serial-<12 hex>` from the device instance key (§6.1) |
   | Network | `net/<InterfaceGuid>` | never ifIndex or PDH names |
@@ -2465,18 +2523,20 @@ sessions' energy) assumes one and says so: a 750 W 80 PLUS Gold supply on a desk
 an assumption from the 87-88 % average external adapters must reach) with the laptop rest-of-PC allowance (4 W idle to
 10 W under load, `power::LAPTOP`) instead of the desktop's 40-60 W. A chosen supply is a desktop's.
 
-Perfy reads no wall power: the reference machine's power supply has no digital interface, and neither have most. The window derives an estimate from series it already has; nothing new is
-collected, stored or sent over the pipe. Code: `perfy_model::power` (the arithmetic) and `power_curves` (the data).
+Perfy reads no wall power: the reference machine's power supply has no digital interface, and neither have most. The
+window derives an estimate from series it already has; nothing new is collected, stored or sent over the pipe. Code:
+`perfy_model::power` (the arithmetic) and `power_curves` (the data).
 
 - **Inputs**: CPU power is `cpu.ppt` (Ryzen Master SDK) while it has a value, else `cpu.power.package` (energy
   meter), chosen per tick on Now (PPT is held for 2.5 periods, as every live value is; the live value and the
-  15-minute ring use the same rule) and per column on History and Sessions; graphics cards are the `gpu.power.board` series (ADLX, NVML), one per card, leaving out a GPU the inventory
-  lists as integrated (its power is part of the CPU package). A graphics card that has GPU series but no board power
-  value (no agent, a vendor library missing) is a missing input. Several processor packages (#185, cpu-support.md
-  §1.1): the CPU power is the first package's (by the rule above) plus every other package's `cpu.power.package`,
-  per tick and per column; a package without a finite value is left out and the window names it ("the CPU power of
-  processor 2 has no value"), and with no package's value the CPU power is missing as before. The CPU load of the
-  allowance is the machine's: each package's `cpu.busy` weighted by its logical processors (DEC-190).
+  15-minute ring use the same rule) and per column on History and Sessions; graphics cards are the `gpu.power.board`
+  series (ADLX, NVML), one per card, leaving out a GPU the inventory lists as integrated (its power is part of the CPU
+  package). A graphics card that has GPU series but no board power value (no agent, a vendor library missing) is a
+  missing input. Several processor packages (#185, cpu-support.md §1.1): the CPU power is the first package's (by the
+  rule above) plus every other package's `cpu.power.package`, per tick and per column; a package without a finite value
+  is left out and the window names it ("the CPU power of processor 2 has no value"), and with no package's value the CPU
+  power is missing as before. The CPU load of the allowance is the machine's: each package's `cpu.busy` weighted by its
+  logical processors (DEC-190).
 - **DC load** = CPU + every graphics card + the rest of the PC (board, memory, drives, fans and USB): an allowance
   of 40 W up to a load of 5 %, 60 W from 25 %, on the straight line between them, where the load is the higher of
   the CPU load and the busiest card's load; 60 W when a load is unknown [P] (DEC-145, `power::allowance_w`: no step,
@@ -2488,14 +2548,14 @@ collected, stored or sent over the pipe. Code: `perfy_model::power` (the arithme
   rated power the last point's.
 - **Curves** (DEC-146): one generic 230 V EU curve per certification, 11 in all, and nothing per model (no model
   list, no measured points). The power supply is a user setting of the window (Settings, Power supply: rated power
-  200 to 3 000 W and certification), never detected; not set, no estimate is shown.
+  200 to 3 000 W and certification), never detected; not set, the estimate assumes the supply above (item 220).
   - 80 PLUS Bronze to Titanium: the 230 V EU internal requirement points (20, 50 and 100 % of the rated power; 10 %
     too for Titanium) *(unverified: written from memory of the programme's table)*. A real unit is usually above
     them, so the estimate is slightly high.
-  - Cybenetics ETA Bronze to Diamond: the levels are defined by one average efficiency, not by points. Sourced (HWBusters,
-    "The story behind Cybenetics", 230 V ETA requirements): Bronze 84 to under 87 %, Silver 87 to under 89 %, Gold
-    89 to under 91 %, Platinum 91 to under 93 %, Titanium 93 to under 95 %, Diamond 95 % and over. The points are
-    derived, not published, *unverified* and generic: (1) the shape is the 80 PLUS 230 V curve of the same name
+  - Cybenetics ETA Bronze to Diamond: the levels are defined by one average efficiency, not by points. Sourced
+    (HWBusters, "The story behind Cybenetics", 230 V ETA requirements): Bronze 84 to under 87 %, Silver 87 to under 89
+    %, Gold 89 to under 91 %, Platinum 91 to under 93 %, Titanium 93 to under 95 %, Diamond 95 % and over. The points
+    are derived, not published, *unverified* and generic: (1) the shape is the 80 PLUS 230 V curve of the same name
     (Diamond: Titanium) with a 10 % point added where there is none, 4 points below the 20 % point as on the
     Titanium curve; (2) one offset moves the mean of the four points (10, 20, 50, 100 %, equal weights) to the middle
     of the band (Diamond: 95.5 %), giving 85.5, 88, 90, 92, 94 and 95.5 %; (3) the points are kept to a quarter of a
@@ -2509,8 +2569,9 @@ collected, stored or sent over the pipe. Code: `perfy_model::power` (the arithme
   inputs (`QuerySeriesCoverage`, protocol 6) on History and Sessions; a gap in an input the value came from adds
   nothing (a gap of the CPU series not used, PPT or the package power, does not count), a column covers at most
   the time its samples cover (sample count x period, so a partly filled minute or hour bucket counts its samples
-  only, POWER-COVERAGE), and the covered time is shown beside the energy. A column at the edge of the range covers only its part inside it. The mean wall power of a range or a
-  session is that energy over the covered time. Cost = energy (kWh) x the price per kWh the user set, in the user's own unit label.
+  only, POWER-COVERAGE), and the covered time is shown beside the energy. A column at the edge of the range covers only
+  its part inside it. The mean wall power of a range or a session is that energy over the covered time. Cost = energy
+  (kWh) x the price per kWh the user set, in the user's own unit label.
 - **Shown value on Now**: the mean of the per-second estimates of the last 5 s (DEC-145), with this second's
   estimate in the hover text.
 
@@ -2519,7 +2580,9 @@ collected, stored or sent over the pipe. Code: `perfy_model::power` (the arithme
 Two read-only collector sources on documented Windows calls that need no privilege, and battery, chassis and sleep
 facts in the inventory (laptop support at layer L0, compatibility.md CP.7; DEC-164 records the decisions taken).
 This desktop has no battery: the battery paths are tested on fakes of Perfy's OS boundary (`ModeOs`, `BatteryOs`)
-and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
+and on fixtures. On a tester's Intel laptop (2026-11-13, a script in the user's session, not the service) the power
+manager's battery state and the driver's `BatteryInformation` answered as expected (item 225); whether the service
+reads the capacities there is not confirmed (compatibility.md §3.5).
 
 | Source | Module | Lane, period, group | Reads | Series (entity `sys`) |
 |---|---|---|---|---|
@@ -2576,8 +2639,8 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
   information with each refusal code, every sentinel, two batteries, a UPS beside a peripheral battery, a swapped
   and a removed battery, an interface that cannot be opened) are fixtures of driver replies in bytes
   (`providers/battery_fixtures.rs`), read through the real decoders, reads, provider and facts
-  (`battery_behaviour_tests.rs`, golden `tests/golden/battery-behaviours.txt`); none is measured, the development
-  PC having no battery. When no static information can be read (the open refused, possibly for the
+  (`battery_behaviour_tests.rs`, golden `tests/golden/battery-behaviours.txt`), written by hand, not captured from
+  a driver. When no static information can be read (the open refused, possibly for the
   service account), no capacity is described and the power manager's values are taken in mWh and mW: the
   composite state's `Rate` is documented in mW, its `RemainingCapacity` has no documented unit (mWh assumed; a
   battery in relative units would give relative numbers there, *unverified*, N4-W2C-05).
@@ -2600,7 +2663,7 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
   `system.chassis`, `system.lid`, `sleep.modern_standby`. The battery reads of a snapshot run on a worker under the
   inventory's bounded wait (5 s; `battery.error` = `timed out` beyond, and the snapshot completes) with one waiting
   place of their own: a read that never returns stops the later battery reads (`an earlier battery read is still
-  waiting`), never the file reads, which keep their two places (N4-W2C-02, BC-2701). With an interface that cannot
+  waiting`), never the file reads, which keep their own places (N4-W2C-02, BC-2701). With an interface that cannot
   be read and no system battery read, `battery.count` is absent, not `0` (N4-W2C-04). Full-charge capacity and
   cycles are series, not facts: they change every few charges, and a fact would add a change event each time
   (LAP-T13).
@@ -2613,9 +2676,9 @@ and on fixtures; a tester's laptop confirms them (compatibility.md §3.5).
 - Not measured as the service account (`NT SERVICE\Perfy`): the battery device DACL (whether the service opens a
   battery, LAP-D10) and whether session 0 receives Game Mode as effective mode 5 (LAP-T16). The
   probe's power entries (LAP-07) measure both in the next staged virtual-account probe.
-- Not done here (pending decisions): Now and Components on a laptop (LAP-D2), the power-mode setting fact
-  `power.mode` (LAP-D4), sampling during Modern Standby (LAP-D5), the classifier context and Advice for
-  laptops (LAP-D6, LAP-D7).
+- Not done here (pending decisions): a battery card on Now (LAP-D2), the power-mode setting fact `power.mode`
+  (LAP-D4), sampling during Modern Standby (LAP-D5), the classifier context (LAP-D6). Components has a Battery row
+  (DEC-168), and the Advice reads these series and the shared laptop test ([advisor.md](advisor.md)).
 
 ## 19. ACPI thermal zones (collector, item 241)
 
@@ -2704,6 +2767,5 @@ go together. WHEA-Logger 17 (a corrected error, usually of a PCI Express link) i
   development PC, 2026-11-22) is `O:BAG:SYD:(A;;0xf0007;;;SY)(A;;0x7;;;BA)(A;;0x3;;;BO)(A;;0x5;;;SO)(A;;0x1;;;IU)`
   `(A;;0x3;;;SU)(A;;0x1;;;S-1-5-3)(A;;0x2;;;S-1-5-33)(A;;0x1;;;S-1-5-32-573)`: SU, the SERVICE group (S-1-5-6) that
   every service's token holds, may read (0x1) and write (0x2). The service account therefore reads the log through
-  that entry. *(Not measured as the service: the console host runs as the user, an interactive user (IU, read); the
-  next staged install checks the source's status in the service.)*
+  that entry; run as a service, the source reads Ok (0.2.1039, item 409).
 - Window: the Sources table names the source "Windows System log" (`perfy` `ui::source_names::EVENT_SOURCES`).
