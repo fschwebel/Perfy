@@ -6,7 +6,8 @@ actionability, in every state they can reach, with the development PC's report a
 that PC none of the 6 items "to act on" stands as written. 12 cross-cutting findings (AR-01 to AR-12) cover most
 rules; section 3 gives the verdict per rule.
 
-Status: findings recorded, none fixed; product choices listed in section 4.
+Status: fixes done by items 244 to 252 of PROGRESS.md; the product choices of section 4 are decided (DEC-203 to
+DEC-210).
 
 As of: 2026-11-14 (report 2026-11-14T22:21Z, redaction on; `perfy export` of `mem.*`, `label.*` and `gpu.*`
 2026-11-07T22:00Z to 2026-11-14T22:30Z; code at 2f2881a4).

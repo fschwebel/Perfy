@@ -85,7 +85,7 @@ As of: 2026-10-16 (code at `fd5b76cc`; stored data window 2026-09-16 to 2026-10-
 
 #### VRS-F01 VR through another runtime than Meta Link is not detected (Major)
 
-- Status: open (no fix in this spike)
+- Status: fixed in fa4bb7f7 (#200) and bbe2a539 (#202)
 - Location: `crates/perfy-analyze/src/workload.rs` `is_ovr_server` (line 185), rule 1 (lines 484-506)
 - Finding: only `OVRServer_x64.exe` encoding counts as VR. SteamVR on a DisplayPort headset, Steam Link and
   Virtual Desktop are not detected unless the user maps a process to `vr`.

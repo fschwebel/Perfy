@@ -7,7 +7,8 @@ session; the budget is held by the agent within the limits below.
 
 Status: 2026-11-08: account setup done, but AWS denied the GPU quota request (L-DB2E81BA), so no instance was
 launched and nothing was spent on AWS. Plan B: the user runs `nvidia-session.ps1 -Phase Test` on a rented cloud
-desktop with a T4 (section 8).
+desktop with a T4 (section 8). Such sessions ran on 2026-11-08 and 2026-11-09 (items 162, 166 and 170 of
+PROGRESS.md); the last one installed and started the package on Windows Server 2025 and read every NVML field.
 
 ## 1. Cost and budget
 

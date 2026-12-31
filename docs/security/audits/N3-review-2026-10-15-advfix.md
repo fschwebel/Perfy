@@ -43,7 +43,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F05 X.power calls the inferred limit a power limit when a temperature was read but the plateau rule had no limit to compare it with (Medium)
 
-- Status: open
+- Status: fixed in 89a9d91c
 - Location: `crates/perfy-collector/src/workload_cmd.rs` `CrossCount::hour` (`probable_temp`, a6835523);
   `crates/perfy-analyze/src/tags.rs:215-234` and `:364-366` (`package_temperature`, the plateau rule's `cool` test);
   `crates/perfy-analyze/src/advice/workload_cpu.rs` (`temperature_read`)
@@ -66,7 +66,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F01 The value check misses modal, gerund and description-opened phrasings (Low)
 
-- Status: open
+- Status: fixed in 331aa5bc
 - Location: `crates/perfy-analyze/src/advice/words.rs` (`setting_values`, `SETTING_VERBS`, `VERB_LEADS`,
   `DESCRIPTIONS`) at 13ecc1e1
 - Finding: an instruction counts only when its verb opens the clause or follows `, `, `and `, `or `, `then `, `first `
@@ -88,7 +88,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F04 Power-limit seconds now rank the scan's hours, so routine hours can push short stress-tool hours out of the 48-hour scan (Low)
 
-- Status: open
+- Status: fixed in 5f289a77
 - Location: `crates/perfy-collector/src/workload_cmd.rs` `scan_hours` (`n = on + thermal + bucket_power`), 805621f6
 - Finding: hours are ranked by MEM ON + COMMIT ON + thermal seconds + (new) power-limit seconds, the top 48 are read.
   On a processor that sits at its power limit during long builds, a build hour weighs up to 3 600; a 10-minute stress
@@ -103,7 +103,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F06 "its temperature was not read" is stated when the scan could not say (Info)
 
-- Status: open
+- Status: fixed in e65c43e2
 - Location: `workload_cpu.rs` `cross_power` (`unknown_cause`); `workload_cmd.rs` `cross_scan`
 - Finding: with no collector rows (scan failed or no scanned hour with inferred seconds), `temperature_read` is false
   and the item states that the temperature "was not read", although it may have been. `finish` computes the item's
@@ -113,7 +113,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F07 Inferred X.power ceilings on Intel still name a higher power limit without knowing the board's limit (Low)
 
-- Status: open
+- Status: fixed in 18109091
 - Location: `crates/perfy-analyze/src/advice/workload_cpu.rs` `cross_power` (`unknown_cause` and `inferred` ceilings),
   31a9af70
 - Finding: N3A-F08 limits the measured ceiling to a limit below Intel's figure for the model. The inferred ceilings
@@ -129,7 +129,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F10 The Advice page and the side-bar badge count early signals; the report and the collector's text still do not (Low)
 
-- Status: open
+- Status: fixed in fe460184
 - Location: `crates/perfy/src/cli/report.rs:205-211` (`acting`: Alert or Advised) and the Summary line at `:256`;
   `crates/perfy-analyze/src/advice/mod.rs:237` (`State::fires`: Alert or Advised) used by `Advice::render` ("N items,
   M to act on"); `crates/perfy/src/ui/pages/advice.rs:6` (module comment) on `wt/n19-actfilter` at cae17276
@@ -147,7 +147,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F08 The branch adds a second copy of the advice review (Info)
 
-- Status: open
+- Status: closed at the integration: `main` holds one copy of the review.
 - Location: `docs/security/audits/N3-review-2026-10-15-advice.md` in 31a9af70 (new file, 336 lines)
 - Finding: the file already exists on `main`; the branch adds it as a new file, so merging gives an add/add conflict
   at that path. The commit message says the copy is "for the orchestrator to reconcile".
@@ -155,7 +155,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F09 Intel ceiling on rows without a default profile, and PL2 wording (Info)
 
-- Status: open
+- Status: fixed in 0a6dca82
 - Location: `workload_cpu.rs` `intel_ceiling`, 31a9af70
 - Finding: on 12th generation and Core Ultra rows the figure is the maximum turbo power (241 W, 250 W), which is the
   PL2 figure of the row, and PL1 is told it may rise "up to" it; the reading is the broker's latest summary, not the
@@ -165,7 +165,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F02 The doubled-word check ignores a doubled word with punctuation or a leading bracket (Info)
 
-- Status: open
+- Status: fixed in 550e0d59
 - Location: `words.rs` `doubled_words` at 93c2012d
 - Finding: the first word must be purely alphanumeric and only the trailing punctuation of the second is trimmed, so
   "the (the" and "to, to" are not found. No false positive was found on the goldens.
@@ -173,7 +173,7 @@ scratch folder (deleted after the review). Specification read first: AGENTS.md Â
 
 ### N3V-F03 BUILD.cpu says "no processor with more cores fits this board" as a fact of an unverified table (Info)
 
-- Status: open
+- Status: fixed in 4739e4e2
 - Location: `crates/perfy-analyze/src/advice/workload_cpu.rs` `build_purchase` at 0a4935ab
 - Finding: the basis is Perfy's compiled table (offline knowledge, unverified, as of 2026-10-15), named in the item's
   sources but not in the note. The category purchase on LGA1700 can lead a 12th generation owner to 13th and 14th

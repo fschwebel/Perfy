@@ -6,7 +6,8 @@ item. None of them blocks the first install (M3b.7): the open ones concern `rm_p
 future broker helper (M4b).
 
 As of: 2026-10-04 (code at `main` `4aa0516`; M0b.5 result files of batch 1, 09:30 UTC, and batch 2, 11:08 UTC).
-Status: proposed; the dispositions marked "accept" and the owner items wait for a decision (section 4).
+Status: decided 2026-10-04 (DEC-88): the six "accept" items are accepted, and M0b5B-F06, M0b5B-F08 and SG1S-F04
+went to M4b, where they are closed (SG3b §5, DEC-91).
 
 ## 1. Scope and method
 

@@ -6,8 +6,8 @@ what stays open. 57 commits between 2026-11-15 and 2026-11-17 in three series; 1
 the three security reviews. Sections 2 to 4 describe the first series (34 commits), section 7 the second
 (16) and section 8 the third (7).
 
-Status: on main; `cargo xtask check --full` passes (6 458 tests). Not yet in a release package and not yet run as
-the installed service. Open parts: section 5.
+Status: on main; `cargo xtask check --full` passed (6 458 tests). Released in 0.2.850
+(2026-11-17). Parts left open: section 5.
 
 ## 1. Scope and constraints
 

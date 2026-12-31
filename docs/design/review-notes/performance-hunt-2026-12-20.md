@@ -7,6 +7,9 @@ waited 134 s for 4.3 CPU-seconds of work). Of the nine findings left open (next 
 estimated gain of 5 times or more on their own cost (F3, F5, F7, F8); F3 and F5 need a decision, F5 a measurement
 first.
 
+Status: items 500 to 502 and 504 to 510 are done, and the first part of item 503 (its option C waits for a
+measurement); section 3 gives each finding's outcome.
+
 As of: 2026-12-20 (0.3.135; stored series of the development PC over the 24 hours before the measurements;
 main at b7edf69a, then 422027e3 for item 500 and 1aaca70f for item 501)
 

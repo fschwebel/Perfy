@@ -7,7 +7,7 @@ values the tool suggests rest on one machine or a short sample. Defects found: p
 spill (#84), a GPU-only LLM read as IDLE (#83), a GPU power tag that never fires (#79).
 
 Status: run A complete, run B not started; recommendation per threshold in section 4 (adopt: none, adjust: none, keep
-provisional: all 13); no default changed in code; not committed.
+provisional: all 13); no default changed in code.
 
 As of: 2026-10-16 (data windows: S2 2026-10-06T14:30:07Z to 14:30:51Z; all others 2026-10-16T08:06Z to 10:06Z)
 
@@ -124,7 +124,7 @@ for the orchestrator to number (this report does not edit PROGRESS.md).
 
 ### M10A-F01 Partial LLM offload is read as a VRAM spill (Major)
 
-- Status: open, next step #84
+- Status: fixed in 1569458e (#84)
 - Location: the offload rule and `shared_p` (docs/design/analytics.md), `crates/perfy-analyze/src/score.rs`
 - Finding: with about half of the layers on the GPU (S4c) all 117 seconds are VRAM-dominant with tags `spill` and
   `offload`; testing.md requires never VRAM.
@@ -137,7 +137,7 @@ for the orchestrator to number (this report does not edit PROGRESS.md).
 
 ### M10A-F02 A GPU-only LLM is labelled IDLE (Major)
 
-- Status: open, next step #83
+- Status: fixed in 6c6171d6 (#83)
 - Evidence (set-aside S4 run, 09:52:16Z to 09:54:17Z): state IDLE in 111 of 119 s; the dGPU's `gpu.util` median 0.96
   (max 1.0), board power median 304 W, package CPU busy median 4.7 %, but `gpu.util.3d` median 0.008 and
   `gpu.util.compute` 0.0 (44 samples). The load is not on the two engine counters that the calibration's signal `g`
@@ -150,7 +150,8 @@ for the orchestrator to number (this report does not edit PROGRESS.md).
 
 ### M10A-F03 The GPU power tag never fires (Major)
 
-- Status: open, next step #79 (with #80); review note gpu-power-tag (GP-01 to GP-07, closed by #79 and #80; retired 2026-11-09, see docs/design/review-notes/RETIRED.md)
+- Status: fixed in d48d9d93 (#79) and 4d462f85 (#80); review note gpu-power-tag (GP-01 to GP-07, closed by #79 and
+  #80; retired 2026-11-09, see docs/design/review-notes/RETIRED.md)
 - Evidence: S3a board power median 303 W (the card's 304 W limit) and S3b median 258 W; no GPU power tag in S3a or
   S3b. The live mapper passes a cap of 0 W.
 - Effect on calibration: GPU power-limit tags cannot be calibrated; none of the 13 thresholds covers it.

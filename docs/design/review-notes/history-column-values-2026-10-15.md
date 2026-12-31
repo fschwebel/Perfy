@@ -10,7 +10,7 @@ and sample count are already on the wire (`QuerySeriesMeans` since protocol 3, `
 6); History never adopted them. Recommendation: option (e), History asks the existing means on an epoch-aligned column
 grid. It is a UI-only change: no wire change, no protocol 7.
 
-Status: review note, findings HC-01 to HC-11 open, not scheduled. Nothing committed.
+Status: review note, findings HC-01 to HC-11 open as of 2026-12-31 (PROGRESS next step 75, parked).
 
 As of: 2026-10-15 (code at 97c71cd1; data window 2026-10-14T18:27Z to 2026-10-15T18:27Z UTC)
 

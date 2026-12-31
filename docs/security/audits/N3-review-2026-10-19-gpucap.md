@@ -8,7 +8,7 @@ collector validates. One Low finding (GC-F01, documentation) fixed in the same c
 
 Status: self-review of 2026-10-19 by the session that wrote d48d9d93 and finished dc310e7d, not an independent
 reviewer. It was accepted for release 0.1.448 on 2026-10-19, with an independent `security-review` of
-the same range to follow (next step 89). Severity
+the same range to follow (next step 89, done). Severity
 scale: [../../dev/report-style.md](../../dev/report-style.md#6-findings-and-severity). Corrected on 2026-11-01 after
 the independent review of the range (N4-GPUCAP-04, -06 and -10): three statements of §2, each marked there. The
 agent's handling of a failed tuning read changed after this review (N4-GPUCAP-02, [ipc.md](../../design/ipc.md)).

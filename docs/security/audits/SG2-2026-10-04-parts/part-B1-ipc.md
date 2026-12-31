@@ -85,7 +85,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F01 A request timestamp near i64::MIN panics a query thread; four such requests disable all store queries (Major)
 
-- Status: open
+- Status: fixed in 3efa4e51
 - Location: crates/perfy-collector/src/ipc/handlers.rs:194-202 (`check_query`), crates/perfy-store/src/rollup.rs:77-79
   (`day_start`), crates/perfy-store/src/seal.rs:35-37 (`block_start`), crates/perfy-collector/src/ipc/pool.rs:55-64.
 - Finding: `QuerySeries.from` and `to` accept any i64 (codec.rs:333-341, ui.rs:268-280) and `check_query` checks only
@@ -112,7 +112,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F02 A slow subscriber keeps its session in the push loop and blocks the service stop (Major)
 
-- Status: open
+- Status: fixed in 3a3a85ff
 - Location: crates/perfy-collector/src/ipc/session.rs:217-247 (`run`) and 385-409 (`push`);
   crates/perfy-ipc/src/server.rs:233-242; crates/perfy-collector/src/host.rs:425-434.
 - Finding: `push` loops while each ring read returns a full batch of 64 frames and checks neither the stop flag nor a
@@ -139,7 +139,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F03 The collector accepts any S-1-5-21 SID as reader, including group SIDs, and does not check the key's DACL (Minor)
 
-- Status: open
+- Status: fixed in 842d9711
 - Location: crates/perfy-ipc/src/sddl.rs:235-242; crates/perfy-collector/src/service.rs:77-104, 244-249.
 - Finding: `readers` trims the `ReaderSid` values (`REG_SZ`, `REG_EXPAND_SZ` expanded, or `REG_MULTI_SZ`,
   perfy-win/src/reg.rs:124-171) and accepts any SID text starting with `S-1-5-21-` or `S-1-12-1-`. That includes group
@@ -199,7 +199,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F06 Profile-path redaction leaves the part of a user folder name after a space (Minor)
 
-- Status: open
+- Status: fixed in f7440c69 and c63e61d6
 - Location: crates/perfy-model/src/sanitize.rs:202-203, 222-247.
 - Finding: `users_folder_at` ends the folder name at the first whitespace, so `%USERPROFILE% b` becomes
   `%USERPROFILE% b`; the blessed golden records this (crates/perfy-model/tests/golden/sanitize-corpus.txt:21). The
@@ -229,7 +229,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F08 `build_id` is the workspace version only (Info)
 
-- Status: open
+- Status: fixed in 3ca654bb
 - Location: crates/perfy-ipc/src/lib.rs:25.
 - Finding: `BUILD_ID = env!("CARGO_PKG_VERSION")`; ipc.md §2.3 defines it as "product version and revision". Two
   builds with the same version but different wire code would pass the exact-match check.
@@ -241,7 +241,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F09 Agent pipe, session id and broker client not implemented; SG2-08 deferred (Info)
 
-- Status: open
+- Status: fixed in 49403cf3
 - Location: crates/perfy-agent/src/main.rs:9-19; crates/perfy-ipc/src/name.rs:37; crates/perfy-win/src/pipe.rs:484-492.
 - Finding: no server creates `Perfy.Agent.v1`, no agent message exists, `GetNamedPipeClientSessionId` is not called by
   any session, and no collector-to-broker client exists. The name `Perfy.Agent.v1` is therefore free at runtime.

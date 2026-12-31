@@ -9,7 +9,8 @@ has run elevated.
 As of: 2026-10-04 (repository `main` at `8f5e0ca`; scope `4d02f13..8f5e0ca` limited to `scripts`, `xtask`,
 `crates/perfy-win`, `crates/perfy-probe`, `crates/perfy-broker`, `crates/perfy-elevated-tests`, `.cargo` and
 `docs/design/security-architecture.md`).
-Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 option A (fixed before the batch).
+Status: every finding is fixed, closed or accepted (SG1A-F16, DEC-88), as of 2026-12-31; decided 2026-10-04:
+SG1A-F01 option A, SG1A-F03 and -F04 option A (fixed before the batch).
 
 ## 1. Scope and method
 
@@ -74,29 +75,29 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 | ID | Severity | Finding | Status |
 |---|---|---|---|
-| SG1A-F01 | Major | PATH fix: subtree items are written by path and are not held; a planted subfolder can redirect a DACL write that keeps the adversary's own ACE | open |
-| SG1A-F02 | Minor | `rm_probe` pins: `Device.dll` and `Platform.dll` are in `...\RyzenMasterMonitoringSDK\bin`, not in the folder measured as `SdkDir` | open |
-| SG1A-F03 | Minor | SCM side-effect check: state changes and other drivers' configuration are ignored; no snapshot between the two helpers; no kill | open |
-| SG1A-F04 | Minor | Module audit: any path under System32 passes (user-writable subfolders included), and the audit runs only before SDK initialisation | open |
-| SG1A-F05 | Minor | Staged task wait can end before the task starts; the task is then deleted while its process may run | open |
-| SG1A-F06 | Minor | Group membership is removed by localized name only while the service exists; a failed removal can leave an orphan S-1-5-80 member | open |
-| SG1A-F07 | Minor | Cleanup gaps: a failed image install leaves `C:\Program Files\Perfy` unreported; a failure between the two ProgramData folders leaves `Perfy` | open |
-| SG1A-F08 | Minor | Elevated runner timeout kills the test process but not its children | open |
-| SG1A-F09 | Minor | `m0b5-batch.ps1` does not check the pins before the PATH fix runs; two tests assert empty pins | open |
-| SG1A-F10 | Minor | `pipe.rs` `write_all` reuses the write buffer while a write can still be pending (agent review U-1) | open |
-| SG1A-F11 | Minor | `pipe.rs` `connect` overwrites a pending read OVERLAPPED in release builds (U-2) | open |
-| SG1A-F12 | Minor | `suspend.rs`, `devnotify.rs`: a panicking callback poisons the mutex and later events are dropped (U-3) | open |
-| SG1A-F13 | Info | `%VAR%` expansion in the service ImagePath and task arguments; reader names in event 7045 | open |
-| SG1A-F14 | Info | `-NoProfile` check: abbreviations refused, position not checked | open |
-| SG1A-F15 | Info | `outfile`: a redirected create briefly creates an empty file in the redirect target | open |
-| SG1A-F16 | Info | V9 tests exercise the mechanisms in synthetic folders, not a swap of the real bundle between audit and paste | open |
-| SG1A-F17 | Info | `service.rs`: the handler may report STOP_PENDING after STOPPED | open |
-| SG1A-F18 | Info | Agent review Info items I-1 to I-5 (pipe, sddl, token, suspend, devnotify) | open |
-| SG1A-F19 | Info | SCM snapshot: transient driver services from other software can produce exit 5 | open |
+| SG1A-F01 | Major | PATH fix: subtree items are written by path and are not held; a planted subfolder can redirect a DACL write that keeps the adversary's own ACE | fixed in d7cdebfb |
+| SG1A-F02 | Minor | `rm_probe` pins: `Device.dll` and `Platform.dll` are in `...\RyzenMasterMonitoringSDK\bin`, not in the folder measured as `SdkDir` | fixed in 191b30ae |
+| SG1A-F03 | Minor | SCM side-effect check: state changes and other drivers' configuration are ignored; no snapshot between the two helpers; no kill | fixed in aee00519 |
+| SG1A-F04 | Minor | Module audit: any path under System32 passes (user-writable subfolders included), and the audit runs only before SDK initialisation | fixed in bc44251d |
+| SG1A-F05 | Minor | Staged task wait can end before the task starts; the task is then deleted while its process may run | fixed in cbb5f238 |
+| SG1A-F06 | Minor | Group membership is removed by localized name only while the service exists; a failed removal can leave an orphan S-1-5-80 member | fixed in b5302ef5 |
+| SG1A-F07 | Minor | Cleanup gaps: a failed image install leaves `C:\Program Files\Perfy` unreported; a failure between the two ProgramData folders leaves `Perfy` | fixed in 5bf117f2 |
+| SG1A-F08 | Minor | Elevated runner timeout kills the test process but not its children | fixed in eb8050cf |
+| SG1A-F09 | Minor | `m0b5-batch.ps1` does not check the pins before the PATH fix runs; two tests assert empty pins | fixed in 191b30ae |
+| SG1A-F10 | Minor | `pipe.rs` `write_all` reuses the write buffer while a write can still be pending (agent review U-1) | fixed (sign-off §3) |
+| SG1A-F11 | Minor | `pipe.rs` `connect` overwrites a pending read OVERLAPPED in release builds (U-2) | fixed (sign-off §3) |
+| SG1A-F12 | Minor | `suspend.rs`, `devnotify.rs`: a panicking callback poisons the mutex and later events are dropped (U-3) | fixed (sign-off §3) |
+| SG1A-F13 | Info | `%VAR%` expansion in the service ImagePath and task arguments; reader names in event 7045 | fixed (sign-off §3) |
+| SG1A-F14 | Info | `-NoProfile` check: abbreviations refused, position not checked | fixed (sign-off §3) |
+| SG1A-F15 | Info | `outfile`: a redirected create briefly creates an empty file in the redirect target | closed (SG2-open-findings §2) |
+| SG1A-F16 | Info | V9 tests exercise the mechanisms in synthetic folders, not a swap of the real bundle between audit and paste | accepted (DEC-88) |
+| SG1A-F17 | Info | `service.rs`: the handler may report STOP_PENDING after STOPPED | fixed (sign-off §3) |
+| SG1A-F18 | Info | Agent review Info items I-1 to I-5 (pipe, sddl, token, suspend, devnotify) | fixed (sign-off §3) |
+| SG1A-F19 | Info | SCM snapshot: transient driver services from other software can produce exit 5 | closed (SG2-open-findings §2) |
 
 ### SG1A-F01 PATH fix writes subtree DACLs by path outside the held chain (Major)
 
-- Status: open.
+- Status: fixed in d7cdebfb.
 - Locations in `scripts/admin/PerfyAdmin.psm1` at `8f5e0ca`:
   - `:754-809`: `Get-PerfyPathAclPlan` marks any tree item with an explicit non-admin write ACE as `rewrite`.
   - `:881-916`: `Invoke-PerfyPathAclFix` writes every `protect` and `rewrite` item.
@@ -128,7 +129,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F02 `rm_probe` pins: the SDK DLLs are in the `bin` folder (Minor)
 
-- Status: open.
+- Status: fixed in 191b30ae.
 - Location: `crates/perfy-broker/src/rm_probe.rs:635-636` (`{sdk_dir}\Device.dll`, `{sdk_dir}\Platform.dll`); the
   `$Pins` blocks of `scripts/admin/steps/rm-probe.ps1:16-25` and `m0b5-batch.ps1:18-27`.
 - Finding: the orchestrator measured `SdkDir = C:\Program Files\AMD\RyzenMasterMonitoringSDK`. The files are in
@@ -147,7 +148,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F03 SCM side-effect check misses driver starts and other drivers' configuration (Minor)
 
-- Status: open.
+- Status: fixed in aee00519.
 - Location: `crates/perfy-win/src/scm.rs:249-277` (`diff`, `config_diff`); `crates/perfy-broker/src/rm_probe.rs:545-575`.
 - Finding:
   - `diff` reports only names that appear or disappear, and type changes. `config_diff` covers only the pinned driver.
@@ -165,7 +166,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F04 Module audit trusts all of System32 and runs once (Minor)
 
-- Status: open.
+- Status: fixed in bc44251d.
 - Location: `crates/perfy-win/src/vendor.rs:633-647` (`audit_modules`); `crates/perfy-broker/src/rm_probe.rs:657-675`.
 - Finding: `is_under(path, System32)` accepts any depth. Standard users can create files in some System32 subfolders,
   for example `spool\drivers\color` *(not re-read on this machine)*. The audit runs once, after `load_all` and before
@@ -179,7 +180,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F05 Staged task wait can end before the task runs (Minor)
 
-- Status: open.
+- Status: fixed in cbb5f238.
 - Location: `scripts/admin/PerfyAdmin.psm1:1683-1693`.
 - Finding: the loop sleeps 500 ms and then waits only while `State -eq 4` (running). If the task is still queued (2)
   or ready (3) after 500 ms, it is recorded as `finished` with `LastTaskResult` 0x41303 and deleted in `finally`.
@@ -197,7 +198,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F06 Orphan group membership after a failed removal (Minor)
 
-- Status: open.
+- Status: fixed in b5302ef5.
 - Location: `PerfyAdmin.psm1:1591-1613`, `:1756-1762`, `:1778-1783`.
 - Finding: removal uses `net localgroup <name> "NT SERVICE\Perfy" /delete`, which resolves the account by name, and
   runs only while the service exists. If removal fails in the run's `finally` and again in the step's cleanup,
@@ -211,7 +212,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F07 Cleanup gaps for created folders (Minor)
 
-- Status: open.
+- Status: fixed in 5bf117f2.
 - Location: `PerfyAdmin.psm1:1735-1738` with `:1787-1788` and `:1805`; `:1303-1306`.
 - Finding:
   - If `Install-PerfyProbeImage` throws after creating `C:\Program Files\Perfy` (hash mismatch, copy failure), `$image` stays `$null` and the image folders are not removed.
@@ -224,7 +225,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F08 Elevated runner does not kill child processes on timeout (Minor)
 
-- Status: open.
+- Status: fixed in eb8050cf.
 - Location: `PerfyAdmin.psm1:1965-1966` (`$process.Kill()`).
 - Finding: V9 tests start System32 `powershell.exe` and `cmd.exe`. At a timeout only the test process is killed.
 - Impact: elevated children can outlive the step and run during later steps.
@@ -233,7 +234,7 @@ Status: findings open; decided 2026-10-04: SG1A-F01 option A, SG1A-F03 and -F04 
 
 ### SG1A-F09 Batch does not check the pins up front; two tests assert empty pins (Minor)
 
-- Status: open.
+- Status: fixed in 191b30ae.
 - Location: `scripts/admin/steps/m0b5-batch.ps1:35-46`; `scripts/admin/tests/StepScripts.Tests.ps1:57`;
   `scripts/admin/tests/ProbeBatch.Tests.ps1:204`.
 - Finding:

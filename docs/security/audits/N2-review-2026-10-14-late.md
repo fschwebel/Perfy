@@ -4,8 +4,8 @@ Read-only review of the ADVICE-PARTS series, POWER-COVERAGE C1, C2 and C5, and t
 named by SG6D-F02 (H1, H3 and H4 series). Diffs and the code around them were read; nothing was built, run or edited.
 Result: no Critical, High or Medium findings; one Low (L1) and two Info items.
 
-Status: done, 2026-10-14; review of `main` at 21df38e1. Closes the review part of SG6D-F02 once L1 is handled or
-accepted.
+Status: done, 2026-10-14; review of `main` at 21df38e1. Closes the review part of SG6D-F02: L1 is fixed (N3L-F03 and
+0914ddea).
 
 ## 1. Scope
 

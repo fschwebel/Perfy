@@ -11,7 +11,8 @@ No finding is Critical or Major. There are 3 Minor and 6 Info findings. The most
 The D1 signer window, the D2 constant, the D3 cap, the F01 retry and the two new `unsafe` blocks hold as specified.
 
 As of: 2026-10-05. Detached worktree `Perfy-wt-review` at `cf525a2`, diff `3a10722..cf525a2`.
-Status: committed 2026-10-05; may be staged with conditions C1-C3; SG3AR-F01 to F03 being fixed before the upgrade (F02 option a: at most one agent-fact snapshot per 10 minutes).
+Status: committed 2026-10-05; may be staged with conditions C1-C3; SG3AR-F01 to F03 are fixed (070cfeda,
+202e8b23, 730cbf54).
 
 During this review:
 - No repository file was edited and nothing was committed. Probes ran in an exported copy and a scratch crate under
@@ -106,7 +107,7 @@ scratchpad `sg3arev\`.
 
 ### SG3AR-F01 A GPU declared with the ADL metric only is never judged by the cross-check (Minor)
 
-- Status: open.
+- Status: fixed in 070cfeda.
 - Location: `crates/perfy-collector/src/agent_gpu.rs:92-111` (`refresh` keeps only the provider's own metrics) and
   `:120-133` (`excluded`); `agent_hub.rs:500-520` (`declare` accepts any subset of metrics).
 - Finding: the `adlx` provider judges only GPUs for which the agent declared at least one `adlx` metric. A declaration
@@ -125,7 +126,7 @@ scratchpad `sg3arev\`.
 
 ### SG3AR-F02 Agent facts can store an inventory snapshot about every 2 s, kept forever (Minor)
 
-- Status: open.
+- Status: fixed in 202e8b23.
 - Location: `crates/perfy-collector/src/agent_hub.rs:351` (listener called on each change of `GameMode` or
   `BitLocker`); `runtime.rs:329-353` (each snapshot merged with the agent facts and sent to the store);
   `perfy-collect/src/inventory.rs:793-806`; `perfy-store` stores a snapshot whenever its facts differ
@@ -148,7 +149,7 @@ scratchpad `sg3arev\`.
 
 ### SG3AR-F03 A GPU-order mismatch reopens ADLX and ADL without a backoff (Minor)
 
-- Status: open.
+- Status: fixed in 730cbf54.
 - Location: `crates/perfy-agent/src/gpu.rs:392-399`.
 - Finding: on a mismatch the source sets `open = None` and `next_open = now`, so the next poll (at most 100 ms later,
   `link.rs` `POLL`) reopens, and `try_open` sets `next_read = now`. If the mismatch persists (a GPU whose

@@ -5,8 +5,8 @@ service, with report, hardware report and export cross-checks, read a second tim
 changes work on this PC: Know your PC with its ranking, lessons and Advice "Why?", the Hardware support card, the
 relabel notice. 6 Minor, 7 Polish. Of LE-01 to LE-29: 21 fixed, 5 still present, 3 not checkable.
 
-Status: findings LV-01 to LV-13, none fixed; second reading done (section Second reading). Fixes that need no product
-decision and two questions at the end.
+Status: LV-01 to LV-13 fixed (commits of 2026-11-03 and 2026-11-04 named LV-nn); second reading done (section Second
+reading). Fixes that need no product decision and two questions at the end.
 
 As of: 2026-11-03 (captures 2026-11-03T08:11:45Z-08:15:15Z, 08:21:01Z-08:32:14Z; reports 08:09:43Z; exports
 08:10Z-08:35Z, data windows 2026-10-16T09:57:58Z-09:59:55Z, 2026-11-02 from the wake to 2026-11-03T08:12:30Z UTC; code at

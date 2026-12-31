@@ -8,6 +8,7 @@ backward "clock step" of several hours, and a monitor's return after standby was
 of the service side (R447) found no Critical or Major issue, and its Minor and Low points are fixed.
 
 Status: review note, 2026-12-06, on 0.2.1074 (e1c7d6b3) and main from 4bb6eb25.
+The decisions of section 4 (448 to 461) and the next steps of section 3 (462 to 470) are all done.
 
 ## 1. Scope and method
 

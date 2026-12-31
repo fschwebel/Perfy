@@ -6,7 +6,7 @@ charts) and for the question whether Measurements and Bottlenecks should become 
 stages, no merge now; four defects found on the way come first.
 
 Status: decided 2026-11-16 (DEC-214): questions 11-16 answered with the defaults ("the timeline" is the navigator);
-implementation in progress as items 288-299 (section 8).
+implemented as items 288-299 (section 8), done 2026-11-17.
 
 ## 1. Method
 

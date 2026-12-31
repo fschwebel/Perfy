@@ -100,7 +100,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F01 Collector sets none of its process mitigations (Major)
 
-- Status: open
+- Status: fixed in 23795cab
 - Location: crates/perfy-collector/src/main.rs:41-45 (at 2bbe1f1)
 - Finding: `main()` calls only `restrict_dll_search_to_system32`; it never applies the collector mitigation set
   (MicrosoftSignedOnly, dynamic code prohibited, extension points disabled, image load NoRemote + NoLowLabel +
@@ -128,7 +128,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F02 `docs/hardware/capabilities.md` does not exist (Major)
 
-- Status: open
+- Status: fixed in 1dc85c21
 - Location: docs/hardware/capabilities.md (absent); docs/dev/PROGRESS.md:63 (M0b.7 pending)
 - Finding: SG2-13 requires this document to place every source according to the virtual-account results in three
   group states. It has not been written, so the item cannot pass.
@@ -147,7 +147,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F03 Agent registered for every logon is a stub; SG2-41 and SG2-55 cannot pass (Minor)
 
-- Status: open
+- Status: fixed in 49403cf3
 - Location: crates/perfy-agent/src/main.rs:9-19; installer/perfy.wxs:79-80
 - Finding: the MSI writes `HKLM\...\Run\Perfy = "C:\Program Files\Perfy\perfy-agent.exe" --supervise`; the agent
   is `stub_main`, which answers `--supervise` with "not implemented yet" on standard error and exit code 2. It has
@@ -166,7 +166,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F04 Start-menu shortcut starts `perfy.exe` without the `ui` command (Minor)
 
-- Status: open
+- Status: fixed in 3d2fc1ef
 - Location: installer/perfy.wxs:93; crates/perfy/src/main.rs:16, 33-38
 - Finding: the shortcut target is `[#PerfyExe]` with no arguments; `perfy.exe` without arguments runs `stub_main`,
   prints its help and exits. `perfy.exe` has no `windows_subsystem` attribute (main.rs:1-7), so a console window
@@ -195,7 +195,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F06 RUNNING is reported before the start checks (Info)
 
-- Status: open (observation)
+- Status: fixed in 4e05733c (observation)
 - Location: crates/perfy-win/src/service.rs:447-455; installer/perfy.wxs:71
 - Finding: `service_main` reports START_PENDING and RUNNING, then runs the body, whose first steps are the privilege,
   image, tree and reader checks. A refused start therefore appears as RUNNING, then STOPPED with a
@@ -210,7 +210,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F07 Start refusals reach only the event log, without a message table (Info)
 
-- Status: open (documented open point, architecture.md 3.1.1)
+- Status: fixed in 0bcf3989.
 - Location: crates/perfy-collector/src/service.rs:229-261; host.rs:149
 - Finding: the file log is attached in `host::run_with`, after the checks; a refusal is written only through
   `ReportEventW`. The executable has no message-table resource, so Event Viewer shows a "description cannot be
@@ -236,7 +236,7 @@ exists yet (`crates/perfy-elevated-tests/src/lib.rs` contains the V9 staging tes
 
 ### B2-F09 `HKLM\SOFTWARE\Perfy` DACL is not verified; reader SIDs are checked by prefix (Info)
 
-- Status: open (documented open point, architecture.md:185)
+- Status: fixed in 842d9711.
 - Location: crates/perfy-collector/src/service.rs:246-248; crates/perfy-ipc/src/sddl.rs:52-58
 - Finding: the collector reads `ReaderSid` without checking the key's owner or DACL. The reader check accepts any SID
   text starting `S-1-5-21-` or `S-1-12-1-`, which includes local and domain group SIDs.

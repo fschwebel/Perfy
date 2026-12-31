@@ -185,7 +185,7 @@ Assessment (inferences marked):
 
 ### D-F01 The audited MSI is identified only by a hash in a scratch log, and `stage` does not yet bind to it (Minor)
 
-- Status: open
+- Status: fixed in aa33154b
 - Location: `xtask/src/stage.rs:205-224` (payload check), `xtask/src/msi.rs:414-417` (step 7), `.cargo/config.toml:10`
 - Finding: Release builds are not reproducible (PE timestamp, random RSDS GUID, new package code), so the only link
   between the hardened files and the package to install is the `msi.log` output of one run. `cargo xtask stage`
@@ -239,7 +239,7 @@ Assessment (inferences marked):
 
 ### D-F05 Service and agent binaries depend on the System32 VC runtime; static CRT decision pending (Info)
 
-- Status: open (decision, architecture §9 item 6)
+- Status: fixed in 2fcfa458 (DEC-186: every executable carries the C runtime).
 - Location: `xtask/src/hardening.rs:111-116`; `docs/design/architecture.md:915-917, 927`
 - Finding: collector, broker, agent and UI import `VCRUNTIME140.dll`; with DependentLoadFlags 0x0800 the only
   location is System32, and the MSI neither ships nor checks the VC++ runtime.

@@ -7,8 +7,9 @@ agent's GPU series, so the GPU power tag of #79 is never stored live (LE-02); Ad
 is off again" (LE-03); Compare calls one game and one compile "Comparable" (LE-05). The classifier 7 relabel has
 finished; #84 holds; the #83 seconds stored before the fix mostly stay OTHER (LE-09). 10 Minor, 15 Polish.
 
-Status: findings LE-01 to LE-29, none fixed; second reading done (section Critique). Fixes that need no product
-decision and seven questions at the end.
+Status: second reading done (section Critique). The audit of 0.1.798 found 21 of LE-01 to LE-29 fixed; LE-11, LE-17,
+LE-20, LE-22 and LE-29 were fixed after it (730db590, 34983aa1, 44cbdd20, 1cb23f95, 6834af74); LE-04, LE-09 and
+LE-10 were not re-checked.
 
 As of: 2026-11-01 (captures 2026-10-31T22:29:59Z-23:02:44Z and, second reading, 23:44:07Z-23:50:37Z; cross-checks
 22:28Z-23:09Z and 23:20Z-23:35Z; data windows 2026-10-31 from the wake to 23:34:09Z and 2026-10-16T08:46Z-10:05Z UTC; code at

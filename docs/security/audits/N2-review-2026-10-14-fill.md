@@ -5,7 +5,7 @@ Read-only review of commits 389aa056, ca4bb145 and b9c4d489 on `main`: the `disk
 or Medium finding; one Low (defence in depth in `letter_space`) and four Info notes.
 
 Status: reviewed 2026-10-14, read only (no build, no test run, no Perfy process started). Verdict: may run as a
-service; the Low finding is a hardening step, not a blocker.
+service; the Low finding is a hardening step, not a blocker (done in 11b36641).
 
 ## Scope
 

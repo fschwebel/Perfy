@@ -1,6 +1,7 @@
 # Test completeness of the Advice (and a short pass outside it)
 
-Status: sections 7.1 and 7.3 (TC-A1 to TC-A5, TC-R1, TC-R2) done in item 402; section 7.2 comes with the defect fixes.
+Status: sections 7.1 and 7.3 (TC-A1 to TC-A5, TC-R1, TC-R2) done in item 402; section 7.2 comes with the defect fixes
+(items 403 to 405, 408, 410 and 411, all done).
 
 Summary: each of the 51 Advice items has behaviour assertions on its main branches; the weak points are what the
 tests feed and what they assert, not how many tests exist. Eight tests and goldens assert a verified defect (D4's

@@ -112,7 +112,7 @@ Inferred from the code and the capability readings of [capabilities.md](../../ha
 
 ### N3C-F03 The learned cool-start clock is compared with seconds of other loads, including measured power limits (Medium)
 
-- Status: open on `main` (722fd095); another track (with N3C-F12)
+- Status: fixed in 4d6ec950.
 - Location: ada9f703 `crates/perfy-collector/src/workload_cmd.rs:740-794` (`CrossCount::hour`, `reference =
   own.max(learned)` at :778), `:568` (`learned_clock`)
 - Finding: the learned clock is the 90th percentile of the first-10-s clocks of the cool starts of any all-core load
@@ -248,7 +248,7 @@ Inferred from the code and the capability readings of [capabilities.md](../../ha
 
 ### N3C-F12 X.cooling says "usually" for a 90th percentile (Low)
 
-- Status: open on `main` (722fd095); another track (with N3C-F03)
+- Status: fixed in 7b383bce.
 - Location: ada9f703 `crates/perfy-analyze/src/advice/workload_rules.rs:3094`; DEC-152 (`docs/decisions.md`)
 - Finding: "It usually runs at 5.4 GHz from a cool start (the 90th percentile of 12 all-core runs that started cool
   over 30 days) and held 4.8 GHz at 95 °C at the limit." Nine in ten cool starts ran at or below the 90th percentile,

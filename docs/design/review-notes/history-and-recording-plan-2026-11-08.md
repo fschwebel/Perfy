@@ -6,8 +6,8 @@ commit or a short series, with the parallel tracks, the security review and the 
 
 Status: steps done, 2026-11-09; decisions RS-1 to RS-5 taken (DEC-185), S10's details reviewed by the user
 (DEC-189); S1-S9 committed and reviewed (sections 3.1-3.3; S6 reviewed as 8004b219, integrated as 6d5520e7 with its
-fixes dd271934, 70ef1dd7, b48b327f, 9df73f78); S10 committed (885ff348, fea389bf); S11 done for every document but
-ui.md, whose part is a separate track; the staged elevated E2E of section 3 is not recorded here.
+fixes dd271934, 70ef1dd7, b48b327f, 9df73f78); S10 committed (885ff348, fea389bf); S11 done (ui.md in a separate
+track); the staged elevated E2E of section 3 is not recorded here.
 
 ## 1. What exists
 

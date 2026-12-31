@@ -5,8 +5,8 @@ What is left of the [audit of 2026-11-15](performance-stability-audit-0.2.4-2026
 [PROGRESS.md](../../dev/PROGRESS.md)), and the leads found while fixing that are recorded nowhere else. Each entry
 names where to start and what it needs.
 
-Status: list as of main 755260cd. Decisions DEC-240 to DEC-243 confirm four choices of the fixes. Nothing of the
-fixes has run as the installed service yet.
+Status: list as of main 755260cd. Decisions DEC-240 to DEC-243 confirm four choices of the fixes. The fixes are
+released and installed since 0.2.850 (R1 of section 1 is done).
 
 ## 1. Before the next release
 

@@ -5,7 +5,8 @@ service. The 0.1.352 changes (CCD labels, Hardware support card, advice badge, t
 Reconnect) look right on live data. One Major finding (false warnings for empty or virtual drives on Now), 9 Minor and
 11 Polish.
 
-Status: findings LC-01 to LC-21, not yet scheduled. Nothing committed.
+Status: LC-01, LC-02, LC-05 to LC-11 and LC-14 to LC-19 fixed in 0.1.358 (PROGRESS next step 73); LC-12 and LC-13
+were left to the tile rework; open: LC-03, LC-04 and LC-21 (History, next step 75) and the LC-20 re-measure.
 
 As of: 2026-10-15 (capture 18:08:58Z-18:26:00Z; data window of the cross-checks 17:49Z-18:26Z UTC)
 
