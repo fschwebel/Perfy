@@ -110,9 +110,9 @@ Rules for every Perfy pipe server:
 3. **Listening-instance rule**: at least one listening instance exists at all times. The server creates the next
    instance before it hands a connected instance to its worker. An instance is deleted when its last handle closes, so
    any gap would let another process create the name.
-4. **Squatters**: if the server fails to create an instance of its own name while running, it logs the squatter's PID
-   and owner SID and exits; the SCM restarts it. At start, a failed first-instance creation (ERROR_ACCESS_DENIED) means
-   the name is taken: the server reports "pipe in use" and exits.
+4. **Squatters**: if the server fails to create an instance of its own name while running, it logs the squatter's owner
+   SID (and its PID when it can be read; mid-run it is "PID unknown") and exits; the SCM restarts it. At start, a failed
+   first-instance creation (ERROR_ACCESS_DENIED) means the name is taken: the server reports "pipe in use" and exits.
 5. **Client identity**: taken only from a checked `ImpersonateNamedPipeClient` + `OpenThreadToken` + `RevertToSelf`
    sequence at identification level (the connection is dropped if any step fails) and from
    `GetNamedPipeClientSessionId`, never from message fields. Identification level needs no SeImpersonatePrivilege,
@@ -1234,7 +1234,7 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   code 0x..."), whatever status came before, so a configuration reason reported before a crash neither resets the
   count nor waits 10 minutes (item 292 review L2; `supervisor::ends_itself`); the crash's detail keeps that reason,
   "NotSupported, then exited with code 0x...", as does a hang after it ("NotSupported, then did not exit and was
-  stopped": the helper exits right after a configuration reason), so that Sensors & coverage still names it through
+  stopped": the helper exits right after a configuration reason), so that About's Sources table still names it through
   `CrashLoop` (follow-up review I-1, `supervisor::unexplained_detail`). The helper's statuses are state events
   when their state or reason changes; the end of a run is one when its text differs from the last state event, so a
   crash after the helper's own `Unavailable{Transient}` statuses (records of zeros) keeps its exit code in the

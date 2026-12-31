@@ -30,7 +30,7 @@ item 9; the soak must start by about Thursday 2026-10-15 for SG6 and V1 on Monda
 All of them hold before the start; a failed one postpones the soak.
 
 - The release is installed through the staged MSI flow (AGENTS.md §6), its security reviews and gate are done, and
-  `perfy --version` and the UI's Diagnostics page show it. The store is in the format the release ships (v1 after
+  `perfy --version` and the window's About page show it. The store is in the format the release ships (v1 after
   the freeze), and the v0 to v1 migration of the installed store has run and been checked (N2 item 4).
 - No decision that changes service code, the wire or the store format is still open for this release
   (the N1 decisions marked "blocks the soak", answered 2026-10-13: DEC-133 to DEC-137). A service,
@@ -76,7 +76,7 @@ counters (`Win32_PerfRawData_PerfProc_Process`), readable without elevation, so 
 | Handle and thread counts | the same; the agent's are watched as closely as the collector's: a source that panics on each rebuild and leaks on drop stops being rebuilt after `MAX_LEAKS` (6), and its status says so (T5-F04, testing.md §14) | monitor CSV; the agent's source status on Sensors | every minute; status at each checkpoint |
 | CPU time | all Perfy processes together | monitor CSV | every minute |
 | Restarts | every process above | `start` and `gone` events in the CSV | every minute |
-| Database and WAL size | the store | the UI's Diagnostics page (the user cannot read `C:\ProgramData\Perfy`) | each checkpoint |
+| Database and WAL size | the store | the window's About page (the user cannot read `C:\ProgramData\Perfy`) | each checkpoint |
 | Query latency | the pipe's store queries | the two timed exports of section 5 | each checkpoint |
 | Event-log volume | Application log, providers `Perfy` and `PerfyBroker` | `Get-WinEvent` (section 5) | each checkpoint |
 | Stored data | `label.state` per second | `perfy export` per day | at the end |
@@ -92,7 +92,7 @@ At 24 h, 48 h and 72 h (and at the end), all non-elevated:
   ```
 
   It writes `<csv>.summary.json` and lists each criterion as ok or FAILED (exit code 1 when one fails).
-- Storage: the database and WAL sizes from the Diagnostics page, noted in section 8.
+- Storage: the database and WAL sizes from the About page, noted in section 8.
 - Query latency: two exports timed with `Measure-Command`, written to `target\soak\` (gitignored), deleted after
   the row count is noted:
   - `perfy export --from <checkpoint - 1 h> --to <checkpoint> --metric cpu.* --out target\soak\q1h.csv` (the open
@@ -121,7 +121,7 @@ in testing.md; the user confirms them before the start.
 | Handles and threads | flat: the last hour's mean within 10 % (or 50 handles, 5 threads) of the first hour after the warm-up, for every process, the agent's supervisor and worker included | summary |
 | Restarts | none: no `start` or `gone` event after the first sample, except the PresentMon child following a game and the planned reboot | summary; the service log for the cause of any restart |
 | CPU (V5, DEC-81) | all Perfy processes together: mean ≤ 15 ms/s, p95 of the per-minute values ≤ 20 ms/s | summary |
-| Storage | WAL ≤ 64 MB; database growth within ±30 % of the estimate, ≤ 1.0 B/sample, ≤ 100 MB per typical day | Diagnostics page at each checkpoint; the estimate is the freeze measurement (M2c-capture.md §6.2: about 20-30 MB/day at the service's series count) |
+| Storage | WAL ≤ 64 MB; database growth within ±30 % of the estimate, ≤ 1.0 B/sample, ≤ 100 MB per typical day | About page at each checkpoint; the estimate is the freeze measurement (M2c-capture.md §6.2: about 20-30 MB/day at the service's series count) |
 | Query latency [P] | no export fails with a time-out (the pipe's query time-out is 5 s, `perfy-collector/src/ipc/mod.rs:158`); the 72 h times are at most twice the 24 h times | section 5 |
 | Event-log volume [P] | `PerfyBroker` writes at most 30 state events in any hour (its `Budget::PER_HOUR`, `perfy-broker/src/broker/notice.rs:82`); for both providers, no error event with the same text repeats more than 24 times a day; a higher count is a finding against N1r2b-L03 | section 5 |
 | Data loss | every second of the run has a stored label, except the sleep and reboot gaps | `perfy export --from <day start> --to <day end> --metric label.state --out <file>` per day; Claude counts the rows and lists the gaps against the sleep and reboot times |

@@ -50,7 +50,7 @@ probe results, written at M0b.7).
 | `perfy-broker.exe`, optional service `PerfyBroker` | LocalSystem | SeChangeNotifyPrivilege only | `windows-sys`, `windows-link` only | broker pipe (collector only) |
 | Helpers `--helper rmsdk`, `--helper pawnio` | LocalSystem, children of the broker | every privilege except SeChangeNotifyPrivilege removed before vendor code loads | Ryzen Master Monitoring SDK through our C++ shim; PawnIOLib and signed PawnIO modules | anonymous pipes from the broker |
 | `perfy-agent.exe` (supervisor and worker, M4a) | the reader, medium integrity, never elevated (exit 5, `REFUSED`; 3 until item 292 follow-up review I-8) | the reader's | `amd-adlx` (types only); ADLX and ADL DLLs from System32 through the verified loader (catalog signer and version window, SG3a D1); NVML through `perfy-gpu-nvidia` (TM-86); `ole32`, `propsys` and `shell32` from System32 at run time for the BitLocker shell property; reads the reader's own `HKCU\System\GameConfigStore\Children` (TM-88) | started by the HKLM Run value `perfy-agent.exe --supervise`, and by the UI with `--supervise --replace` (item 207); agent pipe (client, server authenticated before the first byte); its own session windows (`WM_CLOSE`, end of session); with `--replace` it posts `WM_CLOSE` to another process's supervisor window of the same class, owned by the same user in the same session, not elevated, whose process has run 30 s or more (`perfy_win::window::user_windows`: the owner held open and the window's owner checked again before the post) |
-| `perfy.exe` (UI and CLI) | the reader | the reader's | egui/eframe tree (110 crates on normal edges, M5.0) | UI pipe (client) |
+| `perfy.exe` (UI and CLI) | the reader | the reader's | egui/eframe tree (107 crates on normal edges) | UI pipe (client) |
 | MSI `perfy-<version>-x64.msi` and its Rust custom actions (`perfy_setup.dll`, streamed from the Binary table) | Windows Installer service; deferred no-impersonate custom actions run as SYSTEM in the engine's custom-action server | SYSTEM | Windows Installer engine; `perfy_setup.dll` links `windows-sys` and `windows-link` only; WiX 7.0.1 (DEC-83, item 356) runs at build time only | staged elevated `msiexec`; any local user can start a repair |
 | Staged admin flow | elevated `pwsh` (system-managed admin account under Administrator protection); one-shot SYSTEM tasks | admin, SYSTEM | Microsoft modules from `$PSHOME` | bootstrap pasted by the user |
 | Console host `perfy-collector --console` | the developer, not elevated | the developer's | as the collector | private pipe names |
@@ -351,12 +351,12 @@ differs from it or settles an MSI research question, the text says "as built" an
   `S-1-12-1-*` SID, and one bad entry refuses the start; no INTERACTIVE ACE. The agent pipe
   `\\.\pipe\Perfy.Agent.v1` uses the same reader ACEs. The broker pipe `\\.\pipe\Perfy.Broker.v1` has owner SYSTEM and
   a DACL of SYSTEM and `NT SERVICE\Perfy` only.
-- Servers: explicit owner in the SDDL; at least one listening instance at all times (the next instance is created
-  before a connected one is handed off); `FILE_FLAG_FIRST_PIPE_INSTANCE`; remote clients rejected; failing to create
-  an instance of their own name mid-run: log the squatter's PID and owner SID, then exit (the SCM restarts the
-  service). Client identity comes only from a checked `ImpersonateNamedPipeClient` + `OpenThreadToken` +
-  `RevertToSelf` at identification level (connection dropped on failure) and from `GetNamedPipeClientSessionId`, never
-  from message fields.
+- Servers: explicit owner in the SDDL; at least one listening instance at all times (the next instance is created before
+  a connected one is handed off); `FILE_FLAG_FIRST_PIPE_INSTANCE`; remote clients rejected; failing to create an
+  instance of their own name mid-run: log the squatter's owner SID (its PID too when it can be read; mid-run it is "PID
+  unknown"), then exit (the SCM restarts the service). Client identity comes only from a checked
+  `ImpersonateNamedPipeClient` + `OpenThreadToken` + `RevertToSelf` at identification level (connection dropped on
+  failure) and from `GetNamedPipeClientSessionId`, never from message fields.
 - Clients (UI, CLI, agent, collector to broker, tests): open with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
   and access `GENERIC_READ | FILE_WRITE_DATA`. Before writing a byte, the pipe's security descriptor must show the owner
   `NT SERVICE\Perfy` (UI and agent pipes), `S-1-5-18` (broker pipe) or the current user (console host); in production,
@@ -528,7 +528,8 @@ driver; see §12.4 for how their allow-list is pinned.
   The PawnIO helper also has PROHIBIT_DYNAMIC_CODE and the Win32k disable; the Ryzen Master helper has neither. Never
   strict CFG, CET strict, block-non-CET or block-non-Microsoft (the AMD DLLs lack GUARD_CF and CETCOMPAT).
 - Helper job: KILL_ON_JOB_CLOSE, ACTIVE_PROCESS = 1, 256 MiB memory, DIE_ON_UNHANDLED_EXCEPTION, CPU-rate cap.
-- Collector and broker (they load no vendor DLL) call `SetProcessMitigationPolicy` first: MicrosoftSignedOnly,
+- Collector and broker (they load no vendor DLL) call `SetProcessMitigationPolicy` in `main`, right after they turn the
+  loader's dialogs off and restrict the DLL search: MicrosoftSignedOnly,
   dynamic code prohibited, extension points disabled, image-load NoRemote + NoLowLabel + PreferSystem32, strict handle
   checks, font disable, RedirectionTrust enforce (`perfy_win::process::COLLECTOR_MITIGATIONS`, `BROKER_MITIGATIONS`),
   each read back; a service whose policy cannot be set refuses its start (code 6, §9.1), any other command exits with

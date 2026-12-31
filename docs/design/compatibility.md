@@ -293,7 +293,7 @@ has no battery *(inferred)*; Hyper-V and Windows Sandbox pass a battery through 
 | ID | Phase | Tested by | Ships as |
 |---|---|---|---|
 | CP.0 | L1 everywhere: the lines of unchecked readings, the hardware report (format 2: HR-1, DEC-248) and its scrubbing (HR-4); all done | M1, M3 | supported |
-| CP.1 | NVIDIA through NVML: loader, 24 functions, mapping to the existing GPU series, AI memory-controller and PCIe (done) | M1 (every gate), M4 once (2026-11-09), M5 once (not run) | untested until M4 passes, then supported for the T4 path; GeForce confirmed by a tester (M7) |
+| CP.1 | NVIDIA through NVML: loader, 24 functions, mapping to the existing GPU series, AI memory-controller and PCIe (done) | M1 (every gate), M4 once (2026-11-09), M5 once (not run) | the T4 path read on real hardware (M4, 2026-11-09); GeForce untested until a tester's report (M7) |
 | CP.2 | Intel CPU: EMI channel parsing, hybrid cores, IntelMSR read allow-list with per-core pinning (implemented; the IntelMSR module ships after its gate, [gate-checklists.md](../security/gate-checklists.md) §13) | M1, M2, M6 | untested until M6 or a tester |
 | CP.3 | Board chips: Nuvoton NCT6798D/NCT6799D/NCT6701D/NCT6686D, ITE IT8688E/IT8689E/IT8696E and the second ITE chip, per-board tables for the most common boards per brand (not started; only the NCT6687D is read, §3.3) | M1, M2, M7 | per chip: untested until one tester report matches |
 | CP.4 | DIMMs on Intel (SmbusI801 SPD5118) and Zen 1-4 SMN tables (Tctl is read; the rest is not started) | M1, M2, M7 | untested until a tester |

@@ -25,7 +25,7 @@ those of that milestone: §3 gives the present ones.
   glow's EGL fallback (`ApiPreference::FallbackEgl`) from loading a planted `libEGL.dll` by name.
 - Manifest (MSVC linker arguments, M0.4): asInvoker (linker default), longPathAware, UTF-8 code page, PerMonitorV2,
   `<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>`
-  (documented for Windows 11 24H2 and later; behaviour verified in M0.4).
+  (documented for Windows 11 24H2 and later; behaviour measured on 2026-10-04, DEC-98 item 3).
 - Pipe client only. It never opens database files, so it works without elevation against the installed service or a
   console host (`--pipe`). Client rules ([ipc.md](ipc.md) §4): open with
   `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and access `GENERIC_READ | FILE_WRITE_DATA`; before the first byte,

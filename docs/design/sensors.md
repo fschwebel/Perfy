@@ -1307,8 +1307,8 @@ definition; a threshold needs load measurements)*.
 - ETW allows up to 8 sessions per manifest-based provider; `RSXTraceSession` already uses one. Code running as a
   member of Performance Log Users can stop `Perfy_PM` (denial of service only); a staged step removes the reader's
   account from that group (DD2, DEC-96).
-- VR: PresentMon sees DXGI presents, not compositor or headset submission; no VR frame data is read (the M8 spike,
-  B6, is open).
+- VR: PresentMon sees DXGI presents, not compositor or headset submission; no VR frame data is read (the M8
+  spike, B6, is reported in [N3-vr-spike.md](../dev/runs/N3-vr-spike.md); to build or drop it is open, U28).
 - Supervisor (M8.4, `perfy_collect::frametiming`): `child` starts the verified executable (`PinnedLauncher`: `<install
   folder>\PresentMon-2.6.0-x64.exe` (`pin::FILE_NAME`) through `vendor::verify_pinned` and `VerifiedFile::while_held`;
   `HeldFile::while_held` is private, so only a file that passed steps 1 to 5 can be started, R26c-F01; `child::spawn`
@@ -1535,9 +1535,9 @@ Rules:
     the handles open. Waits are bounded, so a user holding a mutex only causes `Contended`.
   - No SPD5118 page register write in v1 (DEC-105 Q3).
   - Injected mutex names are allowed only with a fake bus in tests, never on real hardware.
-- Exposure check: the non-admin collector at its start, `doctor` and the window (Sensors & coverage) try to open the
-  PawnIO device. Success gives the warning `PawnIoExposedToNonAdmins`, which asks for PawnIO to be reinstalled without
-  that option (gate item SG5-01).
+- Exposure check: the non-admin collector at its start, `doctor` and the window (Components, in the motherboard's
+  details) try to open the PawnIO device. Success gives the warning `PawnIoExposedToNonAdmins`, which asks for PawnIO to
+  be reinstalled without that option (gate item SG5-01).
 - Hardware safety: no hardware writes beyond those that reading needs (DEC-105 Q3, DEC-107); no SMU commands; no fan
   control; Perfy never installs drivers. Every write is listed per call in
   `crates/perfy-broker/src/broker/pawnio_calls.rs` and in security-architecture.md §7. Contention with board vendor
@@ -2443,8 +2443,9 @@ states, SDK side-effect records, capabilities.md, machine profile, SG1 report.
   | Chips | `chip/<chip>[.<input>]` | one part: the chip, and for a chip with several inputs a dot and the input (`chip/nct6687d-r.temp3`, `chip/nct6687d-r.vin0`, `chip/nct6687d-r.fan1`, `chip/spd5118-51` and the AIO cooler's; fixed at M9.7) |
 
   Processes are not series: they are keyed by (PID, CreateTime) in the process tables.
-- Series = UNIQUE(metric, entity, source), with unit, kind, value type, resolution and counter bits. A unit or
-  resolution change creates a new series. Metric names are append-only; the catalogue has an epoch that increases on
+- Series = UNIQUE(metric, entity, source), with unit, kind, value type, resolution and counter bits. The unit
+  and the resolution of a stored series do not change: the store refuses a series that comes back with others
+  (`CatalogueError::Conflict`). Metric names are append-only; the catalogue has an epoch that increases on
   additions ([storage.md](storage.md) §4). The names, their units and resolutions are listed in
   [metrics.md](metrics.md).
 

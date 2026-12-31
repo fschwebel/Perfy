@@ -92,12 +92,12 @@ Build and binary rules (details in [../security/dependencies.md](../security/dep
   would not without Perfy. The elevated setup is created by Windows' elevation service and inherits nothing of
   Perfy; the custom-action DLL never changes the error mode of Windows Installer's process. `perfy-probe`
   `tests/first_in_main.rs` checks the first statement of each `main()`.
-- Manifests are embedded per binary through MSVC linker arguments
-  (`cargo:rustc-link-arg-bin=<name>=/MANIFEST:EMBED` and `/MANIFESTINPUT:<absolute path>`; no `trustInfo` in the input,
-  so the linker default asInvoker applies): longPathAware, UTF-8 active code page. `perfy.exe` adds PerMonitorV2 and
+- Manifests are embedded per binary through MSVC linker arguments (`cargo:rustc-link-arg-bin=<name>=/MANIFEST:EMBED` and
+  `/MANIFESTINPUT:<absolute path>`; no `trustInfo` in the input, so the linker default asInvoker applies):
+  longPathAware, UTF-8 active code page. `perfy.exe` adds PerMonitorV2 and
   `<consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>`
-  (documented for Windows 11 24H2 and later; behaviour verified in M0.4, R8). `perfy-agent.exe` uses the windows
-  subsystem.
+  (documented for Windows 11 24H2 and later; behaviour measured on 2026-10-04, R8, DEC-98 item 3). `perfy-agent.exe`
+  uses the windows subsystem.
 
 ## 3. Accounts, groups and privileges
 
@@ -879,37 +879,35 @@ perfy-collector.exe --console --data-dir <dir> [--pipe <name>] [--broker-pipe <n
   other trustee with a write right), read through the same handle as the value before `configure` sets the key's
   DACL again. A key another trustee could write fails the upgrade before any change and asks for READER_SID, which
   sets the reader and the key's DACL.
-- `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure. An elevated first install passes all public
-  properties to the server anyway; during later maintenance a standard user cannot pass them (the log must show
-  "Ignoring disallowed property", MSI-T7). The MSI tooling research proposed `Secure='yes'` for READER_SID; the
-  security research's rule is applied instead. Items 211 (DEC-194) and 485 make `PERFY_UI_READER`,
-  `PERFY_RECONFIGURE`, `PERFY_PURGE` and `PERFY_START_EMPTY` Secure, so that the non-elevated client of a double-click
-  or of Modify passes them: SecureCustomProperties is
-  `PERFY_PURGE;PERFY_RECONFIGURE;PERFY_START_EMPTY;PERFY_UI_READER` and the two upgrade ActionProperty names.
-  211c: the engine does not refuse a standard user's feature change: it runs the maintenance of this per-machine
-  product elevated without a prompt, and MSI-T25 (Sandbox run of 0.1.981) added the broker and removed Frame timing
-  as the standard account. The package refuses it itself: the error action `PerfyRefuseStandardUserChange` (type 19,
-  between CostFinalize and `PerfyRefuseUnreconfiguredChange`, condition `Installed AND NOT AdminUser AND NOT
-  (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR` any feature whose action state differs from its
-  installed state`)`, item 214) ends a maintenance run
-  of a user who is not an administrator that passes either property or changes a feature, and says to use Change
-  components in Perfy's window, which starts `msiexec /i {ProductCode}` with Windows' administrator approval. A
-  repair passes neither and changes no feature, so it stays allowed; the old product's removal in a major upgrade is
-  excluded, and only it: MSI-T25 of 0.1.993 showed that a standard user's command line passes `UPGRADINGPRODUCTCODE`
-  (with `ADDLOCAL=Broker PERFY_RECONFIGURE=1` it installed the broker), so the exclusion needs `REMOVE~="ALL"` too
-  (214b, BC-2935), and every feature must go absent in it (`PerfyRefuseStandardUserUpgradeChange`, 214c: a
-  feature-request property evaluated after REMOVE could keep or add the broker). Residual: a standard user can
-  remove Perfy by naming `UPGRADINGPRODUCTCODE` with `REMOVE=ALL`;
-  the uninstall actions then skip their clean-up (`NOT UPGRADINGPRODUCTCODE`). It grants nothing and an
-  administrator reinstalls; if MSI-T19 measures `AdminUser` set for an administrator's upgrade under Administrator
-  protection, the exclusion goes. `AdminUser`, not `Privileged`: Microsoft documents both as equal since Windows Vista, but the engine sets
-  `Privileged` for a standard user's maintenance of a per-machine product (the Sandbox log) and leaves `AdminUser`
-  unset; it sets `AdminUser` for an elevated administrator and in the non-elevated client of an administrator under
-  Administrator protection (measured 2026-11-10); `MSIUSEREALADMINDETECTION` is not set (it would read a non-elevated
-  administrator as no administrator). ICE86 (AdminUser used) is accepted with this reason. The two properties stay
-  Secure: the guard makes a standard user's value refused, and an administrator's elevated run passes public
-  properties anyway. A repair still runs no Perfy custom action whatever they hold (every condition excludes
-  REINSTALL).
+- `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure. An elevated first install passes all public properties to
+  the server anyway; during later maintenance a standard user cannot pass them (the log must show "Ignoring disallowed
+  property", MSI-T7). The MSI tooling research proposed `Secure='yes'` for READER_SID; the security research's rule is
+  applied instead. Items 211 (DEC-194) and 485 make `PERFY_UI_READER`, `PERFY_RECONFIGURE`, `PERFY_PURGE` and
+  `PERFY_START_EMPTY` Secure, so that the non-elevated client of a double-click or of Modify passes them:
+  SecureCustomProperties is `PERFY_PURGE;PERFY_RECONFIGURE;PERFY_START_EMPTY;PERFY_UI_READER` and the two upgrade
+  ActionProperty names. 211c: the engine does not refuse a standard user's feature change: it runs the maintenance of
+  this per-machine product elevated without a prompt, and MSI-T25 (Sandbox run of 0.1.981) added the broker and removed
+  Frame timing as the standard account. The package refuses it itself: the error action `PerfyRefuseStandardUserChange`
+  (type 19, between CostFinalize and `PerfyRefuseUnreconfiguredChange`, condition
+  `Installed AND NOT AdminUser AND NOT   (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR`
+  any feature whose action state differs from its installed state`)`, item 214) ends a maintenance run of a user who is
+  not an administrator that passes either property or changes a feature, and says to use Change components in Perfy's
+  window, which starts `msiexec /i {ProductCode}` with Windows' administrator approval. A repair passes neither and
+  changes no feature, so it stays allowed; the old product's removal in a major upgrade is excluded, and only it:
+  MSI-T25 of 0.1.993 showed that a standard user's command line passes `UPGRADINGPRODUCTCODE` (with
+  `ADDLOCAL=Broker PERFY_RECONFIGURE=1` it installed the broker), so the exclusion needs `REMOVE~="ALL"` too (214b,
+  BC-2935), and every feature must go absent in it (`PerfyRefuseStandardUserUpgradeChange`, 214c: a feature-request
+  property evaluated after REMOVE could keep or add the broker). Residual: a standard user can remove Perfy by naming
+  `UPGRADINGPRODUCTCODE` with `REMOVE=ALL`; the uninstall actions then skip their clean-up (`NOT UPGRADINGPRODUCTCODE`).
+  It grants nothing and an administrator reinstalls. MSI-T19 measured `AdminUser` set for an administrator's upgrade
+  under Administrator protection (2026-11-11, item 217), so the exclusion can go; the package still has it (item 716).
+  `AdminUser`, not `Privileged`: Microsoft documents both as equal since Windows Vista, but the engine sets `Privileged`
+  for a standard user's maintenance of a per-machine product (the Sandbox log) and leaves `AdminUser` unset; it sets
+  `AdminUser` for an elevated administrator and in the non-elevated client of an administrator under Administrator
+  protection (measured 2026-11-10); `MSIUSEREALADMINDETECTION` is not set (it would read a non-elevated administrator as
+  no administrator). ICE86 (AdminUser used) is accepted with this reason. The two properties stay Secure: the guard
+  makes a standard user's value refused, and an administrator's elevated run passes public properties anyway. A repair
+  still runs no Perfy custom action whatever they hold (every condition excludes REINSTALL).
 - None of these properties appears in a table that a repair re-applies (Registry, MsiLockPermissionsEx, ServiceInstall
   Arguments). The custom action writes them to `HKLM\SOFTWARE\Perfy`; the remember-property pattern through a Registry
   row is not used.
