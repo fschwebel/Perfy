@@ -44,7 +44,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -306,7 +306,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 On an AMD processor, Perfy prefers PPT, the processor's own power reading through the Ryzen Master SDK, while it can read it, and otherwise takes the package power of the energy meter.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
@@ -358,7 +358,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -395,7 +395,7 @@ The video encoder is a separate block of the graphics chip, next to the 3D engin
 On your PC the stream would come from AMD Radeon RX 9070.
 [More detail]
 ## How Perfy reads a VR session
-  - Perfy counts a second as VR when the streaming server of a PC VR runtime uses at least 5 % of the discrete graphics card's video encoder. It recognises one runtime's server so far.
+  - Perfy counts a second as VR when the streaming software of Meta's runtime, SteamVR or Virtual Desktop uses at least 5 % of the discrete graphics card's video encoder, or when a VR compositor, as with a wired headset, uses at least 1 % of its 3D or compute engine for 5 seconds.
   - "video encoder at full load": the encoder is at least 90 % busy for 5 seconds or more.
   - The graphics card counts as the limit in VR when its 3D engine is at least 95 % busy.
   - "VR over Wi-Fi": the PC's own Wi-Fi sends at least 50 Mbit/s during the session. Perfy sees only the PC's Wi-Fi, so a PC wired to the router is not marked, even when the headset is on Wi-Fi. Over Wi-Fi the video goes from the PC to the router and from the router to the headset; a PC that is itself on Wi-Fi sends the same stream through the air twice.
@@ -437,7 +437,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 32 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -474,7 +474,7 @@ Perfy found no AMD document that describes this, so it states the mark at medium
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 32 logical processors, so that budget is about 0.047 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -541,7 +541,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -585,7 +585,7 @@ Its TjMax in the same table is 100 degrees Celsius.
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware sensors service. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
+Perfy does not read PL1, PL2 or the processor's own limit reasons on Intel processors yet. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
 
 1.4 Performance cores, efficient cores and Thread Director
 ## Two kinds of core
@@ -729,7 +729,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
 ## How close the estimate is
@@ -755,7 +755,7 @@ The known tools include OCCT, Prime95, AIDA64, y-cruncher, FurMark, Cinebench, L
 The power supply feeds the processor at 12 V, through the processor power connectors near the socket, while the processor's cores run at around 1 V. The board's voltage regulator module (VRM), around the socket, makes that conversion.
 The VRM works in phases: each phase is a pair of fast switches and a coil, the phases take turns carrying the current, and a controller sets the voltage the processor asks for many times per second. The heat lost in the conversion is why the board has heatsinks around the socket, cooled by the air that moves through the case.
 Like the processor, the VRM has temperature and current limits, and near them the board can slow the processor down.
-On an Intel processor the board does this with a signal called PROCHOT. Perfy can read it, and the Bottlenecks page marks "CPU slowed from outside (PROCHOT)" when the board asserts it while the processor is below its own temperature limit.
+On an Intel processor the board does this with a signal called PROCHOT. Perfy does not read it yet.
 [More detail]
 ## Phases
 More phases share the current more thinly, so each runs cooler and the output ripples less. Board makers count phases in different ways, some doubling or teaming them, so the counts of two makers do not compare directly.
@@ -767,7 +767,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -803,7 +803,7 @@ The video encoder is a separate block of the graphics chip, next to the 3D engin
 On your PC the stream would come from NVIDIA GeForce RTX 4090.
 [More detail]
 ## How Perfy reads a VR session
-  - Perfy counts a second as VR when the streaming server of a PC VR runtime uses at least 5 % of the discrete graphics card's video encoder. It recognises one runtime's server so far.
+  - Perfy counts a second as VR when the streaming software of Meta's runtime, SteamVR or Virtual Desktop uses at least 5 % of the discrete graphics card's video encoder, or when a VR compositor, as with a wired headset, uses at least 1 % of its 3D or compute engine for 5 seconds.
   - "video encoder at full load": the encoder is at least 90 % busy for 5 seconds or more.
   - The graphics card counts as the limit in VR when its 3D engine is at least 95 % busy.
   - "VR over Wi-Fi": the PC's own Wi-Fi sends at least 50 Mbit/s during the session. Perfy sees only the PC's Wi-Fi, so a PC wired to the router is not marked, even when the headset is on Wi-Fi. Over Wi-Fi the video goes from the PC to the router and from the router to the headset; a PC that is itself on Wi-Fi sends the same stream through the air twice.
@@ -846,7 +846,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 32 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -881,7 +881,7 @@ On a processor with P-cores and E-cores, Game Mode's signal is one of the inputs
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 32 logical processors, so that budget is about 0.047 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -923,7 +923,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -967,7 +967,7 @@ Its TjMax in the same table is 105 degrees Celsius.
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware sensors service. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
+Perfy does not read PL1, PL2 or the processor's own limit reasons on Intel processors yet. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
 
 1.4 Performance cores, efficient cores and Thread Director
 ## Two kinds of core
@@ -1039,7 +1039,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
 ## How close the estimate is
@@ -1065,7 +1065,7 @@ The known tools include OCCT, Prime95, AIDA64, y-cruncher, FurMark, Cinebench, L
 The power supply feeds the processor at 12 V, through the processor power connectors near the socket, while the processor's cores run at around 1 V. The board's voltage regulator module (VRM), around the socket, makes that conversion.
 The VRM works in phases: each phase is a pair of fast switches and a coil, the phases take turns carrying the current, and a controller sets the voltage the processor asks for many times per second. The heat lost in the conversion is why the board has heatsinks around the socket, cooled by the air that moves through the case.
 Like the processor, the VRM has temperature and current limits, and near them the board can slow the processor down.
-On an Intel processor the board does this with a signal called PROCHOT. Perfy can read it, and the Bottlenecks page marks "CPU slowed from outside (PROCHOT)" when the board asserts it while the processor is below its own temperature limit.
+On an Intel processor the board does this with a signal called PROCHOT. Perfy does not read it yet.
 [More detail]
 ## Phases
 More phases share the current more thinly, so each runs cooler and the output ripples less. Board makers count phases in different ways, some doubling or teaming them, so the counts of two makers do not compare directly.
@@ -1077,7 +1077,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -1140,7 +1140,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 24 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -1175,7 +1175,7 @@ On a processor with P-cores and E-cores, Game Mode's signal is one of the inputs
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 24 logical processors, so that budget is about 0.062 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -1218,7 +1218,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -1344,7 +1344,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 On an AMD processor, Perfy prefers PPT, the processor's own power reading through the Ryzen Master SDK, while it can read it, and otherwise takes the package power of the energy meter.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
@@ -1383,7 +1383,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -1446,7 +1446,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 12 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -1480,7 +1480,7 @@ Perfy reads the Game Mode setting through its agent, which runs in your session,
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 12 logical processors, so that budget is about 0.12 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -1522,7 +1522,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -1632,7 +1632,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 On an AMD processor, Perfy prefers PPT, the processor's own power reading through the Ryzen Master SDK, while it can read it, and otherwise takes the package power of the energy meter.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
@@ -1671,7 +1671,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -1733,7 +1733,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 16 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -1767,7 +1767,7 @@ Perfy reads the Game Mode setting through its agent, which runs in your session,
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 16 logical processors, so that budget is about 0.094 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -1809,7 +1809,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -1917,7 +1917,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 On an AMD processor, Perfy prefers PPT, the processor's own power reading through the Ryzen Master SDK, while it can read it, and otherwise takes the package power of the energy meter.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
@@ -1956,7 +1956,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -2018,7 +2018,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 32 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -2052,7 +2052,7 @@ Perfy reads the Game Mode setting through its agent, which runs in your session,
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 32 logical processors, so that budget is about 0.047 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -2114,7 +2114,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -2174,7 +2174,7 @@ Its TjMax in the same table is 100 degrees Celsius.
 ## How Perfy sees a limit
 The clock with every core busy is lower than the highest boost clock, which only one or two busy cores reach: the same power and current are shared by all the cores.
 On Bottlenecks and in Explain, a second in which every core was busy can carry the reason that held the clock: "CPU at its temperature limit", "CPU clock below its usual", or a power or current limit by name. Without a reading of the limits, Perfy can still recognise a long stretch of flat power with a lower clock, and then says "CPU probably at its power limit".
-PL1, PL2 and the processor's own limit reasons are read through PawnIO, part of Perfy's optional hardware sensors service. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
+Perfy does not read PL1, PL2 or the processor's own limit reasons on Intel processors yet. On many unlocked desktop models Intel's own default sets PL1 equal to PL2, so Tau has no effect. On its top desktop models, Thermal Velocity Boost adds one or two small clock steps while the processor is cool, about 70 degrees Celsius on recent generations, and removes them above: a designed behaviour, not a limit being hit.
 
 1.4 Performance cores, efficient cores and Thread Director
 ## Two kinds of core
@@ -2392,7 +2392,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
 ## How close the estimate is
@@ -2431,7 +2431,7 @@ Power saver favours low power over speed, and High performance the reverse.
 The power supply feeds the processor at 12 V, through the processor power connectors near the socket, while the processor's cores run at around 1 V. The board's voltage regulator module (VRM), around the socket, makes that conversion.
 The VRM works in phases: each phase is a pair of fast switches and a coil, the phases take turns carrying the current, and a controller sets the voltage the processor asks for many times per second. The heat lost in the conversion is why the board has heatsinks around the socket, cooled by the air that moves through the case.
 Like the processor, the VRM has temperature and current limits, and near them the board can slow the processor down.
-On an Intel processor the board does this with a signal called PROCHOT. Perfy can read it, and the Bottlenecks page marks "CPU slowed from outside (PROCHOT)" when the board asserts it while the processor is below its own temperature limit.
+On an Intel processor the board does this with a signal called PROCHOT. Perfy does not read it yet.
 [More detail]
 ## Phases
 More phases share the current more thinly, so each runs cooler and the output ripples less. Board makers count phases in different ways, some doubling or teaming them, so the counts of two makers do not compare directly.
@@ -2443,7 +2443,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -2480,7 +2480,7 @@ The video encoder is a separate block of the graphics chip, next to the 3D engin
 On your PC the stream would come from NVIDIA GeForce RTX 4060 Laptop GPU.
 [More detail]
 ## How Perfy reads a VR session
-  - Perfy counts a second as VR when the streaming server of a PC VR runtime uses at least 5 % of the discrete graphics card's video encoder. It recognises one runtime's server so far.
+  - Perfy counts a second as VR when the streaming software of Meta's runtime, SteamVR or Virtual Desktop uses at least 5 % of the discrete graphics card's video encoder, or when a VR compositor, as with a wired headset, uses at least 1 % of its 3D or compute engine for 5 seconds.
   - "video encoder at full load": the encoder is at least 90 % busy for 5 seconds or more.
   - The graphics card counts as the limit in VR when its 3D engine is at least 95 % busy.
   - "VR over Wi-Fi": the PC's own Wi-Fi sends at least 50 Mbit/s during the session. Perfy sees only the PC's Wi-Fi, so a PC wired to the router is not marked, even when the headset is on Wi-Fi. Over Wi-Fi the video goes from the PC to the router and from the router to the headset; a PC that is itself on Wi-Fi sends the same stream through the air twice.
@@ -2523,7 +2523,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 16 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -2616,7 +2616,7 @@ On a processor with P-cores and E-cores, Game Mode's signal is one of the inputs
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 16 logical processors, so that budget is about 0.094 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
@@ -2693,7 +2693,7 @@ Some values are estimates, worked out from other readings:
 [More detail]
 ## How often each kind of reading comes
   - Most readings: once per second.
-  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 to 60 minutes for a hard disk.
+  - Drive health, such as temperature and wear: every 30 seconds for an NVMe drive, every 10 minutes for a SATA drive. A drive that is powered down is not read.
   - Frame timing: every frame a game presents, summed up per second.
   - The list of the parts of your PC: at start, when the PC wakes up, every hour, and when a device is added or removed.
 ## When a reading is missing
@@ -2989,7 +2989,7 @@ Other products check files on access as well, with costs of the same kind. Perfy
 Perfy does not measure what your PC draws from the wall: most power supplies have no interface that reports it. It estimates it from what it does measure.
   - The processor's power, as Windows' energy meter reports it. Integrated graphics are part of it.
   - Each graphics card's board power, from its maker's driver library.
-  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them, 40 W when the PC is nearly idle, rising to 60 W at a quarter of full load and above.
+  - The rest of the PC, which nothing measures: board, memory, drives, fans and USB devices. Perfy adds an allowance for them: 40 W when a desktop is nearly idle, rising to 60 W at a quarter of full load and above, and 4 W to 10 W for a laptop.
 On an AMD processor, Perfy prefers PPT, the processor's own power reading through the Ryzen Master SDK, while it can read it, and otherwise takes the package power of the energy meter.
 That sum is what the power supply delivers. The wall draw is higher by the supply's losses, so Perfy divides by a generic efficiency curve for the supply's certification, read at the share of its rated power in use. Perfy cannot detect the supply: the estimate appears once its rated power and certification are entered in Settings, Power supply.
 [More detail]
@@ -3041,7 +3041,7 @@ Perfy reads a board's temperature, voltage and fan sensors through the PawnIO dr
 6.1 How Perfy tells games, VR, builds and renders apart
 ## One workload per busy second
 Every second in which your PC is busy gets one workload. Perfy tests its rules in a fixed order, and the first that matches wins: VR, Gaming, Compiling, Rendering, Local AI, Virtual machine, Media, then General use.
-  - VR: a known headset streaming server keeps the graphics card's video encoder busy.
+  - VR: a known headset streaming server keeps the graphics card's video encoder busy, or a known VR compositor uses its 3D or compute engine.
   - Gaming: the program in front draws at least 30 frames per second for 10 seconds with at least 30 % of the graphics card's 3D engine, and is not a browser, a video player or a rendering program.
   - Compiling: compilers and linkers take at least half of the processor time.
   - Rendering: a known rendering or encoding program loads many cores, the graphics card's compute or 3D engine, or its video encoder.
@@ -3079,7 +3079,7 @@ The video encoder is a separate block of the graphics chip, next to the 3D engin
 On your PC the stream would come from Discrete GPU 16 GB.
 [More detail]
 ## How Perfy reads a VR session
-  - Perfy counts a second as VR when the streaming server of a PC VR runtime uses at least 5 % of the discrete graphics card's video encoder. It recognises one runtime's server so far.
+  - Perfy counts a second as VR when the streaming software of Meta's runtime, SteamVR or Virtual Desktop uses at least 5 % of the discrete graphics card's video encoder, or when a VR compositor, as with a wired headset, uses at least 1 % of its 3D or compute engine for 5 seconds.
   - "video encoder at full load": the encoder is at least 90 % busy for 5 seconds or more.
   - The graphics card counts as the limit in VR when its 3D engine is at least 95 % busy.
   - "VR over Wi-Fi": the PC's own Wi-Fi sends at least 50 Mbit/s during the session. Perfy sees only the PC's Wi-Fi, so a PC wired to the router is not marked, even when the headset is on Wi-Fi. Over Wi-Fi the video goes from the PC to the router and from the router to the headset; a PC that is itself on Wi-Fi sends the same stream through the air twice.
@@ -3122,7 +3122,7 @@ A render turns a 3D scene or an edited video into finished frames, and the same 
   - On the processor, a renderer or a software video encoder splits each frame into tiles or slices, one per thread, and keeps every core busy for minutes or hours. Your processor can run 32 such threads at once.
   - On the graphics card, a renderer runs on its compute engine, or a raster renderer keeps its 3D engine full. This is often several times faster, as long as the scene fits in the graphics memory.
   - The hardware video encoder is a separate block of the graphics card. It encodes much faster than the processor and leaves the cores almost free, with a larger file for the same quality.
-Perfy counts these seconds as Rendering, and Sessions shows which part did the work.
+Perfy counts these seconds as Rendering, and Sessions & events shows which part did the work.
 [More detail]
 ## The finer points
   - When a scene needs more than the graphics memory holds, the rest spills into the system memory over the PCI Express link, which is far slower: the render then takes longer, or stops with an out-of-memory error.
@@ -3190,7 +3190,7 @@ Perfy found no AMD document that describes this, so it states the mark at medium
 ## A budget of its own
 A monitor takes some of what it measures. Perfy reads its sources once a second, and its design sets it a budget: on average at most 15 ms of processor time per second, which is 1.5 % of one core, at most 20 ms in 95 % of seconds, and under 100 MB of private memory per process. The budget covers Perfy's service, its agent and its helpers together, the frame recorder included while it runs.
 Your processor has 32 logical processors, so that budget is about 0.047 % of the whole processor.
-The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 12 ms per second on average in its measurements.
+The largest share is the list of processes and threads, which Windows builds afresh each second: the more threads run, the longer it takes. On the PC Perfy was built on, with about 400 processes and 9 000 threads, Perfy's collector used about 9 to 13 ms per second on average in its measurements.
 The "Perfy's own cost" card of About shows the service's measured cost against the budget.
 [More detail]
 ## What runs when
