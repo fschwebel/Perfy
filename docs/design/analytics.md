@@ -1,13 +1,15 @@
 # Analytics: limiter classification
 
-Every active second is labelled with a workload, a saturation score per resource, tags, a state (a dominant limiter,
-IDLE, UNCONSTRAINED or CAPPED), a confidence and the top processes. This document specifies the v1 classifier in
-`perfy-analyze`: inputs, workload rules, scores, states, the per-second pipeline, the stored record, Explain and the
-F1-F15 fixtures. Advice built on these labels: [advisor.md](advisor.md); pages that show them: [ui.md](ui.md).
+Every second is labelled with a state (a dominant limiter, IDLE, UNCONSTRAINED or CAPPED) and a confidence; an active
+second also with a workload, a saturation score per resource, tags and the top processes. This document specifies the
+classifier in `perfy-analyze`: inputs, workload rules, scores, states, the per-second pipeline, the stored record,
+Explain and the fixtures F1-F22. Advice built on these labels: [advisor.md](advisor.md); pages that show them:
+[ui.md](ui.md).
 
-Status: v1 design, 2026-10-03 (from the planning phase); M6b online classifier, stored labels, Timeline and Explain
-implemented 2026-10-04 (§3.1, §8, §11, §12, §14); centred S̃ and hysteresis without time holds 2026-11-18
-(DEC-224, §8 c)
+Status: implemented, classifier version 20; online classifier, stored labels, Timeline and Explain since 2026-10-04
+(§3.1, §8, §11, §12, §14), relabel since 2026-10-15 (§11.3), centred S̃ and hysteresis without time holds since
+2026-11-18 (DEC-224, §8 c); the [P] thresholds stay provisional until calibration run B (M10, §14);
+checked against the code 2026-12-31 (0.3.485)
 
 Sources: approved plan §4.6; detailed plan §3.5; design review PA-1 to PA-13 (`wf_e72bb429-52a`); analytics research
 track "spec v0" and critic (`wf_79bd1fb9-077`). Where they differ, the approved plan wins; the resolutions are listed
@@ -42,7 +44,7 @@ in §14. Milestones: M6a (offline classifier, fixtures), M6b (online classifier,
 | F, C, G | median frame time, median CPU busy and median GPU busy minus the HAGS bias, per second (§7.2) |
 | H | headroom, `1 - max(G, C) / F` |
 | ACTIVE / IDLE | result of the idle gate (§8 a) |
-| Interactive | user input within the last 60 s, or a GAME or VR session is active |
+| Interactive | user input within the last 60 s (`session.interactive`); stored, read by no classifier rule |
 
 ## 3. Inputs per second
 
@@ -57,25 +59,25 @@ Sources, placement and cadences are specified in [sensors.md](sensors.md); this 
 | Per-CCD busy, parked flags (a CCD is parked when each of its logical processors is) | PDH, CPU sets; the V-Cache CCD is the CCD with the strictly largest L3 of the inventory (`cpu.pkgP.ccdC.l3_bytes`; CCD0 = LP 0-15 here), none on a part with one CCD or symmetric L3s | `parked_ccd`, `x3d_misplaced` |
 | Core-group kind and EfficiencyClass; per group the share of logical processors unparked | inventory facts `cpu.pkgP.ccdC.kind`, `.efficiency_class` (sensors.md §12, cpu-support.md §5.2); CPU sets | `ecore_misplaced`, `ccd_split_game` (P- and E-class busy: means of the group busy weighted by the group's logical processors) |
 | Intel package temperature and its limit, throttle reasons, PL1, PL2, Tau | broker IntelMSR reads (cpu-support.md §4.2) | Intel limit tags |
-| CPU vendor, TjMax of the model | inventory `cpu.vendor`, else the vendor `cpu.name` names; the CPU facts table (advisor.md §7.5, unverified values) | thermal limit, coverage |
-| Actual frequency | PDH `Actual Frequency` | `clock_deficit` |
-| PPT/TDC/EDC value and limit, Tctl, cHTC limit, SoC voltage | public Ryzen Master SDK `GetCPUParameters` (broker helper, ≤ 1 Hz) | CPU limit tags |
+| CPU vendor, TjMax of the model | inventory `cpu.vendor`, else the vendor `cpu.name` names; the CPU facts table (cpu-support.md §7.5, unverified values) | thermal limit, coverage |
+| Actual frequency | PDH `Actual Frequency` | `clock_deficit`, the plateau rule of `probable_power_limit` |
+| PPT value and limit, Tctl, cHTC limit | public Ryzen Master SDK `GetCPUParameters` (broker helper, ≤ 1 Hz); Tctl also from PawnIO | CPU limit tags |
 | Package power | Windows energy meter (RAPL via amdppm; ≠ PPT) | `probable_power_limit` |
-| Foreground process (image name), input idle (the collector keeps only the derived Interactive flag), Game Mode | agent (reader session) | workload, weights |
+| Foreground process (image name), input idle (the collector keeps only the derived Interactive flag), Game Mode | agent (reader session) | workload, weights (the Interactive flag: no rule) |
 | Process tree, CPU time, private bytes, I/O bytes | class 5 snapshot keyed by (PID, CreateTime) | workload, attribution |
 | `a` available / visible RAM, `c` commit / limit, `h` pages input/s, standby, commit limit | PDH `Memory`, `Paging File`; NtQSI 80 | MEM, COMMIT |
 | Memory Compression working set | NtQSI 5 | `compression_growth` |
-| Engine-class utilisation per adapter and per process (3D, Compute, Copy, VideoCodec, Other) | PDH `GPU Engine` | GPU, workload, `encoder_bound` |
-| Local and non-local GPU memory per process; GPU Process Memory `Total Committed` | PDH `GPU Process Memory` | VRAM, MEM_BW, COMMIT causality |
-| Evicted bytes per adapter/segment | `D3DKMTQueryStatistics` (adapter, segment and node queries only) | VRAM spill |
-| Board power, hotspot, memory activity, throttle status | ADLX + ADL PMLog (agent) | GPU tags, `vram_bw` |
+| Engine-class utilisation per adapter and per process (3D, Compute, Copy, VideoCodec, Other); overall utilisation per adapter | PDH `GPU Engine`; the overall one also from ADLX or NVML (agent) | GPU, workload, `encoder_bound` |
+| Local and non-local GPU memory per process | PDH `GPU Process Memory` (its `Total Committed` is not collected) | VRAM, MEM_BW, AI |
+| Evicted bytes per adapter/segment | not collected yet (planned: `D3DKMTQueryStatistics`, adapter, segment and node queries only) | VRAM spill |
+| Board power, hotspot, memory activity, throttle status, edge temperature, fan, PCIe link | ADLX, ADL PMLog (memory activity) and NVML (throttle status and PCIe link from NVML only), in the agent | GPU tags, `vram_bw` |
 | HAGS state | D3DKMT `WDDM_2_7_CAPS` (0xB on the dGPU: supported, enabled) | HAGS bias |
 | Refresh rate | the rate Windows runs the display of the foreground window at (agent, `session.display.refresh`, item 406); without it the EDID/DisplayID preferred timing of the inventory (for example 3840×2160 @ 60 Hz) | CAPPED rules |
 | VRR capability | EDID/DisplayID inventory (a VRR range, or none) | CAPPED rules |
 | F, GPU busy, CPU busy, CPU wait per frame, dropped frames | PresentMon child (GAME/VR candidates only) | GPU, CPU_1T, CAPPED |
 | Disk busy `b`, latency `L`, queue `Q`, throughput, write rate | PDH `PhysicalDisk(*)` | DISK |
-| NVMe thermal-management counters, composite temperature, WCTEMP | NVMe SMART log 0x02 (every 30 s) | `nvme_thermal` |
-| rx/tx, PHY rate, RSSI, TCP retransmits | IP Helper, WLAN `rssi`/`channel_number` opcodes, TCP counters | NET |
+| NVMe thermal-management times, composite temperature | NVMe SMART log 0x02 (every 30 s); WCTEMP is not read | `nvme_thermal` |
+| rx/tx, PHY rate, RSSI | IP Helper, WLAN `rssi` opcode; TCP retransmits are not collected yet | NET |
 
 Adapters: the classifier evaluates GPU and VRAM for adapters kept by the D3DKMT type filter (RenderSupported set,
 SoftwareDevice and IndirectDisplayDevice clear), which excludes the Meta virtual monitor. A size filter is not used:
@@ -96,7 +98,7 @@ Readings written once (item 309, DEC-223): the providers of the broker's helpers
 (one period and 0.8 s); the store records those seconds as invalid samples without a flag. The mapper holds such a
 series' last value through the seconds without a sample of it, at most 2.8 s after it (`mapper::CARRY_US`: two
 periods and the slack, PawnIO's measurement carried over a cycle skipped on a busy bus), so a second the helper
-skipped keeps the PPT, TDC and EDC values with their limits and the thermal run, as when the providers wrote the
+skipped keeps the PPT value with its limit and the thermal run, as when the providers wrote the
 value again. A sample without a value but with a flag (STALE, SOURCE_ERROR, IMPLAUSIBLE) ends the hold. The online
 path (`analytics::Online::analysed_values`) and the recompute (`recompute`) both leave the seconds without a sample
 out of the mapper's input, so they hold alike. The hold changes labels at contended seconds; that change is covered
@@ -112,7 +114,8 @@ layout chose what it reads; since #184 it reads every CPU package). The engine t
 facts: its state restarts as after a one-second gap, so the open episodes end and the run lengths count again from
 that second (N4-COL-11); the open session goes on. In 0.1.448 and earlier the binding of the start was the only one,
 so no stored live label had the agent's GPU inputs (board power, hotspot, memory activity: the `power`, `thermal`
-and `vram_bw` GPU tags); whether to relabel those seconds is question 1 of the live audit of 0.1.448.
+and `vram_bw` GPU tags); the relabel after the raise to version 8 computed the seconds still stored again, with
+those inputs (§11.3).
 
 Several processor packages (#184, #193, [cpu-support.md](cpu-support.md) §1.1): each package-level series (`pkg`
 in the table, and the package's `cpu.busy`) is read per package. One package reads exactly as before. With several,
@@ -132,7 +135,7 @@ out.
 |---|---|---|
 | `u`, `u_core`, `unparked`, parked busy, busiest LP | `cpu.busy` (lp) and `cpu.parked` (lp): mean over unparked LPs; mean over cores of the busier unparked sibling | - |
 | CCD busy, `q` (ready threads), frequency, package power, DPC and interrupt time | `cpu.busy` (ccd), `cpu.queue.ready`, `cpu.freq.actual`, `cpu.power.package`, `cpu.dpc`, `cpu.interrupt` (pkg) | - |
-| SDK PPT, PPT limit, Tctl | `cpu.ppt`, `cpu.ppt.limit`, `cpu.tctl` (M4b; also from `pawnio` since M9: a source without a value in a second never erases the other's reading, BC-2740; when both have a value in a second, the Ryzen Master SDK's counts, whatever the series order, FPS-F01) | TDC, EDC, their limits and the cHTC limit are catalogued since M4b (`cpu.tdc`, `cpu.tdc.limit`, `cpu.edc`, `cpu.edc.limit`, `cpu.htc.limit`) but not read by the mapper yet |
+| SDK PPT, PPT limit, Tctl, cHTC limit | `cpu.ppt`, `cpu.ppt.limit`, `cpu.tctl`, `cpu.htc.limit` (M4b; `cpu.tctl` also from `pawnio` since M9: a source without a value in a second never erases the other's reading, BC-2740; when both have a value in a second, the Ryzen Master SDK's counts, whatever the series order, FPS-F01) | TDC, EDC and their limits are stored since M4b (`cpu.tdc`, `cpu.tdc.limit`, `cpu.edc`, `cpu.edc.limit`) but the mapper does not read them, so `tdc_limit` and `edc_limit` never fire from stored data |
 | Intel package temperature and limit, throttle mask, PL1, PL2, Tau (`CpuSignals::msr`) | `cpu.temp.package`, `cpu.temp.limit`, `cpu.throttle`, `cpu.pl1.limit`, `cpu.pl2.limit`, `cpu.pl1.time` (pkg, source `pawnio`, CS-B4). The throttle mask counts only as a whole number in 0 to 2^24 − 1, and only its defined bits (`throttle::ALL`) are kept (review N3B-F09); any other stored value is no reading | no broker, no PawnIO, IntelMSR not pinned, or an AMD CPU. On an Intel CPU Explain never lists the Ryzen Master SDK as missing, and lists these reads when they have no series or gave no usable value (item 116); the CPU_ALL coverage item "SDK" is named "IntelMSR" on an Intel CPU |
 | group unparked share | `cpu.parked` (lp) per core group | no parked flags |
 | reference frequency (`clock_deficit`) | the classifier's own episode clock (COOLING-REF, DEC-152): the median of `cpu.freq.actual` over the first 10 s of the current CPU_ALL episode (`tags::EpisodeClock`), not an input | none before the episode's 11th second or with fewer than 5 readings in its first 10 s |
@@ -142,15 +145,15 @@ out.
 | VM commit and working set, VM cap | private bytes and working set of the `vmmem` / `VmmemWSL` rows; half of `mem.total` | the `.wslconfig` cap is not read (only its hash is kept) |
 | GPU `Total Committed` | - | `GPU Process Memory` `Total Committed` is not collected |
 | per-process GPU memory (local, non-local) | `gpu.proc.{first,second}.{pid,local,non_local}` (AI.1): the two processes with the most GPU memory on each adapter, joined with the row of that PID created last in the same second (as `frame.pid`); `ProcessSample::gpu_on` gives it on that adapter | a third holder and a holder without a stored row have none. Before AI.1 no per-process GPU memory existed, so the spill `s` input (§5.3), MEM_BW rule (i) (§5.4) and the AI rule's top VRAM consumer (§4) never held on stored or live data |
-| engine utilisation, local memory | `gpu.util.{3d,compute,copy,video_codec,other}`, `gpu.vram.dedicated`, else `gpu.vram.used` (ADLX) for local memory | - |
-| evicted bytes, hotspot, board power, memory activity, board power cap, hotspot limit | sum of `gpu.vram.evicted` deltas (planned M2b), `gpu.temp.hotspot` (ADLX), `gpu.power.board` (ADLX), `gpu.util.memory` (ADL PMLog, 0-1; DEC-100 item 5), `gpu.power.limit` and `gpu.temp.hotspot.limit` (ADLX, #79; with no reading of the adapter themselves) | ADL PMLog's throttle status has no catalogue row; the other ADLX values (clocks, memory temperature, voltage) feed no signal |
+| engine utilisation, overall utilisation, local memory | `gpu.util.{3d,compute,copy,video_codec,other}`; `gpu.util` (the highest of its sources, and the vendor libraries' own reading apart, REL-F05, §5.3); `gpu.vram.dedicated`, else `gpu.vram.used` (ADLX or NVML) for local memory | - |
+| evicted bytes, hotspot, board power, memory activity, board power cap, hotspot limit | sum of `gpu.vram.evicted` deltas (catalogued, not collected yet), `gpu.temp.hotspot` (ADLX), `gpu.power.board` (ADLX or NVML), `gpu.util.memory` (ADL PMLog or NVML, 0-1; DEC-100 item 5), `gpu.power.limit` and `gpu.temp.hotspot.limit` (ADLX, #79; with no reading of the adapter themselves) | no provider writes the evicted bytes; ADL PMLog's throttle status has no catalogue row; the other ADLX values (clocks, memory temperature, voltage) feed no signal |
 | throttle status, edge temperature, fan, PCIe link (item 411) | `gpu.clock.reasons` (NVML: SW Power Cap 0x4 the power throttle status; SW or HW Thermal Slowdown 0x20, 0x40 the thermal one; 0x40 alone the HW Thermal Slowdown), `gpu.temp` (edge or die), `gpu.fan.speed` (ADLX, rpm), `gpu.fan.duty` (ADLX, or NVML's intended speed), `gpu.pcie.gen`, `gpu.pcie.width`, `gpu.pcie.gen.max`, `gpu.pcie.width.max` (NVML); none of them alone a reading of the adapter | a value of `gpu.clock.reasons` that is no mask (not a whole number in 0 to 2^32 − 1) is no reading |
-| F, frame p99, fps, CPU busy, CPU wait, GPU busy, sync interval, presenting process | `frame.time.p50`, `frame.time.p99`, `frame.fps` (else 1 / F), `frame.cpu.busy`, `frame.cpu.wait`, `frame.gpu.busy` (ms = s × 1000), `frame.sync_interval` (-1, "unknown", is no signal), `frame.pid` joined with the row of that PID created last in the same second (M8.6; without a row the key keeps CreateTime 0 and matches no foreground tree) | - |
+| F, frame p99, fps, CPU busy, CPU wait, GPU busy, sync interval, present mode, dropped frames, presenting process | `frame.time.p50`, `frame.time.p99`, `frame.fps` (else 1 / F; used only from 0 to 10 000 fps, `MAX_FRAME_FPS`), `frame.cpu.busy`, `frame.cpu.wait`, `frame.gpu.busy` (ms = s × 1000), `frame.sync_interval` (0 to 4; -1, "unknown", is no signal), `frame.present_mode` (a whole number from 0 to 7), `frame.dropped`, `frame.pid` joined with the row of that PID created last in the same second (M8.6; without a row the key keeps CreateTime 0 and matches no foreground tree) | - |
 | disk busy, `L`, `Q`, throughput, transfer size, read and write latency | `disk.busy`, operation-weighted `disk.read.latency` and `disk.write.latency`, `disk.queue`, `disk.read.bytes` + `disk.write.bytes`, bytes / (`disk.read.ops` + `disk.write.ops`) | - |
 | NVMe thermal events, composite temperature | sum of `disk.throttle.time` deltas, `disk.temp` (30 s group, see below) | WCTEMP has no catalogue row |
 | rx, tx, PHY rate, RSSI, errors | `net.rx`, `net.tx`, 8 × max(`net.link.rx`, `net.link.tx`), `net.wifi.rssi`, sum of `net.{rx,tx}.{errors,discards}` | TCP segments sent and retransmitted per interface (`net.tcp.retransmits` is planned, system-wide) |
 | foreground process | the stored foreground row of the second (M8.13; the collector sets it from the agent's foreground image, M8.14) | none while the agent reports nothing, or when the foreground is not one of the second's stored rows |
-| Game Mode, Interactive | `session.game_mode` (the user's Game Mode setting, DEC-100 item 8: off gives "Game Mode not active", on gives "unknown", never "active"), `session.interactive` (DEC-100 item 5) | Game Mode being active is not collected: the GAME rule's first clause never fires from stored data; the PresentMon target rule has no Game Mode clause (SG4-F04, DEC-106 D2) |
+| Game Mode, Interactive | `session.game_mode` (the user's Game Mode setting, DEC-100 item 8: off gives "Game Mode not active", on gives "unknown", never "active"), `session.interactive` (DEC-100 item 5; no rule reads it) | Game Mode being active is not collected: the GAME rule's first clause never fires from stored data; the PresentMon target rule has no Game Mode clause (SG4-F04, DEC-106 D2) |
 | refresh rate of the second (`SessionSignals::refresh_hz`) | `session.display.refresh` (item 406, RD-08): the rate Windows ran the display that shows the foreground window at, a value inside `REFRESH_RANGE` (1 to 10 000 Hz; the collector stores no value once the agent's last report is older than 15 s) | seconds stored before item 406, no agent, a failed read: the CAPPED tests then read the preferred mode of the second's display (§7.2) |
 | display of the second (`SessionSignals::display`) | `session.display.index` (item 466): the display that shows the foreground window, as its index in the inventory's display list, a whole number from 0 to 15 (`mapper::display_index`; the collector stores no value once the agent's last report is older than 15 s) | seconds stored before item 466, no agent, a failed read, a virtual or cloned display: the CAPPED tests read `display.0`'s facts (item 482, §7.2) |
 | processes: CPU, private bytes, I/O, GPU engine use, parent, the "other" bucket | stored process rows (CPU time / 1 s, MiB, KiB; GPU engine use at 0.1 %, M8.13) and "other" bucket; the parent is the parent PID's row created last at or before the child in the same second; the "other" bucket counts in attribution totals (§10), not in the CPU shares of the workload rules (a parallel build folds most of its compilers into it). The stored GPU use is the process's busiest engine of each class over the hardware adapters, not per adapter: the mapper gives it as use on any adapter (`signals::ANY_ADAPTER`), so a rule's "dGPU 3D" reads it, and MEDIA compares it with the dGPU's adapter 3D | per-process GPU memory comes from the `gpu.proc.*` series (row above) |
@@ -185,8 +188,10 @@ out.
   facts table row of `cpu.name`. Each GPU gets the board power cap and hotspot limit priors of its PCI device
   id (`inventory::GPU_PRIORS`, from the entity key; none for a model outside the table), the fallback for the
   measured limits of the second (#79). Not available yet: the
-  pagefile disk (`caused_by=MEM` on a disk), rated and learned disk and network throughput (`C_obs`, NET
-  capacity).
+  pagefile disk (no disk is marked `caused_by=MEM`, §8 e); rated and learned disk throughput (no `C_obs`, so the
+  throughput term of an NVMe disk has no value, §5.5); learned network throughput and the user's WAN speed (the NET
+  capacity is 0.6 × PHY rate, §5.6, and `wan_bound` never fires); the 7-day PHY median (`wifi_degraded` rests on the
+  RSSI alone).
 - Slow groups (NVMe health every 30 s): a sample of tick `T` and period `P` is used for the seconds in
   `[T + P, T + 3P)`, so its use does not depend on when the slow frame reached the collector.
 
@@ -204,10 +209,10 @@ summed over adapters (row "processes" of §3), so a rule's "dGPU 3D" of a proces
 | Order | Workload | Rule |
 |---|---|---|
 | 1 | VR | A VR streaming runtime has ≥ 5 % of the dGPU Video Codec engine running time: Meta's `OVRServer_x64` (Quest Link, Air Link), SteamVR's `vrserver` (it hosts the streaming drivers of Steam Link, ALVR and iVRy) or `VirtualDesktop.Streamer`. Or (#202, DEC-196, wired headsets) a VR compositor (`vrcompositor`, `OVRServer_x64`, `VarjoCompositor`, `VirtualDesktop.Streamer`, `pi_server`) has a dGPU 3D or Compute share ≥ 1 % for 5 consecutive seconds; the session survives 15 s below it. A process mapped `vr` counts on either test ([workload-coverage.md](workload-coverage.md) §7) [P]. |
-| 2 | GAME | Game Mode is active (agent), or the foreground app is mapped to GAME by the user. Fallback: the foreground process presents ≥ 30 fps for ≥ 10 s, has dGPU 3D ≥ 30 %, and is not on the browser/media seed list; from ≥ 10 fps when it presents in flip or full-screen mode or the dGPU's own 3D use is ≥ 95 % (GAME-LOWFPS, DEC-140). |
+| 2 | GAME | Game Mode is active (agent), or the foreground app is mapped to GAME by the user. Fallback: the foreground process presents ≥ 30 fps for ≥ 10 s, has dGPU 3D ≥ 30 %, and is not on the browser/media or RENDER seed lists; from ≥ 10 fps when it presents in flip or full-screen mode or the dGPU's own 3D use is ≥ 95 % (GAME-LOWFPS, DEC-140). |
 | 3 | BUILD | ≥ 50 % of CPU time is in the compiler, linker and build-tool family or their process trees: 94 exact stems (`workload::BUILD_EXACT`; DEC-172, [workload-coverage.md](workload-coverage.md) §3): Rust (`cargo`, `rustc`, `rustdoc`, `clippy-driver`, `rust-lld`), MSVC and the Windows SDK (`cl`, `link`, `lib`, `ml64`, `rc`, `mspdbsrv`, ...), MSBuild and the C# compiler (`msbuild`, `csc`, `vbcscompiler`), CMake, Ninja and the make family, GCC and binutils, LLVM linkers, `go`, `javac`, CUDA (`nvcc`, `ptxas`, ...), shader compilers (`fxc`, `dxc`, `glslc`), Unreal's `ShaderCompileWorker` and `UnrealBuildTool`, Unity's `il2cpp` and `bee_backend`, IncrediBuild, `sccache`, `ccache`, Zig, Swift, GHC, OCaml, Delphi, Qt's generators, `protoc` and packagers; and the prefix and suffix forms `clang*`, `gcc-*`, `g++-*`, `ghc-*`, `*-gcc`, `*-g++`. Tools that outlive the process that started them (`mspdbsrv`, `vbcscompiler`, the `sccache` server) count by their own image (BC-2830). Ambiguous hosts (`java`, `node`, `dotnet`, `python`) count only inside a listed tool's tree. |
 | 4 | RENDER | Rendering and encoding (DEC-172): the processes of a rendering program's tree (34 exact stems, `workload::RENDER_EXACT`, [workload-coverage.md](workload-coverage.md) §4: Blender, Cinema 4D and its `Commandline`, 3ds Max and `3dsmaxcmd`, Maya and `mayabatch`, Houdini, `hython` and `husk`, V-Ray Standalone, Arnold's `kick`, Redshift's command-line tools, Octane, KeyShot and its network worker, DaVinci Resolve, Premiere Pro, Media Encoder, After Effects and `aerender`, HandBrake and its worker, FFmpeg, x264, x265, SVT-AV1, MLT's `melt`) pass one route: **CPU**, they hold ≥ 50 % of the CPU time and use ≥ max(2, 25 % of the logical processors) CPUs (`RENDER_CPU_LOAD`, `RENDER_MIN_CPUS` [P]; the floor keeps editing out); **GPU**, their Compute engine use is ≥ 50 % (`RENDER_GPU_COMPUTE` [P]: CUDA, OptiX, HIP, oneAPI), or their 3D use is ≥ 80 % for ≥ 30 consecutive seconds (`RENDER_GPU_3D`, `RENDER_3D_SECONDS` [P]: raster renderers; a viewport that redraws on input stays out); **hardware encode**, their Video Codec use is ≥ 20 % (`RENDER_VIDEO_CODEC` [P]). Engine use is each member's busiest adapter, summed over the members (at most 1). The routes passed are the second's tags `render_cpu`, `render_gpu`, `render_hwenc`. After a passing second, up to 10 seconds that pass none stay RENDER while one of its processes runs (`RENDER_GRACE_SECONDS` [P]: the saves between an animation's frames); another workload ends the grace. |
-| 5 | AI | The top VRAM or CPU consumer is a known inference runtime (seed list: `ollama*`, `llama-*`, `LM Studio*`, `lms`, `koboldcpp*`; `python*` with dGPU Compute ≥ 20 %). Prefix and suffix matches (`*`, and BUILD's `clang*`, `gcc-*`, `g++-*`, `ghc-*`, `*-gcc`, `*-g++`) skip `.tmp` images and installer, updater and uninstaller images (`setup`, `install`, `update`, `uninst` in the name; BC-314). |
+| 5 | AI | The top VRAM or CPU consumer is a known inference runtime (seed list: `ollama*`, `llama-*`, `LM Studio*`, `lms`, `koboldcpp*`, `msty-local`, `sd-cli`, `whisper-cli`, `whisper-server`; `python*` with dGPU Compute ≥ 20 %). Prefix and suffix matches (`*`, and BUILD's `clang*`, `gcc-*`, `g++-*`, `ghc-*`, `*-gcc`, `*-g++`) skip `.tmp` images and installer, updater and uninstaller images (`setup`, `install`, `update`, `uninst` in the name; BC-314). |
 | 6 | VM | `vmmem` / `VmmemWSL` takes ≥ 50 % of CPU time. |
 | 7 | MEDIA | A browser or media player keeps the Video Codec engine ≥ 5 % busy (provisional [P], §14 item 7) while 3D < 20 %. |
 | 8 | OTHER | Anything else. |
@@ -236,9 +241,9 @@ encoding, DEC-172); the window lists them in the rule order of this table.
   are file names only (1-255 bytes, no path, no `: * ? " < > |` or control character), at most 256 in all, each
   listed once.
 - PresentMon targets only GAME/VR candidates: the foreground process when it is user-mapped to GAME, or when it is
-  unmapped, has dGPU 3D ≥ 30 % and is not on the browser/media or RENDER seed lists (DEC-172). Game Mode names no target (SG4-F04,
-  DEC-106 D2): the agent reports the per-user setting, On by default, which says nothing about a game running. The
-  presenting test then confirms GAME after 10 s: ≥ 30 fps, or ≥ 10 fps (`GAME_LOW_MIN_FPS` [P]) when the present
+  unmapped, has dGPU 3D ≥ 30 % and is not on the browser/media or RENDER seed lists (DEC-172). Game Mode names no target
+  (SG4-F04, DEC-106 D2): the agent reports the per-user setting, On by default, which says nothing about a game running.
+  The presenting test then confirms GAME after 10 s: ≥ 30 fps, or ≥ 10 fps (`GAME_LOW_MIN_FPS` [P]) when the present
   mode (`frame.present_mode`) is a flip or full-screen mode (codes 1-5; not 0 other or 6-7 composed copy, a windowed
   GDI or blt present) or the dGPU's own 3D use is ≥ 95 % (`GAME_GPU_BOUND_3D` [P], strong evidence of a GPU-bound
   game; GAME-LOWFPS, DEC-140), with the process's dGPU 3D ≥ 30 % and the seed lists excluded in both cases. Once
@@ -256,11 +261,11 @@ encoding, DEC-172); the window lists them in the rule order of this table.
   keeps presenting (GAME-FOCUS), and ends 5 s after it is no longer held that way, at once when it
   exits, its PID is reused or it fails the session check (sensors.md §8, decision of 2026-10-09, R17-F02).
 - Labels and the app→workload map apply to a process and its descendants; a mapped or labelled process counts for
-  its workload's rule (GAME: foreground; VR: like a VR streaming runtime for the codec share, or like a compositor for the dGPU 3D or Compute share (#202); BUILD and VM: CPU share; RENDER: like a rendering program; AI:
-  top consumer; MEDIA: like a browser or media player). The map overrides the automatic rules both ways (M8.15): a
-  mapped process counts for its own workload's rule only, the seed lists and the GAME fallback apply to unmapped
-  processes only, and a `never` process counts for no rule (`OTHER` and `never` both keep a foreground from being a
-  frame target).
+  its workload's rule (GAME: foreground; VR: like a VR streaming runtime for the codec share, or like a compositor for
+  the dGPU 3D or Compute share (#202); BUILD and VM: CPU share; RENDER: like a rendering program; AI: top consumer;
+  MEDIA: like a browser or media player). The map overrides the automatic rules both ways (M8.15): a mapped process
+  counts for its own workload's rule only, the seed lists and the GAME fallback apply to unmapped processes only, and a
+  `never` process counts for no rule (`OTHER` and `never` both keep a foreground from being a frame target).
 - `perfy run --label <l> -- <cmd…>` marks its process tree BUILD (DEC-99 item 4: the root in the marks, the
   rows' `perfy run` flag, `perfy_collect::runs`); `perfy run -- wsl.exe …` marks WSL builds as BUILD (VM
   otherwise). `perfy run --workload render --label <l> -- <cmd…>` marks it RENDER instead (DEC-172): the start mark
@@ -269,7 +274,7 @@ encoding, DEC-172); the window lists them in the rule order of this table.
   4). BUILD stays the default without the option; any other value is refused. Recorded replay traces keep the run
   flag only, so a recorded render run replays as BUILD.
 - The workload is stored as a u8 per second and per episode (per episode: the most frequent workload of its seconds,
-  proposed).
+  a tie going to the lower code).
 
 ## 5. Resources and scores
 
@@ -304,7 +309,8 @@ uses `Lc` = 35 ms. A disk of unknown class is scored with the HDD formula.
   keeps a background spinner below the 0.6 onset, so it only yields the tag `bg_spinner`.
 - Corroborators for CPU_1T (they raise confidence, not S): PresentMon CPU busy / F ≥ .9 with GPU busy / F ≤ .75; any
   single logical processor ≥ .95 busy.
-- Errors (shown in Explain, no score): WHEA-Logger events; `% DPC Time` > 10 %, `% Interrupt Time` > 5 % [PAL].
+- Errors (shown in Explain, no score): WHEA-Logger events (no input yet, §3.1); `% DPC Time` > 10 %, `% Interrupt
+  Time` > 5 % [PAL].
 
 ### 5.2 Memory and commit
 
@@ -325,8 +331,9 @@ uses `Lc` = 35 ms. A disk of unknown class is scored with the HDD formula.
   .04-.08; with the encoder saturated, PDH's `Video Codec Engine` read about 196 % on the encode's own instance
   (above the plausible 105 %, so neither that class nor PDH's overall reading reached the classifier; BC-3144) and
   ADLX .06. NVIDIA defines NVML's value as the share of the sample period with a kernel running; the encoder and
-  decoder have their own calls ([NVML API reference, `nvmlUtilization_t`](https://docs.nvidia.com/deploy/archive/R550/nvml-api/structnvmlUtilization__t.html)).
-  Whether ADLX counts a copy engine is not measured *(unverified)*.
+  decoder have their own calls ([NVML API reference,
+  `nvmlUtilization_t`](https://docs.nvidia.com/deploy/archive/R550/nvml-api/structnvmlUtilization__t.html)). Whether
+  ADLX counts a copy engine is not measured *(unverified)*.
 - `g` (`GpuSignals::load`, REL-F05) is the highest of the 3D, Compute and Other engines and the vendor library's
   overall reading (ADLX or NVML, `GpuSignals::util_vendor`), so a saturated encoder or copy engine never reads as
   GPU-bound, and a load on no PDH engine class (Vulkan compute, #83: ADLX .97 while PDH's busiest engine read .008)
@@ -343,14 +350,15 @@ uses `Lc` = 35 ms. A disk of unknown class is scored with the HDD formula.
   baseline, divided by capacity. The baseline (`score::NonLocalBaseline`, item 368) is the lowest reading of the
   process's first 30 s as the top GPU process, then lowered by every later level it holds for 30 readings in a row
   (the highest reading of such a run): a game already spilling when the collector starts is judged once its
-  non-local usage drops for good, and one low reading (a counter missing for a sample) does not lower it; while that process has no stored row (the store keeps the top rows), for at
-  most 60 s [P] after its last one, it keeps its baseline and the second has no `s` (BC-471). `spill` holds when `s ≥ .02`, or adapter evicted bytes (`TotalBytesEvicted`) are
-  rising, or stutter coincides with non-local growth. The `s` arm does not hold while dedicated memory is not full
-  (`v < .90`) and the top process computes on at least 4 saturated CPU threads [P]: its non-local growth is then the
-  host-side half of a deliberate CPU/GPU split (a partial LLM offload), not memory the adapter had to give up (#84).
-  `v ≥ .90` without spill gives only the tag `vram_full`: games and
-  LLM runtimes fill VRAM up to their budget by design. Per-process evicted bytes are not used, because per-process
-  D3DKMT queries are excluded (LP-6).
+  non-local usage drops for good, and one low reading (a counter missing for a sample) does not lower it; while that
+  process has no stored row (the store keeps the top rows), for at most 60 s [P] after its last one, it keeps its
+  baseline and the second has no `s` (BC-471). `spill` holds when `s ≥ .02`, or adapter evicted bytes
+  (`TotalBytesEvicted`, not collected yet, §3.1) are rising, or stutter coincides with non-local growth. The `s` arm
+  does not hold while dedicated memory is not full (`v < .90`) and the top process computes on at least 4 saturated CPU
+  threads [P]: its non-local growth is then the host-side half of a deliberate CPU/GPU split (a partial LLM offload),
+  not memory the adapter had to give up (#84). `v ≥ .90` without spill gives only the tag `vram_full`: games and LLM
+  runtimes fill VRAM up to their budget by design. Per-process evicted bytes are not used, because per-process D3DKMT
+  queries are excluded (LP-6).
 
 ### 5.4 MEM_BW (inferred memory bandwidth)
 
@@ -364,36 +372,39 @@ turns ON when either holds:
 
 In both cases CPU_ALL and CPU_1T are marked `caused_by=MEM_BW`. While rule (i) holds, MEM_BW itself is marked
 `caused_by=VRAM` of the dGPU (D24, DEC-135): the model does not fit in VRAM, and VRAM capacity is the cause the user
-can fix, so VRAM stays the dominant without relying on the tie order. For the stored S̃, MEM_BW is 1 while a rule holds and
-0 otherwise (representation fixed in M6a). An opt-in measured proxy (ETW PMC "deep CPU" mode) is backlog item B1.
+can fix, so VRAM stays the dominant without relying on the tie order. For the stored S̃, MEM_BW is 1 while a rule holds
+and 0 otherwise (representation fixed in M6a). An opt-in measured proxy (ETW PMC "deep CPU" mode) is backlog item B1.
 
 ### 5.5 Disks
 
 - On the development PC, C: is an NVMe SSD and D: an SMR hard disk ("Games"). Device class comes from the storage
   descriptors.
-- `C_obs` for NVMe = max(30-day P99.9 of 5-second throughput, datasheet value).
+- `C_obs` for NVMe = max(30-day P99.9 of 5-second throughput, datasheet value). Neither value is available yet
+  (§3.1), so the latency term alone scores an NVMe disk.
 - Microsoft's ladder for context: < 2 ms excellent, 2-5 ms very good, 6-15 ms good, 16-100 ms poor, 100-500 ms bad;
   10-15 ms per transfer is the I/O bottleneck threshold, and a spike lasting ≥ 1 min counts as a plateau [MS].
 
 ### 5.6 Network
 
-- Capacity `C = min(0.6 × PHY rate, learned P99.9 over 10 s, user WAN speed)`. The WAN speed is optional (admin
-  config). Output Queue Length is ignored (always 0 under NDIS).
+- Capacity `C = min(0.6 × PHY rate, learned P99.9 over 10 s, user WAN speed)`. Only the PHY term has a value today:
+  the learned rate is not computed and the WAN speed has no setting yet (§3.1; §14, item 3). Output Queue Length is
+  ignored (always 0 under NDIS).
 - Errors (Explain only): packet errors or discards > 0 [PAL].
 
 ## 6. Tags
 
 Tags are a bitset per second. The CPU_ALL tags `ppt_limit`, `tdc_limit`, `edc_limit`, `probable_power_limit`,
-`thermal_limit`, `clock_deficit` and `parked_ccd` are set only while CPU_ALL has S ≥ .6; the others whenever their
-condition holds.
+`thermal_limit`, `clock_deficit`, `parked_ccd`, `pl1_limit`, `pl2_limit` and `current_limit` are set only while
+CPU_ALL has S̃ ≥ .6; the others whenever their condition holds. A condition whose input is not available yet (§3.1)
+never holds.
 
 | Tag | Resource | Condition | Provenance |
 |---|---|---|---|
-| `ppt_limit`, `tdc_limit`, `edc_limit` | CPU_ALL | SDK value / limit ≥ .97 | [P] |
+| `ppt_limit`, `tdc_limit`, `edc_limit` | CPU_ALL | SDK value / limit ≥ .97 (`tdc_limit` and `edc_limit`: the mapper does not read their inputs, §3.1) | [P] |
 | `probable_power_limit` | CPU_ALL | no SDK PPT value in the last 5 s: RAPL package power ≥ .97 × the SDK's PPT limit when it is known; with Intel broker limits (`cpu.throttle`, PL1, PL2) read in the last 5 s never (their own tags; one missing sample changes nothing, N3C-F06); else the plateau rule (inferred, CS-F01, [cpu-support.md](cpu-support.md) §6.3): in a CPU_ALL episode (S̃ ≥ .6) after its first 10 s, for the last 20 s package power within 3 % (coefficient of variation), the package actual frequency ≤ .92 × the episode reference (the median over its first 10 s, from ≥ 5 readings, `tags::EpisodeClock`), `u` ≥ .9 and, when a package temperature and its limit are known, the temperature below the limit − 5 °C; without them Explain says "a power or a temperature limit" (N3C-F09). No constant prior | [P] |
 | `thermal_limit` | CPU_ALL | AMD: Tctl ≥ the SDK's cHTC limit, else the model's TjMax of the CPU facts table, − 2 °C for ≥ 3 samples; without either limit never from the temperature alone (CS-F02). A limit outside 50-150 °C (cHTC, Intel limit, TjMax; also a GPU hotspot limit and an NVMe WCTEMP) is no limit and the next source counts (`signals::temperature_limit_c`, N3C-F04). Intel: `cpu.throttle` bit 0 (the processor's own thermal throttling) in ≥ 3 of the last 5 samples; without the broker never | [P] |
 | `clock_deficit` | CPU_ALL | package actual frequency (a reading above 0 and at most 20 GHz, `signals::clock_mhz`, as for the episode clock, the plateau rule and the cross scan, N3C-F05) < 0.9 × the episode reference: the median actual frequency over the first 10 s of the current CPU_ALL episode (S̃ ≥ .6), from ≥ 5 readings, set from the episode's 11th second (COOLING-REF, DEC-152). Deterministic online and offline (the state restarts with the episode and on a gap); the reference is stored as `label.clock.reference` (§11.1), which a recompute starting inside the episode takes (N3C-F01). An episode that starts hot has a lower reference, so its deficit is smaller (a documented limitation; X.cooling adds a learned cool-start clock) | [P] |
-| `parked_ccd` | CPU_ALL | fewer than 32 CPUs unparked, parked CPUs < 5 % busy, `q ≥ 2` | [P] |
+| `parked_ccd` | CPU_ALL | fewer CPUs unparked than the PC has logical processors, parked CPUs < 5 % busy, `q ≥ 2` | [P] |
 | `thread_pool` | CPU_ALL | top process has `k > 2` saturated threads (CPU_1T not allowed) | [P] |
 | `bg_spinner` | CPU_1T | saturated thread with `w = 0.5` | [P] |
 | `x3d_misplaced` (inferred) | CPU_1T / CPU_ALL | a GAME process presents and uses ≥ 60 % of CPU time, and a CCD without V-Cache is not parked while busy ≥ 2 × the V-Cache CCD, for ≥ 30 s; never without a V-Cache CCD in the inventory (X3D-PLACEMENT; Game Mode off alone no longer sets it, D5 reports it) | [P] |
@@ -402,21 +413,21 @@ condition holds.
 | `standby_depleted` | MEM | standby < 2 % of RAM | [P] |
 | `commit_high` | COMMIT | `c ≥ .9` | [PAL] |
 | `pagefile_grew` | COMMIT | the commit limit increased | - |
-| `vm_at_cap` | COMMIT | VM working set ≥ 95 % of its `.wslconfig` cap (default 50 % of RAM) for ≥ 60 s | [P] |
-| `power` | GPU | board power ≥ .97 × the cap: the agent's measured limit (`gpu.power.limit`, ADLX manual power tuning, 1-2000 W), else the per-model prior by PCI device id (`inventory::GPU_PRIORS`: 1002:7550 304 W), else no tag from board power (#79; nothing is learned); or the driver's throttle status: an NVIDIA card's clock-event reason SW Power Cap, 0x4 of `gpu.clock.reasons` (item 411, G-04: "the clocks have been optimized to ensure not to exceed currently set power limits", NVML API Reference, R550, read 2026-11-23; an NVIDIA card has no prior, so the reason is its only route to the tag), and the ADL PMLog throttle status where offered (RDNA 4 does not, GP-03). The prior is the cap at the default power slider (0 %), so while the measured limit is missing (no agent, before its first read, after a failed tuning read until a good re-read) a slider moved from 0 % is judged early (raised) or late (lowered) (`inventory::GPU_PRIORS`, N4-GPUCAP-01) | [P] |
-| `thermal` | GPU | hotspot ≥ limit − 3 °C, the limit being the agent's measured one (`gpu.temp.hotspot.limit`, ADLX hotspot range maximum), else the per-model prior (1002:7550 110 °C), each only within 50-150 °C (`signals::temperature_limit_c`); or the driver's throttle status: an NVIDIA card's SW or HW Thermal Slowdown (0x20, 0x40 of `gpu.clock.reasons`, item 411), and the ADL PMLog throttle status where offered | [P] |
+| `vm_at_cap` | COMMIT | VM working set ≥ 95 % of its cap for ≥ 60 s; the cap is half of the RAM, WSL's default (the `.wslconfig` cap is not read, §3.1) | [P] |
+| `power` | GPU | board power ≥ .97 × the cap: the agent's measured limit (`gpu.power.limit`, ADLX manual power tuning, 1-2000 W), else the per-model prior by PCI device id (`inventory::GPU_PRIORS`: 1002:7550 304 W), else no tag from board power (#79; nothing is learned); or the driver's throttle status: an NVIDIA card's clock-event reason SW Power Cap, 0x4 of `gpu.clock.reasons` (item 411, G-04: "the clocks have been optimized to ensure not to exceed currently set power limits", NVML API Reference, R550, read 2026-11-23; an NVIDIA card has no prior, so the reason is its only route to the tag). ADL PMLog's throttle status is not read (§3.1; RDNA 4 does not offer it, GP-03). The prior is the cap at the default power slider (0 %), so while the measured limit is missing (no agent, before its first read, after a failed tuning read until a good re-read) a slider moved from 0 % is judged early (raised) or late (lowered) (`inventory::GPU_PRIORS`, N4-GPUCAP-01) | [P] |
+| `thermal` | GPU | hotspot ≥ limit − 3 °C, the limit being the agent's measured one (`gpu.temp.hotspot.limit`, ADLX hotspot range maximum), else the per-model prior (1002:7550 110 °C), each only within 50-150 °C (`signals::temperature_limit_c`); or the driver's throttle status: an NVIDIA card's SW or HW Thermal Slowdown (0x20, 0x40 of `gpu.clock.reasons`, item 411) | [P] |
 | `stutter` | GPU | frame-time p99 / p50 ≥ 2 | [P] |
 | `encoder_bound` | GPU (VR, streaming) | VideoCodec ≥ 0.90 for ≥ 5 s; never leads to GPU-purchase advice | [P] |
-| `vram_bw` | GPU | ADL PMLog `INFO_ACTIVITY_MEM` ≥ 0.8 while GPU is ON | [P] |
+| `vram_bw` | GPU | memory activity (ADL PMLog `INFO_ACTIVITY_MEM`, or NVML's memory utilisation) ≥ 0.8 while GPU is ON | [P] |
 | `vsync_quantised` | GPU or CPU | see §7.2 | [P] |
 | `vram_full` | VRAM | `v ≥ .90` without spill | [P] |
 | `spill` | VRAM | the spill condition of §5.3 holds | [P] |
 | `smr_cliff` | DISK (HDD) | a write run ≥ 20 MB/s lasting ≥ 30 s; B0 = P90 write rate over its first 60 s; `W < .3 · B0` and `b ≥ .9` and (write latency ≥ 100 ms or `Q ≥ 4`) on ≥ 20 of the last 30 samples; 249: once started, the run continues through busy (`b ≥ .9`) seconds that still write ≥ 1 MB/s, and a hit needs reads < 5 MB/s | [P] |
-| `stutter_disk` | DISK | stutter coincides with D: read latency ≥ 50 ms from the game process (M6a: the HDD's read latency; per-process latency needs ETW) | [P] |
-| `nvme_thermal` | DISK (NVMe) | SMART thermal-management T1/T2 transition counts or times increase, or composite ≥ WCTEMP − 3 °C | [P] |
-| `retrans` | NET | retransmitted / sent ≥ 2 % | [P] |
-| `wifi_degraded` | NET | RSSI < −67 dBm, or PHY < 50 % of its 7-day median, during a NET episode | [P] |
-| `wan_bound` | NET | throughput plateau within 10 % of the learned or user WAN rate | [P] |
+| `stutter_disk` | DISK (HDD) | stutter coincides with a read latency ≥ 50 ms of an HDD, whatever process reads (per-process latency needs ETW) | [P] |
+| `nvme_thermal` | DISK (NVMe) | the SMART thermal-management T1 or T2 time increases (`disk.throttle.time`), or composite ≥ WCTEMP − 3 °C (WCTEMP is not read, §3.1, so the times alone decide) | [P] |
+| `retrans` | NET | retransmitted / sent ≥ 2 % (no input yet, §3.1) | [P] |
+| `wifi_degraded` | NET | RSSI < −67 dBm, or PHY < 50 % of its 7-day median (not computed yet, §3.1), while NET is ON | [P] |
+| `wan_bound` | NET | throughput ≥ 90 % of the user's WAN rate while NET is ON (that rate has no setting yet, §3.1) | [P] |
 | `air_link` | NET (VR) | Wi-Fi tx ≥ 50 Mbit/s during a VR session; otherwise the session is USB Link | [P] |
 | `offload` | VRAM, MEM_BW (AI) | AI workload, P on a discrete GPU: `shared_p` (P's non-local GPU memory above its baseline since P was first seen after the last gap: the lowest reading of its first 30 s, then every later level held for 30 s in seconds in which P holds memory on its adapter, `score::NonLocalBaseline`, item 368; the store keeps the two processes with the most GPU memory per card, so a runtime that frees all its GPU memory and keeps running is not seen at 0 and does not lower it, while one whose process ends at an unload starts a new baseline) ≥ 0.5 GB, or P has ≥ 4 saturated threads while `vram_p` ≥ 85 % of the VRAM left to it ([ai-inference.md](ai-inference.md) §4.1) | [P] |
 | `prefill` | GPU (AI) | P's compute engine use ≥ .7 and memory activity < .6 ([ai-inference.md](ai-inference.md) §4.2) | [P] |
@@ -457,13 +468,14 @@ and `pcie_slow` 50, after the RENDER codes. They describe the GPU (its episodes 
 read them (advisor.md §6.2).
 
 `% Performance Limit` and its flags stayed at 100 and 0 in every local sample (power and thermal limiting act inside the
-SMU), so they are recorded for Explain but create no tag.
+SMU), so they are stored (`cpu.performance.limit`, `cpu.performance.limit.flags`) but create no tag, and Explain does
+not show them.
 
 ## 7. States
 
 | State | When |
 |---|---|
-| IDLE | the idle gate fails; no other label is computed |
+| IDLE | the idle gate fails; no other label is computed, except the tag `bg_spinner` (§6) and a confidence (§9) |
 | LIMITED | at least one resource is ON; the record names the dominant resource and the ON-mask |
 | CAPPED | nothing eligible is ON and a CAPPED rule holds (§7.2); the reason code gives the kind (vsync, app limiter or spin-waiting limiter) |
 | UNCONSTRAINED | ACTIVE, nothing eligible ON, no CAPPED rule |
@@ -495,7 +507,7 @@ h is the HAGS bias: a 0.5 ms prior while `WDDM_2_7_CAPS` shows HAGS enabled, cal
 
 The refresh (RD-08, item 408, version 18; `Inventory::display_of`) is the rate Windows ran the display that shows
 the foreground window at in that second (`session.display.refresh`), and only without it (seconds stored before item
-406, no agent, a failed read, a report older than 15 s) the monitor's EDID preferred timing (`display.0.mode`). The
+406, no agent, a failed read, a report older than 15 s) that display's EDID preferred timing (`display.N.mode`). The
 preferred timing can say 60 Hz on a monitor Windows runs at 144 Hz (BC-3160): vsync at 144 fps was then no CAPPED
 second (F 6.9 ms is no multiple of 16.7 ms); the other way round, a monitor that prefers 144 Hz run at 60 Hz had a
 72 fps frame time taken for two periods (`vsync_quantised` on a GPU without vsync). The VRR flag
@@ -512,7 +524,8 @@ foreground window, which is the game in GAME seconds (GAME-FOCUS keeps a game in
 another app); a game shown on another display than the foreground window is judged against the foreground's
 display, a case no test covers *(unverified)*.
 
-- **CAPPED (vsync)** iff nothing eligible is ON (§7), F is within ±3 % of n·T for an integer n ≥ 1, and `max(G, C) ≤ 0.85 · T`.
+- **CAPPED (vsync)** iff nothing eligible is ON (§7), F is quantised, that is within ±3 % of n·T for an integer n ≥ 1
+  in a second without a sync interval of 0 (§14, item 6), and `max(G, C) ≤ 0.85 · T`.
 - **CAPPED (app limiter)** iff nothing eligible is ON, F is not quantised, `CPU wait / F ≥ 0.25`, and `G / F < 0.8`.
 - **CAPPED (spin-waiting limiter)** (SPIN-CAP, DEC-150) iff nothing eligible is ON, neither rule above holds, the
   frames are not quantised but limited, and the second ends a run of 10 consecutive seconds with usable frame data
@@ -533,10 +546,10 @@ display, a case no test covers *(unverified)*.
 - **Quantised but limited**: if F ≈ n·T with n ≥ 2 and G > T, GPU is ON with S = 1 and the tag `vsync_quantised`. If C
   > T instead, the same applies to CPU_1T or CPU_ALL. A GPU that misses 16.7 ms and is quantised to 33.3 ms is
   therefore labelled GPU, not CAPPED.
-- **Headroom** `H = 1 - max(G, C) / F` is stored per second whenever frame data exists. It drives the display advice
-  (a ≥ 120 Hz VRR display would allow up to `1 / (1 - H)` times the frame rate). In a `CAPPED_SPIN` second the CPU's
-  busy time is the limiter's spin, so H comes from the busiest other side: `H = 1 - GPU busy / F`, with GPU busy as
-  reported (no HAGS bias subtracted, so the gain is not overstated); 14.4 of 16.7 ms gives H ≈ 0.14.
+- **Headroom** `H = 1 - max(G, C) / F` is stored per second whenever usable frame data exists (§5.3). It drives the
+  display advice (a ≥ 120 Hz VRR display would allow up to `1 / (1 - H)` times the frame rate). In a `CAPPED_SPIN`
+  second the CPU's busy time is the limiter's spin, so H comes from the busiest other side: `H = 1 - GPU busy / F`, with
+  GPU busy as reported (no HAGS bias subtracted, so the gain is not overstated); 14.4 of 16.7 ms gives H ≈ 0.14.
 
 ### 7.3 VR rules
 
@@ -544,18 +557,18 @@ While the workload is VR (confidence at most Medium):
 
 - the VR app's PresentMon metrics are ignored for CAPPED, for CPU_1T corroboration and for `rb` (PresentMon sees only
   the 60 Hz desktop mirror, and ASW halving hides GPU limits);
-- desktop CAPPED cannot occur; the reason is `VR_NO_FRAMES` when no usable frame data exists;
-- GPU (VR) when 3D ≥ 0.95; `encoder_bound` and `air_link` as in §6;
+- desktop CAPPED cannot occur; a second with nothing eligible ON is UNCONSTRAINED with the reason `VR_NO_FRAMES`;
+- the GPU is scored as in §5.3, without the `rb` term; `encoder_bound` and `air_link` as in §6;
 - ties within .05 resolve in this order (REL-F21, version 17, `label::tie_rank_vr`): VRAM > MEM > DISK > COMMIT >
   MEM_BW > CPU_ALL > GPU > CPU_1T > NET. Without a frame verdict, a render thread that spins while it waits for the
   GPU scores CPU_1T as high as the GPU (F3b on the desktop), and the order of §7.1 made CPU_1T the dominant of a
   GPU-bound headset game (F13c). CPU_ALL keeps its place before the GPU; CPU_1T is suppressed whenever CPU_ALL is
   ON, so their order never decides.
 
-If the M8 VR spike succeeds (an `ovrInit_Invisible` client reads `AswIsActive`, `AdaptiveGpuPerformanceScale`,
-`AppDroppedFrameCount`, `CompositorDroppedFrameCount`, `AppGpuElapsedTime` while another app runs), GPU (VR) also holds
-when ASW is active or `AdaptiveGpuPerformanceScale < 1`, and `VR_AT_REFRESH` replaces CAPPED for VR. Otherwise the
-spike report records why and these rules stay as above.
+Headset-side frame timing is not read: Meta's ASW state, adaptive GPU scale, dropped-frame counts and GPU time could
+show a GPU limit that ASW hides, and a VR app that runs at its headset's refresh rate. The report of the M8 VR spike
+([../dev/runs/N3-vr-spike.md](../dev/runs/N3-vr-spike.md), 2026-10-16) recommends leaving it out; the decision is open
+(U28 in [../dev/PROGRESS.md](../dev/PROGRESS.md)), and these rules stay as above until then.
 
 ## 8. Pipeline (per second)
 
@@ -565,7 +578,7 @@ a) **Idle gate.** The second is ACTIVE if any holds: busy ≥ .10; `t ≥ .5` co
    alone keeps the second ACTIVE for the workload rules; it was `g` before version 17, Explain's line
    `GPU activity`); an app presents ≥ 10 fps; a disk has `b ≥ .2` or ≥ 50 MB/s; a network has `u_net ≥ .1`; MEM
    S > 0.
-   Otherwise it is IDLE and gets no labels. Process data is kept every second while ACTIVE and every 10 s while IDLE.
+   Otherwise it is IDLE (§7). Process data is kept every second while ACTIVE and every 10 s while IDLE.
    A second without CPU busy time and without a process section (a collection stall: only `emi`, `nvme` and `power`
    reached the store) cannot be told IDLE, since a missing signal never counts as zero load (§1): unless another
    condition holds it is **unlabelled** and the label series get no value for it (`TickLabel::is_labelled`,
@@ -630,13 +643,14 @@ d) **Episodes.** Bounds = the surrounding run of raw S ≥ .4. Shorter than 10 s
    was ON become episodes.
 
 e) **Causality.**
-   - A pagefile disk is marked `caused_by=MEM` when MEM is ON and `h ≥ 250`.
+   - A pagefile disk is marked `caused_by=MEM` when MEM is ON and `h ≥ 250` (never from stored data: no input says
+     yet which disk holds a pagefile, §3.1).
    - GPU is marked `caused_by=VRAM` when VRAM is ON and `s ≥ .02`.
    - CPU_1T is suppressed when CPU_ALL is ON.
    - The frame verdict (§7.1) excludes CPU_1T and CPU_ALL, or the discrete GPU, or all three.
    - COMMIT is marked `caused_by=VRAM` when growth of GPU Process Memory `Total Committed` explains ≥ 50 % of commit
-     growth (to verify in M2 with a controlled 8 GB VRAM allocation), and `caused_by=VM` when `vmmem`/`VmmemWSL`
-     explains ≥ 50 % of it. Growth is measured over the last 60 s (provisional, §14 item 9).
+     growth (never from stored data: that counter is not collected, §3.1), and `caused_by=VM` when the private bytes
+     of `vmmem`/`VmmemWSL` explain ≥ 50 % of it. Growth is measured over the last 60 s (provisional, §14 item 9).
    - CPU_ALL and CPU_1T are marked `caused_by=MEM_BW` when MEM_BW is ON.
    - MEM_BW is marked `caused_by=VRAM` (the dGPU's) while rule (i) holds (D24, DEC-135), giving the chain
      VRAM -> MEM_BW -> CPU that Explain shows.
@@ -653,34 +667,41 @@ h) **Attribution** (§10).
 
   | Resource | Signal weights |
   |---|---|
-  | CPU_ALL | busy .5, queue .2, parking .1, SDK .2 |
+  | CPU_ALL | busy .5, queue .2, parking .1, SDK .2 (on an Intel CPU: IntelMSR) |
   | CPU_1T | thread times .6, PresentMon .3, per-CPU busy .1 |
   | MEM | available .4, pages input .3, commit .2, compression .1 |
-  | GPU | utilisation .5, PresentMon .3, ADLX .2 |
+  | COMMIT | commit / limit .6, commit limit .2, GPU `Total Committed` .1, VM commit .1 |
+  | MEM_BW | thread times .4, per-process VRAM .3, dGPU utilisation .2, `u_core` .1 |
+  | GPU | utilisation .5, PresentMon .3, ADLX .2 (board power or hotspot, from any source) |
   | VRAM | local .5, non-local .3, PresentMon .2 |
   | DISK | latency .4, busy .2, queue .2, device class .2 |
   | NET | throughput .5, capacity .3, errors .2 |
 
-  COMMIT and MEM_BW weights are set in M6a (§14, item 5). PresentMon counts in the denominator only while the
-  workload is GAME (PresentMon targets only GAME candidates, and VR frame data is ignored).
+  The COMMIT and MEM_BW weights are provisional (§14, item 5). PresentMon counts in the denominator only while the
+  workload is GAME (PresentMon targets only GAME candidates, and VR frame data is ignored), and for GPU and VRAM only
+  on the render GPU (§4).
 - Per-second confidence = `coverage · (.6 + .4 · ramp(S̃_dom − S̃_second, 0, .3)) · f`, where `f = 1` if ≥ 2
-  independent signals pass onset, else `.8`. `S̃_second` excludes suppressed resources.
+  independent signals pass onset, else `.8`. `S̃_second` leaves out the suppressed, the caused
+  and the frame-excluded resources. A CAPPED or UNCONSTRAINED second has no dominant: its coverage is the mean over the
+  resources that were measured, its margin is `.6 − max S̃` instead of `S̃_dom − S̃_second`, and `f = 1`. The confidence
+  of an IDLE second is the share of the idle gate's conditions (§8 a) that had an input.
 - Episode confidence = mean per-second confidence `· min(1, √(duration / 30 s))`.
 - Classes: High ≥ .75, Medium ≥ .5, otherwise Low. Caps: MEM_BW and VR at most Medium (value capped at .74). A second
   whose coverage is too low to support a label gets the reason `LOW_COVERAGE` (coverage < .5, provisional [P],
   §14 item 7).
-- Agent-supplied hardware series marked Degraded (cross-check failure against D3DKMT temperature and PDH engines) are
-  excluded from advice by the IPC rules; the classifier treats them as missing (proposed).
+- The agent's values of a GPU whose edge temperature disagrees with D3DKMT's are stored as invalid samples (STALE,
+  then SOURCE_ERROR; [ipc.md](ipc.md) §7.3), so the classifier treats them as missing and advice does not use them.
 
 ## 10. Process attribution
 
-- Each second keeps the top 8 processes per resource plus an "other" bucket (stored as a per-second union).
-- Inputs: CPU time; GPU running time per process (PDH); local and non-local GPU memory per process; private bytes; I/O
-  bytes.
+- Each second keeps the union of the top 8 processes by CPU time, private bytes, I/O bytes and GPU engine use, plus an
+  "other" bucket (CPU time, private bytes and I/O bytes of the rest).
+- Inputs: CPU time; GPU engine use per process (PDH), 3D plus Compute; local plus non-local GPU memory per process
+  (VRAM); private bytes; I/O bytes.
 - Episode share = process consumption / total; processes at ≥ 5 % are listed.
-- CPU_1T reports the process and thread ID.
-- DISK: share × correlation of process I/O with disk bytes (Medium confidence at best).
-- MEM / COMMIT: commit growth (no hard-fault attribution without ETW).
+- CPU_1T names the process of the busiest thread; the thread ID is not stored (§3.1).
+- DISK: share of the I/O bytes of all processes in the second; the I/O of a process is not split by disk.
+- MEM / COMMIT: share of the private bytes (no hard-fault attribution without ETW).
 - NET: unattributed (per-process network needs ETW; backlog B2).
 - `vmmem` / `VmmemWSL` are labelled VM. The foreground process comes from the agent.
 
@@ -688,7 +709,8 @@ h) **Attribution** (§10).
 
 ### 11.1 Per-second record
 
-Computed online in the collector for every ACTIVE second, stored with the raw data:
+Computed online in the collector for every second the idle gate can judge (§8 a), IDLE included, and stored with the
+raw data:
 
 | Field | Type | Content |
 |---|---|---|
@@ -701,23 +723,61 @@ Computed online in the collector for every ACTIVE second, stored with the raw da
 | confidence | u8 | §9 |
 | reason | u8 | label reason code, below |
 | workload | u8 | §4 |
-| headroom | u8 | H, when frame data exists |
+| headroom | u8 | H, when usable frame data exists |
 
 Stored form (M6b, `perfy_analyze::record`): the record is a set of series of the sample group `labels` (id 10,
 1 s), source `analytics`, catalogued as the `label.*` rows of [metrics.md](metrics.md), written for every second,
 IDLE included: `label.state`, `label.workload` (missing while IDLE), `label.reason` (missing without a reason),
 `label.confidence`, `label.headroom`, `label.tags` (the bitset as an integer, bit = tag code) and
-`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 20 since 482 (BC-2640: the CAPPED tests and the spin-waiting limiter's target read the preferred mode and VRR flag of the display that showed the foreground window in the second, `session.display.index`, `display.0`'s only without an index and none for an index the snapshot does not list, so on a PC with two or more displays the state, reason, headroom, `vsync_quantised` tag and dominant resource of GAME seconds with frame data and no running rate can change); 19 since 411 (tags only, G-04, G-05, G-12: NVIDIA's clock-event reasons set the GPU `power` tag (SW Power Cap) and `thermal` tag (SW or HW Thermal Slowdown), which an NVIDIA card never had, and the GPU tags `gpu_hw_thermal`, `gpu_fan_stopped`, `gpu_hot_gap` and `pcie_slow` are new; states, roles and dominant resources are unchanged); 18 since 408 (RD-08: the CAPPED tests and the spin-waiting limiter's display target read the rate Windows ran the display at in the second, else the EDID preferred timing, so the state, reason, headroom, `vsync_quantised` tag and dominant resource of GAME seconds with frame data can change; BC-3142: with two or more discrete GPUs `Inventory::render_gpu` picks the card by its load `g`, so the GAME fallback and the frame-related rules can read another card and seconds can move between GAME and the workloads after it); 17 since 404 (REL-F05: `g` is the highest of the 3D, Compute and Other engines and the vendor library's overall reading, without the Video Codec and Copy engines, in the GPU score and MEM_BW rule (i), so the GPU score, state and dominant resource of seconds of every workload can change; REL-F21: a VR tie between the GPU and CPU_1T goes to the GPU, so the dominant resource of VR seconds can change; the idle gate and the workload rules are unchanged); 16 since 368 (the VRAM `s` baseline and the `offload` tag's `shared_p` baseline are lowered over the process's whole run by every level it holds for 30 s, not set over its first 30 s only, so the VRAM score, state, dominant resource and the `spill` and `offload` tags of seconds with a top GPU process can change; BC-3067); 15 since 322 (DEC-224: S̃ centred on its second and the hysteresis without time holds, so the state, roles, dominant resource and tags of seconds of every workload can change; the same raise covers 309, DEC-223: a written-once 1 s reading held across its gap, so that a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run); 14 since 308 (a drive whose inventory model holds a whitespace run its entity key collapses gets its class and the tags that need one, so its DISK score, state and dominant resource can change; labels of machines without such a drive unchanged; BC-2952); 13 since 249 (tags only: the `smr_cliff` write run continues through busy seconds that still write at 1 MB/s or more, and a hit needs reads below 5 MB/s; AR-08); 12 since #202 (VR by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11 since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`, `sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback) and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM) and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors); 6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`; per resource, on its entity (CPU_ALL and CPU_1T on the CPU
-package, MEM, COMMIT and MEM_BW on `mem`, GPU and VRAM on the GPU, DISK on the disk, NET on the interface),
-`label.score.<kind>` (S̃ at 0.1 %, the ratio resolution, instead of a u8) and `label.role.<kind>` (0 OFF, 1 ON,
-2 ON but suppressed or `caused_by` another ON resource, 3 dominant; the dominant resource and the ON-mask are
-read from the roles); with CPU_ALL, `label.clock.reference` on the CPU package: the reference clock of the current
-CPU_ALL run (`tags::EpisodeClock`, at 0.5 MHz, exact for a median of 1 MHz readings; missing outside a run and in
-its first 10 s), which Explain, the cross scan and the cool-start read of X.cooling take instead of rebuilding it
-from a part of the run (N3C-F01). As series, the records get the store's crash safety (stage rows), sealing, day
-compaction, 30-day raw retention, numeric rollups (a mean role or S̃ per minute) and range queries without
-code of their own; the label rollups, episodes and sessions of §11.2 have their own tables. Top processes are
-not repeated in the record: they are the stored process rows of the second (§10, storage.md §5).
+`label.version` (`perfy_analyze::record::CLASSIFIER_VERSION`, 20 since 482 (BC-2640: the CAPPED tests and the
+spin-waiting limiter's target read the preferred mode and VRR flag of the display that showed the foreground window in
+the second, `session.display.index`, `display.0`'s only without an index and none for an index the snapshot does not
+list, so on a PC with two or more displays the state, reason, headroom, `vsync_quantised` tag and dominant resource of
+GAME seconds with frame data and no running rate can change); 19 since 411 (tags only, G-04, G-05, G-12: NVIDIA's
+clock-event reasons set the GPU `power` tag (SW Power Cap) and `thermal` tag (SW or HW Thermal Slowdown), which an
+NVIDIA card never had, and the GPU tags `gpu_hw_thermal`, `gpu_fan_stopped`, `gpu_hot_gap` and `pcie_slow` are new;
+states, roles and dominant resources are unchanged); 18 since 408 (RD-08: the CAPPED tests and the spin-waiting
+limiter's display target read the rate Windows ran the display at in the second, else the EDID preferred timing, so the
+state, reason, headroom, `vsync_quantised` tag and dominant resource of GAME seconds with frame data can change;
+BC-3142: with two or more discrete GPUs `Inventory::render_gpu` picks the card by its load `g`, so the GAME fallback and
+the frame-related rules can read another card and seconds can move between GAME and the workloads after it); 17 since
+404 (REL-F05: `g` is the highest of the 3D, Compute and Other engines and the vendor library's overall reading, without
+the Video Codec and Copy engines, in the GPU score and MEM_BW rule (i), so the GPU score, state and dominant resource of
+seconds of every workload can change; REL-F21: a VR tie between the GPU and CPU_1T goes to the GPU, so the dominant
+resource of VR seconds can change; the idle gate and the workload rules are unchanged); 16 since 368 (the VRAM `s`
+baseline and the `offload` tag's `shared_p` baseline are lowered over the process's whole run by every level it holds
+for 30 s, not set over its first 30 s only, so the VRAM score, state, dominant resource and the `spill` and `offload`
+tags of seconds with a top GPU process can change; BC-3067); 15 since 322 (DEC-224: S̃ centred on its second and the
+hysteresis without time holds, so the state, roles, dominant resource and tags of seconds of every workload can change;
+the same raise covers 309, DEC-223: a written-once 1 s reading held across its gap, so that a contended second keeps its
+`ppt_limit` tag and its thermal run); 14 since 308 (a drive whose inventory model holds a whitespace run its entity key
+collapses gets its class and the tags that need one, so its DISK score, state and dominant resource can change; labels
+of machines without such a drive unchanged; BC-2952); 13 since 249 (tags only: the `smr_cliff` write run continues
+through busy seconds that still write at 1 MB/s or more, and a hit needs reads below 5 MB/s; AR-08); 12 since #202 (VR
+by a compositor's dGPU 3D or Compute share for wired headsets, and the `vr` mapping counted on it; DEC-196); 11
+since #200 (VR by SteamVR's server and Virtual Desktop's streamer as well as Meta's runtime, AI by `lms`, `msty-local`,
+`sd-cli`, `whisper-cli` and `whisper-server`; workload-coverage.md §6-§7); 10 since DEC-172 (the BUILD list of §4, the
+RENDER workload and its tags, RENDER runs of `perfy run --workload render`, rendering programs out of the GAME fallback)
+and LV-03 (a second the idle gate cannot judge is unlabelled, LV-SR-01, LV-SR-03 and RND-SR-01 included; §8 a); 9 since
+TCTL (FPS-F01, tags only: the Tctl of a second is the Ryzen Master SDK's when it has one, else PawnIO's, and a source
+without a value does not erase the other's reading, BC-2740); 8 since PG-06 (with two or more discrete GPUs the
+frame-related rules read the card the frames are drawn on, `Inventory::render_gpu`, and the AI rules the card the model
+is on; and PG-05, tags only: no V-Cache CCD among groups whose kind is not `ccd`, so no `x3d_misplaced` on AMD parts
+with two core types; labels with one discrete GPU and one core type unchanged); 7 since AI-GPU-IDLE (#83: `g` includes
+the overall GPU utilisation), AI-OFFLOAD-SPILL (#84: host buffers of a CPU/GPU split are not a spill below full VRAM)
+and GPU-POWER-CAP (#79: the GPU `power` and `thermal` tags from the agent's measured limits, else the per-model priors);
+6 since CPU-SUPPORT A6 and A7, COOLING-REF and the classifier review's fixes N3C-F04 to N3C-F08, tags only; 5 since
+SPIN-CAP; 4 since X3D-PLACEMENT; 3 since GAME-FOCUS and GAME-LOWFPS; 2 since the AI rules and D24; 1 before) on `sys`;
+per resource, on its entity (CPU_ALL and CPU_1T on the CPU package, MEM, COMMIT and MEM_BW on `mem`, GPU and VRAM on the
+GPU, DISK on the disk, NET on the interface), `label.score.<kind>` (S̃ at 0.1 %, the ratio resolution, instead of a u8)
+and `label.role.<kind>` (0 OFF, 1 ON, 2 ON but suppressed or `caused_by` another ON resource, 3 dominant; the dominant
+resource and the ON-mask are read from the roles); with CPU_ALL, `label.clock.reference` on the CPU package: the
+reference clock of the current CPU_ALL run (`tags::EpisodeClock`, at 0.5 MHz, exact for a median of 1 MHz readings;
+missing outside a run and in its first 10 s), which Explain, the cross scan and the cool-start read of X.cooling take
+instead of rebuilding it from a part of the run (N3C-F01). As series, the records get the store's crash safety (stage
+rows), sealing, day compaction, the raw retention (30 days by default), numeric rollups (a mean role or S̃ per minute)
+and range queries without code of their own; the label rollups, episodes and sessions of §11.2 have their own tables.
+Top processes are not repeated in the record: they are the stored process rows of the second (§10, storage.md §5).
 
 Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
 
@@ -736,12 +796,11 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
 ### 11.2 Episodes, sessions, rollups
 
 - Episodes: resource, start, end, sustained flag, tags, confidence, workload, top processes.
-- Sessions: workload sessions (GAME, VR, BUILD, AI, …) → episodes → events. When a GAME, VR, BUILD or AI session ends,
-  a summary is stored: duration, limiter shares, peaks, top processes, and fps p50 / p1 for games. Session boundary
-  rules (minimum length, merge gap) are fixed in M6b.
+- Sessions: workload sessions (GAME, VR, BUILD, AI, …) → episodes → events. When a session ends, a summary is
+  stored: duration, limiter shares, peaks, top processes, and fps p50 / p1 for games.
 - Implementation (M6b, `perfy_analyze::session`, provisional [P]): every workload except OTHER makes sessions; a
-  session holds the ACTIVE seconds of its workload; a gap (IDLE seconds, unlabelled seconds) of at most 60 s
-  continues it, a longer gap ends it at its last second, and a second of another workload ends it at once
+  session holds the ACTIVE seconds of its workload; a gap (IDLE, OTHER or unlabelled seconds) of at most 60 s
+  continues it, a longer gap ends it at its last second, and a second of another workload than OTHER ends it at once
   (sessions never overlap); sessions with fewer than 60 seconds of their workload are not stored; an open
   session, like an open episode, ends when the collector stops, or at a replay's last second when the console host
   serves its pipe on (item 332). Summary: seconds of the workload, seconds per
@@ -764,19 +823,19 @@ Label reason codes (u8; distinct from the collector's u16 source `ReasonCode`):
   the next stage row (a crash loses at most the rows of the last stage interval, which the restarted classifier
   could not finish anyway), or before a seal that stores their ticks (BC-2500), or, at the end of the input that a
   replay host names, by a flush that the analytics thread queues after the end's records (item 332: no tick follows,
-  so no stage row would); kept forever. The kill harness checks that the stored rows are exactly those queued before
-  the committed frames.
+  so no stage row would); kept forever unless the history size in Settings bounds the whole history. The kill harness
+  checks that the stored rows are exactly those queued before the committed frames.
 - Label rollups (L1 = 60 s, L2 = 3600 s): seconds per state × dominant × workload; ON-seconds per resource; seconds per
   tag; mean confidence; classifier version; since D-17 (item 391, blob version 2) the seconds of two overlaps that
   the other counts cannot give, each a tag and a resource role in the same second: `air_link` with a network
   interface ON (VR.airlink) and `ecore_misplaced` with CPU_1T or CPU_ALL dominant (GAME.ecores). The advice shares a
   bucket's overlaps among its workloads as it shares its tags; rollups stored before carry none (not measured, never
   zero), and the two items then keep their two shares of the whole workload time ([advisor.md](advisor.md) §6.2).
-  Retention ([storage.md](storage.md) §10): raw 30 days, L1 365 days; L2,
-  label rollups, events, episodes and sessions forever. Labels therefore survive the 30-day raw window.
+  Retention by default ([storage.md](storage.md) §10; the history size in Settings changes it): raw 30 days, L1 365
+  days; L2, label rollups, events, episodes and sessions forever. The labels therefore outlive the raw data there.
   Implementation (M6b): `perfy_store::label_rollup`, built by the daily job from the stored per-second records
-  (both levels kept forever, L1 included: about 20-40 B per non-empty minute, some 30 KB per active day and
-  11 MB per year at most *(estimate)*; version 2 adds 1 B per non-empty bucket and about 3 B per overlap it holds);
+  (by default both levels are kept forever, L1 included: about 20-40 B per non-empty minute, some 30 KB per active day
+  and 11 MB per year at most *(estimate)*; version 2 adds 1 B per non-empty bucket and about 3 B per overlap it holds);
   raw retention waits for
   them ([storage.md](storage.md) §10).
 - The classifier is versioned. The offline recompute over raw data uses the same code and records its version.
@@ -787,15 +846,15 @@ After an upgrade that raises `CLASSIFIER_VERSION`, the collector relabels the st
 the stored measurements, in the background: newest first, at below-normal priority within an extra CPU budget, paused
 under load and on battery, resumed after a restart. Advice, Timeline and Compare then read today's rules.
 
-Status: design and implementation 2026-10-15 (RELABEL); service code that writes the store, so it gets a diff review
-before it runs as a service (AGENTS.md §6).
+Status: implemented 2026-10-15 (RELABEL); it runs in the installed service (its relabel to classifier version 7: check
+a of [review-notes/live-audit-0.1.448-2026-11-01.md](review-notes/live-audit-0.1.448-2026-11-01.md)).
 
 - **Which seconds.** A second of a sealed block of the `labels` group whose `label.version` is below
   `CLASSIFIER_VERSION`, or missing while `label.state` is present. Sealed blocks only: the older seconds of the open
   block (before the upgrade's restart) are relabelled after their seal, at most 4 h later. Raw retention bounds it
-  (30 days): older days keep their label rollups, episodes and sessions with their version. A second whose inputs
-  are gone (no stored tick of the analysed 1 s group, or its block quarantined) keeps its label and version, and so
-  does a second of a process block of the analysed group that does not decode, stored or moved to quarantine (item
+  (30 days by default): older days keep their label rollups, episodes and sessions with their version. A second whose
+  inputs are gone (no stored tick of the analysed 1 s group, or its block quarantined) keeps its label and version, and
+  so does a second of a process block of the analysed group that does not decode, stored or moved to quarantine (item
   513, L3, BC-977, BC-3401: its process rows are unknown, and the replay would read it as a second without
   processes; `recompute::NotRead`, `recompute::undecodable_blocks`), a second of a stored block of the analysed group
   in which the samples of a series whose values can change the labels do not decode (item 528: the series would read
@@ -818,26 +877,27 @@ before it runs as a service (AGENTS.md §6).
   and each view is dropped before its chunks are patched (N3R-F02, N3R-F01; item 574: the chunks of an ordinary
   block take one view, and the plan holds at most `relabel::OLD_CHUNKS_HELD`, 25 608 248 bytes, of old chunks at
   once, where reading every chunk in one view held up to about 278 MB with 26 label series at their caps). The plan
-  keeps the decoded sealed blocks of each series' last read from one slice to the next (item 260, P-F20; `perfy_store::kept_blocks`, at most `relabel::KEPT_BLOCKS`,
-  32 MiB, dropped at the replay's end and freed by an Advice evaluation that takes the read turn, item 563): a slice whose rows hold the same bytes as a kept block uses it instead of decoding
-  the 4 h block or the day chunk again, so a block is decoded once per plan, not once per slice. The rows are still
-  fetched in each slice's own view, and decoding is a function of their bytes, so the plan is the same (test
-  `a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read`); the marks and the transaction of the rewrite do
-  not change. Measured on the reads alone (`slow_bench_relabel_reads_of_a_day`, release, 200 series of a 1 Hz
-  group, 30 min slices): 4 h blocks 1.54 s before, 0.63 s kept (peak 4.5 MiB); a compacted day 10.8 s before,
-  0.99 s kept (peak 25.3 MiB). Process blocks are still decoded per slice. It starts at a warm-up W = block start − 1 h (or the first
-  stored second), labels the block, then continues on sealed data (the tail, at most 24 h) until every episode run
-  and workload session that began at a relabelled second of the block has ended (one that began at a second of the
-  current version is not the block's and is not waited for, N3R-F10), or no second came for longer than the two
-  merge gaps (76 s: the next second ends them, as the collector's stop did). Only the seconds with a stored label are stepped: a second the online classifier did
-  not label (its queue was full) was a gap for it. A change of the stored `label.version` across a gap in the
-  seconds is a restart by another build (an upgrade): the replay ends its episodes and its session there, as the
-  online classifier did at its stop; a change without a gap is a later block the relabel already rewrote (newest
-  first) and continues the replay. The stored `label.clock.reference` values are not read (an older build wrote
-  them, or none): the replay rebuilds the reference from what it sees. A block whose tail reaches unsealed data
-  while an episode or session of the block is open waits for the next seal (the worker plans it again once the
-  seal marks moved; a block merged into its day block meanwhile is no longer waited for, so the pass ends,
-  N3R-F10); older blocks go first meanwhile.
+  keeps the decoded sealed blocks of each series' last read from one slice to the next (item 260, P-F20;
+  `perfy_store::kept_blocks`, at most `relabel::KEPT_BLOCKS`, 32 MiB, dropped at the replay's end and freed by an Advice
+  evaluation that takes the read turn, item 563): a slice whose rows hold the same bytes as a kept block uses it instead
+  of decoding the 4 h block or the day chunk again, so a block is decoded once per plan, not once per slice. The rows
+  are still fetched in each slice's own view, and decoding is a function of their bytes, so the plan is the same (test
+  `a_plan_with_kept_blocks_equals_a_plan_that_decodes_each_read`); the marks and the transaction of the rewrite do not
+  change. Measured on the reads alone (`slow_bench_relabel_reads_of_a_day`, release, 200 series of a 1 Hz group, 30 min
+  slices): 4 h blocks 1.54 s before, 0.63 s kept (peak 4.5 MiB); a compacted day 10.8 s before, 0.99 s kept (peak 25.3
+  MiB). Process blocks are still decoded per slice. It starts at a warm-up W = block start − 1 h (or the first stored
+  second), labels the block, then continues on sealed data (the tail, at most 24 h) until every episode run and workload
+  session that began at a relabelled second of the block has ended (one that began at a second of the current version is
+  not the block's and is not waited for, N3R-F10), or no second came for longer than the two merge gaps (76 s: the next
+  second ends them, as the collector's stop did). Only the seconds with a stored label are stepped: a second the online
+  classifier did not label (its queue was full) was a gap for it. A change of the stored `label.version` across a gap in
+  the seconds is a restart by another build (an upgrade): the replay ends its episodes and its session there, as the
+  online classifier did at its stop; a change without a gap is a later block the relabel already rewrote (newest first)
+  and continues the replay. The stored `label.clock.reference` values are not read (an older build wrote them, or none):
+  the replay rebuilds the reference from what it sees. A block whose tail reaches unsealed data while an episode or
+  session of the block is open waits for the next seal (the worker plans it again once the seal marks moved; a block
+  merged into its day block meanwhile is no longer waited for, so the pass ends, N3R-F10); older blocks go first
+  meanwhile.
 - **Determinism.** A relabelled second equals what the online classifier of this build writes when it runs over the
   same stored inputs from W on (each second settled with the two after it, as online; the replay reads on past a
   block until its older seconds are settled). Every state behind a per-second label is at most 300 s deep
@@ -847,24 +907,24 @@ before it runs as a service (AGENTS.md §6).
   which the replay rebuilds from W. The non-local baselines of the VRAM `s` and of `offload` (item 368) also reach
   back to the start of their process's run: a lower level the process held before W lowered the online baseline,
   not the replay's, so a relabelled second can read less `s` or `shared_p` than the online one did (the 30 s start
-  baseline before version 16 had the same limit for a process that started before W). Episodes and sessions belong to the block of their start; the tail gives their
-  end. The store records neither a collector restart nor a restart of the analytics engine; the replay reads them
-  from its episodes and sessions, and only at a gap of the stepped seconds (item 607's review, BC-3721; item 627,
-  BC-3730; `relabel::Restarts`). The online classifier merges two runs of one key (sessions: the workload; episodes:
-  the resource and the entity) separated by at most its merge gap (60 s, 15 s), except where it ends them: its stop
-  ends the episodes and the session; a restart of its engine (an inventory snapshot that changes the facts, the LE-02
-  rebind, a configuration reload, the restart after a caught panic) ends the episodes and keeps the session. So two
-  stored rows of one key, the second starting after a gap of the stepped seconds and at most the merge gap after the
-  first ends, show an end in that gap. Split sessions show a stop: the replay ends its episodes and its session
-  there, as at a version change. Split episodes under a session that goes on show an engine restart (seconds the
-  online queue dropped at the restart make the gap): the replay ends its episodes there and continues its session.
-  A split shows one restart, at the first gap after the earlier row's end, so seconds dropped within the merge gap
-  after a stop (the load of a start) do not read as a second stop. A gap the online classifier continued (seconds it
-  never got, a stall of the inputs) shows one row across it and is continued by the replay too. A stored row across
-  the gap (begun at or before its last second, ended after the next one) shows that the online classifier went on
-  there (item 626, BC-3721): an episode across it, that its engine did not restart, whatever the split rows show (a
-  short switch to another workload in the gap or right after it ends the session and begins a new one of the same
-  workload within 60 s, which the replay's session tracker does too; test
+  baseline before version 16 had the same limit for a process that started before W). Episodes and sessions belong to
+  the block of their start; the tail gives their end. The store records neither a collector restart nor a restart of the
+  analytics engine; the replay reads them from its episodes and sessions, and only at a gap of the stepped seconds (item
+  607's review, BC-3721; item 627, BC-3730; `relabel::Restarts`). The online classifier merges two runs of one key
+  (sessions: the workload; episodes: the resource and the entity) separated by at most its merge gap (60 s, 15 s),
+  except where it ends them: its stop ends the episodes and the session; a restart of its engine (an inventory snapshot
+  that changes the facts, the LE-02 rebind, a configuration reload, the restart after a caught panic) ends the episodes
+  and keeps the session. So two stored rows of one key, the second starting after a gap of the stepped seconds and at
+  most the merge gap after the first ends, show an end in that gap. Split sessions show a stop: the replay ends its
+  episodes and its session there, as at a version change. Split episodes under a session that goes on show an engine
+  restart (seconds the online queue dropped at the restart make the gap): the replay ends its episodes there and
+  continues its session. A split shows one restart, at the first gap after the earlier row's end, so seconds dropped
+  within the merge gap after a stop (the load of a start) do not read as a second stop. A gap the online classifier
+  continued (seconds it never got, a stall of the inputs) shows one row across it and is continued by the replay too. A
+  stored row across the gap (begun at or before its last second, ended after the next one) shows that the online
+  classifier went on there (item 626, BC-3721): an episode across it, that its engine did not restart, whatever the
+  split rows show (a short switch to another workload in the gap or right after it ends the session and begins a new one
+  of the same workload within 60 s, which the replay's session tracker does too; test
   `a_short_switch_of_workload_after_a_gap_is_not_a_stop`: before the fix the replay cut the live episode in two at
   the gap); a session across it, that the collector did not stop. A crash writes no row, so no split shows it: the
   replay finds its tail instead (Look-ahead, below), and a gap right after a crash's tail shows a stop unless a row is
@@ -1224,7 +1284,8 @@ before it runs as a service (AGENTS.md §6).
   must still be the one read, so a block compacted or deleted since is skipped and planned again, and so must the
   `label.version` chunk, read in the view in which the plan found the block's older seconds, so a rewrite applied a
   second time, or after another rewrite of the block applied during its plan (a commit the worker stopped waiting
-  for), is skipped instead of inserting its rows again, N3R-F04, item 604); the spans of
+  for), is skipped instead of inserting its rows again, N3R-F04, item 604; a rewrite planned before a damaged key of
+  the store was repaired is skipped too, item 635); the spans of
   these series (they only grow); the episodes and workload sessions that start at a relabelled second of the block:
   those of an older version, and those of the current version (or a later one) that a replay row of the same key
   overlaps in time (sessions: the workload; episodes: the resource and the entity), the same episode or session
@@ -1253,8 +1314,8 @@ before it runs as a service (AGENTS.md §6).
   and the day's labels and rollups then differ for the relabelled seconds; the worker logs such a day once per pass
   and counts it in the pass totals. Inputs, process rows, events, inventory snapshots and annotations are untouched.
   A crash before the commit leaves the old block, after it the new one (failpoint `relabel.before_commit`).
-- **Rows of the current version** (item 607, BC-3700, BC-3720, BC-3721). A second whose `label.version` is unknown (its chunk
-  moved to quarantine, or missing while `label.state` is present) is relabelled although the live classifier may
+- **Rows of the current version** (item 607, BC-3700, BC-3720, BC-3721). A second whose `label.version` is unknown (its
+  chunk moved to quarantine, or missing while `label.state` is present) is relabelled although the live classifier may
   have written its rows at the current version. The delete took only the rows of a version below the current one,
   so the episode and the session of F10d's 00:00 block, its version chunk moved, were stored twice after the relabel,
   for every reader of the stored rows (test
@@ -1312,29 +1373,29 @@ before it runs as a service (AGENTS.md §6).
   samplers and the pipe threads (above normal). Its waits (the sleep after a step, a pause, the ten minutes between
   two looks at the store when nothing is to relabel) are parked and a stop unparks the thread, so an idle worker
   does not wake (item 255; it woke every 100 ms to read its stop flag). It works in steps of about 50 ms of wall
-  time, each followed by a sleep, so that its busy time stays at most `relabel_worker::BUDGET` = 50 ms per second of wall time [P] (5 % of one
-  logical processor, on top of DEC-81's 15 ms/s), measured on the wall clock, an upper bound of its CPU time; one
-  step counts at most `STEP_COUNTED_MAX` = 10 s [P], since a longer one spans a sleep of the PC (BC-2680). Before
-  each block and after each step it waits while the live classifier labelled, in the last 70 s, a GAME or VR second
-  or a second LIMITED by a resource the relabel competes for: memory (MEM), commit (COMMIT) or the disk that holds
-  the store (the inventory disk whose `disk.N.volumes` holds the data directory's drive letter; any disk when that
-  is unknown); and while the PC runs on battery (`GetSystemPowerStatus`). A second LIMITED by the CPU, a GPU or the
+  time, each followed by a sleep, so that its busy time stays at most `relabel_worker::BUDGET` = 50 ms per second of
+  wall time [P] (5 % of one logical processor, on top of DEC-81's 15 ms/s), measured on the wall clock, an upper bound
+  of its CPU time; one step counts at most `STEP_COUNTED_MAX` = 10 s [P], since a longer one spans a sleep of the PC
+  (BC-2680). Before each block and after each step it waits while the live classifier labelled, in the last 70 s, a GAME
+  or VR second or a second LIMITED by a resource the relabel competes for: memory (MEM), commit (COMMIT) or the disk
+  that holds the store (the inventory disk whose `disk.N.volumes` holds the data directory's drive letter; any disk when
+  that is unknown); and while the PC runs on battery (`GetSystemPowerStatus`). A second LIMITED by the CPU, a GPU or the
   network does not pause it: the below-normal priority and the budget keep it behind (N3R-F16 option C, accepted by
   the orchestrator from the reviewer's recommendation, 2026-10-16; only the relabelling in the
-  background was decided; with any LIMITED second, a machine that builds most of the day relabels only in idle periods). The
-  latest such second is noted on the monotonic clock (`LiveLoad`: the second, then 60 s of calm), so
+  background was decided; with any LIMITED second, a machine that builds most of the day relabels only in idle periods).
+  The latest such second is noted on the monotonic clock (`LiveLoad`: the second, then 60 s of calm), so
   a step of the system clock does not change the pause. It takes turns with the Advice evaluation (ADVICE-BG) and,
-  since item 572, the `Explain` requests (`read_turns`): the relabel reads the store (the listing, the block before its plan, each step of the plan) only
-  while it holds its turn, which it gives back whenever it sleeps, pauses, waits for a commit or for the full-disk
-  check before a block, or idles; it takes none
-  while an evaluation runs or waits (but the next turn, below), and when an evaluation asks, the running step ends at its next pacing point,
-  where no read view is open. The evaluation waits for that step, at most 10 s (a step reads at most one slice),
-  then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do not add up
-  (§14). An Explain counts as an evaluation here; it reads only when no relabel step, Advice evaluation or other
-  Explain reads, and gives up at its request's deadline, the 5 s query timeout (it does not read once that deadline
-  has passed, even with the turns free); the Advice evaluation waits for a running Explain at most 10 s, then reads
-  anyway (item 572, §12). The Advice evaluations (the worker's and the query pool's) and the Explains that wait take
-  the turn in the order they asked for it (item 612): each takes a ticket as it asks, and takes the turn only once
+  since item 572, the `Explain` requests (`read_turns`): the relabel reads the store (the listing, the block before its
+  plan, each step of the plan) only while it holds its turn, which it gives back whenever it sleeps, pauses, waits for a
+  commit or for the full-disk check before a block, or idles; it takes none
+  while an evaluation runs or waits (but the next turn, below), and when an evaluation asks, the running step ends at
+  its next pacing point, where no read view is open. The evaluation waits for that step, at most 10 s (a step reads at
+  most one slice), then reads anyway. So a pass and an evaluation never read at the same time and their memory peaks do
+  not add up (§14). An Explain counts as an evaluation here; it reads only when no relabel step, Advice evaluation or
+  other Explain reads, and gives up at its request's deadline, the 5 s query timeout (it does not read once that
+  deadline has passed, even with the turns free); the Advice evaluation waits for a running Explain at most 10 s, then
+  reads anyway (item 572, §12). The Advice evaluations (the worker's and the query pool's) and the Explains that wait
+  take the turn in the order they asked for it (item 612): each takes a ticket as it asks, and takes the turn only once
   those asked before it have taken theirs or stopped waiting (after the relabel's step when the relabel has the next
   turn, below), whichever thread the scheduler wakes first. So an evaluation asked while an Explain reads reads
   before the Explains asked after it (item 603: before, Explains asked back to back, by two callers or by one caller
@@ -1350,21 +1411,22 @@ before it runs as a service (AGENTS.md §6).
   The evaluation pays with waiting for the Explains asked before it, each of which takes its turn before its own
   deadline or not at all, so it reads beside one only when an Explain reads for longer than 5 s (its 10 s wait less
   the query timeout; one Explain took 0.64 to 0.79 s on the store at the caps, §12). Explains and evaluations that
-  follow each other without a pause keep one running or waiting at every moment, so an evaluation or an Explain that ends while the relabel waits gives the
-  relabel the next turn, before those that wait; they wait for one step, which ends at its next pacing point (an
-  Advice evaluation still at most 10 s; one on the query pool gives up at its request's deadline, the 5 s query
-  timeout, without reading, as an Explain does, item 602). The relabel thus waits for the turn held when it asks,
-  never for a stream of them. What a plan keeps between its reads does not wait beside an evaluation either (item 563): when the relabel
-  gives its turn back during the replay, it leaves its kept blocks (Replay, below) with the turns, and an
-  evaluation that takes its turn frees them before it reads; when the evaluation asked during a step, the relabel
-  frees them itself as it ends that step, before the evaluation reads. The evaluation's timing line shows the part
-  "relabel blocks freed" when its wait for the turn was shorter than 10 ms, and "relabel step (blocks freed)" for
-  a longer wait (the usual case: the step that ends had read a slice). The plan decodes them again at its next slice, with the same result. At the
-  replay's end the plan drops its kept blocks and the machine facts of the snapshots it read but never applied
-  (those taken at or after its last second, up to 24 h past the block), before it patches the block's chunks with a
-  pacing point per label series. A commit that fails for a full disk, or that the writer does not answer, ends the pass, and no block is
-  planned while the writer reports a full disk (`WriterStatus::disk_full_since`, N3R-F05); the next pass starts
-  10 min later, as does the next look for pending blocks once none is left (the open block's older seconds become
+  follow each other without a pause keep one running or waiting at every moment, so an evaluation or an Explain that
+  ends while the relabel waits gives the relabel the next turn, before those that wait; they wait for one step, which
+  ends at its next pacing point (an Advice evaluation still at most 10 s; one on the query pool gives up at its
+  request's deadline, the 5 s query timeout, without reading, as an Explain does, item 602). The relabel thus waits for
+  the turn held when it asks, never for a stream of them. What a plan keeps between its reads does not wait beside an
+  evaluation either (item 563): when the relabel gives its turn back during the replay, it leaves its kept blocks
+  (Replay, below) with the turns, and an evaluation that takes its turn frees them before it reads; when the evaluation
+  asked during a step, the relabel frees them itself as it ends that step, before the evaluation reads. The evaluation's
+  timing line shows the part "relabel blocks freed" when its wait for the turn was shorter than 10 ms, and "relabel step
+  (blocks freed)" for a longer wait (the usual case: the step that ends had read a slice). The plan decodes them again
+  at its next slice, with the same result. At the replay's end the plan drops its kept blocks and the machine facts of
+  the snapshots it read but never applied (those taken at or after its last second, up to 24 h past the block), before
+  it patches the block's chunks with a pacing point per label series. A commit that fails for a full disk, or that the
+  writer does not answer, ends the pass, and no block is planned while the writer reports a full disk
+  (`WriterStatus::disk_full_since`, N3R-F05); the next pass starts at once when the pass that ended had settled a block,
+  else 10 min later, as does the next look for pending blocks once none is left (the open block's older seconds become
   pending at their seal). A host stop ends it between two steps; the host waits at most 5 s (a commit the writer is
   applying is answered first). One commit holds the writer thread for the block's rewrite and its day's rollups
   (measured: §14). The console host's status line shows a running or paused pass.
@@ -1377,20 +1439,20 @@ before it runs as a service (AGENTS.md §6).
   replay or to rewrite (item 613), a plan that panicked; the measurements of the last two may be intact (item 613,
   BC-3864: the line said "their measurements are gone or unreadable"). Nor does the line point to the service log:
   the relabel writes the cause there once, as `block <UTC> keeps its labels: <cause>` when it records the block as
-  kept (under the logger's limit of 20 records per key and minute), the log keeps at most 14 daily files, and the
-  line counts the kept seconds of the last 30 days, so for most of that window the log no longer holds the cause
-  (item 613's review, 613-correctness-1, BC-3866: the line said "the service log names why"). It is computed from the
-  stored `label.version` (`StoreView::version_counts`: data, not the worker's state, the open block included), so
-  the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it also says
-  "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
+  kept (under the logger's limit of 20 records per key and minute), the log keeps at most 14 files, a new one each day
+  and after 4 MiB, and the line counts the kept seconds of the last 30 days, so for most of that window the log no
+  longer holds the cause (item 613's review, 613-correctness-1, BC-3866: the line said "the service log names why"). It
+  is computed from the stored `label.version` (`StoreView::version_counts`: data, not the worker's state, the open block
+  included), so the console `query advice` and `doctor` (Store section) show it too. In the service's own evaluations it
+  also says "N block(s) of them are skipped until the service restarts" while the worker skips blocks whose relabel kept
   failing (N3R-F05, N3R-F19; the only part from the worker's state). The service log records the start and end of
   each pass (blocks, seconds relabelled and kept, failed and stale blocks, blocks replayed without all of their
   inventory snapshots, seconds replayed, busy time, commit time). At the end of a pass the Advice worker is told that
   its inputs changed (ADVICE-BG trigger; item 254: the evaluation runs while a client asks for the advice, else at
   the next request). Its cost is the
-  self-cost series `self.relabel.busy` (sensors.md §14, part of `self.cpu.time`): while it runs, the Sensors
-  own-cost card and doctor's self-cost line say how much of the collector's CPU time it takes (N3R-F09). A row on
-  the Perfy health card needs a new pipe message (protocol 7); not built.
+  self-cost series `self.relabel.busy` (sensors.md §14, part of `self.cpu.time`): while it runs, About's
+  card "Perfy's own cost" and doctor's self-cost line say how much of the collector's CPU time it takes (N3R-F09). A row
+  on the Perfy health card would need a new pipe message; not built.
 - **Whole-store progress (RELABEL-PROGRESS, DEC-170).** The Inputs share above covers the last 30 days and reaches
   100 % before the older blocks are done, so the worker also publishes its progress over the whole store as
   self-cost series (sensors.md §14; no wire change), from what its listing and its plans already know, without a
@@ -1411,8 +1473,8 @@ before it runs as a service (AGENTS.md §6).
   replay, not ready, failed or refused, takes that replay back from the latest progress, N125-SR-01): no value before
   5 min of running time, without progress in them, or beyond 10^10 s; 0 when nothing is left. Nothing is written
   before the worker's first listing, so a process without a relabel worker writes none of them, and the relabel
-  thread withdraws them when it ends, however it ends (a guard dropped on unwind too, N125-SR-02). The Sensors own-cost
-  card's relabel line uses them (ui.md); the console host's status line names the pause.
+  thread withdraws them when it ends, however it ends (a guard dropped on unwind too, N125-SR-02). The relabel line of
+  About's card "Perfy's own cost" uses them (ui.md); the console host's status line names the pause.
 - **Readers meanwhile.** Every commit leaves a block's labels, its day's rollups, its episodes and sessions
   consistent with each other. Advice evaluated during the relabel reads relabelled recent days and older days not
   yet done; its Inputs line gives the share. Compare: `LABEL_CHANGES` is unchanged; a window that mixes versions is
@@ -1439,16 +1501,17 @@ before it runs as a service (AGENTS.md §6).
   block is skipped until the process restarts, so the pass can end (N3R-F19). A plan checks
   in its last view that the block's ticks row is still the one it read; a block compacted or deleted during its plan
   is listed again. A commit the writer refuses for a reason that may last (`RelabelRefusal::Failed`: a refused
-  rewrite, a constraint, a damaged page) is tried again up to 3 times (`relabel_worker::REFUSALS`), then the block is
+  rewrite, a constraint, a damaged page) is tried 3 times in all (`relabel_worker::REFUSALS`), then the block is
   recorded as kept like a block that cannot be planned and the pass goes on (N3R-F05); a full disk or a writer that
   does not answer leaves the block pending for the next pass. It never stops the online classifier, the writer, the
   samplers or the pipes.
 
 ## 12. Explain
 
-- Request `Explain` (one concurrent per reader SID) for a hovered second or a selected episode. The collector re-runs
-  `classify()` with tracing over the raw data around that time; raw data is kept 30 days. After that the answer is
-  "raw expired, episode summary only".
+- Request `Explain` (one at a time per reader SID) for one second. The collector re-runs the classifier with tracing
+  over the raw data around that time, which is kept as long as the history size in Settings says (30 days by default).
+  Without raw data the answer is "no stored data at <second> (...)", and the window explains the second from its label,
+  episode and session.
 - Content:
   - per-resource raw S and S̃ and ON/OFF (the recompute reads the two seconds after the explained one, as the
     online label did);
@@ -1532,25 +1595,25 @@ before it runs as a service (AGENTS.md §6).
       pinned, the broker service's words above without any series of the broker, and "no reading of it is stored"
       with them, as a stopped broker and one that runs without the reads store the same samples.
     - AMD's GPU library, on a PC with an AMD GPU (item 467), is listed when none of its own series has a sample over
-      the 300 s, ADLX's or its ADL's, whatever metrics they hold (item 547, BC-3465; the agent reads ADL only for the GPUs that ADLX
-      declared). Its presence was read from the hotspot temperature, board power, VRAM use and memory controller load
-      of any provider: an NVIDIA GPU's NVML series of the last three hid the library's absence, and an AMD GPU whose
-      ADLX declared none of the four had it listed while it read. It is "no reading of it is stored for the last
-      300 s" when the agent's session series gave a usable value over the window, as the agent declares no series for
-      ADLX refused, turned off or failing to open alike (item 546; it read "not present", also for the 300 s after the
-      agent stopped); otherwise the no-agent words above. The collector describes the agent's session series from its
-      start, an agent in the session or not, so their existence does not tell that the agent runs. Each source listed
-      without series counts its own series only, never a series of the same metric from another source.
+      the 300 s, ADLX's or its ADL's, whatever metrics they hold (item 547, BC-3465; the agent reads ADL only for the
+      GPUs that ADLX declared). Its presence was read from the hotspot temperature, board power, VRAM use and memory
+      controller load of any provider: an NVIDIA GPU's NVML series of the last three hid the library's absence, and an
+      AMD GPU whose ADLX declared none of the four had it listed while it read. It is "no reading of it is stored for
+      the last 300 s" when the agent's session series gave a usable value over the window, as the agent declares no
+      series for ADLX refused, turned off or failing to open alike (item 546; it read "not present", also for the 300 s
+      after the agent stopped); otherwise the no-agent words above. The collector describes the agent's session series
+      from its start, an agent in the session or not, so their existence does not tell that the agent runs. Each source
+      listed without series counts its own series only, never a series of the same metric from another source.
     - PresentMon is listed only when the store holds none of its series, samples over the 300 s or not (item 567: its
-      provider writes nothing for hours while its capture runs without a target): its capture never started (the FrameTiming
-      feature not installed, the launcher's refusal, a start that failed, a console host without a frame target),
-      which the stored data does not tell apart, so "no reading of it is stored for the last 300 s" (item 546; it read
-      "not present"). Its provider writes its series only while it has a frame target, and the recompute binds only
-      the series with a sample in its range, so from 300 s after the last game they were left out, and PresentMon was
-      named on every such second while the capture ran without a target; the recompute notes the series stored
+      provider writes nothing for hours while its capture runs without a target): its capture never started (the
+      FrameTiming feature not installed, the launcher's refusal, a start that failed, a console host without a frame
+      target), which the stored data does not tell apart, so "no reading of it is stored for the last 300 s" (item 546;
+      it read "not present"). Its provider writes its series only while it has a frame target, and the recompute binds
+      only the series with a sample in its range, so from 300 s after the last game they were left out, and PresentMon
+      was named on every such second while the capture ran without a target; the recompute notes the series stored
       outside its range (`Layout::note_stored_outside`, 546-correctness-1);
   - for a second of the AI workload (AI.2, [ai-inference.md](ai-inference.md) §4): lines "AI inference: model in
-    ollama.exe on GPU 0: in VRAM 15.6 GB, in system memory 5.5 GB ...", the phase with compute and memory activity,
+    ollama.exe on GPU 0: in VRAM 15.6 GiB, in system memory 5.5 GiB ...", the phase with compute and memory activity,
     and the limiter with the rule of §4.3 that decided; the AI tag lines name their values and thresholds, and
     `vram_taken` names the programs holding VRAM by image name.
 - Wording: the trace is read by users, so resources, states, label reasons and workloads carry the UI glossary's
@@ -1560,17 +1623,18 @@ before it runs as a service (AGENTS.md §6).
   header line maps to the device. Signal symbols (`u`, `g`, `S~`, ramps) and provenance tags stay as written in
   this document.
 - The UI draws confidence as opacity, with Low hatched ([ui.md](ui.md) §3.3).
-- Implementation (M6b, console host, `perfy-collector` `timeline.rs`): `query explain <utc>` recomputes the
-  classifier over the 300 s of stored data before the second (`recompute::read`, the label engine) and prints
+- Implementation (M6b, `perfy-collector` `timeline.rs`): `query explain <utc>` of the console host, and the pipe's
+  `Explain` request (since protocol 3, [ipc.md](ipc.md) §6.4) with the same lines, recompute the
+  classifier over the 300 s of stored data before the second (`recompute::read`, the label engine) and print
   the trace above, the classifier's resource indexes with identifier-free entity labels (a GPU by the name the
-  latest inventory gives its vendor and device id, else the ids; disk model; the first group of an interface GUID) and the stored record of that second; it says so when
-  they differ in state, dominant resource, workload or tags, and prints the stored tags when those differ, with
-  the cause: another classifier version; for a record of this version that lacks a GPU tag from the agent's
-  readings (`power`, `thermal`, `vram_bw`), those readings, which the online classifier did not have (LE-02);
-  otherwise the online classifier's longer history, and with it the stored seconds of the range that the recompute
-  could not read, when there are any ("..., and it read the stored data that the recompute could not read, named
-  above"; item 528, BC-3421: the note gave the earlier start alone; it counts the samples read without, item 571). A CPU_ALL run already under way at the start of
-  the 300 s takes the
+  latest inventory gives its vendor and device id, else the ids; disk model; the first group of an interface GUID) and
+  the stored record of that second; they say so when the two differ in state, dominant resource, workload or tags, and
+  print the stored tags when those differ, with the cause: another classifier version; for a record of this version that
+  lacks a GPU tag from the agent's readings (`power`, `thermal`, `vram_bw`), those readings, which the online classifier
+  did not have (LE-02); otherwise the online classifier's longer history, and with it the stored seconds of the range
+  that the recompute could not read, when there are any ("..., and it read the stored data that the recompute could not
+  read, named above"; item 528, BC-3421: the note gave the earlier start alone; it counts the samples read without, item
+  571). A CPU_ALL run already under way at the start of the 300 s takes the
   reference clock stored with the labels (`label.clock.reference`), and its `clock_deficit` and plateau lines say
   so (N3C-F01). A stored second of a process block of the analysed group that does not decode, stored or moved to
   quarantine, is not read (item 513, L3, BC-977): its Explain answers "process rows not read at <second>: the process
@@ -1601,8 +1665,8 @@ before it runs as a service (AGENTS.md §6).
   decode, so the explanation can differ from the label stored for it, which Perfy computed with them"
   (`timeline::EXPLAINED_WITHOUT`), which the window says in a note (ui.md). The line names no writer of the stored
   label: the relabel also writes labels, and a block it relabelled can be damaged later (571-tests-1). Item 528
-  answered "measurements not read at <second>: ..." there, for every second of the stored block: a whole UTC day once compacted (tests
-  `explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode`,
+  answered "measurements not read at <second>: ..." there, for every second of the stored block: a whole UTC day once
+  compacted (tests `explain_reads_a_second_of_an_undecodable_sample_chunk_from_the_series_that_decode`,
   `a_second_of_a_compacted_day_with_an_undecodable_chunk_is_explained_from_the_series_that_decode`). A second after
   the block whose warm-up holds such seconds gets their "read without" line and not the second's own. A second that
   would use a sample of a slower group's block that does not decode, stored or moved to quarantine, of such a series
@@ -1610,12 +1674,12 @@ before it runs as a service (AGENTS.md §6).
   `explain_reads_a_second_of_an_undecodable_slow_block_from_the_series_that_decode`): it read as that series missing,
   and its source was named missing although the store holds samples of it there. A block of
   `cpu.dpc`, `cpu.interrupt` or `session.interactive`
-  that does not decode holding the second (of a slower group: whose sample the second would use, item 571) gets the line "measurements not read: <series>: the block of <start> does
-  not decode (<reason>); the recompute reads its seconds without it, as no label depends on it", and the second is
-  explained without the error line that series gives (`% DPC Time`, `% Interrupt Time`), where it was explained
-  without the line and without a word (528-correctness-1, BC-3404: leaving those seconds out instead refused each
-  second of the block; test `explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on`). A stored
-  `label.version`
+  that does not decode holding the second (of a slower group: whose sample the second would use, item 571) gets the line
+  "measurements not read: <series>: the block of <start> does not decode (<reason>); the recompute reads its seconds
+  without it, as no label depends on it", and the second is explained without the error line that series gives (`% DPC
+  Time`, `% Interrupt Time`), where it was explained without the line and without a word (528-correctness-1, BC-3404:
+  leaving those seconds out instead refused each second of the block; test
+  `explain_reads_the_seconds_of_an_undecodable_chunk_no_label_depends_on`). A stored `label.version`
   block that does not decode gets the line "labels not read: label.version: the block of <start> does not decode
   (<reason>); the recompute steps its seconds as seconds the online classifier labelled", and its labelled seconds
   are stepped (§11.3, look-ahead), where they read as seconds the online queue dropped. A stored
@@ -1639,11 +1703,11 @@ before it runs as a service (AGENTS.md §6).
   `explain_of_the_last_stored_second_names_only_the_inventory_snapshots_taken_before_it`,
   `explain_of_a_second_before_a_gap_names_only_the_inventory_snapshots_taken_before_its_trace_settled`). When none
   of the 16 newest rows
-  before the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are read), so the recompute
-  started without machine facts" (§11.3). Explain moves the facts it read into its label engine instead of cloning
-  them (item 562, `recompute::Stored::explain`, which explains once), so that one Explain holds one copy: building
-  the facts of 1 001 snapshots at the caps and explaining a second of a 20 s range added 53.7 to 54.1 MB of private
-  bytes, against 107.7 to 107.9 MB with the clone
+  before the range decodes, the note goes on with "; no row read before the range decodes (at most the 16 newest are
+  read), so the recompute started without machine facts" (§11.3). Explain moves the facts it read into its label engine
+  instead of cloning them (item 562, `recompute::Stored::explain`, which explains once), so that one Explain holds one
+  copy: building the facts of 1 001 snapshots at the caps and explaining a second of a 20 s range added 53.7 to 54.1 MB
+  of private bytes, against 107.7 to 107.9 MB with the clone
   (`recompute::facts_tests::slow_explain_over_the_facts_of_1001_snapshots_at_the_caps_holds_one_copy`, test profile,
   three interleaved runs of each build on 2026-12-22). These figures are the increment, without the collector's own
   memory. Up to item 572 Explain took no read turn and each caller could run one, so two callers' Explains, or one
@@ -1658,16 +1722,16 @@ before it runs as a service (AGENTS.md §6).
   than 5 s (the 10 s wait less the query timeout; §11.3, Pacing; up to item 612, longer than 10 s). An Explain took
   0.64 to 0.79 s on the store at the caps, so this needs a PC slowed more than six times, which a heavy load can do:
   the 7-day evaluation took 0.6 s on a calm PC and once more than 35 s while other builds ran. A request still
-  waiting at its deadline (the 5 s query timeout) does not read and is answered `Timeout` (ipc.md §6.5). Measured on a release console host (§14, item 572): the store at the caps took the process to 70.6 to
-  72.2 MB with one Explain, two callers' Explains at once and an Explain beside a 7-day evaluation, against 136.9 to
-  138.4 MB for two Explains and up to 110.7 MB for an Explain beside the evaluation before the item. The stored record is read from the
-  label series of the fields the line prints (the state, the roles, the workload, the confidence, the tags and the
-  version; item 514, BC-3321). A stored record whose block of one of them
-  does not decode (a sealed chunk of the series, or the group's ticks) is unknown (item 514, BC-977): Explain prints
-  "stored record: not read (<series>: the block of <start> does not decode (<reason>))", where it printed a record
-  without that series (a `label.tags` block read as a record without tags) or "none" (a `label.state` block); a
-  block of another label series (the reason, the scores, the headroom, the reference clock) changes nothing.
-  `query timeline [--minutes N] [--per second|minute]
+  waiting at its deadline (the 5 s query timeout) does not read and is answered `Timeout` (ipc.md §6.5). Measured on a
+  release console host (§14, item 572): the store at the caps took the process to 70.6 to 72.2 MB with one Explain, two
+  callers' Explains at once and an Explain beside a 7-day evaluation, against 136.9 to 138.4 MB for two Explains and up
+  to 110.7 MB for an Explain beside the evaluation before the item. The stored record is read from the label series of
+  the fields the line prints (the state, the roles, the workload, the confidence, the tags and the version; item 514,
+  BC-3321). A stored record whose block of one of them does not decode (a sealed chunk of the series, or the group's
+  ticks) is unknown (item 514, BC-977): Explain prints "stored record: not read (<series>: the block of <start> does not
+  decode (<reason>))", where it printed a record without that series (a `label.tags` block read as a record without
+  tags) or "none" (a `label.state` block); a block of another label series (the reason, the scores, the headroom, the
+  reference clock) changes nothing. `query timeline [--minutes N] [--per second|minute]
   [--end <utc>]` prints runs of seconds with the same state, limiter, workload, reason and tags (from the label
   series) or one row per minute (from the label rollups: main label, the other labels, mean confidence, tag
   seconds), then the episodes and sessions of the range. Per second, it reads the label series of the fields it
@@ -1680,25 +1744,25 @@ before it runs as a service (AGENTS.md §6).
   minute, `query timeline` and the pipe name with the same note the minutes the label rollups left out for such a
   block (item 531, BC-3492: moved to quarantine, or not decoding in place on a day computed from raw data; only the
   minutes that hold a tick of the block, read over its whole extent, and no second in the rollups; BC-3577). Since
-  protocol 10 (item 531) the pipe's `TimelineNotRead` carries those seconds and minutes as not-read spans ([ipc.md](ipc.md) §6.3), which the window
-  words "Not read: the stored labels of this block do not decode" instead of a gap ([ui.md](ui.md) §3.3); with a
-  service of protocol 9 it draws them as a gap, as before. Since protocol 11 (item 585) the chart replies carry the
-  same for every series (the stored rows that do not decode, and raw rows moved to quarantine where the query read raw
-  data; [ipc.md](ipc.md) §6.3 v11), and Measurements' charts draw and word that time "not read", not as time without
-  data ([ui.md](ui.md) §3.2, UIR-28). Compare ([advisor.md](advisor.md) §12.4) leaves such
-  seconds out of a unit's coverage, limiters, mix and versions. Since item 529 a chunk the daily job moved to
+  protocol 10 (item 531) the pipe's `TimelineNotRead` carries those seconds and minutes as not-read spans
+  ([ipc.md](ipc.md) §6.3), which the window words "Not read: the stored labels of this block do not decode" instead of a
+  gap ([ui.md](ui.md) §3.3); with a service of protocol 9 it draws them as a gap, as before. Since protocol 11 (item
+  585) the chart replies carry the same for every series (the stored rows that do not decode, and raw rows moved to
+  quarantine where the query read raw data; [ipc.md](ipc.md) §6.3 v11), and Measurements' charts draw and word that time
+  "not read", not as time without data ([ui.md](ui.md) §3.2, UIR-28). Compare ([advisor.md](advisor.md) §12.4) leaves
+  such seconds out of a unit's coverage, limiters, mix and versions. Since item 529 a chunk the daily job moved to
   quarantine reads as one that does not decode (advisor.md §12.5a, "Blocks that do not decode"), and since item 581
   per second only at its ticks that hold no sample, so that the seconds a relabel wrote again with a value are read
   (BC-3571); per minute its whole block, which the label rollups leave out. Goldens:
-  `tests/golden/timeline-seconds.txt`, `timeline-minutes.txt`, `explain-compile.txt`. Over the pipe, Timeline and
-  Explain need wire messages that wire v1 does not have (the frozen wire: listed for the M6b wire review).
+  `tests/golden/timeline-seconds.txt`, `timeline-minutes.txt`, `explain-compile.txt`.
 
 ## 13. Fixtures F1-F21
 
-1 Hz traces; episode bounds may differ by ±2 samples. Fixtures are recorded traces (`perfy-collector --console --record`, scrubbed)
-wherever a scenario exists; `ScenarioBuilder` is used only for unsafe or impractical states, each with a one-line
-reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §5). F2 and F7 use the 200 W stock PPT
-(the research draft used 230 W; values rescaled per PA-13); since CS-F01 no prior applies without the SDK.
+1 Hz traces; episode bounds may differ by ±2 samples. Every fixture is a synthetic input today, some with the values
+of a live capture (F3b, F10d). Recorded traces (`perfy-collector --console --record`, scrubbed) are to replace them
+wherever a scenario exists; the others stay synthetic because the state is unsafe or impractical to produce, each with
+a one-line reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §5). F2 and F7 use the 200 W
+stock PPT (the research draft used 230 W; values rescaled per PA-13); since CS-F01 no prior applies without the SDK.
 
 | ID | Input | Expected output |
 |---|---|---|
@@ -1712,13 +1776,13 @@ reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §
 | F4c | game main thread on an unparked CCD1 (no V-Cache), busy 5 × CCD0 | CPU_1T + `x3d_misplaced` |
 | F4d | the V-Cache driver parks CCD1 during the game, Game Mode off | CPU_1T, no `x3d_misplaced` |
 | F4e | F4c on a part without a V-Cache CCD (symmetric L3s) | no `x3d_misplaced` (placement unknown) |
-| F5 | VM RAM pressure: a .035, c .93, h 6000/s, compression +80 MB/s, C: latency 12 ms, queue 6, `vmmem` 41 GB | MEM + `paging`, `compression_growth`, `commit_high`, High; C: ON with `caused_by=MEM` |
+| F5 | VM RAM pressure: a .035, c .93, h 6000/s, compression +80 MB/s, C: latency 12 ms, queue 6, `vmmem` 41 GiB | MEM + `paging`, `compression_growth`, `commit_high`, High; C: ON with `caused_by=MEM` |
 | F5b | c .99, a .45, pages input < 50/s | COMMIT only; advice D4 (pagefile); no purchase advice |
 | F6 | SMR copy: 0-60 s writes 180 MB/s, b .98, queue 1.5; 60-600 s writes 25 MB/s, b 1.0, queue 8, write latency 350 ms | DISK D: [0, 600]; `smr_cliff` from about 80 s |
 | F7 | busy 1.0, PPT 199.5/200 W, TDC 140/160 A, EDC 180/225 A, Tctl 88 °C; variant without SDK: RAPL steady at 196 W with the clock 5.2 → 4.6 GHz after 20 s (the plateau rule; CS-F01) | CPU_ALL + `ppt_limit`; without SDK CPU_ALL + `probable_power_limit` |
 | F8 | Tctl 95 °C for 120 s, PPT 170/200 W, clock 5.2 → 4.6 GHz | CPU_ALL + `thermal_limit` + `clock_deficit` (ScenarioBuilder: unsafe to produce) |
 | Cooling (COOLING-REF) | all-core 170 W, Tctl 80 → 95 °C after 15 s: clock kept at 5.4 GHz; 5.4 → 4.8 GHz; 4.9 → 4.7 GHz (starts hot); no, NaN or partly missing clock readings | `thermal_limit` without `clock_deficit`; with it; without it (limitation); without it, no panic |
-| F9 | VRAM spill: v .987, non-local 0.4 → 2.6 GB, p99/p50 3.2, g .80 | VRAM + `spill`, `stutter`; GPU not ON |
+| F9 | VRAM spill: v .987, non-local 0.4 → 2.6 GiB, p99/p50 3.2, g .80 | VRAM + `spill`, `stutter`; GPU not ON |
 | F9b | v .98, s 0, no evictions, g .97 | GPU + `vram_full`; VRAM not ON |
 | F10 | vsync at 60 Hz: F 16.67 ms, GPU busy 8 ms | CAPPED (`CAPPED_VSYNC`); 0 episodes |
 | F10b | G 20 ms, F 33.3 ms at 60 Hz | GPU ON (S = 1) + `vsync_quantised` |
@@ -1728,7 +1792,7 @@ reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §
 | F12 | foreground video at 60 fps | workload MEDIA; no PresentMon target, no CAPPED; excluded from GAME statistics |
 | F13 | VR: mirror presents at 16.67 ms, 3D .97, VideoCodec .5 | GPU (VR), not CAPPED; confidence ≤ Medium |
 | F13b | VR: VideoCodec .98, 3D .6; PDH's overall reading .98 (the encoder, its busiest engine), ADLX .6 | `encoder_bound`; GPU never ON (REL-F05: it was ON from PDH's .98 before version 17); no GPU-purchase advice |
-| F13c | VR: F13 with the game's render thread spinning at .97 (k = 1), CPU busy .2 | CPU_1T and GPU both ON at S̃ 1; GPU dominant, `TIE_BREAK`, by the VR tie order (REL-F21: CPU_1T before version 17); the same tie outside VR stays CPU_1T |
+| F13c | VR: F13 with VideoCodec .1 and the game's render thread spinning at .97 (k = 1), CPU busy .2 | CPU_1T and GPU both ON at S̃ 1; GPU dominant, `TIE_BREAK`, by the VR tie order (REL-F21: CPU_1T before version 17); the same tie outside VR stays CPU_1T |
 | F14 | 16 threads at 1.0, one per core (LPs 0, 2, …, 30), u = .5, AI process | never CPU_1T; CPU_ALL + `thread_pool`, with MEM_BW (inferred) ON and dominant through rule (ii) |
 | F15 | one background service thread at 1.0 for 1 h on an idle desktop | IDLE + `bg_spinner`; 0 episodes |
 | F16 | i9-13900K layout (P-cores, four E-core clusters): a game presenting in the foreground with P-cores .15 and E-cores .65 busy, 120 s | GAME + `ecore_misplaced` from 30 s; none without the group facts ([cpu-support.md](cpu-support.md) §8.3, `tests/cpu_support.rs`) |
@@ -1738,28 +1802,35 @@ reason (where each fixture comes from: [../dev/testing.md](../dev/testing.md) §
 | CS-F01 | i9-13900K all-core at 240 W, steady clock, no limit data | CPU_ALL, no power tag (the 200 W prior set `probable_power_limit`) |
 | F20 | Ryzen 9 7950X (two CCDs, no V-Cache): a game with CCD busy .40 and .35 | `ccd_split_game`, never `x3d_misplaced`; none on a processor with V-Cache on one of two CCDs |
 | F21 | i9-13900K at a light load, PROCHOT without the thermal bit | `prochot`, no `thermal_limit` |
+| F22 | two discrete GPUs (PG-06): GPU 0 idles at 3D .03, the game is drawn on GPU 1 (3D .98, GPU busy = F, 6 GiB of its memory there) | GPU 1 dominant, workload GAME; GPU 0 not ON |
+| F22b | two discrete GPUs: a local model holds 10 GiB on GPU 1 with its Compute engines at .9, a browser uses more CPU | workload AI |
 
-M6a status: every fixture is a synthetic input built from plain values in `crates/perfy-analyze/tests/fixtures.rs`,
-each with the reason it is synthetic; recorded traces replace them as the M10 scenario runs and real sessions produce
-them. Notes: F2 checks the `cl.exe` share per image name (a build runs many `cl.exe` processes); F10c is tested
-with both variants of §14 item 6; the advice parts of F5b (D4) and F13b (no GPU-purchase advice) and F12's exclusion
-from GAME statistics are checked by the advisor and session code (M6b, M7); M6a checks the labels they rest on.
+Where they are: the inputs are built from plain values in `crates/perfy-analyze/tests/common/` (F22 and F22b in
+`tests/fixtures.rs`), and the expected outputs are asserted in `tests/fixtures.rs`, with the reason each one is
+synthetic, `tests/game_spin_cap.rs` (F10d) and `tests/cpu_support.rs` (F16-F21, CS-F01). Notes: F2 checks the `cl.exe`
+share per image name (a build runs many `cl.exe` processes); F10c is tested with both variants of §14 item 6; the advice
+parts of F5b (D4) and F13b (no GPU-purchase advice) and F12's exclusion from GAME statistics are checked by the tests of
+the advisor and session code; these fixtures check the labels they rest on.
 
-Property tests (M6a): S never decreases when a saturation input rises; all-idle input gives 0 episodes; S alternating
-.55/.65 gives at most 1 episode; missing signals lower confidence and never panic.
+Property tests (`tests/properties.rs`): S never decreases when a saturation input rises; all-idle input gives 0
+episodes; S alternating .55/.65 gives at most 1 episode; a missing signal never raises the confidence; hostile and
+missing inputs never panic; the render GPU is a discrete adapter of the PC, or none.
 
 ## 14. Verification, calibration and open items
 
 Verification:
 
-- M6a: F1-F15 and the property tests pass. M6b: offline recompute equals the online result on the same trace.
-- M6b result (`perfy-collector` `recompute::tests`): each fixture trace (`tests/common/traces.rs`, 25 traces with
-  the variants) is encoded as the reference machine's series and process rows (`perfy_analyze::synth`), fed to
-  the frame sink's online classifier and stored through the writer thread; the offline recompute from the
+- M6a: the fixtures of §13 and the property tests pass. M6b: offline recompute equals the online result on the same
+  trace.
+- M6b result (`perfy-collector` `recompute::tests`): each fixture trace (`tests/common/traces.rs`, the 27 traces of
+  F1-F15 with their variants) is encoded as the reference machine's series and process rows (`perfy_analyze::synth`),
+  fed to the frame sink's online classifier and stored through the writer thread; the offline recompute from the
   store (`recompute::read`) gives the stored record of every second and the stored episodes exactly, for all
-  25 traces. The same holds through the replay path: F1, F2, F6 and F14 written as traces and replayed by the
-  console host (`--source replay:`, maximum speed) get one record per second, equal to the recompute. Against the offline classifier on the original fixture inputs, which carry signals the store does
-  not keep yet (§3.1):
+  27 traces, and for the traces of F10d, the cooling runs, F16-F21, CS-F01, the AI and the RENDER fixtures (a test
+  each). The same holds through the replay path: F1, F2, F6 and F14 written as traces and replayed by the
+  console host (`--source replay:`, maximum speed) get one record per second, equal to the recompute. Against the
+  offline classifier on the original fixture inputs, which carry signals that the store did not keep (measured at M6b,
+  the first row extended at M8.13; the test asserts that row only):
 
   | Same as on the original inputs | Fixtures | Missing signal |
   |---|---|---|
@@ -1768,7 +1839,9 @@ Verification:
   | neither | F9 (VRAM spill), F10, F10b, F10c (CAPPED), F11 (MEM_BW rule i) | per-process non-local GPU memory, PresentMon CPU/GPU busy per frame, per-process VRAM |
 
   Tags that need a missing signal (`power` without board power, `caused_by=MEM` on the pagefile disk without the
-  pagefile fact) are not compared.
+  pagefile fact) are not compared. The store keeps the frame timing since M8.6 and the per-process GPU memory since
+  AI.1, so the other two rows describe M6b, not today: F10, F10b and F10c now give the same labels through the stored
+  form (`crates/perfy-analyze/tests/frame_inputs.rs`).
 - RELABEL (§11.3) tests. `perfy-collector` `relabel::tests`: a store written through the online path is aged (its
   labels rewritten as version 4 stored them, F10d's CAPPED_SPIN seconds as LIMITED by CPU_1T, its episodes and
   sessions of version 4); the relabel gives back the live store's labels (2 597 F10d seconds, 2 000+ CAPPED_SPIN),
@@ -1778,8 +1851,8 @@ Verification:
   and their blocks are not planned again; a version change across a 20 s gap ends the older build's session there,
   the same gap without one continues it as live. `relabel_worker::tests`: the pacer at 20 ms/s keeps the test
   process under 3 % of one CPU; pauses and stops; the live-load window; the worker through the writer thread, with a
-  planner panic (fault battery) recorded as kept and the next block relabelled. `perfy-store` `relabel::tests`
-  (14): pending order, mixed blocks, stale rewrites, rows, refusals, rollups, kept marks, counts with the open
+  planner panic (fault battery) recorded as kept and the next block relabelled. `perfy-store` `relabel::tests`:
+  pending order, mixed blocks, stale rewrites, rows, refusals, rollups, kept marks, counts with the open
   block, spans, corrupt rows and arbitrary chunk bytes, byte equality with a live store, a crash at
   `relabel.before_commit`.
 - RELABEL measured (2026-10-15, release console host on this machine, the store of
@@ -1925,13 +1998,14 @@ Verification:
   held up to that much per label series at once, about 278 MB with 26 series (computed). It now reads them in
   batches of about `relabel::OLD_CHUNKS_READ` (4 MiB, the batch's slots counted), each in its own view, and holds
   at most `relabel::OLD_CHUNKS_HELD` (25 608 248 bytes: a batch, its last chunk and the `label.version` chunk the
-  rewrite keeps). Counted bytes, test profile (`relabel::tests::the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound`,
-  four of a block's 29 chunks at the cap, the `label.version` chunk and three read after it, so that a capped chunk
-  is read while the version chunk is kept, the bound's worst case): 21 414 904 bytes held at most, more than
-  `OLD_CHUNKS_READ` and one cap and under the bound, against 42 830 607 for the same block read in one view (since
-  item 604, which keeps the version chunk from the plan's first view and compares it in each view: 21 415 962 and
-  53 537 579). The label chunks of the F10d test store's 4 h blocks take 1.5 to 1.8 KB, so an ordinary
-  block is still read in one view; the plan is the same with one view per chunk, one view in all, or the default
+  rewrite keeps). Counted bytes, test profile
+  (`relabel::tests::the_read_of_a_blocks_old_chunks_at_their_cap_holds_at_most_its_bound`, four of a block's 29 chunks
+  at the cap, the `label.version` chunk and three read after it, so that a capped chunk is read while the version chunk
+  is kept, the bound's worst case): 21 414 904 bytes held at most, more than `OLD_CHUNKS_READ` and one cap and under the
+  bound, against 42 830 607 for the same block read in one view (since item 604, which keeps the version chunk from the
+  plan's first view and compares it in each view: 21 415 962 and 53 537 579). The label chunks of the F10d test store's
+  4 h blocks take 1.5 to 1.8 KB, so an ordinary block is still read in one view; the plan is the same with one view per
+  chunk, one view in all, or the default
   (`a_plan_that_reads_its_old_chunks_in_several_views_equals_the_plan_that_reads_them_in_one`, 4 h blocks and a
   compacted day), and a chunk over its cap read in a later view is refused as before
   (`a_label_chunk_over_its_cap_read_in_a_later_view_is_refused_as_before`). The decoded samples of the chunk being
@@ -1961,16 +2035,19 @@ Verification:
   95.4 MiB). With the item no run exceeded 72.2 MB (68.9 MiB): the second Explain waited for the first (answered in
   1.19 to 1.36 s against 0.64 to 0.79 s), an evaluation asked during an Explain waited for it (the part "Explain",
   0.51 s), and in one run an Explain asked 3 s after the Advice, while the evaluation read (it had not ended 35 s
-  later on the loaded PC), was answered `Timeout` after 5.0 s without reading (peak 50.3 MB); that is the cost of the turn when the evaluation runs longer than the query
-  timeout. The Explain's reply was the same 17 lines in every run. Not bounded by the turns: one Explain that reads
-  for longer than 5 s (on a PC slowed more than six times) can have the evaluation read beside it (§12), as a
-  relabel step that does not end does: since item 612 the evaluation waits for the Explains asked before it, the
-  last of which may take its turn up to 5 s after the evaluation asked, and its wait is 10 s (up to item 612 it took
-  an Explain reading for longer than 10 s); a stream of Explains that took the turn in succession for those 10 s did
-  the same up to item 603, which gives a waiting evaluation the turn before the Explains asked after it.
+  later on the loaded PC), was answered `Timeout` after 5.0 s without reading (peak 50.3 MB); that is the cost of the
+  turn when the evaluation runs longer than the query timeout. The Explain's reply was the same 17 lines in every run.
+  Not bounded by the turns: one Explain that reads for longer than 5 s (on a PC slowed more than six times) can have the
+  evaluation read beside it (§12), as a relabel step that does not end does: since item 612 the evaluation waits for the
+  Explains asked before it, the last of which may take its turn up to 5 s after the evaluation asked, and its wait is 10
+  s (up to item 612 it took an Explain reading for longer than 10 s); a stream of Explains that took the turn in
+  succession for those 10 s did the same up to item 603, which gives a waiting evaluation the turn before the Explains
+  asked after it.
 - Acceptance (V4, M10): scenarios S1-S7 are recorded by scripts that write the UTC window and expected labels; the
   exported trace is scored offline. Run A calibrates the [P] thresholds; run B must match within ±10 points and then
-  becomes a regression trace. Expected: S1 idle → IDLE ≥ 90 %; S2 `cargo build --release -j32` → CPU_ALL ≥ 60 % of
+  becomes a regression trace. Run A is done (2026-10-16, no threshold moved:
+  [../dev/runs/M10-calibration-runA-2026-10-16.md](../dev/runs/M10-calibration-runA-2026-10-16.md)), run B is not
+  started. Expected: S1 idle → IDLE ≥ 90 %; S2 `cargo build --release -j32` → CPU_ALL ≥ 60 % of
   active seconds; S3a GPU benchmark at 4K, vsync off → GPU ≥ 70 %; S3b vsync on → CAPPED ≥ 70 %; S4 LLM > 16 GB, full
   offload → VRAM, partial offload → CPU_ALL / MEM_BW; S5 memory stress → MEM (+ COMMIT); S6 sequential write to
   `D:\perfy-scenario\` → DISK D: (`smr_cliff` only if the cliff appears); S7 all-core AVX-512 for 120 s → CPU_ALL +
@@ -2008,28 +2085,29 @@ Open items and resolved inconsistencies:
    service's layout). The WAN speed has no key yet.
 4. Per-process evicted bytes (PA-13) are not available without per-process D3DKMT queries, which LP-6 excludes; spill
    uses adapter evictions, non-local growth and stutter.
-5. COMMIT and MEM_BW (added by PA-5/PA-6) have no tie-order position and no coverage weights in the sources; M6a fixes
-   both and records them here. Provisional tie order (M6a.4): VRAM > MEM > DISK > COMMIT > MEM_BW > CPU_1T > CPU_ALL >
+5. COMMIT and MEM_BW (added by PA-5/PA-6) have no tie-order position and no coverage weights in the sources; both were
+   set in M6a. Provisional tie order (M6a.4): VRAM > MEM > DISK > COMMIT > MEM_BW > CPU_1T > CPU_ALL >
    GPU > NET; COMMIT after DISK because commit-only pressure has free fixes while a saturated disk slows the work
-   now, MEM_BW before the CPU resources it explains. Provisional coverage weights (M6a.3): COMMIT = commit / limit .6, commit limit .2,
-   GPU `Total Committed` .1, VM commit .1; MEM_BW = thread times .4, per-process VRAM .3, dGPU utilisation .2,
-   `u_core` .1.
+   now, MEM_BW before the CPU resources it explains. Provisional coverage weights (M6a.3): COMMIT = commit / limit .6,
+   commit limit .2, GPU `Total Committed` .1, VM commit .1; MEM_BW = thread times .4, per-process VRAM .3, dGPU
+   utilisation .2, `u_core` .1.
 6. F10c: with a 60 fps cap on a 60 Hz display, F ≈ T, so the ±3 % quantisation test alone cannot tell an app limiter
-   from vsync. M8 needs a second signal (for example PresentMon's sync interval or present mode) *(unverified)*, or
-   F10c uses a cap that is not a multiple of the refresh period. Provisional default (M6a.4): the frame input carries
-   an optional sync interval; 0 (presents without vsync) makes F count as not quantised, otherwise the ±3 % test
-   decides. F10c is tested both ways: a 60 fps cap with sync interval 0, and a 50 fps cap without the signal.
-   M8.6: the signal is PresentMon's `SyncInterval`, stored as `frame.sync_interval` (the most frequent value of the
-   second); the present mode is stored too (`frame.present_mode`) but not used by the rule (the GAME fallback uses it since GAME-LOWFPS, §4). Captured on this machine:
-   -1 (unknown) for a D3D9 window, which is no signal; the DXGI values of a real game are *(unverified)* until the
-   staged PresentMon run. F10, F10b and F10c give the same labels through the stored form (`tests/frame_inputs.rs`).
-7. The MEDIA "Video Codec busy" threshold and the `LOW_COVERAGE` cut-off are [P] values without a source; M6a sets
-   them and M10 calibrates them. Provisional defaults: MEDIA Video Codec ≥ 0.05 (`MEDIA_VIDEO_CODEC_BUSY`, equal to
-   the VR codec share, so that a hardware 4K60 decode at a few percent of the engine counts; M6a.2);
-   `LOW_COVERAGE` when the coverage behind the label is < 0.5 (`LOW_COVERAGE_CUTOFF`, M6a.4).
-8. The iGPU passes the D3DKMT type filter; whether it is scored as a GPU resource or tracked as a sensor only is
-   decided in M6a. Provisional default (M6a.3, `SCORE_INTEGRATED_GPU = false`): sensor only. It carries no game or
-   inference load here, and its "dedicated" memory is a carve-out of system RAM, so the VRAM spill rules do not
-   apply to it.
+   from vsync. The second signal is PresentMon's `SyncInterval` (M8.6), stored as `frame.sync_interval` (the most
+   frequent value of the second): 0 (presents without vsync) makes F count as not quantised, otherwise the ±3 % test
+   decides. F10c is tested both ways: a 60 fps cap with sync interval 0, and a 50 fps cap without the signal. The
+   present mode is stored too (`frame.present_mode`) but not used by the rule (the GAME fallback uses it since
+   GAME-LOWFPS, §4). Captured on the development PC: -1 (unknown) for a D3D9 window, which is no signal; sync interval 0
+   and present mode 3 for a game with vsync off and a 60 fps limiter (2026-10-14,
+   [../dev/runs/calibration-2026-10-14-game.md](../dev/runs/calibration-2026-10-14-game.md)). F10, F10b and F10c give
+   the same labels through the stored form (`tests/frame_inputs.rs`).
+7. The MEDIA "Video Codec busy" threshold and the `LOW_COVERAGE` cut-off are [P] values without a source, set in M6a;
+   the scenarios S1-S7 give no evidence for them (`NO_EVIDENCE` in `xtask/src/calibrate.rs`). Provisional defaults:
+   MEDIA Video Codec ≥ 0.05 (`MEDIA_VIDEO_CODEC_BUSY`, equal to the VR codec share, so that a hardware 4K60 decode at a
+   few percent of the engine counts; M6a.2); `LOW_COVERAGE` when the coverage behind the label is < 0.5
+   (`LOW_COVERAGE_CUTOFF`, M6a.4).
+8. The iGPU passes the D3DKMT type filter; it is tracked as a sensor only, not scored as a GPU resource (provisional
+   default, M6a.3, `SCORE_INTEGRATED_GPU = false`), also on a PC without a discrete GPU. On the development PC it
+   carries no game or inference load here, and its "dedicated" memory is a carve-out of system RAM, so the VRAM spill
+   rules do not apply to it.
 9. COMMIT causality needs a growth window that the sources do not give. Provisional default (M6a.5,
    `COMMIT_GROWTH_WINDOW_SECONDS`): commit, GPU `Total Committed` and VM commit growth over the last 60 s.
