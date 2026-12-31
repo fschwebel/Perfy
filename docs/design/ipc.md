@@ -4,7 +4,8 @@ Perfy processes talk only over local named pipes and inherited anonymous pipes, 
 binary codec. This document fixes the codec rules, the server and client authentication, the pipe security
 descriptors, the quotas and the message sets of the UI, agent, broker and helper channels.
 
-Status: v1 design, 2026-10-03 (from the planning phase)
+Status: implemented (UI pipe protocol 11, agent protocol 7, broker protocol 2);
+checked against the code 2026-12-31 (0.3.485)
 
 Sources: approved plan §4.5; detailed plan §3.4; security review ADV-02, ADV-03, ADV-09, LP-2, LP-6 (`wf_e7219b8e-765`);
 design review A5, VR-01, VR-05 (`wf_e72bb429-52a`). Where they differ, the approved plan wins. Related documents:
@@ -23,8 +24,12 @@ Timeline), [../security/threat-model.md](../security/threat-model.md). Crates: `
 | Helper | anonymous pipe pair per helper | broker | `--helper rmsdk`, `--helper pawnio` | fixed-layout records |
 | Console host | `perfy-dev-<pid>-<random>`, `perfy-test-<uuid>` | console host, current user | development clients and tests | UI and agent message sets |
 
-There is no other IPC: no HTTP, no sockets, no shared-memory channel. The only other named objects are the agent's
-per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sensors.md](sensors.md) §10).
+There is no other IPC between Perfy's processes: no HTTP, no sockets, no shared-memory channel. Window messages only
+bring the open window to the front ([ui.md](ui.md) §1.1) or ask an agent process to close (`WM_CLOSE`). The collector
+also reads the CSV text of its PresentMon child from that child's anonymous output and error pipes, as untrusted input
+([sensors.md](sensors.md) §8). The only other named synchronisation objects are the agent's per-session mutex
+`Local\Perfy.Agent` (`Local\<pipe name>` for a console host), the window's `Local\Perfy.Ui.<user SID>` and the bus
+mutexes `Global\Access_*` that the broker's two helpers share with other tools ([sensors.md](sensors.md) §3.4, §10).
 
 ## 2. Wire codec (`perfy-wire`)
 
@@ -71,17 +76,18 @@ per-session mutex `Local\Perfy.Agent` and the broker's PawnIO bus mutexes ([sens
   already requires an identical `build_id` (the commit is part of it), so peers of different builds never talk;
   a peer that meets an unknown value refuses it with `DecodeError::UnknownTag` and does not panic (N2 review I-1).
 - Messages are added by the milestone that needs them (§6.3).
-- v1: `proto_version` = 1 (v2 M7b, v3 track W, v4 the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE, v7 history
-  size and stop recording, #87 and #88, v8 `HistorySpan`, item 219, v9 `QueryRecords`, item 479, v10
-  `TimelineNotRead`, item 531, v11 `QuerySeriesNotRead` and `QuerySeriesCoverageNotRead`, item 585). `build_id` is 1
-  to 64 printable ASCII characters without spaces (product version and revision). `client_kind`: 1 UI, 2 CLI, 3
-  agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4) are frozen across protocol versions, so that a
-  mismatch can always be decoded and reported.
+- `proto_version` of the UI pipe is 11 (`perfy_wire::ui::PROTO_VERSION`). Its versions: v1 M3a, v2 M7b, v3 track W, v4
+  the Sessions page, v5 ADVICE-BG, v6 POWER-COVERAGE, v7 history size and stop recording (#87 and #88), v8
+  `HistorySpan` (item 219), v9 `QueryRecords` (item 479), v10 `TimelineNotRead` (item 531), v11 `QuerySeriesNotRead`
+  and `QuerySeriesCoverageNotRead` (item 585). The agent pipe (§7.2) and the broker pipe (§8) have versions of their
+  own. `build_id` is 1 to 64 printable ASCII characters without spaces (product version and revision). `client_kind`:
+  1 UI, 2 CLI, 3 agent. The layouts of `Hello`, `HelloAck` and `Error` (§6.4) are frozen across protocol versions, so
+  that a mismatch can always be decoded and reported.
 - Since v2 a protocol version only adds tags: the layouts of the earlier messages stay byte for byte (golden frames),
   so a client decodes every message of an older server. The server still accepts only its own version, so a window
-  of protocol 6 is refused by a service of protocol 7 with `ProtocolMismatch`, and a window of protocol 7 by a
-  service of protocol 6 unless it falls back as follows. The UI of protocol 7 that is refused by a server stating
-  protocol 2 to 6 and the same build id (`ProtocolMismatch` detail
+  of protocol 10 is refused by a service of protocol 11 with `ProtocolMismatch`, and a window of protocol 11 by a
+  service of protocol 10 unless it falls back as follows. The UI (protocol 11) that is refused by a server stating
+  protocol 2 to 10 (`OLDEST_PROTO_VERSION` to `PROTO_VERSION` - 1) and the same build id (`ProtocolMismatch` detail
   "the server speaks protocol 3, build <id>") connects again with a `Hello` of that protocol and sends only its
   requests; the newer requests then end as `Unsupported` with a sentence that names the older service (UIR-06),
   each checked against the protocol that brought it, not against the window's own (BC-870). This is the case
@@ -137,7 +143,8 @@ Rules for every Perfy pipe server:
    ring raises the wake-up of each connection that has a subscription after every frame it takes in, and the
    agent hub that of each agent session after a change of the settings or of the recording switch
    (`ipc::wakers`); each thread reads the ring, the settings and the switch after every wake-up and before every
-   wait. Their deadlines are the idle time-out of a UI connection without a subscription, the silence time-out of
+   wait. Their deadlines are the idle time-out of a UI connection without a subscription, the end of its kept decoded
+   blocks (item 506, §6.5), the silence time-out of
    an agent, and 50 ms between two rounds of pushes while a subscription catches up with the ring (the pace of
    before). A thread whose wake-up event could not be created reads with the 50 ms deadline of before. The
    collector's broker client, while connected, waits the same way for the next record, the client's stop event
@@ -151,7 +158,8 @@ Rules for every Perfy pipe client (UI, CLI, agent, collector to broker, tests):
 
 1. Open with `CreateFileW(GENERIC_READ | FILE_WRITE_DATA, …, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT |
    SECURITY_IDENTIFICATION)`. A squatting server then obtains at most an identification-level token.
-2. Before writing any byte, authenticate the server: the owner returned by `GetSecurityInfo` on the pipe handle must be
+2. Before writing any byte, authenticate the server: the owner in the descriptor that `GetKernelObjectSecurity` returns
+   for the pipe handle (`perfy_win::pipe::Pipe::owner_sid`) must be
    - `S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743` (`NT SERVICE\Perfy`) for the UI and agent pipes;
    - `S-1-5-18` (SYSTEM) for the broker pipe;
    - the current user's SID for console-host pipes.
@@ -232,12 +240,14 @@ O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;
     `settings_file.rs` (the file).
 - Every other configuration change is an admin edit of `config.toml` followed by SERVICE_CONTROL_PARAMCHANGE, or a
   staged MSI run.
-- Exports and reports are streamed over the pipe and written by the client in its own security context. The collector
+- The pipe has no export request: `perfy export` and `perfy report` read with the ordinary requests and write their
+  file in the client's own security context. The collector
   never opens a client-supplied path. Output is redacted by default and sanitized ([storage.md](storage.md) §12).
 - Quotas per Windows session of the client: ≤ 8 connections per pipe, counted from each connection's start, before
   the `Hello` that identifies the caller (R476-B5, §6.5).
-- Quotas per caller SID: ≤ 4 connections; `Hello` within 2 s; disconnect after 10 min idle; ≤ 1 concurrent `Export` or
-  `Explain`; ≤ 2 costly store reads running on the query pool (§6.5, CR-R10-F02). Query workers run at above-normal priority, and SQLite is interrupted when a query times out.
+- Quotas per caller SID: ≤ 4 connections; `Hello` within 2 s; disconnect after 10 min idle; ≤ 1 concurrent `Explain`;
+  ≤ 2 costly store reads running on the query pool (§6.5, CR-R10-F02). Query workers run at above-normal priority, and
+  SQLite is interrupted when a query times out.
 
 ### 6.3 Message set
 
@@ -246,21 +256,20 @@ v1 (M3a):
 | Request | Fields | Response |
 |---|---|---|
 | `Hello` | `proto_version`, `build_id`, `client_kind` | accepted, or `Error` and disconnect |
-| `Status` | – | per-source `SourceStatus` and `ReasonCode` ([sensors.md](sensors.md) §16), service state including `NoAgentInSession` and `ConfigError`. From the moment the pipe opens until the host's first publication, the reply has the state `Starting` and lists no source (`ipc::IpcServer::start_readers`'s initial `HostView`); from then on it has the state `Running` with every registered source, published on the first pass of the host's loop and every 500 ms after it (`host.rs` `PUBLISH_EVERY`), and `Stopping` once the host stops (item 647; how the window reads the first form: §8) |
-| `Diagnostics` | `quick_check` (bool, M3a.1) | protocol version, uptime, time of the last committed stage, WAL size, `quick_check` result on demand, provider status, self-cost, storage efficiency |
+| `Status` | – | per-source `SourceStatus` and `ReasonCode` ([sensors.md](sensors.md) §16), service state including `NoAgentInSession` and `ConfigError`. From the moment the pipe opens until the host's first publication, the reply has the state `Starting` and lists no source (the initial `HostView` of `ipc::IpcServer`); from then on it has the state `Running` with every registered source, published on the first pass of the host's loop and every 500 ms after it (`host.rs` `PUBLISH_EVERY`), and `Stopping` once the host stops (item 647; how the window reads the first form: §8) |
+| `Diagnostics` | `quick_check` (bool, M3a.1) | protocol version, uptime, time of the last committed stage, WAL size, `quick_check` result (always "not run": the service does not run the check for this request, §6.5), provider status, self-cost, storage efficiency |
 | `Catalog` | `epoch` | the series catalogue (series id, metric, entity, source, unit, kind, resolution) when the client's epoch is older |
 | `Inventory` | – | the latest inventory snapshot |
 | `QuerySeries` | `ids` ≤ 64, `from`, `to`, `px` ≤ 8192 | per pixel column first / min / max / last (M4), the tier used, gaps in parts by cause ([storage.md](storage.md) §5, §11; over 1024 for a series, the parts of one gap, then the gaps around its shortest stretches of data are joined, H3-06, item 311) |
 | `Subscribe` | series ids or All | pushes of live samples from the 15-min live ring, tagged with `sub_id`; the ring also holds the online classifier's label frame of each second (group `labels`, after the store's queue: BC-310) |
 | `Unsubscribe` | `sub_id` | `Ack` |
-| `Cancel` | `req_id` | `Ack`; the cancelled request ends with `Error{Cancelled}` |
+| `Cancel` | `req_id` | `Ack`. Requests are answered one at a time per connection, so the request it names is already answered: nothing is cancelled and `Error{Cancelled}` is not sent (§6.5) |
 | `Error` | – | error code and detail (response only) |
 
-Later messages, added by their milestones: client-side exports `ExportCsv` and `ExportTrace` (M3a onwards); `Timeline`,
-`Sessions`, `Explain` (M6b; the planned `Episodes` and `Events` are covered by `Timeline` and `Sessions`, v4 below);
-`Advice`, `Compare`, `Annotate`, `Mark` (M7b).
+The later versions below add the other messages. Exports have none of their own (§6.2), and episodes and events come
+with `Timeline` and `Sessions` (v4 below).
 
-v2 (M7b.3, `proto_version` 2): `Annotate` and `Mark`, the only requests that write. Both are answered `Ack`, stored
+v2 (M7b.3, `proto_version` 2): `Annotate` and `Mark`, the requests that store notes. Both are answered `Ack`, stored
 as events with the caller's SID taken from its token (never from the message), and limited together to 10 per
 minute and 1000 per UTC day per caller SID (SG3a decision D3; `QuotaExceeded` beyond, with a detail that names the
 limit; nothing is stored). The counts are kept in memory, so a collector restart starts the day's count again. The session hands them to the writer thread
@@ -276,7 +285,7 @@ without waiting on its queue (`Unavailable` when it is full or not started yet).
 | `Compare` (M7b.5) | windows A and B, `workload` code or `label` (option, not both) | each window ends after it starts, within 2000-2200 UTC, and lasts at most 31 days (SG3A-F11), and the two lie within 20 years, from the start of the earlier to the end of the later (item 330: the comparison reads the inventory snapshots over that span); `BadRequest` beyond; reply `CompareReply` |
 
 `AdviceReply` and `CompareReply` (`perfy_wire::advice`) are bounded documents: every text at most 1024 B (cut at a
-character boundary with `…`), and every list capped (48 day-0 items, 7 workload sections of at most 12 items, 16
+character boundary with `…`), and every list capped (48 day-0 items, 8 workload sections of at most 12 items, 16
 cross-workload items; per item 16 evidence lines, 12 missing inputs, 8 actions, 6 sources, 8 notes; 256 events).
 In the text lists (evidence lines, missing inputs, actions, sources, notes) the last kept entry says how many were
 left out; the Inputs lines of `AdviceReply` and the notes of `TimelineReply` keep in their place the lines that
@@ -367,7 +376,7 @@ v5 (`proto_version` 5, ADVICE-BG): one read-only request, answered from memory (
 
 | Request | Fields | Rules |
 |---|---|---|
-| `AdviceStatus` | – | the `at` of the result `Advice` answers with (none before the first), whether an evaluation runs now, the count of evaluations since the start, and the last evaluation of the kept result (an evaluation for a given time is counted and logged, not shown here; ADVICE-PARTS): its start, total and per-part wall times, a sleep of the PC during it left out but for 1 s (item 502; at most 32 parts, in the order they ran: catalogue and inventory, label rollups, sessions and episodes, headroom, cross scan, AI VRAM, game VRAM, memory need, AI placement, VRAM history, X3D placement, game list, network, memory (D4), SoC voltage and disks, day-0 rules, workload rules, rest), how it ended (1 done, 2 failed, 3 past its deadline, 4 stopped) and the error text of a failed one. The part names are the collector's words; clients escape them. The service log gets one line per evaluation with the same times and the time left out (`advice` key) |
+| `AdviceStatus` | – | the `at` of the result `Advice` answers with (none before the first), whether an evaluation runs now, the count of evaluations since the start, and the last evaluation of the kept result (an evaluation for a given time is counted and logged, not shown here; ADVICE-PARTS): its start, total and per-part wall times, a sleep of the PC during it left out but for 1 s (item 502; at most 32 parts, in the order they ran: the wait for the relabel or for an `Explain` when there was one, catalogue, inventory and changes, memory (D4), then of the telemetry the label rollups, sessions and episodes, headroom and GAME seconds, memory need, cool-start clock, cross scan, AI VRAM, game VRAM, AI placement and NVMe drives, then VRAM history, X3D placement, game list, network, drive fill and long writes (D11), drive health, power settings, wired links and free space (D16 to D19), SoC voltage, disks and the System log, CPU telemetry (D12, D14), day-0 rules, workload rules, rest), how it ended (1 done, 2 failed, 3 past its deadline, 4 stopped) and the error text of a failed one. The part names are the collector's words; clients escape them. The service log gets one line per evaluation with the same times and the time left out (`advice` key) |
 
 v6 (`proto_version` 6, POWER-COVERAGE): one read-only request. Layout in §6.4.
 
@@ -602,10 +611,10 @@ v11 (`proto_version` 11, item 585, BC-3546, BC-977): two read-only requests, ans
   the overlapping ones and keeps the newest 256 per series (`history::NotRead`), and draws the parts of no data inside
   them as not read ([ui.md](ui.md), UIR-28).
 
-- Subscriptions use a bounded queue per subscriber. A slow subscriber receives `Lagged` and never blocks the
-  assembler. Results have no hole or duplicate at the seam between the live ring and the store.
-- `Explain` re-runs the classifier with tracing over raw data, which is kept 30 days ([analytics.md](analytics.md)
-  §12).
+- Each subscription reads the live ring at a position of its own (§6.5). A slow subscriber receives `Lagged` and never
+  blocks the assembler. Results have no hole or duplicate at the seam between the live ring and the store.
+- `Explain` re-runs the classifier with tracing over raw data, which is kept as long as the history size in Settings
+  says (30 days by default; [analytics.md](analytics.md) §12).
 - `QuerySeries` results equal direct store reads (M3a test).
 
 ### 6.4 Wire layout v1 (M3a.1)
@@ -651,6 +660,8 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   | `0x16` | `Settings` (v7) | – |
   | `0x17` | `SetRetention` (v7) | `choice` (u8, 1-7; any other code refused) |
   | `0x18` | `SetRecording` (v7) | `on` (bool) |
+  | `0x19` | `HistorySpan` (v8) | – |
+  | `0x94` | `HistorySpan` reply (v8) | `now` (timestamp); `raw`, `minute`, `history` (options of timestamp, each ≤ `now`) |
   | `0x93` | `Settings` reply (v7) | `choice` (u8, 1-7); `pending` (option of `kept` (u8, 1-7, a higher code than `choice`: it keeps more), `not_before`, `at` (timestamps, `not_before ≤ at`), `raw_before`, `minute_before`, `history_before` (options of timestamp, each ≤ `at`)); recording (u8: 1 on, or 2 stopped followed by `since` (timestamp)); `error` (option of text, 1 to 256 B); profile: `raw`, `minute`, `hour`, `rest` bytes per recorded day (options of u64), `overhead_permille` (option of u32), `recording_permille` (option of u32, ≤ 1000), `observed_days` (u32). A reply filled to every cap is a 395 B payload, a request at most 12 B |
   | `0x91` | `AdviceStatus` reply (v5) | `computed_at` (option of timestamp), `running` (bool), `evaluations` (u32), `last` (option of `started` (timestamp), `total_us` (u64), `outcome` (u8 1-4), parts (≤ 32 of name (text ≤ 1024 B) and µs (u64)), `error` (option of text ≤ 1024 B)) |
   | `0x90` | `Sessions` reply (v4) | `from` < `to`, `workload` (option; every session is of it), sessions (≤ 1024, by start) of start ≤ end, workload (1-8), seconds (u32), states (≤ 4 of state u8 and seconds, each state once), limiters (≤ 8 of name and seconds), peaks (≤ 8 of name and score f32 0-1), top images (≤ 3), fps p50 and p1 (options of f32 ≥ 0); sessions left out (u32); events (≤ 512, by time, as `AdviceReply`'s with kinds 1-9, and 10-11 since v7); events left out (u32); notes (≤ 8 texts) |
@@ -680,10 +691,9 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   `ClientKindNotAllowed`, 3 `HelloRequired`, 4 `Malformed`, 5 `TooLarge`, 6 `BadRequest`, 7 `UnknownSeries`, 8
   `QuotaExceeded`, 9 `Timeout`, 10 `Cancelled`, 11 `Unavailable`, 12 `Internal`, 13 `NotAllowed` (v7: a
   configuration change from a SID that is not a configured reader, §6.2).
-- Every reply filled to all its caps fits in a 16 MiB frame (the largest, a full catalogue or 64 full envelopes, is
-  about 11 MB), and every request filled to its caps in a 64 KiB frame (M3a.1 tests).
-- Open: the inventory snapshot is a flat key/value list until the inventory providers fix its structure (M2b, M7a);
-  `QuerySeries` values are f32 as proposed by design review A5.
+- Every reply filled to all its caps fits in a 16 MiB frame (the largest is `SeriesCoverageNotRead`, tag `0x98`), and
+  every request filled to its caps in a 64 KiB frame (tests of `perfy-wire`).
+- The inventory snapshot is a flat key/value list; `QuerySeries` values are f32 (design review A5).
 
 ### 6.5 Implementation (M3a.2-M3a.6, console host)
 
@@ -845,7 +855,7 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
   name or a configuration change, retried after a long wait (SG3A-F01).
 - The agent authenticates the server as in §4 before sending anything.
 - Agent identity = client session id (`GetNamedPipeClientSessionId`) + token user SID (checked impersonation). The
-  image path (NtQuerySystemInformation class 88, with the class-5 CreateTime unchanged after the check) is logged as a
+  image path (NtQuerySystemInformation class 88) is logged as a
   diagnostic only: any process of the reader can start the real agent suspended and inject code, so the path is not
   authentication.
 
@@ -853,41 +863,48 @@ frames in `crates/perfy-wire/tests/golden/`. Primitives as in §2.2.
 
 | Direction | Messages | Milestone |
 |---|---|---|
-| agent → collector | `AgentHello`, `Heartbeat` | M3b (minimal agent) |
-| agent → collector | `SeriesRegister`, `Samples{qpc, values}`, `Foreground` (PID, CreateTime and image name, never a path; M8.18), `InputIdle`, `GameMode` | M4a, M8.18 |
-| collector → agent | `Shutdown`, maintenance-stop notice (MSI upgrade) | M3b |
+| agent → collector | `Hello` (the UI layout, client kind 3), `Heartbeat` | M4a |
+| agent → collector | `Gpus` (the series declaration, "SeriesRegister" in the design), `GpuStatus`, `Samples{qpc, values}`, `Foreground` (PID, CreateTime and image name, never a path; M8.18), `InputIdle`, `GameMode`, `BitLocker` | M4a, M8.18 |
+| agent → collector | `Cooler`, `CoolerStatus` (protocol 2), `GameListed` (3), `WslConfig`, `Displays` (4), `GameBar` (5), `ForegroundRefresh` (6), `ForegroundDisplay` (7) | M9.9, X3D-PLACEMENT, items 222, 223, 395, 406, 466 |
+| collector → agent | `HelloAck` or `Error` (the UI layouts), `Shutdown{reason}` | M4a |
 | collector → agent | `Configure` (enumerated settings only, never paths or strings) | M4a |
 
-Heartbeat interval and timeouts are fixed at M3b. The collector derives the Interactive flag from `InputIdle` and
+The agent sends a `Heartbeat` after 5 s without another message, and the collector closes a connection silent for 15 s.
+The collector derives the Interactive flag from `InputIdle` and
 stores only that flag, never raw idle times. Window titles are never collected.
 
-Implemented (M4a.1, `perfy_wire::agent`, agent protocol version 1): the handshake reuses the frozen UI layouts (the
-agent's first message is the UI `Hello` with client kind 3, answered by the UI `HelloAck` or `Error`); later agent
-messages carry no request id. Agent to collector (tags 0x20-0x27, payload at most 16 KiB): `Heartbeat` (at least
-every 5 s), `Gpus` (the `SeriesRegister`: at most 8 GPUs by ADLX PnP instance id, each with the supported metrics of
+Implemented (`perfy_wire::agent`, agent protocol version 7; version 1 was M4a.1): the handshake reuses the frozen UI
+layouts (the agent's first message is the UI `Hello` with client kind 3, answered by the UI `HelloAck` or `Error`);
+later agent messages carry no request id. Agent to collector (tags 0x20-0x27, and 0x28-0x2F of the later versions
+below; payload at most 16 KiB): `Heartbeat` (at least every 5 s), `Gpus` (the `SeriesRegister`: at most 8 GPUs by PnP
+instance id, each with the supported metrics of
 the closed `AgentMetric` enum and the unsupported ones with a `ReasonCode`; at most 256 series; lists in strictly
 increasing code order), `Samples{qpc, values}` (at most 256 GPU values in SI units), `Foreground` (agent protocol 2,
 M8.18: the foreground process's PID (u32), CreateTime (i64, 100 ns since 1601) and image name of 1 to 260 bytes without
 path separator, colon or control character, or none; protocol 1 carried the image name only), `InputIdle{idle_ms}`,
-`GameMode` (on,
-off), `BitLocker` (drive letter and raw `System.Volume.BitLockerProtection` value, letters in increasing order) and
-`GpuStatus` (the agent's GPU source status; since CP.1 the merged status of its AMD and NVIDIA sources: `Ok` when
-either runs, otherwise the most telling reason with each vendor's detail). Collector to agent (tags 0xA0-0xA1, at most 4 KiB): `Configure{gpu,
-gpu_interval_ms}` (a multiple of 250 ms in 250-5000) and `Shutdown{reason}` (1 stop: reconnect later; 2 maintenance,
-3 duplicate and 4 recording stopped: exit). Reason 4 (#88, DEC-184) is sent to a connected agent when recording
+`GameMode` (on, off), `BitLocker` (drive letter and raw `System.Volume.BitLockerProtection` value, or 255 when it was
+not read, item 460; letters in increasing order) and `GpuStatus` (the agent's GPU source status; since CP.1 the merged
+status of its AMD and NVIDIA sources: `Ok` when either runs, otherwise the most telling reason with each vendor's
+detail). Collector to agent (tags 0xA0-0xA1, at most 4 KiB): `Configure{gpu, gpu_interval_ms}` (a multiple of 250 ms in
+250-5000; the collector sends 1000) and `Shutdown{reason}` (1 stop: reconnect later; 2 maintenance,
+3 duplicate and 4 recording stopped: exit). The collector sends reasons 1 and 4 only: a second agent of a session gets
+`QuotaExceeded` (below), and during an MSI upgrade the service stops (reason 1) and Restart Manager closes the agent
+([architecture.md](architecture.md) §6). Reason 4 (#88, DEC-184) is sent to a connected agent when recording
 stops and in place of the `HelloAck` while it is stopped; the agent's next start is the window's after a restart of
-recording (RS-5) or the next sign-in. It is a new value, not a new agent protocol (still 3): agent and collector of
-one build only talk (§2.3), and the agent already exits on every reason but stop. The agent starts its sources at its first `HelloAck` and keeps them across reconnections;
+recording (RS-5) or the next sign-in. It was added as a new value, without a new agent protocol: agent and collector of
+one build only talk (§2.3), and the agent already exits on every reason but stop. The agent starts its sources at its
+first `HelloAck` and keeps them across reconnections;
 a `Shutdown` in place of the `HelloAck` is obeyed the same way (stop: retried; any other reason: the agent exits
-without having built a source, so it loads no vendor library; #88, DEC-184). Golden frames `perfy-wire/tests/golden/agent-*.hex`; campaigns of 10^5 cases per decoder in
+without having built a source, so it loads no vendor library; #88, DEC-184). Golden frames
+`perfy-wire/tests/golden/agent-*.hex`; campaigns of 10^5 cases per decoder in
 the default tier and 10^6 in `slow`.
 
-CP.1 (still agent protocol 2; agent and collector of one build only, checked at the `Hello`): `AgentMetric` codes
+CP.1 (no new agent protocol; agent and collector of one build only, checked at the `Hello`): `AgentMetric` codes
 13-26 carry the NVML metrics of NVIDIA GPUs (source `nvml`: utilisation, memory-controller activity, clocks, die
 temperature, board power, fan duty up to 2.0, VRAM used, P-state, clock-event reasons, PCIe throughput, generation and
 width); the agent declares the AMD GPUs first, then the NVIDIA ones, in its one `Gpus` list (sensors.md §5.7).
 
-GPU-POWER-CAP (#79, still agent protocol 3 for the same reason as CP.1): `AgentMetric` codes 27 `PowerLimit`
+GPU-POWER-CAP (#79, no new agent protocol, as for CP.1): `AgentMetric` codes 27 `PowerLimit`
 (`gpu.power.limit`, W, 1-2000) and 28 `HotspotLimit` (`gpu.temp.hotspot.limit`, °C, 50-150), source `adlx`: the
 manual power limit read with the ADLX tuning getters (never a `Set*` call) and converted with the board-power sensor
 range maximum, and the hotspot sensor range maximum. The agent sends a limit only within those bounds
@@ -899,7 +916,7 @@ that gives it (a new `Gpus` right before that read's `Samples`; a declared limit
 read, re-read every 60 s; after a failed re-read no power limit is sent until a good one, while the hotspot limit, which
 needs no tuning read, still is (N4-GPUCAP-02). Review: docs/security/audits/N3-review-2026-10-19-gpucap.md.
 
-Item 411 (G-12, still agent protocol 6 for the same reason as CP.1): `AgentMetric` codes 29 `NvmlPcieGenerationMax`
+Item 411 (G-12, no new agent protocol, as for CP.1): `AgentMetric` codes 29 `NvmlPcieGenerationMax`
 (`gpu.pcie.gen.max`, 1-8) and 30 `NvmlPcieWidthMax` (`gpu.pcie.width.max`, lanes, 1-32), source `nvml`: the highest
 PCIe link generation and width that the card and the system allow, read with the read-only getters
 `nvmlDeviceGetMaxPcieLinkGeneration` and `nvmlDeviceGetMaxPcieLinkWidth` and declared like the other NVML metrics (a
@@ -1103,8 +1120,8 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
 ## 8. Broker pipe `\\.\pipe\Perfy.Broker.v1`
 
 - Owner SYSTEM; DACL: SYSTEM and `NT SERVICE\Perfy` only. Following §3:
-  `O:SYD:P(A;;FA;;;SY)(A;;0x0012008B;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)` *(string
-  derived from these rules; fixed at M4b)*.
+  `O:SYD:P(A;;FA;;;SY)(A;;0x0012008B;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)` (the same
+  descriptor as the string below, which spells SYSTEM as `S-1-5-18`).
 - The broker parses only a fixed-size `Hello` and checks the client SID through a checked impersonation followed by
   `RevertToSelf`; anything else closes the connection.
 - Records: fixed-layout sample and status records, so SYSTEM code parses no variable-length data. The collector
@@ -1205,7 +1222,7 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   [architecture.md](architecture.md) §3.2.
 - Same fixed-layout records as the broker pipe; the broker checks their size and forwards them to the collector only.
 - Supervision: a crashed helper is restarted with backoff (V3, M4); repeated crashes give `Unavailable{CrashLoop}`.
-  Design review A5 proposes killing and restarting a helper that sends no heartbeat for 3 s *(fixed at M4b)*.
+  A helper that sends no record for 3 s after `Running` is killed and restarted (design review A5).
 - Supervision implemented (M4b.2, `broker/supervisor.rs`): no record within 30 s of the start (or of a
   resume) or within 3 s after `Running` kills the helper; a record of another source, out of sequence, or not
   allowed in the helper's state (a sample before `Running`, a second `Starting` without a resume) kills it too;

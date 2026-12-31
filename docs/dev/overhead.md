@@ -4,15 +4,17 @@ Measured CPU and memory cost of Perfy's processes against the V5 budget of [test
 mean at most 15 ms of CPU per second of wall time (1.5 % of one core, DEC-81), p95 at most 20 ms/s, private bytes
 below 100 MB per process. The section numbers below are cited by code comments and by other documents.
 
-Status: v1, revised 2026-12-22. Figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed
-service; agent, broker, helpers and PresentMon only through the soak records), except the store requests of
-section 4.5, benched again on 2026-12-20 to 2026-12-22 (items 505, 507, 506 and 539), the Advice evaluation's of
-§8.5 to §8.8 (2026-11-15 to 2026-12-21) and one reading of the installed service's private bytes (section 4.7,
-2026-12-21); no later overhead run is recorded.
+Status: figures are from 2026-10-04 to 2026-10-15 (collector, console host and installed service; agent, broker,
+helpers and PresentMon only through the soak records), except the console host's CPU before and after items 254 to 265
+(section 4.6, 2026-11-17), the store requests of section 4.5, benched again on 2026-12-20 to 2026-12-22 (items 505,
+507, 506 and 539), the Advice evaluation's of §8.5 to §8.8 (2026-11-15 to 2026-12-21) and one reading of the installed
+service's private bytes (section 4.7, 2026-12-21). `slow_v5_overhead_of_the_console_host` has no recorded run after
+2026-10-06; limits, tests and methods checked against the code 2026-12-31 (0.3.485)
 
 | Subject | Current figure | Section |
 |---|---|---|
-| Console host, all native providers, idle desktop | 12.4-12.6 ms/s mean, p95 17-19 ms/s, private bytes at most 13.2 MB over 10 min | 2, 4.6 |
+| Console host, all native providers, idle desktop, 2026-10-06 | 12.4-12.6 ms/s mean, p95 17-19 ms/s, private bytes at most 13.2 MB over 10 min | 2, 4.6 |
+| Console host without a client, after items 254 to 265, other builds running, 2026-11-17 | 10.10 ms/s mean over 302 s (13.03 ms/s for the build before, side by side) | 4.6 |
 | Private bytes over a 4 h block | under 35 MB outside the daily job; daily job peak 51 MB (partial day) | 4.3, 4.4 |
 | Pipe store requests | bringing the shared copy of the open block up to date: a median of 0.05-1.0 ms for one request at a time, 1.0-1.8 ms each for four at once after a stage commit, measured up to 19:55 UTC; the first request after a start is a rebuild, 0.2-0.3 s and 0.9-2.5 s at 14,340 stage rows (before item 505, 11-57 ms per request at 19:55 UTC; before V5.11, 233 ms and 9 MB each) | 4.5 |
 | Label rollups of a per-minute Timeline at 23:30 UTC | today 2.2-2.8 ms, 31 days 9.1-12.5 ms per request with today's sealed part kept (before item 507, 117-138 and 124-148 ms) | 4.5 |
@@ -28,8 +30,10 @@ section 4.5, benched again on 2026-12-20 to 2026-12-22 (items 505, 507, 506 and 
 
 - Test `slow_v5_overhead_of_the_console_host` (`crates/perfy-collector/tests/overhead.rs`, slow tier): starts
   `perfy-collector --console` on a temporary data directory with the native source (CPU, memory, CPU power,
-  processes, GPU, GPU temperature, disk, NVMe and ATA health, network, Wi-Fi, self-cost; the inventory thread), not
-  elevated, waits `PERFY_V5_WARMUP_S` (60 s), then reads the child every second for `PERFY_V5_WINDOW_S` (600 s).
+  processes, GPU, GPU temperature, disk, NVMe and ATA health, network, Wi-Fi, self-cost; the inventory thread; disk
+  fill, power mode, battery and thermal zones came after the runs of sections 2 and 4.6), not elevated, waits
+  `PERFY_V5_WARMUP_S` (60 s), then reads the child every second for `PERFY_V5_WINDOW_S` (600 s). It fails above a mean
+  of 15 ms/s, a p95 of 20 ms/s or private bytes of 100 MB.
   `PERFY_V5_EXE` measures another build; `PERFY_V5_LOSSLESS=1` adds `--lossless` and reports the data directory's
   growth. The recorded numbers come from release builds.
 - CPU: the increase of the child's `QueryProcessCycleTime` per second, divided by the TSC frequency calibrated
@@ -77,16 +81,17 @@ counters (section 6) came later too.
 ## 3. Findings and open points
 
 - O1: the process provider costs 6.3 ms/s (58 % of the idle mean): the kernel's enumeration of every process and
-  thread (about 0.6 µs per thread, [../design/sensors.md](../design/sensors.md) §4.2). The user kept 1 s process
-  sampling over 2 s or adaptive sampling (DEC-81). The class-5 snapshot is shared with the self-cost and ready-queue
-  readers, and with the frame-capture target check since V5.17 (section 5.3).
+  thread (about 0.6 µs per thread, [../design/sensors.md](../design/sensors.md) §4.2). Process sampling stays at 1 s,
+  not 2 s or adaptive (DEC-81). The class-5 snapshot is shared with the self-cost and ready-queue readers, and with
+  the frame-capture target check since V5.17 (section 5.3).
 - O2: `GetProcessTimes` agrees with the cycle-based mean over 600 s (10.39 versus 10.84 ms/s) but not over 30 s
   (6.25 versus 10.84 ms/s): it advances by timer ticks, so only long windows are comparable.
 - O3: under compile load (S2) the cost rises by 1.5 ms/s, consistent with more processes and threads to enumerate
   and with slower calls on loaded cores.
 - O4: the other Perfy processes: the 15-minute quiet measurement of 0.1.302 gives agents 1.2 ms/s and brokers
-  1.6 ms/s ([runs/M10-soak.md](runs/M10-soak.md)); the stored self-cost series (`self.cpu.time`, source `collector`)
-  and the Sensors & coverage card repeat the measurement on any run.
+  1.6 ms/s ([runs/M10-soak.md](runs/M10-soak.md)). The stored self-cost series (`self.cpu.time`, source `collector`)
+  and the "Perfy's own cost" card of the window's About page repeat the measurement for the collector on any run; the
+  other processes have no stored self-cost series.
 
 ## 4. Memory (V5 private bytes, 2026-10-05)
 
@@ -188,13 +193,14 @@ the open block:
 | 2 h 52 min | 104.9-106.2 MB, 171-213 ms | 14.4-15.1 MB, 161-186 ms |
 
 Four clients querying in loops for 60 s took the a883f65 host from 84.3 MB to 323.6 MB (mean query time 210 ms,
-p95 253 ms). The UI sends its requests one at a time on one connection (`Catalog`, `Status` and `Diagnostics` every
-5 s, which do not rebuild the open block; `QuerySeries` when a History range is drawn), so one client is the usual
-load.
+p95 253 ms). The UI sends its requests one at a time on one connection (`Catalog`, `Status`, `Diagnostics`,
+`Inventory` and `Processes` every 5 s, which do not rebuild the open block; the store requests of the page shown), so
+one client is the usual load.
 
-With V5.10-V5.12 the pipe's `QuerySeries`, `Advice` and `Compare` requests take the open block from the collector's
-shared copy ([`shared_open.rs`](../../crates/perfy-store/src/shared_open.rs)); `perfy-collector query` in its own
-process still rebuilds it. Measured in `perfy-store`'s `slow_bench_shared_open_block` (release build, 2026-10-06;
+With V5.10-V5.12 the pipe's store requests (`QuerySeries`, `Advice`, `Compare`, and the timeline, Explain and session
+requests) take the open block from the collector's shared copy
+([`shared_open.rs`](../../crates/perfy-store/src/shared_open.rs)); `perfy-collector query` in its own process still
+rebuilds it. Measured in `perfy-store`'s `slow_bench_shared_open_block` (release build, 2026-10-06;
 277 series at 1 Hz, 16 process rows per tick, the open block 3 h 30 min old and 8.9 MB packed; heap bytes from the
 store's own accounting, `OpenBlock::heap_bytes` and `shared_bytes`):
 
@@ -282,10 +288,11 @@ keep nothing between requests: they measure the series read and the dense column
 Item 506, the collector part (2026-12-21, F6 of the [performance
 hunt](../design/review-notes/performance-hunt-2026-12-20.md)): `perfy export` asks a day in windows of 2 h and 64
 series (the client part of item 506), and each request decoded again the sealed blocks of its series: a compacted day
-once per window, 12 times per series. A connection's `QuerySeries` requests now read the raw tier through the decoded
-blocks of each series' last read of sealed blocks (`perfy-collector` `ipc::kept_reads`, [ipc.md](../design/ipc.md)
-§6.5): at most 16 MiB, one connection at a time, dropped 60 s after the connection's last `QuerySeries` that read
-sealed blocks through them, as soon as a request leaves them empty, and when the connection ends. V5 sets the bound
+once per window, 12 times per series. A connection's `QuerySeries` requests (and `QuerySeriesNotRead`, protocol 11)
+now read the raw tier through the decoded blocks of each series' last read of sealed blocks (`perfy-collector`
+`ipc::kept_reads`, [ipc.md](../design/ipc.md) §6.5): at most 16 MiB, one connection at a time, dropped 60 s after the
+connection's last such request that read sealed blocks through them, as soon as a request leaves them empty, and when
+the connection ends. V5 sets the bound
 (section 4.7): the version first reviewed kept up to 64 MiB on each of two connections, and a full-day export took a
 console host to a peak of 134-138 MiB of private bytes (69-71 MiB before).
 
@@ -397,7 +404,14 @@ desktop (the installed service and the capture collector running, as in section 
 
 Both pass (mean at most 15 ms/s, p95 at most 20 ms/s): packing costs no measurable CPU (the difference is within the
 spread of runs). The seven hosts of section 4.4, sampled side by side over the same 10 minutes, used 12.8-13.8 ms/s
-each. A query costs its rebuild time (section 4.5) on a query thread.
+each. A query cost its rebuild time (section 4.5) on a query thread; since V5.10-V5.12 the pipe's store requests bring
+the shared copy up to date instead.
+
+Items 254 to 265 (2026-11-17; threads that wait for events instead of time-outs, one `GPU Engine` collection per tick):
+console hosts without a client of the build before (046dd4d9) and after, side by side over 302 s on a PC with other
+builds running, `QueryThreadCycleTime`: 10.10 ms/s against 13.03
+([report](../design/review-notes/performance-stability-fixes-2026-11-17.md), sections 3 and 8). No run of
+`slow_v5_overhead_of_the_console_host` on this or a later build is recorded.
 
 ### 4.7 Open points and budget
 
@@ -445,8 +459,9 @@ Finding (2026-10-06, SG4 C4 evidence, 0.1.134): over 75 s of a game at a median 
 ### 5.1 Method
 
 - `frametiming::supervisor::ingest_tests::slow_frame_ingestion_cpu_per_simulated_second` (perfy-collect, slow tier,
-  `--cargo-profile release`): a deterministic synthetic PresentMon 2.5.1 stream (byte-order mark, UTF-16LE, 60 s
-  each at 60, 240 and 500 fps; jittered intervals, 1 % stutters, 2 % dropped frames, 1 % rows of another process),
+  `--cargo-profile release`): a deterministic synthetic PresentMon stream in the file format of 2.5.1 and 2.6.0
+  (byte-order mark, UTF-16LE, 60 s each at 60, 240 and 500 fps; jittered intervals, 1 % stutters, 2 % dropped frames,
+  1 % rows of another process),
   one row per read, through the reader loop (decoder, parser, the per-second collection under the lock), then once
   per simulated second `FrameTiming::take` (with its target check) and `FrameProvider::sample` (reduction), all
   on one thread, as fast as possible. CPU: that thread's `QueryThreadCycleTime` per simulated second over the TSC
@@ -455,9 +470,10 @@ Finding (2026-10-06, SG4 C4 evidence, 0.1.134): over 75 s of a game at a median 
   (`tests/golden/frame-ingest.txt`, f64 bits): every change below keeps them byte-identical.
 - `tests/frametiming_cpu.rs` `slow_frame_capture_cpu_at_real_pace` (slow tier, release): the production supervisor
   (reader threads, limits, 10 Hz poll) and check with `perfy-fake-presentmon --fake paced`, which writes and
-  flushes each row when it is due, and the provider sampled every second; CPU: the test process's
-  `QueryProcessCycleTime` per wall second (every thread; the child is another process), 15 s per rate after 3 s.
-  This adds what the first test cannot show: one pipe read and one reader-thread wake per row, and the poll.
+  flushes each row when it is due, and the process provider then the frame provider sampled every second; CPU: the test
+  process's `QueryProcessCycleTime` per wall second (every thread; the child is another process) less the process
+  provider's own cycles; the runs below measured 15 s per rate after 3 s (`PERFY_FRAME_CPU_S`, default 20 s). This
+  adds what the first test cannot show: one pipe read and one reader-thread wake per row, and the poll.
 
 ### 5.2 Before (2026-10-06, commit V5.16)
 
@@ -532,7 +548,7 @@ whole-store totals (BC-980).
   11.6 ms/s, as the console host's (13.3); the rest of its 25.9 ms/s were five threads of 2.1-3.1 ms/s that the
   console host does not have (query pool workers).
 - Cause: the window's session refresh (`crates/perfy/src/ui/source/session.rs`, every 5 s, `REFRESH`) sends Catalog,
-  Status, Diagnostics, Inventory and the process top-N. `Diagnostics` read `StoreView::efficiency` for its two
+  Status, Diagnostics, Inventory and the process rows. `Diagnostics` read `StoreView::efficiency` for its two
   stored-sample totals: seven aggregate scans over `raw_chunk`, `raw_ticks`, `stage`, `proc_block`, `proc_instance`,
   `proc_image` and `rollup`. On a synthetic store (400 series, 8 KB per 4 h chunk, ten tick blocks and one 5 MB
   process block per 4 h) one call took 12.9 ms at 1 day (50 MB), 49 ms at 4 days (201 MB) and 126 ms at 10 days
@@ -540,8 +556,9 @@ whole-store totals (BC-980).
   about 2.6 ms/s per day of data while the window is open (10 ms/s at 4 days, about 75 ms/s at 30 days).
 - Fix N3-CPU-DIAG, extended by N4-F01-04: the totals are read at most every `STORED_TOTALS_MAX_AGE` (10 minutes) and
   reused in between; the scan runs on a below-normal thread of its own (`perfy-totals-scan`), never on the request
-  path, so a request answers at once with the last totals (`crates/perfy-collector/src/ipc/handlers.rs`,
-  `StoredTotals`). The Sensors page shows them up to 10 minutes old.
+  path, so a request answers at once with the last totals (before the first ones it waits at most 1 s,
+  `FIRST_SCAN_WAIT`; `crates/perfy-collector/src/ipc/handlers.rs`, `StoredTotals`). The Storage card of About shows
+  them, up to 10 minutes old.
 - Result, console host on a copy of the 4-day store (dated in the future, so the daily job leaves it alone), with
   Status, Diagnostics and Catalog asked every 5 s, 300 s after 30 s, runs alternated (measured with the first
   version of the fix): before 31.18 and 26.37 ms/s (mean 28.8); after 17.79 and 17.93 ms/s (mean 17.9); after, no
@@ -552,7 +569,7 @@ whole-store totals (BC-980).
   7.35 ms per sample at 444 processes (6.29 ms at about 400 in section 2, about 16 µs per process with its
   threads, of which the per-process GPU engine query 0.82 ms); at 540 processes it is about 8.9 ms/s, and the sum
   of the 1 s providers about 11 ms/s. The 15 ms/s budget of DEC-81 therefore holds on a quiet desktop of about
-  400-450 processes but not with 500 or more; the options are those of O1 (section 3), a decision for the user.
+  400-450 processes but not with 500 or more; the options are those of O1 (section 3), not decided.
 
 ## 8. Advice evaluation per part (ADVICE-BG, 2026-10-14)
 
@@ -581,8 +598,9 @@ in a background worker (60 s deadline, `ipc/advice_bg.rs`) and the `Advice` requ
 Release console host total 8.68 s (debug test 33.0 s). The cross scan (stress tools and thermal limit, H1-04; process
 rows of up to 48 hours with memory or thermal pressure) took 5.19 s and the AI placement 2.23 s, 86 % of the time
 together; both read process blocks. Telemetry: memory need (H1-01) 0.60 s, memory (D4) 0.39 s, label rollups
-0.13 s, game VRAM 0.11 s; every other part at most 0.01 s. `perfy report --at <now>` (still evaluated on the query
-pool) failed after 5.2 s with "the query timed out", as on the installed service. The AI placement's 2.23 s was not
+0.13 s, game VRAM 0.11 s; every other part at most 0.01 s. `perfy report --at <now>` (then evaluated on the query
+pool, since ADVICE-PARTS by the worker) failed after 5.2 s with "the query timed out", as on the installed service.
+The AI placement's 2.23 s was not
 reproduced in 8.3 (the first run was taken while other tracks built, and the worker's thread runs below normal
 priority, so its parts include waiting for a processor); its reads are already bounded (20 h of one-hour slices).
 
@@ -594,7 +612,7 @@ priority, so its parts include waiting for a processor); its reads are already b
   1.18 s to the labels (0.58 s reading 15 series for each of 48 hours, each read decoding the whole block again,
   and 0.60 s copying the metric and entity per point, BC-1111).
 - Changes: the stress-tool test runs once per stored instance (`advice_cmd::stress_hours`); the labels are read once
-  per 4 h block for the scanned hours it holds, and their points name their series by index (`timeline::stored_in`).
+  per 4 h block for the scanned hours it holds, and their points name their series by index (`timeline::stored_labels`).
 - Result, release console host on copies of the same store (`--source none`, the worker's first evaluation, read
   with `client diagnostics`), base f7e92ba4 against this change, two runs each:
 

@@ -4,8 +4,8 @@ Every metric name Perfy stores, with the entity forms it is stored on, its unit,
 provider. The table is generated from `perfy_model::metrics::METRICS`; providers, replay scenarios and fixtures build or
 check their series descriptions against it, so names, units and resolutions cannot drift between them.
 
-Status: M2c.1, 2026-10-04. Names of implemented rows are the ones the M2a/M2b providers write; planned rows are named
-ahead of their provider for replay scenarios and fixtures. The catalogue becomes append-only at the M2c format freeze.
+Status: append-only since the M2c format freeze (DEC-133, 2026-10-13); rows with a provider and planned rows, named
+ahead of theirs, are told apart by the Status column; checked against the code 2026-12-31 (0.3.485)
 
 Related documents: [sensors.md](sensors.md) (sources, entity identity §15), [storage.md](storage.md) (series and
 `metric` tables §4, resolution table §9), [analytics.md](analytics.md) (classifier inputs),
@@ -18,24 +18,28 @@ Related documents: [sensors.md](sensors.md) (sources, entity identity §15), [st
   their resolutions may differ, since a source with a coarser native LSB keeps it (storage.md §9).
 - **Names**: `<domain>.<quantity>[.<qualifier>...]`, lower-case words separated by dots, `_` inside a word
   (`gpu.util.video_codec`, `mem.page_faults`); at most 96 bytes (`MetricName`). The domain is the entity kind or the
-  data family (`cpu`, `mem`, `gpu`, `disk`, `net`, `frame`, `self`, `label` for the classifier's per-second
-  labels, `session` for the console session's values from the agent, `power` for the power source and Windows'
-  power state, and `battery` for the system batteries); qualifiers narrow the quantity (`cpu.power.package`,
+  data family (`cpu`, `mem`, `gpu`, `disk`, `net`, `frame`, `self`, `board` for the mainboard's sensors and the ACPI
+  thermal zones, `cooler` for the AIO cooler, `proc` for the system's process counts, `label` for the classifier's
+  per-second labels, `session` for the console session's values from the agent, `power` for the power source and
+  Windows' power state, and `battery` for the system batteries); qualifiers narrow the quantity (`cpu.power.package`,
   `net.rx.errors`); a limit is the quantity followed by `.limit` (`mem.commit.limit`, `cpu.ppt.limit`). The unit is
   metadata, never part of the name: no `_ms`, `_per_s` or `_mib` suffixes (`bytes` and `ops` in `disk.read.bytes` and
   `disk.read.ops` name what is counted).
-- **Units**: SI only ([../dev/conventions.md](../dev/conventions.md) §7.1). Utilisation is a ratio 0-1, temperatures
-  °C, clocks Hz, power W, energy J, sizes B, rates B/s or 1/s, durations s. Network rates are stored in B/s and shown in
-  bit/s.
+- **Units**: metric only ([../dev/conventions.md](../dev/conventions.md) §7.1). Utilisation is a ratio 0-1,
+  temperatures °C, clocks Hz, power W, voltages V, currents A, energy J, sizes B, rates B/s or 1/s, durations s, fan
+  and pump speeds rpm, the Wi-Fi signal dBm. Network rates are stored in B/s and shown in bit/s.
 - **Resolution**: max(sensor LSB, storage.md §9 step). A row is never finer than the table (checked by
-  `resolutions_are_never_finer_than_the_storage_table`); quantities without a table row (operation rates, latencies,
-  durations, counts) carry their own resolution here.
+  `resolutions_are_never_finer_than_the_storage_table`), except `label.clock.reference` (0.5 MHz, storage.md §9);
+  quantities without a table row (operation rates, latencies, durations, counts) carry their own resolution here.
 - **Sources**: short lower-case names of the API or component that produced the value (`SourceName`): `pdh-cpu`,
-  `pdh-mem`, `pdh`, `emi`, `d3dkmt`, `iphlp`, `wlan`, `nvme`, `ata`, `nt-proc`, `collector`, `analytics` (the
-  online classifier, [analytics.md](analytics.md) §11.1), `rmsdk` (Ryzen Master SDK through the broker, M4b), `agent`
-  (the console session's agent, M4a); planned `adlx`, `presentmon`; planned for laptop support (LAP-03, LAP-04):
-  `power` (Windows' power state: effective power mode and Energy saver) and `battery` (the power manager's battery
-  state and the battery class driver's static information; written only while a system battery is present).
+  `pdh-mem`, `pdh`, `pdh-tz` (the ACPI thermal zones), `emi`, `d3dkmt`, `iphlp`, `wlan`, `nvme`, `ata`, `volume` (the
+  space of the fixed volumes), `nt-proc`, `collector`, `analytics` (the online classifier,
+  [analytics.md](analytics.md) §11.1), `rmsdk` (Ryzen Master SDK) and `pawnio` (board, CPU and DIMM sensors), both
+  through the broker, `agent`, `adlx`, `adl`, `nvml` and `kraken` (the console session's agent: its session values, the
+  AMD and NVIDIA GPU libraries and the AIO cooler), `presentmon` (frame timing), `power` (Windows' power state:
+  effective power mode and Energy saver) and `battery` (the power manager's battery state and the battery class
+  driver's static information; written only while a system battery is present). Their display names are in
+  `crates/perfy-model/src/source_names.rs`.
 - **Entities** (column "Entities"): `sys`, `mem`, `pkg` = `cpu/pkgP`, `ccd` = `cpu/pkgP/ccdC`, `core` =
   `cpu/pkgP/ccdC/coreK`, `lp` = `cpu/pkgP/ccdC/coreK/lpN`, `gpu` = `gpu/<PnP instance id>`, `disk` =
   `disk/<model>/<serial>`, `net` = `net/<interface GUID>`, `chip` = `chip/<name>`. Processes are not series (process
@@ -53,18 +57,22 @@ Related documents: [sensors.md](sensors.md) (sources, entity identity §15), [st
   (flagged CLAMPED) and leaves sentinels such as "0 = not reported" absent, not implausible.
 - **Kinds**: `gauge` (a level or a rate over the tick), `delta` (amount per tick from a cumulative counter; wraps use
   the counter bits), `state` (an enumerated value).
-- **Changes**: a new series adds its row in the same commit as the provider, scenario or fixture that uses it. After
-  the M2c freeze a row is never renamed or removed and its unit and kind never change; a resolution change creates a
-  new series. A planned row moves to implemented when its provider lands, with the provider's real source and
+- **Changes**: a new series adds its row in the same commit as the provider, scenario or fixture that uses it. Since
+  the M2c freeze a row is never renamed or removed and its unit and kind never change. The store refuses a series
+  whose resolution differs from the stored one (`CatalogueError::Conflict`), so another resolution needs a new metric
+  or source name. A planned row moves to implemented when its provider lands, with the provider's real source and
   resolution.
 
 ## 2. Catalogue
 
-Status column: the milestone in which a provider started writing the row, or `planned Mx` for a row named ahead of
-its provider. The provider column names the `perfy_collect::providers` module (`cpu`, `memory`, `power`, `gpu`,
-`disk`, `disk_health`, `net`, `process`, `self_cost`), `analytics` for the label series of the collector's
-online classifier (sample group `labels`), `broker client` for the `rmsdk` series the collector reads from the
-broker (`perfy-collector/src/broker_client.rs`), or the planned component.
+Status column: the milestone or item in which a provider started writing the row, or `planned` and one for a row named
+ahead of its provider. The provider column names the `perfy_collect::providers` module (`cpu`, `memory`, `power`,
+`gpu`, `disk`, `disk_health`, `disk_fill`, `net`, `process`, `self_cost`, `power_mode`, `battery`; `gpu temperature`,
+`net (wi-fi)` and `thermal zone` are `gpu::temperature_factory`, `net::wlan_factory` and `thermal_zone`),
+`frametiming` for `perfy_collect::frametiming`, `analytics` for the label series of the collector's online classifier
+(sample group `labels`), `broker client` for the `rmsdk` and `pawnio` series the collector reads from the broker
+(`perfy-collector/src/broker_client.rs`), `agent ...` for the series it writes from the agent's messages
+(`agent_source.rs`, `agent_gpu.rs` and `agent_cooler.rs` of the same crate), or the planned component.
 
 <!-- metrics:begin (generated from perfy_model::metrics::METRICS; PERFY_BLESS=1 cargo test -p perfy-model --test metrics_doc rewrites it) -->
 | Metric | Entities | Unit | Resolution | Plausible | Kind | Source | Provider | Status | Meaning |
@@ -298,17 +306,18 @@ broker (`perfy-collector/src/broker_client.rs`), or the planned component.
 | `the_catalogue_table_matches_the_code` | `perfy-model` (`tests/metrics_doc.rs`) | the table above equals `metrics::markdown_table()` |
 | `every_scenario_series_is_in_the_catalogue`, `example_trace_series_are_in_the_catalogue` | `perfy-replay` | every series of the named scenarios (built with `metrics::desc`) and of the example trace |
 | `example_catalog_entries_are_in_the_catalogue` | `perfy-wire` | the series of the golden `Catalog` replies |
-| `os_native_series_match_the_catalogue` | `perfy-collector` (`runtime.rs`) | every series the native providers describe on this machine; known provider deviations are listed in `PENDING` and must still differ |
+| `os_native_series_match_the_catalogue` | `perfy-collector` (`runtime.rs`) | every series the native providers describe on this machine; known provider deviations would be listed in `PENDING` (empty) and must still differ |
 | `fill` in `tests/query.rs` | `perfy-collector` | the series of the query fixture database |
 
 ## 4. Open points
 
-- Source names of PDH providers: the CPU and memory providers use `pdh-cpu` and `pdh-mem`, the GPU and disk
-  providers `pdh`. To settle before the M2c freeze.
+- Settled by the M2c freeze: the source names of the PDH providers stay as they are, `pdh-cpu` and `pdh-mem` for the
+  CPU and memory providers and `pdh` for the GPU and disk providers.
 - Settled 2026-10-04: `net.link.rx` and `net.link.tx` are capacities, not traffic; storage.md §9 has a link-speed row
   (1 kbit/s = 125 B/s, exact for every standard speed), which the provider and the catalogue use.
-- Planned rows: sources and resolutions are confirmed when their provider lands (`adlx` LSB at M0b.6/M4a, the TCP
-  statistics API at M2b). PresentMon (M8.4): the `frame.*` rows are implemented by `perfy_collect::frametiming`
-  (source `presentmon`, entity `sys`).
+- Planned rows: sources and resolutions are confirmed when their provider lands. `gpu.vram.evicted` and
+  `net.tcp.retransmits` have no provider. The Intel rows of `pawnio` have their code in the broker's helper and the
+  broker client; none is written, because the IntelMSR module has no pin and the helper never loads it
+  (`crates/perfy-broker/src/broker/intel_msr.rs`, [cpu-support.md](cpu-support.md) §4).
 - Settled 2026-10-04 (M2b.9): the disk health sources are `nvme` (health log) and `ata` (Device Statistics and SMART);
   lifetime counts the drive keeps are gauges, cumulative volumes and times are deltas.
