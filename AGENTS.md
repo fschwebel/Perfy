@@ -6,7 +6,7 @@ a Windows 11 hardware and performance monitor in Rust with privileged components
 General working rules (commit hygiene, verification, privacy of outbound requests, untrusted content) come from
 each agent's own instructions; this file holds the project's rules.
 
-Status: v1 design, 2026-10-03 (from the planning phase)
+Status: v1, written 2026-10-03, checked against the code 2026-12-31 (0.3.485)
 
 ## 1. Start of every session
 
@@ -23,8 +23,9 @@ Status: v1 design, 2026-10-03 (from the planning phase)
 
 - The toolchain is pinned in `rust-toolchain.toml` (Rust 1.100.0, rustfmt, clippy). Change it only as a deliberate,
   separate commit.
-- `.cargo/config.toml` sets the build target `x86_64-pc-windows-msvc` and the hardening flags (Control Flow Guard,
-  `/CETCOMPAT`, `x86-64-v2` (DEC-195), `/guard:cf` for C/C++). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
+- `.cargo/config.toml` sets the build target `x86_64-pc-windows-msvc`, the hardening flags (Control Flow Guard,
+  `/CETCOMPAT`, `/DEPENDENTLOADFLAG:0x800`, `/guard:cf` for C/C++), the CPU level `x86-64-v2` (DEC-195) and the
+  static C runtime (DEC-186). Build output is therefore under `target\x86_64-pc-windows-msvc\`.
 - Per-commit gate (V1): `cargo xtask check`, 15 steps (items 230-234): the quick steps first (env pins, fmt,
   leakcheck, licence, the changelog check; a failure ends the gate before any build), then the steps and the tests
   the changes need (the changed packages and their dependents; docs-only changes test only the packages that read
@@ -34,7 +35,7 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   80 GB, a gate first empties its build folder (xtask's own outputs kept) and builds from scratch (item 362). A
   passing gate records what it checked, and the pre-commit hook refuses a commit of anything else (item 235);
   `cargo xtask check --tree` gates a copy in `<checkout>-gate` so the checkout can be edited meanwhile. The
-  steps: the environment-variable pin check, fmt `--check`, clippy
+  steps: the environment-variable pin check, the changelog check, fmt `--check`, clippy
   `--workspace --all-targets --locked -D warnings`, `cargo nextest run --workspace --locked` (default profile, one
   thread per logical CPU), `cargo test --doc --workspace`, the graph test, the manifest check, the elevated-test name
   check (DEC-169), the PowerShell checks
@@ -67,10 +68,10 @@ Status: v1 design, 2026-10-03 (from the planning phase)
   target folder (`target\llvm-cov-target`); it never builds a shipped binary and is not the gate
   ([testing.md](docs/dev/testing.md#19-measuring-the-tests)).
 - `xtask` uses the standard library only. Commands: `bench-format`, `calibrate`, `changelog`, `check`,
-  `compare-hwinfo`, `facts`, `graph`, `hardening` (`--list-imports`), `icon` (`--check`), `leakcheck`
-  (`--artefacts`), `licence`, `manifests`, `msi`, `screenshots`, `scrub`, `snapshot` (the publication commit of
-  [docs/dev/publishing.md](docs/dev/publishing.md); it never pushes, the user does), `stage`, `tools`. Run
-  `cargo xtask help` for what each one does.
+  `compare-hwinfo`, `facts`, `gate-stamp` (run by the pre-commit hook), `graph`, `hardening` (`--list-imports`),
+  `icon` (`--check`), `leakcheck` (`--artefacts`), `licence`, `manifests`, `msi`, `screenshots`, `scrub`, `snapshot`
+  (the publication commit of [docs/dev/publishing.md](docs/dev/publishing.md); it never pushes, the user does),
+  `stage`, `tools`. Run `cargo xtask help` for what each one does.
 
 ## 3. Tests
 
@@ -84,7 +85,7 @@ Details: [docs/dev/testing.md](docs/dev/testing.md). Summary:
   | default | pure tests and `os` tests valid on any Windows 11 PC | every commit |
   | `hw` (`hw_*`, `cargo nextest run --profile hw`) | this machine, non-elevated: physical ranges and cross-source agreement against the machine profile kept outside the repository (`%LOCALAPPDATA%\Perfy-dev\machine.toml`; the committed `tests/machines/example-desktop.toml` documents its format), never exact readings | end of each series of provider commits (M2, M4, M8, M9) |
   | `elevated` | crate `perfy-elevated-tests`, no dev-dependencies, no nextest profile. Claude builds and hashes the test binaries non-elevated; the staged runner (section 6) executes them directly with libtest `--exact`, never through cargo or nextest; results go to the staging folder's `results\` | in staged batches, after the gate that covers the code |
-  | `slow` (`slow_*`, `cargo nextest run --profile slow`) | crash matrix, decoder and sanitize campaigns (at least 10^6 cases per parser), overhead | end of each milestone |
+  | `slow` (`slow_*`, `cargo nextest run --profile slow`) | kill harnesses, decoder and sanitize campaigns (at least 10^6 cases per parser), benchmarks, overhead | end of each milestone |
 
 - Test groups limited to one test at a time (`max-threads = 1`, `.config/nextest.toml`): `etw` holds the ETW tests;
   `amd-smu`, `superio-smbus` and `aio-hid` (the AIO cooler's HID) are declared for hardware tests and hold none yet;
@@ -213,7 +214,7 @@ Policy details: `docs/security/dependencies.md`. Summary:
   | `perfy-collector.exe` | `windows-sys` + `windows-link`, `rusqlite` (bundled SQLite): 13 crates, no proc-macro |
   | `perfy-broker.exe` | `windows-sys` + `windows-link` only (+ the first-party C++ shim) |
   | `perfy-agent.exe` | `windows-sys`, `amd-adlx` (types and vtables only; own verified DLL loader); NVIDIA NVML through the first-party `perfy-gpu-nvidia` (own declarations, DEC-123) |
-  | `perfy.exe` | `eframe` (glow), `egui`, `egui_plot`, `windows-sys` (110 crates on normal edges, measured at M5.0; UI only) |
+  | `perfy.exe` | `eframe` (glow), `egui`, `egui_plot`, `windows-sys` (107 crates on normal edges, dependencies.md §10.5; UI only) |
   | `perfy-probe.exe` (M0b capability probe) | `windows-sys` + `windows-link` only |
   | `xtask` | none (std only) |
 
@@ -334,8 +335,8 @@ These rules apply to every change, by every session and subagent; a brief that d
   agent's source loop, each UI page) and restarted with backoff; vendor code that can crash a process runs in a child
   process (broker helpers).
 - **Hardware incompatibility is a normal state.** Unsupported CPU, GPU, chip, driver or Windows build: report "not
-  supported" with the reason on Sensors & coverage, never an error that stops startup. A process starts and serves
-  with every optional source absent.
+  supported" with the reason on the About page (sources) and the Components page (hardware support), never an error
+  that stops startup. A process starts and serves with every optional source absent.
 - **The window renders whatever it gets.** Every page draws with no connection, no data, any subset of series,
   unknown metric, tag or source codes, and absurd values (NaN, infinities, negatives, huge numbers); a page that fails
   shows a short notice and the other pages keep working.

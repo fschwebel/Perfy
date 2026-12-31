@@ -6,7 +6,7 @@ is the short version for agents; this file adds the detail and does not repeat i
 [testing.md](testing.md), report wording in [report-style.md](report-style.md), bug classes in
 [bug-classes.md](bug-classes.md).
 
-Status: v1, revised 2026-11-07
+Status: v1, revised 2026-11-07, checked against the code 2026-12-31 (0.3.485)
 
 ## 1. Commits
 
@@ -156,9 +156,9 @@ Rules:
 | `DEC-nn` | Decision in [../decisions.md](../decisions.md) | `DEC-107`, `DEC-156` |
 | `SG#` | Security gate | `SG0`-`SG6`, `SG3a`, `SG3b` |
 | `DD#` | Deferred decision | `DD1` (M0b), `DD2` (M8), `DD3` (M3b) |
-| `D#` | Day-0 advice | `D1`-`D14` |
+| `D#` | Day-0 advice | `D1`-`D19` |
 | `S#` | Acceptance scenario | `S1`-`S7`, `S3a`, `S3b` |
-| `F#` | Classifier fixture | `F1`-`F15`, variants such as `F2b`, `F4b`, `F10c` |
+| `F#` | Classifier fixture | `F1`-`F22`, variants such as `F2b`, `F4b`, `F10c` |
 | `V#` | Verification item | `V1`-`V9` |
 | `R#` | Risk | `R1`-`R15` |
 | `B#` | Backlog item | `B1`-`B10` |
@@ -229,10 +229,12 @@ identities ([bug-classes.md](bug-classes.md), BC-04).
     (`Desktop-K3J5L8M`) or in lower case without a digit, a UUID cut by the writer's ellipsis (`…`), a MAC address
     without separators, an e-mail address with a non-ASCII domain, and a serial number in prose or in a table of
     more than two columns. Whoever commits the fixture reads it first.
-- **`cargo xtask leakcheck`** (part of V1) reads this machine's identifiers at run time (Windows user name, computer
-  name, SMBIOS UUID and serial numbers, disk serial numbers, MAC addresses, git author e-mail) and fails if any appears
-  in a tracked or staged file, in a hex-dump golden also as the bytes it encodes (R477-F6). The identifiers are never
-  written to disk. Before any publication it also runs on build
+- **`cargo xtask leakcheck`** (part of V1) reads this machine's identifiers at run time (Windows user name, profile
+  folder name, computer name, user and machine SID, machine GUID, SMBIOS UUID, system, board, BIOS, memory, disk and
+  volume serial numbers, MAC addresses, network interface GUIDs, device instance IDs, monitor EDID codes, git author
+  name and e-mail) and fails if any appears in a tracked or staged file, or in a changed or new file not staged yet
+  (BC-2941), in a hex-dump golden also as the bytes it encodes (R477-F6). The identifiers are never written to disk.
+  Before any publication it also runs on build
   artefacts (MSI tables, summary information and payload; binaries can embed local paths):
   `cargo xtask leakcheck --artefacts <package or folder>...` reads a package stream by stream and expands its cabinets.
   It also refuses the private terms of `%LOCALAPPDATA%\Perfy-dev\private-terms.txt` (personal activity, kept outside
@@ -268,7 +270,7 @@ The encoding, both-shells, SID, locale and staged-flow rules are in [AGENTS.md](
   `scripts/dev/` (non-elevated helpers such as `notify.ps1`, `scenarios.ps1` for the acceptance scenarios, `facts/`,
   `tests/`). The MSI table lint is a Rust tool in `perfy-broker` (`perfy-msi-lint`), run by `cargo xtask msi`.
 - **Encoding**: write `deg C` or `-` instead of non-ASCII characters in script text.
-- **Both shells**: `cargo xtask check` parses every tracked script with
+- **Both shells**: `cargo xtask check` parses every script, tracked or new and not ignored, with
   `[System.Management.Automation.Language.Parser]::ParseFile`, runs every `*.Tests.ps1` in Windows PowerShell 5.1
   and PowerShell 7, and runs PSScriptAnalyzer with `PSScriptAnalyzerSettings.psd1`. Exception: `scripts/dev/notify.ps1`
   runs only under `powershell.exe`, because the WinRT toast API is not available in PowerShell 7.
@@ -327,8 +329,8 @@ The encoding, both-shells, SID, locale and staged-flow rules are in [AGENTS.md](
   are skipped, never replayed; timestamps are strictly increasing per sample group.
 - Intervals and rates come from QPC or the source's own clock (PDH, EMI `AbsoluteTime`), never from wall-clock
   differences. Samples crossing a process boundary carry raw QPC values.
-- A clock step (`SERVICE_CONTROL_TIMECHANGE`, or |ΔUTC − ΔQPC| > 1 s within a tick) records a `TimeStep` event and
-  re-aligns the grid. After a backward step, ticks are dropped until UTC passes the last stored timestamp.
+- A clock step (|ΔUTC − ΔQPC| > 1 s between two observations, `perfy_model::time::StepDetector`) records a `TimeStep`
+  event and re-aligns the grid. After a backward step, ticks are dropped until UTC passes the last stored timestamp.
 - Local time is used only for display. Storage, exports and the wire use UTC (exports: ISO 8601). External local
   timestamps (HWiNFO CSV) are converted with the time-zone rules, not a fixed offset.
 

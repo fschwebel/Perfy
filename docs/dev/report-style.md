@@ -5,15 +5,15 @@ acceptance, overhead and cross-check results, run records and review reports. Re
 evidence and an as-of date for each claim, use SI units, rate findings on one severity scale and redact identifiers by
 default.
 
-Status: v1, revised 2026-11-07
+Status: v1, revised 2026-11-07, checked against the code 2026-12-31 (0.3.485)
 
 ## 1. Scope
 
 | Report | Location | Notes |
 |---|---|---|
-| Workload report | `perfy report` (Markdown, one section per workload) | layout in [../design/advisor.md](../design/advisor.md#7-outputs); written by the client in the user's context; redacted by default; golden tests |
+| Workload report | `perfy report` (Markdown: the Advice page's groups, then the evidence of each workload) | layout in [../design/advisor.md](../design/advisor.md#7-outputs); written by the client in the user's context; redacted by default; golden tests |
 | Advice and day-0 items D# | Advice page, `perfy report` | rules in section 5 |
-| Coverage and machine checks | `perfy-collector doctor` (offline), the Sensors & coverage page | status per source; golden tests with redacted values |
+| Coverage and machine checks | `perfy-collector doctor` (offline), the About page (sources), the Components page (hardware support) | status per source; golden tests with redacted values |
 | Security gate audits | `docs/security/audits/SG#-<date>.md` | method and checklist in [../security/gate-checklists.md](../security/gate-checklists.md) |
 | Threat model refresh | [../security/threat-model.md](../security/threat-model.md) | at every gate |
 | Capabilities | `docs/hardware/capabilities.md` | no serial numbers |
@@ -66,8 +66,8 @@ The numbers in the right column show the form only; they are not results.
   product classes and price levels; OS servicing behaviour.
 - **Measurements** state the statistic (mean, p50, p95, median of 60 s windows), the tolerance or pass criterion, and
   whether they passed. No more digits than the method supports (for example 0.1 °C, 0.1 W).
-- **Thresholds** carry their provenance tag: `[MS]` documented by Microsoft, `[PAL]` from PAL, `[P]` Perfy default
-  ([../design/analytics.md](../design/analytics.md)).
+- **Thresholds** carry their provenance tag: `[MS]` documented by Microsoft, `[PAL]` from PAL, `[G]` from Gregg's
+  USE method, `[P]` Perfy default ([../design/analytics.md](../design/analytics.md)).
 - **Units**: SI only ([conventions.md](conventions.md#71-units)): GiB and MiB for memory and VRAM; GB for storage
   capacity and MB/s for storage throughput; bit/s with SI prefixes for network rates; °C, W, J, V, A, MHz, ms, µs; a
   space between number and unit (`16 GiB`, `42 °C`, `99.6 %`).
@@ -111,7 +111,7 @@ Scale (the same as the planning reviews):
 
 - A gate closes only when every finding is fixed or accepted in writing. Accepting a Critical or Major finding is the
   user's decision, asked with options and one recommendation. A Minor finding may be scheduled with a target milestone.
-- Machine checks shown by `perfy-collector doctor` use Critical, Warning and Info; data
+- Machine checks (the advice items of the Advice page and `perfy report`) use Critical, Warning and Info; data
   sources use the `SourceStatus` values (Ok, Degraded, Unavailable, Disabled) with their reason codes.
 
 Finding format (IDs are `<report ID>-F<nn>`, for example `SG2-F03`, so that they never collide with the checklist
@@ -131,18 +131,18 @@ item IDs `SG#-NN` of [../security/gate-checklists.md](../security/gate-checklist
 
 ## 7. Redaction
 
-- Reports and exports redact by default the identifier classes listed in
-  [../design/advisor.md](../design/advisor.md#8-redaction-and-sanitising): Windows user name, computer name, SMBIOS
-  UUID and serial numbers, asset tags, disk serial numbers, MAC addresses, SIDs, the git author e-mail and network
-  interface aliases; user-profile paths become `%USERPROFILE%\...`. `--no-redact` turns this off, and the report
-  header then says so.
+- Reports and exports redact by default ([../design/advisor.md](../design/advisor.md#8-redaction-and-sanitising)) the
+  Windows user name, the computer name, MAC addresses, SIDs, UUIDs and GUIDs, e-mail addresses (the git author's
+  included) and network interface aliases; user-profile paths become `%USERPROFILE%\...`. `--no-redact` turns this
+  off, and the report header then says so. With or without it, a disk is named by its model, never its serial number.
 - Kept: hardware model names, firmware and driver versions, process image names (decision), workload labels.
-- Never present because never collected: window titles, raw input-idle times.
+- Never present because never collected: window titles, raw input-idle times, the SMBIOS UUID, SMBIOS serial numbers
+  and asset tags.
 - A redacted value is replaced by a placeholder that names its class (for example `<user-name>`, `<computer-name>`,
   `<mac>`, `<uuid>`, `<sid>`, `<email>`, `<interface-alias>`).
 - Repository documents never contain personal identifiers: no user names, real names, e-mail addresses, serial
   numbers, UUIDs, MAC addresses or user-profile paths. Write "the user" and `%USERPROFILE%`. Leakcheck enforces this
-  on tracked files ([conventions.md](conventions.md#4-fixtures-captures-and-redaction)).
+  on tracked, staged, changed and new files ([conventions.md](conventions.md#4-fixtures-captures-and-redaction)).
 - Strings that come from data are escaped by the `sanitize` module; links and images are never generated from data.
 
 ## 8. Checklist before a report is committed or handed over

@@ -5,7 +5,8 @@ How Perfy reaches the public GitHub remote: commits on the local branch `github-
 it on, `cargo xtask snapshot --replay` republishes each new main commit as one public commit (section 5). The
 history before the starting point stays private; the public history is rewritten only when required (section 1).
 
-Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-09)
+Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-09), checked against the code
+2026-12-31 (0.3.485)
 
 ## 1. Rules
 
