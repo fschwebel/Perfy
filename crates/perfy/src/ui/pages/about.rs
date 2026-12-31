@@ -1,4 +1,4 @@
-//! About (docs/design/ui.md §3.11, DEC-212): Perfy's own technical information, below Settings in the side bar.
+//! About (docs/design/ui.md §3.8, DEC-212): Perfy's own technical information, below Settings in the side bar.
 //! In order: the versions and licence (both versions and protocols, the data folder, the retention, the copyright and licence notices with the licence text, DEC-155, and the changelog), Perfy health
 //! (`super::health`), Perfy's own cost and the collector process, the agent of this session with its Start button,
 //! the sources table (each source's status, reason, feeds and reads), the storage efficiency, the connection (the

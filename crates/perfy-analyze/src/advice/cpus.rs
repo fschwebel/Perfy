@@ -84,9 +84,9 @@ pub const XEON_8259CL: Provenance = Provenance {
     caveat: "a custom part that Intel's product pages do not list; the TDP is from listings that cite no source, one of which says 165 W",
 };
 
-/// Whether the Intel facts that make an item a Warning (the D1 list of affected models with the fixed microcode
-/// revision, and the default power profiles that D14 compares with) were confirmed at a facts review (CS-D6). Until
-/// then D1's Intel microcode finding and D14 stay Info, with "unverified" in their evidence.
+/// Whether Intel's list of affected models and default power profiles were confirmed at a facts review (CS-D6).
+/// Until then D14's finding stays Info, with "unverified" in its evidence. D1's Intel microcode finding does not
+/// read this: it is a Warning since 250, at medium confidence.
 pub const INTEL_FACTS_CONFIRMED: bool = false;
 
 /// D14 (REL-F09): the K processors whose default PL1 Intel's documents, read on 2026-11-22, do not give, so D14

@@ -821,7 +821,7 @@ mod tests {
     /// M9.9 live, as the user: the real source opens the listed Kraken of the PC the hardware tier runs on and
     /// reports its values within a few seconds; nothing is written to the cooler.
     #[test]
-    fn hw_the_real_source_reads_the_kraken() {
+    fn hw_the_real_source_reads_the_cooler() {
         let mut s = CoolerSource::real();
         let end = Instant::now() + Duration::from_secs(5);
         let mut out = Vec::new();

@@ -650,7 +650,7 @@ impl Learner {
         self.reported
     }
 
-    /// The fields un-learned for good.
+    /// The fields un-learned now: each for [`UNLEARN_EXPIRY`], after which it is learned again from fresh evidence.
     pub fn unlearned(&self) -> Reported {
         self.unlearned
     }

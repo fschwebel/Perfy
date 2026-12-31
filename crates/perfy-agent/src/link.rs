@@ -10,10 +10,11 @@
 //!   `ReaderSid`): if it now fails, the agent ends ([`Ending::Denied`], `exit::REFUSED`, not restarted); if it
 //!   passes, the denial is a squatter or a configuration being changed, and the agent retries after [`DENIED`] (60 s
 //!   doubling to 10 min; a console-host target uses [`RETRY`]).
-//! - Handshake: the UI `Hello` layout with the agent kind and agent protocol 1, answered by `HelloAck` (then
-//!   `Configure`) or `Error` (retried later: a version mismatch is a partial installation, a refusal a duplicate).
-//!   A `Shutdown` in place of the `HelloAck` is obeyed as in a session: `Stop` is retried, any other reason ends
-//!   the agent.
+//! - Handshake: the UI `Hello` layout with the agent kind and the agent protocol
+//!   version (`perfy_wire::agent::PROTO_VERSION`), answered by `HelloAck` (then
+//!   `Configure`) or `Error` (retried later: a version mismatch is a partial installation, a refusal a
+//!   duplicate). A `Shutdown` in place of the `HelloAck` is obeyed as in a session: `Stop` is retried, any other
+//!   reason ends the agent.
 //! - The sources start at the first `HelloAck` and run until the agent ends (#88, DEC-184): an agent that the
 //!   collector sends away before accepting it (recording stopped, maintenance, a duplicate) builds no source, so
 //!   it loads no vendor library.

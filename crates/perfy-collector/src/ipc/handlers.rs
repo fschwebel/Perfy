@@ -535,7 +535,7 @@ impl StoredTotals {
 
 /// The `Diagnostics` reply: the last stage commit as the host last read it from the writer thread, the process's
 /// CPU time, working set and private bytes. Not measured yet (0): per-provider CPU time (the runtime measures call
-/// durations only); `quick_check` is never run (no store API yet).
+/// durations only); `quick_check` is not run here (`doctor` runs it, `StoreView::quick_check`).
 pub fn diagnostics(
     db: &Path,
     uptime: Duration,

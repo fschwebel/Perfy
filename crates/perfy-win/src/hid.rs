@@ -271,7 +271,7 @@ mod tests {
     /// `perfy_model::board::kraken::MODELS`) of the PC the hardware tier runs on: its vendor interface and report
     /// lengths, then up to 3 s of input reports read passively (nothing is written to the cooler).
     #[test]
-    fn hw_the_kraken_interface_is_found_and_read_passively() {
+    fn hw_the_cooler_interface_is_found_and_read_passively() {
         let found = find(0x1E71, &[0x300E, 0x300C, 0x3012, 0x3014, 0x3008]).unwrap();
         println!("kraken interfaces: {}", found.len());
         for i in &found {

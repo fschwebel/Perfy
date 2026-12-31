@@ -29,7 +29,8 @@ pub const CHECKED_CPU_FACTS: [&str; 1] = ["9950X3D"];
 /// Whether Perfy's Intel CPU readings were checked on a real Intel CPU (a tester's report, cpu-support.md §8.4 T5).
 pub const INTEL_READINGS_CHECKED: bool = false;
 
-/// Whether Perfy's NVIDIA readings were checked on a real NVIDIA card (compatibility.md §3.1: M4 or a tester).
+/// Whether Perfy's NVIDIA readings were checked on a GeForce card (compatibility.md §3.1: a tester). The probe read a
+/// rented Tesla T4 on 2026-11-09; the stored series were not checked there.
 pub const NVIDIA_READINGS_CHECKED: bool = false;
 
 /// Whether Perfy's battery readings were checked on a real laptop (a tester's report, LAP-14; compatibility.md
@@ -521,8 +522,8 @@ const DEVICE_SOURCES: [&str; 5] = ["kraken", "nvme", "ata", "wlan", "battery"];
 const NO_HARDWARE_SOURCES: [&str; 6] = ["nvml", "adlx", "adl", "emi", "rmsdk", "pdh-tz"];
 
 /// Whether `status` says that this computer has no such device: Unavailable with `NotPresent` from a device source
-/// or from a GPU library or the energy meter that finds no hardware (DEC-167). The source summaries of Sensors &
-/// coverage and of the hardware report count these apart from the sources that are not Ok; Degraded, Off, every
+/// or from a GPU library or the energy meter that finds no hardware (DEC-167). The source summaries of About and of
+/// the hardware report count these apart from the sources that are not Ok; Degraded, Off, every
 /// other reason and the `NotPresent` of any other source (PawnIO or PresentMon not installed) stay not Ok.
 pub fn no_device(source: &str, status: &SourceStatus) -> bool {
     matches!(
@@ -1604,7 +1605,7 @@ fn gpu(b: &mut Builder<'_>) {
                     b.line(
                         "nvml-unchecked",
                         LineKind::Unchecked,
-                        format!("{prefix}NVIDIA readings: not checked on a real NVIDIA card yet; values may be wrong."),
+                        format!("{prefix}NVIDIA readings: not checked on a GeForce card yet; values may be wrong."),
                     );
                 }
             }

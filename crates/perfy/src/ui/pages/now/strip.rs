@@ -1,8 +1,9 @@
 //! The summary strip at the top of Now (UIR-12, ui-review-2026-10-06.md §4.1): seven tiles of equal width (two rows
-//! of four and three below 1 000 points), CPU, GPU, Memory, Frames, Storage, Network and Power (estimated, after
-//! Network: `power_tile`), each with its main value, secondary values, a 15-minute sparkline on a fixed scale
+//! of four and three below 1 400 points of content width, [`TWO_ROWS_BELOW`]), CPU, GPU, Memory, Frames, Storage,
+//! Network and Power (estimated, after
+//! Network: `power_tile`), each with its main value, secondary values, a 5-minute sparkline on a fixed scale
 //! (UIR-25) and, where a limit applies, a bar. A click on a tile scrolls to its card; the Power tile has none and
-//! opens Settings (no power supply set) or History.
+//! opens Settings (no power supply set) or Measurements.
 //! CPU load is Load (`cpu.busy`, UIR-D3) and clocks are in GHz (the plan text of UIR-12).
 
 use super::cards::{absence_reason, delivers, frame_state_text};

@@ -3,8 +3,8 @@
 //! The path must be absolute on a local drive letter (no relative path, no UNC share, no mapped network
 //! drive: SQLite's WAL mode needs a local file system, and Perfy never reaches the network, BC-74) and the directory must not be a reparse point (junction, symbolic link,
 //! mount point), so that the database cannot be redirected elsewhere. The console host creates a missing
-//! directory with the user's default ACL (the owner-only DACL of architecture.md §5 comes with the
-//! production descriptors); queries never create anything.
+//! directory with the user's default ACL (the installed service's data tree gets its protected DACLs from the
+//! installer, architecture.md §5, `perfy_model::datatree`); queries never create anything.
 
 use perfy_win::netpath::{self, NotLocal};
 use std::os::windows::fs::MetadataExt;

@@ -74,7 +74,7 @@ pub mod exit {
     pub const UNSAFE_SETTINGS: u32 = 7;
 }
 
-/// The admin-only settings key the installer writes (architecture.md §4; exact layout fixed with the MSI).
+/// The admin-only settings key the installer writes (architecture.md §4).
 pub const SETTINGS_KEY: &str = r"SOFTWARE\Perfy";
 /// The value holding the reader SIDs (`REG_SZ` or `REG_MULTI_SZ`; MSI property `READER_SID`).
 pub const READER_VALUE: &str = "ReaderSid";

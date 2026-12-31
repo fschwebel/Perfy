@@ -1,9 +1,10 @@
 //! The lint record that binds a built package to its audit (D-F01, C1-F05). `cargo xtask msi` writes
-//! `target\msi\<package>.lint.json` after the lint passed: the package SHA-256 (read before and after the lint,
-//! and equal), the commit and whether the build inputs were clean (both read before the build and again after the
-//! lint, and equal: R475-F1), the lint result (`ok`, or `blessed` when the
-//! golden was rewritten), the golden's SHA-256, the VC runtime pin, the broker's build features (`rmsdk`, M4b.7),
-//! the bundled PresentMon release and SHA-256 (M8) and the SHA-256 of every payload file. `cargo xtask stage`
+//! `target\msi\<package>.lint.json` after the lint passed: the package's name and SHA-256 (read before and after the
+//! lint, and equal), the commit and whether the build inputs were clean (both read before the build and again after
+//! the lint, and equal: R475-F1), the changelog status, the lint result (`ok`, or `blessed` when the golden was
+//! rewritten), the golden's SHA-256, the broker's build features (`rmsdk` or `none`, M4b.7), the bundled PresentMon
+//! release and SHA-256 (M8), the bundled PawnIO module release (M9) and the SHA-256 of every payload file.
+//! `cargo xtask stage`
 //! accepts a `.msi` payload only when such a record exists for that exact file, from the current commit, with a
 //! clean tree, `lint: ok`, the rmsdk broker and the pinned PresentMon. Builds are not reproducible, so the record is the only
 //! link between the audited build and the staged file.

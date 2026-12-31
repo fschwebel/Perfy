@@ -3,8 +3,9 @@
 //! a laptop's gaming seconds) and BC-3155 (a figure for each game from that game's own sessions). A child of
 //! `workload_rules`, as `workload_cpu` is.
 //!
-//! The readings come from the collector's scan of the GAME seconds (`perfy-collector` `workload_cmd::game_seconds`),
-//! passed in [`WorkloadTelemetry::game_seconds`]; none of them is stored by the classifier or in a summary, so the scan
+//! The readings come from the collector's scan of the GAME seconds (`perfy-collector`
+//! `workload_cmd::headroom_and_game_seconds`), passed in [`WorkloadTelemetry::game_seconds`]; none of them is stored
+//! by the classifier or in a summary, so the scan
 //! reads the raw series of the window (30 days, the raw retention): `session.display.refresh` (item 406), `power.ac`
 //! (LAP-04, written only while a system battery is present) and the label series. Item 466: also
 //! `session.display.index`, which display of the inventory showed the game, so that the GAME items read that display's

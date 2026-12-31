@@ -4,7 +4,8 @@
 //! One row per (metric, source): a series is `UNIQUE(metric, entity, source)`, and two sources of one metric
 //! may differ in resolution (each keeps its native LSB when it is coarser than the storage table), never in
 //! unit or kind. Metric names are append-only: a row may be added or move from planned to implemented; a
-//! published name, unit or kind is never changed (a resolution change creates a new series, storage.md §4).
+//! published name, unit or kind is never changed. A series keeps its resolution too: a store refuses one whose
+//! resolution differs from the stored one (`CatalogueError::Conflict` of perfy-store's catalogue, storage.md §4).
 //!
 //! Providers, replay scenarios and fixtures describe their series through this table ([`check`], [`desc`]),
 //! so a name, unit or resolution cannot drift between them.
@@ -544,7 +545,8 @@ pub const METRICS: &[MetricSpec] = &[
     // ACPI thermal zones (`providers::thermal_zone`, sensors.md §19): the sensor a zone reads is the firmware's choice.
     row("board.temp.zone", &[Chip], Unit::Celsius, Gauge, TEMP, "pdh-tz", "thermal zone", Implemented("241"), "ACPI thermal zone temperature `chip/acpitz:<zone>` (`High Precision Temperature` of `Thermal Zone Information`, tenths of a kelvin); which sensor a zone reads is not named"),
     pawnio("mem.dimm.temp", &[Chip], Unit::Celsius, 0.25, "DDR5 SPD5118 hub temperature `chip/spd5118-5X` (X: the SMBus address; native LSB 0.25 °C)"),
-    // Intel and non-X3D Ryzen support (cpu-support.md §4.3), named ahead of their providers.
+    // Intel and non-X3D Ryzen support (cpu-support.md §4.3). The `pawnio` rows stay planned: the helper's IntelMSR
+    // lane and the collector's mapping are built, but the IntelMSR module has no pin, so no PC writes them.
     row("cpu.temp.package", &[CpuPackage], Unit::Celsius, Gauge, 1.0, "pawnio", "broker client", Planned("CS"), "Intel package temperature: TjMax minus the `IA32_PACKAGE_THERM_STATUS` readout (native LSB 1 °C)"),
     row("cpu.temp.core", &[CpuCore], Unit::Celsius, Gauge, 1.0, "pawnio", "broker client", Planned("CS"), "Intel core temperature: TjMax minus the `IA32_THERM_STATUS` readout, when valid (native LSB 1 °C)"),
     row("cpu.temp.limit", &[CpuPackage], Unit::Celsius, Gauge, 1.0, "pawnio", "broker client", Planned("CS"), "Intel temperature limit: TjMax minus the TCC offset (`MSR_TEMPERATURE_TARGET`)"),
@@ -643,7 +645,7 @@ pub const METRICS: &[MetricSpec] = &[
     row("gpu.pcie.gen.max", &[Gpu], Unit::Count, State, 1.0, "nvml", "agent NVML", Implemented("411"), "highest PCIe link generation this card and the system allow (NVML `nvmlDeviceGetMaxPcieLinkGeneration`)"),
     row("gpu.pcie.width.max", &[Gpu], Unit::Count, State, 1.0, "nvml", "agent NVML", Implemented("411"), "widest PCIe link this card and the system allow, lanes (NVML `nvmlDeviceGetMaxPcieLinkWidth`)"),
     // Disks.
-    disk("disk.busy", Unit::Ratio, RATIO, "1 - `% Idle Time`"),
+    disk("disk.busy", Unit::Ratio, RATIO, "with a seek penalty, or an unknown one: 1 - `% Idle Time`; without (SSD, NVMe): average transfers in flight, at most 1"),
     disk("disk.read.bytes", Unit::BytePerSecond, KIB_S, "`Disk Read Bytes/sec`"),
     disk("disk.write.bytes", Unit::BytePerSecond, KIB_S, "`Disk Write Bytes/sec`"),
     disk("disk.read.ops", Unit::PerSecond, 0.1, "`Disk Reads/sec`"),

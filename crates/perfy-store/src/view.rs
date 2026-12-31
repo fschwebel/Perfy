@@ -1,5 +1,5 @@
 //! A read-only view of the store for queries outside the writer thread: the console host's `query`
-//! commands, later the query pool (storage.md §11).
+//! commands and the pipe server's query pool, among others (storage.md §11).
 //!
 //! The view owns a connection opened with [`Access::ReadOnly`] and answers through store functions, so a
 //! caller never names a SQLite type. The writer's open block is rebuilt from the committed stage rows on

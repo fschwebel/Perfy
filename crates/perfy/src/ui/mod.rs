@@ -251,7 +251,7 @@ pub fn endpoint(options: &UiOptions) -> Result<source::pipe::Endpoint, String> {
 
 /// How long the window waits before it draws live data that just arrived (P-F05 of the 0.2.4 audit). The frames of
 /// the sample groups and the snapshots of a refresh arrive within the same second, some milliseconds apart: asked
-/// with this delay they are drawn in one pass. A repaint asked without a delay is two passes in egui 0.36 ("Each
+/// with this delay they are drawn in one pass. A repaint asked without a delay is two passes in egui 0.37 ("Each
 /// request results in two repaints"), and each arrival asked for one.
 pub const LIVE_REPAINT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 

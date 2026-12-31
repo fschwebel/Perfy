@@ -217,7 +217,8 @@ pub struct SdkSignals {
     pub edc_limit_a: Option<f64>,
     /// Tctl, °C.
     pub tctl_c: Option<f64>,
-    /// cHTC limit, °C (default 95 °C when absent).
+    /// cHTC limit, °C. When it is absent or implausible, the classifier takes the model's TjMax of the inventory
+    /// (`tags::amd_limit`), and no limit without either.
     pub chtc_limit_c: Option<f64>,
 }
 
@@ -288,8 +289,8 @@ pub struct GpuSignals {
     /// ADL PMLog `INFO_ACTIVITY_MEM`, 0-1.
     pub mem_activity: Option<f64>,
     /// The driver's throttle status, when available (refines the `power` and `thermal` tags): NVIDIA's clock-event
-    /// reasons (item 411, G-04: SW Power Cap; SW or HW Thermal Slowdown, `mapper::NVML_POWER_CAP`), the ADL PMLog
-    /// throttler status where an AMD card offers it.
+    /// reasons (item 411, G-04: SW Power Cap; SW or HW Thermal Slowdown, `mapper::NVML_POWER_CAP`). No AMD source
+    /// feeds it.
     pub power_throttle: Option<bool>,
     pub thermal_throttle: Option<bool>,
     /// Item 411 (G-05): NVIDIA's HW Thermal Slowdown reason (`mapper::NVML_HW_THERMAL`): the hardware cut the clocks by

@@ -228,9 +228,6 @@ pub const WIFI_DEGRADED_EPISODES: usize = 3;
 /// Cross-workload: seconds a workload needs (without stress-tool seconds) before its share counts for the memory and
 /// commit items (H1-05: as DEC-143's 10 minutes) [P].
 pub const CROSS_MIN_SECONDS: u64 = 600;
-/// Cross-workload episode items (NVMe heat, hard-disk write slowdown, weak Wi-Fi): days with episodes needed before
-/// the item is normal advice; below, an early signal with confidence Low (H1-05) [P].
-pub const EPISODE_DAYS: usize = 2;
 /// Cross-workload: hard-disk write-slowdown episodes before the item fires (H1-20: one episode is not a pattern) [P].
 pub const HDD_CLIFF_EPISODES: usize = 2;
 /// AI: share of AI seconds with `wrong_gpu`, `vram_taken`, `kv_growth` or `cpu_split` for its item

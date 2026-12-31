@@ -1,6 +1,7 @@
-//! Stage blob: the samples received since the previous stage commit (every 5 s, or earlier past 64 KiB),
-//! self-contained so that startup can replay it into the open block after a crash. Stage rows serve crash
-//! recovery only and are deleted when their block is sealed.
+//! Stage blob: the samples received since the previous stage commit (every 5 s of tick time, at 32,768 pending
+//! samples or at a flush; [`crate::writer::StagePolicy`]), self-contained. Stage rows rebuild the open block: the
+//! writer's at startup after a crash, and the readers' ([`crate::reader::open_block_from_stage`]). They are deleted
+//! when their block is sealed.
 //!
 //! Envelope kind [`BlobKind::Stage`], format version [`VERSION`], codec byte 0. Payload: group count, then
 //! per group in increasing group id: the id, the tick count `n`, the ticks (the first as an absolute
@@ -39,8 +40,8 @@ pub const RENDER_VERSION: u8 = 4;
 /// Format versions accepted by [`decode_stage`].
 pub const ACCEPTED_VERSIONS: [u8; 5] = [0, 1, 2, 3, 4];
 
-/// Upper bounds, checked before any allocation. A flush holds at most 30 s of samples: at 10 Hz and
-/// 1,000 series that is 300,000 samples, so the total bound leaves a margin of about 3.5.
+/// Upper bounds, checked before any allocation. The writer commits at 32,768 pending samples by default and, while
+/// commits fail, keeps at most half of [`MAX_SAMPLES`] ([`crate::writer::StagePolicy`]).
 pub const MAX_GROUPS: usize = 1024;
 pub const MAX_TICKS: usize = 1 << 16;
 pub const MAX_SERIES: usize = 1 << 13;

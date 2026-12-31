@@ -1,5 +1,5 @@
 //! Process data in the store (storage.md §4, §5, §7): the quantized form of a tick's process rows, its section
-//! in the stage blob (format versions 1 and 2) and the `proc_block` blob written at seal.
+//! in the stage blob (format version 1 and later) and the `proc_block` blob written at seal.
 //!
 //! A row names its instance by the `proc_instance` id the writer gives it ([`crate::proc_catalogue`]); the
 //! instance row (PID, CreateTime, image, parent) is committed in the same transaction as the first stage row or
@@ -303,8 +303,8 @@ pub(crate) fn encode_stage_ticks(ticks: &[ProcTick], w: &mut Writer) {
     }
 }
 
-/// Reads one stage group's process section of stage format `version` (1 to 3); `budget` is the number of
-/// rows still allowed in the blob.
+/// Reads one stage group's process section of stage format `version` (1 to [`STAGE_RENDER_VERSION`]); `budget` is the
+/// number of rows still allowed in the blob.
 pub(crate) fn decode_stage_ticks(
     r: &mut Reader,
     max_ticks: usize,

@@ -13,7 +13,8 @@
 // nor a structured exception (access violation, ...) ever unwinds into Rust. A structured exception
 // poisons the shim, because the SDK's state is unknown afterwards.
 //
-// Built with cl.exe /EHsc /std:c++17 /guard:cf /W4 /WX, dynamic CRT; the broker links with /CETCOMPAT.
+// Built with cl.exe /EHsc /std:c++17 /guard:cf /W4 /WX, static CRT (/MT, DEC-186); the broker links with
+// /CETCOMPAT.
 
 // The design asks for RMRONLYSDK before the SDK headers (the monitoring-only part of the interfaces).
 // The public SDK 3.1.1.5478 headers do not test it; the layout assertions below are what protects the

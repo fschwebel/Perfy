@@ -3,8 +3,9 @@
 //!
 //! Boundary rules (fixed at M6b, provisional [P], calibrated at M10):
 //! - every workload except OTHER makes sessions; a session holds the ACTIVE seconds labelled with its workload;
-//! - a gap (IDLE seconds, seconds of another workload, seconds without a label) of at most
-//!   [`MERGE_GAP_SECONDS`] continues the session; a longer one ends it at its last second (end exclusive);
+//! - a gap (IDLE seconds, seconds labelled OTHER, seconds without a label) of at most [`MERGE_GAP_SECONDS`]
+//!   continues the session; a longer one ends it at its last second (end exclusive). A second of another workload
+//!   that makes sessions ends it at once, so sessions never overlap;
 //! - a session with fewer than [`MIN_SECONDS`] seconds of its workload is not stored;
 //! - an open session ends when the collector stops (or the trace ends), like an open episode.
 //!

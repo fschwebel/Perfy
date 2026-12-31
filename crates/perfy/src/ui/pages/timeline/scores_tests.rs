@@ -492,7 +492,7 @@ fn the_verdict_is_the_seconds_own() {
     idle.workload = None;
     assert_eq!(
         record_verdict(&idle, None, &p(), &devices).map(|v| v.workload),
-        Some("Workload: none".to_owned())
+        Some("No workload".to_owned())
     );
     let mut none = label(State::Idle, None, Vec::new());
     none.state = None;

@@ -11,7 +11,8 @@
 //! `--gallery` runs the same example without `--readme`: every page and the states a UI review needs (full data,
 //! new install, collector not running, protocol mismatch, access denied, connection lost, no agent, broker absent,
 //! 7-day and zoomed History, open menus and tooltips), dark and light, at 1280 × 800, 1920 × 1080, 2560 × 1440 at
-//! 150 % and 1024 × 768, over synthetic data only, into the gitignored `target/ui-review/` with an `images.tsv`
+//! 150 %, 1024 × 768 and 960 × 1000 at 150 %, over synthetic data only, into the gitignored `target/ui-review/`
+//! with an `images.tsv`
 //! index. These images are never committed.
 
 use std::path::{Path, PathBuf};

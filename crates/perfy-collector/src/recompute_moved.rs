@@ -298,7 +298,7 @@ mod tests {
     /// past the first one's end had no block); a ticks row's block is held once for the series of its group; blocks
     /// past the bound become one over them all; a block leaves three periods after its end.
     #[test]
-    fn slow_blocks_are_held_by_start_and_end_up_to_their_bound() {
+    fn unread_slow_blocks_are_held_by_start_and_end_up_to_their_bound() {
         let block = |start: i64, end: i64| SlowUnread {
             start: ts(start),
             end: ts(end),

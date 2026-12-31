@@ -19,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// The class winit 0.30 registers for every window (`platform_impl/windows/mod.rs`: `class_name: "Window Class"`);
-/// eframe 0.36 offers no way to set another one. A test pins the locked winit version.
+/// eframe 0.37 offers no way to set another one. A test pins the locked winit version.
 pub const WINDOW_CLASS: &str = "Window Class";
 
 /// How long a second process waits for the first one's window before it opens its own.

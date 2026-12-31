@@ -108,7 +108,7 @@ pub const SOURCES: [SourceName; 24] = [
         "Frame rate, frame times and latencies",
     ),
     s("volume", "Drive space", "How full each disk's drives are"),
-    // Catalogue rows of LAP-02 (laptop.md section 5.6 names); on a desktop `battery` reports no battery.
+    // Catalogue rows of LAP-02 (sensors.md §18); on a desktop `battery` reports no battery.
     s(
         "power",
         "Windows power state",

@@ -555,8 +555,8 @@ pub fn load_range(
 /// before the time are read through `event_ts`, their ids only, then looked up. Bounded by rows, not by time: a
 /// recording stop or a disk-full episode that lasts weeks writes few events (no sample, no inventory reading while
 /// recording is stopped; the notes of the readers are at most 1000 a day per account), so its row is found whatever
-/// its age unless that many events came after it. An index on `(kind, ts)` would need schema v3, which every
-/// earlier build refuses to open (as for R479-F1).
+/// its age unless that many events came after it. An index on `(kind, ts)` would need a new schema version, which
+/// every earlier build refuses to open (as for R479-F1).
 pub const LOOKBACK_ROWS: usize = 10_000;
 
 /// The statement of [`load_range_capped`] (SOAK-REVIEW-FIX L1, BC-942): the newest `?4` rows of the range (their

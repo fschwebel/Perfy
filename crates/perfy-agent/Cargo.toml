@@ -1,6 +1,6 @@
 [package]
 name = "perfy-agent"
-description = "Perfy per-user agent: AMD and NVIDIA GPU sensors, foreground app, Game Mode, tray icon."
+description = "Perfy per-user agent: AMD and NVIDIA GPU sensors, foreground app, Game Mode."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

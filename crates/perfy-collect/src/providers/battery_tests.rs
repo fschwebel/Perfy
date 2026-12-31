@@ -90,7 +90,7 @@ fn info(capabilities: u32, designed: u32, full: u32, cycles: u32) -> Info {
     }
 }
 
-/// This desktop (laptop.md section 3): AC line 1, battery flag 128, 255 %; no battery present; no interface.
+/// This desktop, as measured: AC line 1, battery flag 128, 255 %; no battery present; no interface.
 fn desktop() -> Shared {
     Arc::new(Mutex::new(Fake {
         status: Ok(status(1, 128, 255)),
@@ -514,7 +514,7 @@ fn one_failing_read_leaves_the_other_reads_values() {
     assert_eq!(p.describe().len(), 7, "the description is kept");
 }
 
-/// The static information that cannot be read (the interface open refused for the service account, laptop.md R1)
+/// The static information that cannot be read (the interface open refused for the service account, sensors.md §18)
 /// keeps the power manager's values in their documented units and describes no capacity; it is tried again a
 /// minute later, not at every tick, and read once it can be.
 #[test]

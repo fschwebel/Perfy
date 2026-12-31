@@ -327,8 +327,9 @@ pub fn history_newest_with<T>(
 }
 
 /// The statements that choose the rows of a history read by their time (R476-B2): `id` and `ts` only, so that the
-/// scan and the sort of the table, which has no index on `ts` (one would need schema v3, which every earlier build
-/// refuses to open), carry no snapshot blob; the blobs of the rows chosen are then read by id ([`BLOB_SQL`]). They
+/// scan and the sort of the table, which has no index on `ts` (one would need a new schema version, which every
+/// earlier build refuses to open), carry no snapshot blob; the blobs of the rows chosen are then read by id
+/// ([`BLOB_SQL`]). They
 /// carried every blob of the table through the scan and its sort, overflow pages included: with a fact that changes
 /// every 10 minutes, 144 snapshots a day, kept forever.
 const BEFORE_SQL: &str =

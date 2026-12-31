@@ -43,9 +43,9 @@
 //!    deadline forward by the whole step ([`after_step`]; item 292 security review F2, integration follow-up review
 //!    SR-03 and its review SR-03-R1).
 //! 5. After a system resume ([`Supervisor::resume`]) the services settle first (DEC-91, SG3B-F03): a snapshot
-//!    every [`Timings::settle_interval`] until two consecutive ones are equal under the side-effect rules, at most
-//!    [`Timings::settle_cap`]; the changes seen meanwhile (devices re-enumerating after the wake) are logged, not
-//!    side effects, and samples are not forwarded (they still take from the flood limit of step 7, N1r2b-I01). The
+//!    every [`Timings::settle_interval`] until two consecutive ones show no difference at all (foreign changes
+//!    included), at most [`Timings::settle_cap`]; the changes seen meanwhile (devices re-enumerating after the wake)
+//!    are logged, not side effects, and samples are not forwarded (they still take from the flood limit of step 7,
 //!    last snapshot is the reference; then the helper is told to
 //!    re-initialise and the comparison is repeated at its next `Running`. The data gap is the settle time plus the
 //!    re-initialisation, about 2-3 s. A resume that no running helper takes (one during a backoff or a gate's
@@ -598,7 +598,8 @@ impl Listening {
 
 /// The settle phase after a resume (DEC-91, SG3B-F03) and before the first helper start of the broker process
 /// (DEC-103): the services are snapshotted every [`Timings::settle_interval`] until two consecutive snapshots are
-/// equal under the side-effect rules ([`side_effects`] is empty) and the services have been unchanged for the
+/// equal ([`compare`] finds no difference at all, foreign changes included) and the services have been unchanged
+/// for the
 /// phase's quiet period (zero after a resume, [`Timings::first_quiet`] at the first start, DEC-259), or until
 /// [`Timings::settle_cap`] has passed; the last snapshot is the reference of the window. The differences seen
 /// meanwhile (Plug and Play enumeration at boot or re-enumeration after the wake, drivers starting, programs that

@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(ControlCode::from_code(IOCTL_BATTERY_QUERY_STATUS), None);
     }
 
-    /// The two battery codes have the values of laptop.md section 3 (windows-sys 0.61.2) and read access only.
+    /// The two battery codes have the values of windows-sys 0.61.2 and read access only.
     #[test]
     fn the_battery_codes_are_the_read_only_tag_and_information_queries() {
         assert_eq!(ControlCode::BatteryQueryTag.code(), 0x0029_4040);

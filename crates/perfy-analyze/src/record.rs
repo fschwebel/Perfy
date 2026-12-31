@@ -71,7 +71,8 @@ use perfy_model::time::Timestamp;
 /// t − 2 … t + 2, centred on its second (a label is settled 2 s after its second), and the ON/OFF hysteresis has no
 /// time holds (ON at S̃ ≥ .6, OFF below .4): the state, roles, dominant resource and tags of seconds of every workload
 /// can change. The same raise covers the 1 s readings the collector holds across a written-once gap (309, DEC-223), so that
-/// a contended second keeps its `ppt_limit`, `tdc_limit` or `edc_limit` tag and its thermal run. The relabel of
+/// a contended second keeps its `ppt_limit` tag and its thermal run (the mapper reads no TDC or EDC series, so
+/// `tdc_limit` and `edc_limit` do not fire from stored data). The relabel of
 /// DEC-153 recomputes the stored seconds. 16 (368, BC-3067): the VRAM `s` baseline and the `offload` tag's `shared_p`
 /// baseline are lowered over the process's whole run by every level it holds for 30 s, not set over its first 30 s
 /// only (`score::NonLocalBaseline`; the AI state restarts at a gap in the input), so a game or a runtime that

@@ -804,7 +804,7 @@ fn a_slow_core_is_skipped_for_a_minute() {
 
 /// The target, unit and power-limit MSRs are read every 10 s; the package and cores every second.
 #[test]
-fn slow_msrs_are_read_every_ten_seconds() {
+fn the_slow_msrs_are_read_every_ten_seconds() {
     let mut r = rig(scenario("idle"));
     for at in 0..25 {
         let s = r.cycle(f64::from(at)).unwrap();

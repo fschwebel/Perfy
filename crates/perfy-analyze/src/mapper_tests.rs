@@ -835,7 +835,7 @@ fn stored_rows_quantize_like_the_store() {
 }
 
 #[test]
-fn slow_samples_apply_one_period_after_their_tick_and_accumulate_once() {
+fn samples_of_a_slow_source_apply_one_period_after_their_tick_and_accumulate_once() {
     let nvme = synth::disk_entities()[0].clone();
     let keys = vec![
         key("disk.throttle.time", nvme.clone()),

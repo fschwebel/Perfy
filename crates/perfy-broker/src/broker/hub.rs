@@ -212,7 +212,7 @@ mod tests {
     /// A subscriber that does not read is dropped once its queue is full; a closed one is dropped at the next
     /// publication; the others keep receiving.
     #[test]
-    fn slow_and_closed_subscribers_are_dropped() {
+    fn subscribers_that_are_slow_or_closed_are_dropped() {
         let hub = Hub::default();
         let (_, slow) = hub.subscribe();
         let (_, closed) = hub.subscribe();

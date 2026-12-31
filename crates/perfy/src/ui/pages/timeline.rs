@@ -627,7 +627,7 @@ fn strip_at(strips: &[Strip], t: i64) -> Option<&Strip> {
 /// The separator between the fields of a single-line row (DEC-128).
 const FIELD_SEP: &str = " \u{b7} ";
 
-/// The breakdown of a strip, one field per line (DEC-128): "Limited by: GPU 62 %, CPU (1 thread) 25 %",
+/// The breakdown of a strip, one field per line (DEC-128): "Limited by: GPU 62 %, CPU (single thread) 25 %",
 /// "Not limited: 13 %", "Capped: n %", "Idle: under 1 %", rounded together so that they add up to 100 % (item 623,
 /// A-08, [`one_list`]).
 pub fn strip_lines(strip: &Strip, p: &FormatProfile, devices: &DeviceNames) -> Vec<String> {

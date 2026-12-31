@@ -168,7 +168,7 @@ pub struct ModeWatch {
 
 impl ModeWatch {
     /// Registers for effective-power-mode notifications (version 2). Returns as soon as Windows accepts the
-    /// registration; the first mode arrives on a Windows thread shortly after (1.9 ms here, laptop.md section 3).
+    /// registration; the first mode arrives on a Windows thread shortly after (1.9 ms here, sensors.md §18).
     pub fn start() -> Result<ModeWatch> {
         let latest: &'static AtomicI32 = Box::leak(Box::new(AtomicI32::new(NO_MODE)));
         let mut handle: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -324,7 +324,7 @@ mod tests {
         }
     }
 
-    /// This desktop's answer (laptop.md section 3): AC online, flag 128, percent 255, saver 0.
+    /// This desktop's answer, as measured: AC online, flag 128, percent 255, saver 0.
     #[test]
     fn the_desktop_status_is_on_ac_power_without_a_system_battery() {
         let s = status(1, 128, 255, 0);

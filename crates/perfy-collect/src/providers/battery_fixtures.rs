@@ -360,7 +360,7 @@ pub fn removed_battery() -> Behaviour {
     }
 }
 
-/// A laptop whose battery interface the service cannot open (ERROR_ACCESS_DENIED; laptop.md R1, LAP-D10): only
+/// A laptop whose battery interface the service cannot open (ERROR_ACCESS_DENIED; sensors.md §18, LAP-D10): only
 /// the power manager answers.
 pub fn open_refused() -> Behaviour {
     let mut b = li_ion_laptop();

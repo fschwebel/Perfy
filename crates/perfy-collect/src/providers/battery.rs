@@ -191,7 +191,7 @@ impl BatteryOs for WindowsBattery {
     }
 }
 
-/// What the static information of the batteries says (laptop.md section 5.3).
+/// What the static information of the batteries says (sensors.md §18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Statics {
     /// System batteries with a tag (`BATTERY_SYSTEM_BATTERY`).

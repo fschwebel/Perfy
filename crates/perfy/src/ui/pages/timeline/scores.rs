@@ -819,8 +819,9 @@ pub fn record_verdict(
         limit.push_str(": few signals");
     }
     let workload = match label.workload {
-        Some(w) if state != State::Idle => glossary::workload(w).to_owned(),
-        _ => "none".to_owned(),
+        // Item 458 (b): "No workload" alone, not "Workload: No workload".
+        Some(w) if state != State::Idle => format!("Workload: {}", glossary::workload(w)),
+        _ => "No workload".to_owned(),
     };
     let tags: Vec<String> = label
         .tags
@@ -837,7 +838,7 @@ pub fn record_verdict(
             )
         });
     Some(Verdict {
-        workload: format!("Workload: {workload}"),
+        workload,
         limit,
         limit_hover: None,
         tags: (!tags.is_empty()).then(|| format!("Tags: {}", tags.join(", "))),

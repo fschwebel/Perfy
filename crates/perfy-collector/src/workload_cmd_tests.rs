@@ -5,8 +5,8 @@
 //!
 //! Workloads come from the fixtures the stored data can represent (analytics.md §14): F2 builds (BUILD,
 //! CPU_ALL), F14 CPU inference (AI, MEM_BW rule ii), F5b commit-only pressure (OTHER, COMMIT) and the F6 SMR
-//! copy (DISK on the HDD, `smr_cliff`). GAME and VR need agent and PresentMon inputs that the store does not
-//! hold yet, so their rules are tested on constructed summaries in `perfy-analyze`.
+//! copy (DISK on the HDD, `smr_cliff`). The replayed week has no GAME or VR second: the GAME tests below build
+//! their own stores, and the GAME and VR rules are tested on constructed summaries in `perfy-analyze`.
 
 use super::*;
 // The direct writers commit without a flush: the tests check what the store holds, not its durability (BC-3334).

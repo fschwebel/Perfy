@@ -8,8 +8,8 @@
 //! `.cargo/config.toml`, so the hardening flags stay; they rewrite path strings only. No other flag is passed
 //! that way.
 //!
-//! The check runs at the start of `cargo xtask check`, `hardening`, `manifests` and `stage`. Values are
-//! never printed, because they can contain paths with the user name.
+//! The check runs at the start of `cargo xtask check`, `bench-format`, `hardening`, `manifests`, `msi`,
+//! `screenshots` and `stage`. Values are never printed, because they can contain paths with the user name.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

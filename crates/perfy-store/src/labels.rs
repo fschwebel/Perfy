@@ -6,7 +6,8 @@
 //! They are kept forever (storage.md §10). The writer checks a row before queuing it ([`EpisodeRow::valid`],
 //! [`SessionRow::valid`]), so a bad row can never make a stage commit fail.
 //!
-//! Blobs (no envelope; like the inventory snapshot): a version byte (1), then varints and length-prefixed UTF-8.
+//! Blobs (no envelope; like the inventory snapshot): a version byte (1 for `episode.top`; 1 to 4 for a summary, as
+//! below), then varints and length-prefixed UTF-8.
 //! - `episode.top`: the count of images (at most [`MAX_LIST`]), then per image its name (at most
 //!   [`MAX_TEXT`] bytes) and its share in units of 0.01 %.
 //! - `workload_session.summary`: states (count, then code byte and seconds), limiters (count, then kind byte,

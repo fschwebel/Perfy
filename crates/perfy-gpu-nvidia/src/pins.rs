@@ -6,11 +6,12 @@
 //!   file in System32 may be a hard link to its driver-store copy, as the AMD runtimes are, DEC-93); then the NVSMI
 //!   folder of the 64-bit Program Files folder that HKLM names (never the environment), single link. Both go through
 //!   every other loader step (admin-only folders, held handle, signer).
-//! - Signer: the file's embedded Authenticode signature, leaf `NVIDIA Corporation` *(verified for driver 497.33:
-//!   embedded signature by NVIDIA; the exact subject spelling of current drivers is unverified, CP.1 M4)*.
+//! - Signer: the file's embedded Authenticode signature, leaf `NVIDIA Corporation` *(verified for drivers 497.33
+//!   and, on a Tesla T4 on 2026-11-09, 616.92: sensors.md §5.7)*.
 //! - Version range [`RANGE`]: `8.17.15.5000` (driver 550.00, R550, 2024) up to, not including, `8.17.17.0`: the
 //!   driver generations 5xx and 6xx (R26-F07). NVIDIA numbers `nvml.dll` `8.17.1X.YYYY` for driver `(X-10)YY.YY`
-//!   *(verified for 497.33 = 8.17.14.9733; later drivers unverified)*, so `8.17.15.x` is 5xx and `8.17.16.x` is 6xx.
+//!   *(verified for 497.33 = 8.17.14.9733 and 616.92 = 8.17.16.1692; other drivers unverified)*, so `8.17.15.x` is 5xx
+//!   and `8.17.16.x` is 6xx.
 //!   Reasoning for the end: NVIDIA's NVML change log (2026-09-09) documents the branches up to v595, v610 and v615,
 //!   which the review covers; a 7xx driver (`8.17.17.x`) is a generation nobody reviewed and is refused until the
 //!   range is extended by a reviewed change, as is a file after [`RANGE_ENDS`] (12 months). A file outside the

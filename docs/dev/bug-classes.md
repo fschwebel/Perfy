@@ -280,7 +280,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     `an_image_whose_atx_rails_all_read_0_v_is_refused`, `a_tctl_register_of_zeros_is_not_a_reading`,
     `a_temperature_word_of_zeros_is_not_a_reading`, `a_report_with_coolant_and_pump_at_0_is_refused_whole`,
     `the_inputs_that_read_0_are_not_read_and_the_others_keep_their_numbers`; `pawnio_helper::tests`
-    `an_image_whose_rails_read_0_v_is_an_error_and_the_chip_is_detected_again`,
+    `an_image_whose_rails_read_0_v_is_refused_and_the_chip_is_detected_again`,
     `a_refused_super_io_image_leaves_the_other_buses_sampling`, `a_tctl_or_dimm_register_of_zeros_is_sent_as_absent`.
 
 ### BC-09 Blocking calls on the 1 Hz path
@@ -4770,7 +4770,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
     "adlx: Hung: ...; nvml: SignatureInvalid: signer", a `{:?}` of the reason per vendor) was shown as written after
     "Detail:" on About and Components; each vendor's part is now a sentence with the vendor's detail in brackets
     (`source_names::vendor_parts`, `gpu_reason_line`; test `ui_sensors`
-    `a_degraded_nvidia_source_is_listed_with_its_reason_and_an_amd_only_machine_is_not_flagged`). The agent still
+    `a_refused_nvidia_source_shows_its_own_state_and_an_amd_only_machine_is_not_flagged`). The agent still
     writes the code names (its log and the hardware report keep them for support).
 
 ### BC-370 A UI text with a character the bundled fonts lack
@@ -8053,9 +8053,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
 - **Search**: every `finish(..., true)` and every `reduce(|a, b| if b.1 > a.1 ...)` over workloads in
   `workload_rules.rs`; every rule whose condition is `> 0` or `!is_empty()`. Per-workload rules have their evidence
   minima (§6.1); GAME.disk is BC-1014.
-- **Prevention**: a workload counts for a cross share only with `CROSS_MIN_SECONDS`; episode items need episodes on
-  `EPISODE_DAYS` days, recurrence items `RECURRENCE_DAYS`, else they are early signals with confidence Low; each
-  item's summary says how sure Perfy is and why.
+- **Prevention**: a workload counts for a cross share only with `CROSS_MIN_SECONDS`; episode items need a minute or
+  more on each of `RECURRENCE_DAYS` days, or one episode of 10 minutes (DEC-205; until then, episodes on 2 days), else
+  they are early signals with confidence Low; each item's summary says how sure Perfy is and why.
 - **Regression test**: `perfy-analyze` `workload_rules::tests::a_tiny_workload_gives_no_cross_item`,
   `episode_items_need_several_episodes_on_several_days`.
 - **Instances**:
@@ -10980,7 +10980,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   read failed; the 0 is the value of a PC without such a device, so a reader of the count alone takes a laptop for a
   desktop.
 - **Seen in**: N4-W2C-04 (2026-11-01): two refused battery interfaces gave `battery.count` = 0 beside
-  `battery.error`, where a failed listing gives no count (laptop.md R1, *not measured*).
+  `battery.error`, where a failed listing gives no count (sensors.md §18, *not measured*).
 - **Search**: every count fact of the inventory
   (`rg -n "\.count\"" crates/perfy-collect/src crates/perfy-collector/src`) and what it counts when the listing or
   a device read fails; the other `MAX_` bounds of `crates/perfy-collect/src/inventory*.rs`. Kept: `disk.count`
@@ -26576,3 +26576,16 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Regression test**: `xtask` `docrefs::tests::each_reference_that_does_not_exist_is_named_with_its_line`,
   `docrefs::tests::references_that_exist_are_no_problem`.
 - **Instances**: item 715, 2026-12-31: every document passes.
+
+### BC-3988 An ordinary test whose name starts with a tier's prefix
+
+- **Class**: a test of the default tier is named after what it tests ("slow samples", "slow subscribers") and so starts
+  with `slow_` or `hw_`, the prefixes that take a test out of the gate: it compiles, is one
+  of the many that nextest counts as skipped, and never runs before a commit.
+- **Seen in**: the check of the test documents against the code, 2026-12-31: four tests of perfy-analyze, perfy-broker
+  and perfy-collector started with `slow_` and take under 0.1 s each.
+- **Search**: `cargo nextest list --workspace --profile slow`, then the time of each test: one that takes under a second
+  belongs to the default tier.
+- **Prevention**: a test name starts with `slow_` or `hw_` only for its tier.
+- **Regression test**: none.
+- **Instances**: item 710, 2026-12-31, fixed: the four tests are renamed and pass.

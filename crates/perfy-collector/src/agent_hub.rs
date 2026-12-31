@@ -211,7 +211,7 @@ pub fn configure_for(config: &perfy_model::config::Config) -> Configure {
 }
 
 /// The inventory value of a raw `System.Volume.BitLockerProtection` value *(mapping unverified beyond the values
-/// seen on this machine; advisor.md §3 keeps it open)*: 1 on, 2 off, 3 encrypting, 4 decrypting, 5 suspended,
+/// seen on this machine; advisor.md §10 item 6 keeps it open)*: 1 on, 2 off, 3 encrypting, 4 decrypting, 5 suspended,
 /// 6 locked, 8 waiting for activation; any other value `code <n>`.
 pub fn bitlocker_state(code: u8) -> String {
     match code {

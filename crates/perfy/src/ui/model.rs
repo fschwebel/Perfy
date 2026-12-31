@@ -314,7 +314,7 @@ const METRIC_LABELS: &[(&str, &str)] = &[
     ("self.relabel.pending", "Collector relabel stored data left"),
     ("self.relabel.pause", "Collector relabel pause"),
     ("self.relabel.time_left", "Collector relabel time left"),
-    // Power state and batteries (catalogue rows of LAP-02; the labels of laptop.md LAP-06).
+    // Power state and batteries (catalogue rows of LAP-02, sensors.md §18).
     ("power.effective_mode", "Effective power mode"),
     ("power.saver", "Energy saver"),
     ("power.ac", "Power source"),

@@ -84,9 +84,9 @@ intel-source-04 = { max-threads = 1 }
 filter = "package(perfy-store) & test(/^relabel::tests::/)"
 test-group = "relabel-template"
 
-# BC-3451: the 26 tests of relabel-template run one after another: 60 s each (26 min for the group when all hang,
-# instead of 52); the longest took 1.2 s in the gates of 2026-12-21. A default override outranks the slow profile's
-# own limit, so a slow_ test of the module keeps that one.
+# BC-3451: the tests of relabel-template run one after another, so each has a hang limit of 60 s (a group that hangs
+# as a whole is held for the sum of them); the longest took 1.2 s in the gates of 2026-12-21. A default override
+# outranks the slow profile's own limit, so a slow_ test of the module keeps that one.
 [[profile.default.overrides]]
 filter = "package(perfy-store) & test(/^relabel::tests::/) & not test(/(^|::)slow_/)"
 slow-timeout = { period = "30s", terminate-after = 2 }
@@ -177,9 +177,9 @@ filter = '''package(perfy-collector) & (
     | test(=timeline::tests::explain_steps_the_seconds_whose_label_version_does_not_decode)
 )'''
 test-group = "live-f10d"
-# BC-3451: the 65 tests of live-f10d run one after another, so a regression that hangs them all holds the group for
-# the sum of their limits: 60 s for 47 of them and 300 s for the 18 of the relabel worker (the override above, whose
-# waits give up after 120 s): 137 min. Their longest took 7.5 s in a gate that built the templates (2026-12-21).
+# BC-3451: the tests of live-f10d run one after another, so a regression that hangs them all holds the group for
+# the sum of their limits: 60 s each, and 300 s for those of the relabel worker (the override above, whose waits
+# give up after 120 s). Their longest took 7.5 s in a gate that built the templates (2026-12-21).
 slow-timeout = { period = "30s", terminate-after = 2 }
 
 [[profile.default.overrides]]

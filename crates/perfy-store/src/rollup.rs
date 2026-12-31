@@ -132,9 +132,10 @@ const FLAG_HISTOGRAM: u8 = 2;
 /// Rollup level: the bucket length.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Level {
-    /// 60 s buckets, kept 365 days.
+    /// 60 s buckets, kept [`crate::jobs::JobPolicy::l1_days`] (365 days by default; `None`: forever).
     L1,
-    /// 3600 s buckets, kept forever, with histograms.
+    /// 3600 s buckets with histograms, kept forever unless the history tier is bounded
+    /// ([`crate::jobs::JobPolicy::history_days`]).
     L2,
 }
 

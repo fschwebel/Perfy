@@ -1,7 +1,8 @@
 //! `cargo xtask snapshot` (DEC-156, docs/dev/publishing.md): one commit per publication on the branch
 //! `github-snapshot`, whose history is what the GitHub remote holds. The new commit has the tree of the commit
 //! being published (`HEAD`, or `--commit <rev>`) and the previous snapshot commit as its only parent, so that the
-//! public history gains one commit per publication and is never force-pushed. Its author and committer are copied
+//! public history gains one commit per publication and is force-pushed only when that history itself must change
+//! (publishing.md section 1). Its author and committer are copied
 //! from the previous snapshot commit, whose e-mails must be GitHub noreply addresses (never written into the
 //! repository, never printed); its message is `Perfy <version> (<UTC date>)` and one paragraph.
 //!

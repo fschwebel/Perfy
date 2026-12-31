@@ -2309,7 +2309,7 @@ fn compare_state(v: &crate::ui::prefs::CompareView) -> pages::compare::CompareSt
     s
 }
 
-/// What Settings says after a Change components click (211c): Windows asks first.
+/// What About says after a Change components click (211c): Windows asks first.
 pub const CHANGE_COMPONENTS_ASKED: &str = "Windows asks for administrator approval; then Perfy's setup opens (Change components, Repair, Remove).";
-/// What Settings says once the elevated setup started.
+/// What About says once the elevated setup started.
 pub const CHANGE_COMPONENTS_OPEN: &str = "Perfy's setup is open in its own window.";

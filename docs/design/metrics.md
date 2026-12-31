@@ -198,7 +198,7 @@ ahead of its provider. The provider column names the `perfy_collect::providers` 
 | `gpu.pcie.width` | gpu | count | 1 | 0 to 64 | state | `nvml` | agent NVML | CP.1 | current PCIe link width, lanes |
 | `gpu.pcie.gen.max` | gpu | count | 1 | 0 to 16 | state | `nvml` | agent NVML | 411 | highest PCIe link generation this card and the system allow (NVML `nvmlDeviceGetMaxPcieLinkGeneration`) |
 | `gpu.pcie.width.max` | gpu | count | 1 | 0 to 64 | state | `nvml` | agent NVML | 411 | widest PCIe link this card and the system allow, lanes (NVML `nvmlDeviceGetMaxPcieLinkWidth`) |
-| `disk.busy` | disk | 1 | 0.1 % | -5 % to 105 % | gauge | `pdh` | disk | M2b | 1 - `% Idle Time` |
+| `disk.busy` | disk | 1 | 0.1 % | -5 % to 105 % | gauge | `pdh` | disk | M2b | with a seek penalty, or an unknown one: 1 - `% Idle Time`; without (SSD, NVMe): average transfers in flight, at most 1 |
 | `disk.read.bytes` | disk | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `pdh` | disk | M2b | `Disk Read Bytes/sec` |
 | `disk.write.bytes` | disk | B/s | 1 KiB/s | 0 B/s to 1 PiB/s | gauge | `pdh` | disk | M2b | `Disk Write Bytes/sec` |
 | `disk.read.ops` | disk | 1/s | 0.1/s | 0/s to 1e12/s | gauge | `pdh` | disk | M2b | `Disk Reads/sec` |

@@ -4348,13 +4348,13 @@ fn everyone_group(name: &str) -> bool {
     )
 }
 
-/// Item 383 (T2-02): who can place files in a folder with the finding `who`, for the summary: the trustee is often
-/// one account, not any user. `whose` names the folder whose owner it is ("the folder's").
 /// The inventory's trustee text of a SID that may identify someone (`perfy-collect` `inventory::OTHER_ACCOUNT`,
 /// follow-up of review R447: a virtual machine's or a logon session's SID): no SID to remove by, so D8 gives the
 /// folder's Security tab, as for a local or domain account.
 pub const OTHER_ACCOUNT: &str = "an account Perfy does not name";
 
+/// Item 383 (T2-02): who can place files in a folder with the finding `who`, for the summary: the trustee is often
+/// one account, not any user. `whose` names the folder whose owner it is ("the folder's").
 fn who_can(who: &str, whose: &str) -> String {
     let t = trustee_of(who);
     if everyone_group(t) || t == "NULL DACL" {

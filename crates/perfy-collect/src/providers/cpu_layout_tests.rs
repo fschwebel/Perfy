@@ -404,7 +404,7 @@ fn a_layout_across_two_processor_groups_is_grouped_like_one() {
 
 /// This machine's layout is the 9950X3D fixture's: the same entity keys, groups and series as its golden.
 #[test]
-fn hw_this_machine_has_the_layout_of_the_9950x3d_fixture() {
+fn hw_this_machine_has_the_layout_of_the_reference_fixture() {
     let real = Layout::from_topology(&cpu::topology().unwrap()).unwrap();
     let fixture = Layout::from_topology(&Fixture::load("ryzen-9-9950x3d").topology()).unwrap();
     assert_eq!(real, fixture);

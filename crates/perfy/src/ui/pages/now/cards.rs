@@ -2701,7 +2701,7 @@ pub fn implausible_text(model: &Model, info: &SeriesInfo) -> Option<String> {
 }
 
 /// The hover line of a value flagged IMPLAUSIBLE: the value as read and the plausible range, "Implausible reading:
-/// 163.9 % as read, outside the plausible range 0 to 100 %"; "no value as read" for a flagged sample without one.
+/// 163.9 % as read, outside the plausible range -5 % to 105 %"; "no value as read" for a flagged sample without one.
 pub fn implausible_hover(
     model: &Model,
     profile: &FormatProfile,

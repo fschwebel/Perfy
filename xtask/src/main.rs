@@ -110,7 +110,8 @@ commands:
              PNG rasters (--check only compares)
   help       show this message
   leakcheck  fail if a machine or user identifier, or a private term (listed outside the repository in
-             %LOCALAPPDATA%\\Perfy-dev\\private-terms.txt), appears in a tracked or staged file; leakcheck
+             %LOCALAPPDATA%\\Perfy-dev\\private-terms.txt), appears in a tracked or staged file, or in a changed or
+             new one not staged yet; leakcheck
              --artefacts <file or folder>...: the same check over build artefacts (SG6-10), a package also
              stream by stream and its cabinets expanded (work folder target/leakcheck); leakcheck --message
              <file>: the same check over a commit message

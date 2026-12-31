@@ -1483,7 +1483,7 @@ keyboard (egui's physical key), so they work on non-QWERTY layouts whose top row
   `no_axis_marks_a_step_finer_than_its_units_last_decimal`, `the_marks_of_a_volt_axis_over_one_millivolt_read_apart`,
   `a_two_unit_axis_marks_no_step_finer_than_its_units_last_decimal`,
   `a_step_is_written_exactly_with_a_whole_number_of_its_last_decimal`, `a_range_over_two_least_steps_labels_two_marks`,
-  `the_reach_is_the_multiples_around_the_values_unless_they_are_one_multiple`; `chart::tests`
+  `the_reach_is_the_multiples_around_the_values_and_a_step_either_side_of_one_multiple`; `chart::tests`
   `automatic_bounds_reach_two_marks_of_the_least_step`, `a_value_axis_labels_two_marks_that_read_apart_and_exactly`
   (each plot height of the three chart sizes),
   `a_chart_of_values_within_their_last_decimal_draws_them_between_two_marks_in_both_themes`,

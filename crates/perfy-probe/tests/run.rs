@@ -134,7 +134,7 @@ fn the_power_and_battery_results_are_read_without_battery_strings() {
     }
 }
 
-/// This desktop has no battery and no UPS, sleeps in S3 and has no Modern Standby (laptop.md section 3).
+/// This desktop has no battery and no UPS, sleeps in S3 and has no Modern Standby.
 #[test]
 fn hw_this_desktop_reports_no_battery_in_the_probe() {
     let dir = TestDir::new("probe-power-hw");

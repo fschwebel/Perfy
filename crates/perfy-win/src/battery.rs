@@ -43,7 +43,7 @@ use windows_sys::Win32::System::Power::{
     SYSTEM_POWER_CAPABILITIES, SystemBatteryState, SystemPowerCapabilities,
 };
 
-/// Size of `SYSTEM_BATTERY_STATE` (winnt.h; measured 32 bytes, laptop.md section 3).
+/// Size of `SYSTEM_BATTERY_STATE` (winnt.h; measured 32 bytes).
 pub const STATE_SIZE: usize = 32;
 /// Size of `SYSTEM_POWER_CAPABILITIES` (winnt.h; measured: a 75-byte buffer gives STATUS_BUFFER_TOO_SMALL).
 pub const CAPABILITIES_SIZE: usize = 76;
@@ -136,7 +136,7 @@ pub struct BatteryState {
     pub present: bool,
     pub charging: bool,
     pub discharging: bool,
-    /// `MaxCapacity` in mWh (which capacity it holds is unverified, laptop.md R3).
+    /// `MaxCapacity` in mWh (which capacity it holds is unverified).
     pub max_capacity: u32,
     /// `RemainingCapacity`: no documented unit, mWh assumed (N4-W2C-05; a battery in relative units would give
     /// relative numbers here, *unverified*).
@@ -567,7 +567,7 @@ mod tests {
         b
     }
 
-    /// The `SYSTEM_POWER_CAPABILITIES` this desktop returned on 2026-10-31 (laptop.md section 3): power and sleep
+    /// The `SYSTEM_POWER_CAPABILITIES` this desktop returned on 2026-10-31: power and sleep
     /// buttons, S3, S4, S5, a hibernation file; no lid, no UPS, no Modern Standby, no system battery.
     fn desktop_capabilities() -> Vec<u8> {
         let mut b = vec![0u8; CAPABILITIES_SIZE];
@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn the_desktop_battery_state_has_ac_power_and_no_battery() {
-        // Measured on this desktop (laptop.md section 3): AcOnLine 1, everything else 0.
+        // Measured on this desktop: AcOnLine 1, everything else 0.
         let s = parse_battery_state(&state([1, 0, 0, 0], 0, 0, 0, 0)).unwrap();
         assert!(s.ac_on_line && !s.present && !s.charging && !s.discharging);
         assert_eq!(s.remaining_mwh(), None, "0 is not a reading");

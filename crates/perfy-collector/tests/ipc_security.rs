@@ -203,7 +203,8 @@ fn os_a_squatter_before_start_stops_the_host() {
 }
 
 /// ipc.md §3 rule 4: a squatter that takes every remaining instance slot of the name makes the next instance
-/// creation fail; the running host logs the squatter's PID and exits with an error. The host creates the next instance
+/// creation fail; the running host exits with an error. Its log cannot give the squatter's PID ("PID unknown"): it
+/// gives the squatter's owner. The host creates the next instance
 /// once a client that is still there has landed on its own, among those of the squatter, so each client stays and new
 /// ones come until the host exits (at most [`common::LOAD_WAIT`]). Item 601 (BC-87): clients that left at once could be
 /// gone before a loaded PC had run the host's thread, which then listens on the same instance again.
