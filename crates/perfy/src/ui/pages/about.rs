@@ -420,4 +420,21 @@ mod tests {
         assert_eq!(data_folder(None), "None (recorded trace)");
         assert!(data_folder(Some(&Endpoint::service())).starts_with(SERVICE_DATA_DIR));
     }
+
+    /// Item 707 (BC-3985): the setup's three texts that send a standard user to Change components name the page that
+    /// draws the button. They said Settings after DEC-212 had moved it to About.
+    #[test]
+    fn the_setups_texts_name_the_page_of_change_components() {
+        let wxs = include_str!("../../../../../installer/perfy.wxs");
+        let way = format!(
+            "go to {} and click {CHANGE_COMPONENTS}",
+            crate::ui::app::Page::About.title()
+        );
+        let texts: Vec<&str> = wxs
+            .lines()
+            .filter(|l| l.contains(&format!("click {CHANGE_COMPONENTS}")))
+            .collect();
+        let wrong: Vec<&&str> = texts.iter().filter(|l| !l.contains(&way)).collect();
+        assert_eq!((texts.len(), wrong), (3, Vec::new()));
+    }
 }

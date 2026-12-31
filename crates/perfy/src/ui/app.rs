@@ -1939,7 +1939,7 @@ impl App {
             .map(|e| format!("Task Manager did not open: {e}"));
     }
 
-    /// The click on Settings' Change components (211c, DEC-194): opens Perfy's setup elevated, through Windows'
+    /// The click on About's Change components (211c, DEC-194): opens Perfy's setup elevated, through Windows'
     /// administrator approval; what happened is said under the button.
     pub fn change_components(&mut self) {
         if self.components_pending {

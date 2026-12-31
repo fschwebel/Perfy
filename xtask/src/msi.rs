@@ -864,7 +864,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         ),
         None => println!(
             "msi: {RMSDK_ENV} is not set: perfy-broker is built WITHOUT feature rmsdk, so this package reads no AMD \
-             CPU sensors through the Ryzen Master Monitoring SDK (Sensors & coverage reports the source as built \
+             CPU sensors through the Ryzen Master Monitoring SDK (About's Sources table reports the source as built \
              without it; the lint record says broker_features: none). Set {RMSDK_ENV} to the SDK folder that holds \
              include\\IPlatform.h for a package with them."
         ),

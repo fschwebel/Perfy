@@ -91,7 +91,7 @@ pub const PURGE_WITHOUT_ROLLBACK_MESSAGE: &str = "Perfy's recorded data cannot b
 
 /// The message of the error action that refuses a standard user's component change, removal or data deletion
 /// (211c; the removal named since R475-F9).
-pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval.";
+pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval.";
 
 /// A custom action as authored: name, type, source, target.
 pub struct Action {

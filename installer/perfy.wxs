@@ -318,8 +318,8 @@
       concerned (UPGRADINGPRODUCTCODE).
     -->
     <!-- 214c (the review of 214b, H1): see PerfyRefuseStandardUserUpgradeChange in the execute sequence. -->
-    <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
-    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to Settings and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval." />
     <CustomAction Id="PerfyRefuseUnreconfiguredChange" Error="Perfy's components change only through Modify for Perfy in Settings &gt; Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair." />
     <!--
       486 (R475-F2 a, decided 2026-12-06): Windows Installer runs no commit custom action while rollback is
@@ -508,7 +508,7 @@
              (the package refuses that user's removal as well, MSI-T25). -->
         <Control Id="IntroUser" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
                  ShowCondition="NOT AdminUser" HideCondition="AdminUser"
-                 Text="Changing components, removing Perfy and deleting the data need administrator approval: open Perfy, go to Settings and click Change components." />
+                 Text="Changing components, removing Perfy and deleting the data need administrator approval: open Perfy, go to About and click Change components." />
         <Control Id="FrameTiming" Type="CheckBox" X="15" Y="68" Width="340" Height="14" Property="PERFY_UI_CHANGE_FRAMETIMING" CheckBoxValue="1"
                  DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
                  Text="&amp;Frame timing: frames per second in games, with PresentMon (included)" />

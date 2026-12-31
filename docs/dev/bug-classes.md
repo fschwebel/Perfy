@@ -26530,3 +26530,19 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Regression test**: none (a rule for the change's review); the tests named here are checked against the code when the
   documents are.
 - **Instances**: item 706, 2026-12-31, fixed: the 11 tests are back in perfy-store `writer_thread_tests.rs`.
+
+### BC-3985 A text that sends the reader to a page that no longer has the control
+
+- **Class**: a control moves to another page, and a text outside the window (the installer, a build message, a lesson)
+  still names the page it left. The reader follows the step and does not find the button.
+- **Seen in**: the check of the documents against the code, 2026-12-31: item 277 moved Change components to About, and
+  three texts of the installer still said "go to Settings and click Change components".
+- **Search**: the page names of `ui::Page` in every text outside `crates/perfy/src/ui`
+  (`rg -n "go to |Settings|Sensors & coverage" installer crates/perfy-broker crates/perfy-collector xtask`), each
+  compared with the page that draws the control.
+- **Prevention**: a test takes the name of the page from the window's code and looks for it in the text.
+- **Regression test**: default tier, perfy
+  `ui::pages::about::tests::the_setups_texts_name_the_page_of_change_components`; the texts themselves are pinned by the
+  package's lint (`msi_lint::rules`).
+- **Instances**: item 707, 2026-12-31, fixed: the setup's maintenance page, both refusals of a standard user, and the
+  build message of `cargo xtask msi` that named the removed page Sensors & coverage.
