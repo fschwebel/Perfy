@@ -290,7 +290,8 @@ fn open_as(token: &Token, name: &str, access: u32) -> perfy_win::Result<Pipe> {
 }
 
 /// SG3b-01, ipc.md §10: the production DACL entries (full control for SYSTEM, the client mask for the
-/// collector's service SID): this user, which is neither, is refused; with the client entry for this user,
+/// collector's service SID): this user, which is neither, is refused, to read only as well, so the pipe needs no
+/// label against the user's low-integrity programs (item 726); with the client entry for this user,
 /// the client mask is granted but GENERIC_WRITE and a new instance are not; a token with this user's SID
 /// deny-only is refused by the console host's descriptor too.
 #[test]
@@ -306,10 +307,13 @@ fn os_the_broker_dacl_admits_only_its_client_sid() {
     let name = test_name();
     let mut sd = SecurityDescriptor::from_sddl(&production).unwrap();
     let _server = Pipe::create_server(&name, Some(&mut sd), &options).unwrap();
-    let e = Pipe::open_client(&name, Duration::from_secs(1))
-        .err()
-        .unwrap();
-    assert!(e.is_access_denied(), "{e}");
+    for access in [CLIENT_ACCESS, 0x8000_0000, 0] {
+        let path = format!("{LOCAL_PREFIX}{name}");
+        let e = Pipe::open_path(&path, access, Duration::from_secs(1))
+            .err()
+            .unwrap();
+        assert!(e.is_access_denied(), "access {access:#x}: {e}");
+    }
 
     let as_client =
         pipe_sddl(SYSTEM_SID, &me).replacen(&format!("O:{SYSTEM_SID}"), &format!("O:{me}"), 1);

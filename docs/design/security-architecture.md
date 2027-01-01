@@ -99,7 +99,8 @@ risks), [../security/gate-checklists.md](../security/gate-checklists.md),
 - Pipes ([ipc.md](ipc.md) §3-§8): named pipes only, remote clients rejected; clients get exactly `0x0012008B`
   (FILE_GENERIC_READ | FILE_WRITE_DATA), never FILE_APPEND_DATA (= FILE_CREATE_PIPE_INSTANCE); UI and agent pipes allow
   SYSTEM, Administrators and the reader SIDs only (no INTERACTIVE ACE; Administrators is deny-only in the user's
-  filtered token); the broker pipe allows SYSTEM and `NT SERVICE\Perfy` only; servers keep a
+  filtered token) and carry a medium label that stops low-integrity programs of the reader (no read up, no write up);
+  the broker pipe allows SYSTEM and `NT SERVICE\Perfy` only; servers keep a
   listening instance at all times and take client identity only from a checked identification-level impersonation;
   every client uses SQOS identification and checks the pipe owner and, in production, the service PID before sending
   a byte; requests are read-only except `Annotate` / `Mark` and, since protocol 7, `SetRetention` and `SetRecording`

@@ -214,7 +214,7 @@ needed while the major version is part of the pipe name.
 
 ### B1-F07 The low-integrity DACL test checks only the client mask; a read-only open is not tested (Minor)
 
-- Status: open
+- Status: fixed 2027-01-01 (item 726): the read-only open was allowed; the recommended label and both tests are in
 - Location: crates/perfy-ipc/tests/dacl.rs:98-109; crates/perfy-collector/tests/ipc_security.rs:313-330.
 - Finding: T3 opens with `GENERIC_READ | FILE_WRITE_DATA`; the write bit is what the default medium label's
   no-write-up policy denies. A low-integrity process of the reader opening with `GENERIC_READ` only is expected to pass

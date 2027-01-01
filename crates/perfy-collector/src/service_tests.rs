@@ -495,7 +495,7 @@ fn the_production_pipe_is_refused_to_any_other_account() {
         .expect("as the service");
     assert_eq!(name, "Perfy.Ui.v1");
     assert!(
-        sddl.ends_with("(A;;0x0012008B;;;S-1-5-21-1-2-3-1001)"),
+        sddl.ends_with("(A;;0x0012008B;;;S-1-5-21-1-2-3-1001)S:(ML;;NRNW;;;S-1-16-8192)"),
         "{sddl}"
     );
     assert!(

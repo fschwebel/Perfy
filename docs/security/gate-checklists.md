@@ -278,9 +278,10 @@ IPC and pipes:
   `ImpersonateNamedPipeClient` + `OpenThreadToken` + `RevertToSelf` at identification level and
   `GetNamedPipeClientSessionId`. *Verify:* code review; tests. *Source:* ADV-02, LP-2.
 - [ ] **SG2-04** UI and agent pipes use exactly
-  `O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)` with
-  no INTERACTIVE ACE; restricted-token tests show: a non-reader is denied; the reader with the explicit mask is
-  allowed; `GENERIC_WRITE` is denied; `CreateNamedPipe` on the same name is denied; low integrity is denied.
+  `O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)S:(ML;;NRNW;;;ME)`
+  with no INTERACTIVE ACE; restricted-token tests show: a non-reader is denied; the reader with the explicit mask is
+  allowed; `GENERIC_WRITE` is denied; `CreateNamedPipe` on the same name is denied; low integrity is denied, also to an
+  open that only reads (the label, SG2-F11).
   *Verify:* V3 M3 DACL tests. *Source:* ADV-03, V3.
 - [ ] **SG2-05** Requests are read-only except `Annotate` and `Mark` (at most 120 characters, at most 10 per minute
   and 1000 per UTC day per SID, caller SID stored) and `SetRetention` and `SetRecording` (a configured reader only,

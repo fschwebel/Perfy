@@ -32,8 +32,8 @@ pub struct SecurityDescriptor {
 }
 
 impl SecurityDescriptor {
-    /// Converts SDDL text. Only the characters of Perfy's subset are accepted: `O:`, `D:P`, and ACEs
-    /// `(A;flags;rights;;;S-1-...)` with upper-case letters, digits, `x` (hexadecimal masks), `;`, `:`,
+    /// Converts SDDL text. Only the characters of Perfy's subset are accepted: `O:`, `D:P`, `S:`, and entries
+    /// `(A;flags;rights;;;S-1-...)` or `(ML;;NRNW;;;S-1-16-...)` with upper-case letters, digits, `x` (hexadecimal masks), `;`, `:`,
     /// `-`, `(` and `)`.
     pub fn from_sddl(sddl: &str) -> Result<SecurityDescriptor> {
         let allowed = |c: char| {

@@ -557,7 +557,7 @@ Specifications of the controls under test:
   - reader with the explicit mask `GENERIC_READ | FILE_WRITE_DATA` (server grants `0x0012008B`): allowed;
   - reader with `GENERIC_WRITE`: denied (`FILE_APPEND_DATA` equals `FILE_CREATE_PIPE_INSTANCE`);
   - `CreateNamedPipe` on the same name: denied, so the pipe cannot be squatted by adding an instance;
-  - low integrity: denied.
+  - low integrity: denied, to read and write, to read only and with no data access (the pipe's label, item 726).
 - **First instance**: a second server using `FILE_FLAG_FIRST_PIPE_INSTANCE` fails with `ERROR_ACCESS_DENIED` and a
   clear "pipe in use" message. **Remote clients** (`hw`): a connection through `\\127.0.0.1\pipe\<name>` is refused.
 - **Pipe squatting** (ADV-02, `crates/perfy-collector/tests/ipc_security.rs`), with squatters of the same user: every

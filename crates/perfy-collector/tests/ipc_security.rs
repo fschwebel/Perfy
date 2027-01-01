@@ -16,7 +16,7 @@ use perfy_ipc::client::{Client, ServerCheck, hello};
 use perfy_ipc::name::test_name;
 use perfy_ipc::sddl::console_host;
 use perfy_ipc::server::{DEFAULT_MAX_CONNECTIONS, max_instances};
-use perfy_win::pipe::{Pipe, ReadOutcome, ServerOptions};
+use perfy_win::pipe::{CLIENT_ACCESS, LOCAL_PREFIX, Pipe, ReadOutcome, ServerOptions};
 use perfy_win::sddl::SecurityDescriptor;
 use perfy_win::token::{INTERACTIVE, Token, process_user_sid};
 use perfy_wire::ui::{BuildId, ClientKind, ErrorCode, Hello, PROTO_VERSION, Reply, Request};
@@ -24,6 +24,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+const GENERIC_READ: u32 = 0x8000_0000;
 
 fn connect_with(host: &Host, h: Hello) -> ErrorCode {
     let e = Client::connect_with(&host.name, &host.check(), h, WAIT)
@@ -321,20 +323,24 @@ fn os_churn_keeps_the_name_against_a_looping_squatter() {
     host.client();
 }
 
-/// ipc.md §10 T1 and T3 against the running host: a non-reader (user and INTERACTIVE deny-only) and a
-/// low-integrity client are denied by the DACL; the user's own client is accepted.
+/// ipc.md §10 T1 and T3 against the running host: a non-reader (user and INTERACTIVE deny-only) is denied by the
+/// DACL and a low-integrity client by the mandatory label, whether it opens the pipe to read and write or only to
+/// read; the user's own client is accepted.
 #[test]
 fn os_restricted_and_low_integrity_clients_are_denied_by_the_host() {
     let host = Host::start("ipc-restricted");
     let low = Token::process()
         .and_then(|t| t.low_integrity())
         .expect("low token");
-    for token in [other_account(), low] {
+    for (who, token) in [("another account", other_account()), ("low integrity", low)] {
         let _as = token.impersonate().expect("impersonate");
-        let e = Pipe::open_client(&host.name, Duration::from_secs(2))
-            .err()
-            .expect("denied");
-        assert!(e.is_access_denied(), "{e}");
+        for (what, access) in [("read and write", CLIENT_ACCESS), ("read", GENERIC_READ)] {
+            let path = format!("{LOCAL_PREFIX}{}", host.name);
+            let Err(e) = Pipe::open_path(&path, access, Duration::from_secs(2)) else {
+                panic!("{who}: an open to {what} succeeded");
+            };
+            assert!(e.is_access_denied(), "{who}, {what}: {e}");
+        }
     }
     let c = Client::connect(
         &host.name,

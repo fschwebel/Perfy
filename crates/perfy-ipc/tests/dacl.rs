@@ -57,10 +57,10 @@ fn open(name: &str, access: u32) -> perfy_win::Result<Pipe> {
     )
 }
 
-/// Opens `name` while impersonating `token`.
-fn open_as(token: &Token, name: &str) -> perfy_win::Result<Pipe> {
+/// Opens `name` with `access` while impersonating `token`.
+fn open_as(token: &Token, name: &str, access: u32) -> perfy_win::Result<Pipe> {
     let _as = token.impersonate().expect("impersonate");
-    open(name, CLIENT_ACCESS)
+    open(name, access)
 }
 
 /// T1: a non-reader (user SID and INTERACTIVE deny-only) is denied, on the UI pipe and on a console-host
@@ -73,7 +73,9 @@ fn os_t1_a_non_reader_is_denied() {
         .expect("restricted token");
     for sddl in [ui_sddl(), console_host(&me).expect("sddl")] {
         let (name, _server) = serve(&sddl);
-        let e = open_as(&non_reader, &name).err().expect("denied");
+        let e = open_as(&non_reader, &name, CLIENT_ACCESS)
+            .err()
+            .expect("denied");
         assert!(e.is_access_denied(), "{sddl}: {e}");
         open(&name, CLIENT_ACCESS).expect("the reader itself is allowed");
     }
@@ -97,16 +99,27 @@ fn os_t2_a_reader_gets_the_client_mask_only() {
     assert!(e.is_access_denied(), "{e}");
 }
 
-/// T3: a low-integrity client is denied (no write-up through the default mandatory label).
+/// T3: a low-integrity program of the reader is denied whatever access it asks for: an open that only reads, or
+/// asks for no data access at all, would hold one of the connections. The reader at its normal level gets each of
+/// them, so the mandatory label alone makes the difference.
 #[test]
 fn os_t3_low_integrity_is_denied() {
     let low = Token::process()
         .and_then(|t| t.low_integrity())
         .expect("low token");
     for sddl in [ui_sddl(), console_host(&me()).expect("sddl")] {
-        let (name, _server) = serve(&sddl);
-        let e = open_as(&low, &name).err().expect("denied");
-        assert!(e.is_access_denied(), "{sddl}: {e}");
+        for (what, access) in [
+            ("read and write", CLIENT_ACCESS),
+            ("read only", GENERIC_READ),
+            ("attributes only", 0),
+        ] {
+            let (name, _server) = serve(&sddl);
+            let Err(e) = open_as(&low, &name, access) else {
+                panic!("{what}: a low-integrity open of {sddl} succeeded");
+            };
+            assert!(e.is_access_denied(), "{what}, {sddl}: {e}");
+            open(&name, access).unwrap_or_else(|e| panic!("{what}, the reader, {sddl}: {e}"));
+        }
     }
 }
 

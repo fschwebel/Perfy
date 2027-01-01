@@ -5,6 +5,10 @@
 //! control (so a server can add instances); clients get exactly `0x0012008B` (FILE_GENERIC_READ |
 //! FILE_WRITE_DATA), never GENERIC_WRITE or FILE_APPEND_DATA (= FILE_CREATE_PIPE_INSTANCE). No descriptor has
 //! an INTERACTIVE, NETWORK or Everyone entry.
+//!
+//! The pipes a user's programs may open (UI, agent, console host) also carry a mandatory label ([`LABEL`], SG2-F11):
+//! a low-integrity program has its user's SID, so the DACL admits it, and Windows' default label forbids it writing
+//! only. The broker pipe has none: its DACL names SYSTEM and the collector's service alone.
 
 use perfy_win::token::is_sid_text;
 
@@ -14,6 +18,10 @@ pub const CLIENT_MASK: u32 = perfy_model::accounts::PIPE_CLIENT_MASK;
 pub const SYSTEM: &str = perfy_model::accounts::SYSTEM_SID;
 /// `S-1-5-32-544`, BUILTIN\Administrators.
 pub const ADMINISTRATORS: &str = "S-1-5-32-544";
+/// The mandatory label of the UI, agent and console-host pipes: a process below medium integrity (`S-1-16-8192`) may
+/// neither read nor write, so it cannot open the pipe at all. It needs no privilege: the service and a console host
+/// run at medium integrity or above, and a process may label what it creates up to its own level.
+pub const LABEL: &str = "S:(ML;;NRNW;;;S-1-16-8192)";
 /// `NT SERVICE\Perfy`, the service SID of the collector (ipc.md §4).
 pub const PERFY_SERVICE: &str = perfy_model::accounts::COLLECTOR_SERVICE_SID;
 
@@ -62,14 +70,17 @@ fn client_ace(sid: &str) -> String {
     format!("(A;;0x{CLIENT_MASK:08X};;;{sid})")
 }
 
-/// Console host (ipc.md §5): owner and full control the current user, client rights for SYSTEM.
+/// Console host (ipc.md §5): owner and full control the current user, client rights for SYSTEM, [`LABEL`].
 pub fn console_host(current_user: &str) -> Result<String, SddlError> {
     let u = sid(current_user)?;
-    Ok(format!("O:{u}D:P(A;;FA;;;{u}){}", client_ace(SYSTEM)))
+    Ok(format!(
+        "O:{u}D:P(A;;FA;;;{u}){}{LABEL}",
+        client_ace(SYSTEM)
+    ))
 }
 
 /// UI and agent pipes (ipc.md §6.1, §7.1): owner and full control `owner` (the service SID in production),
-/// client rights for SYSTEM, Administrators and each reader.
+/// client rights for SYSTEM, Administrators and each reader, [`LABEL`].
 pub fn ui_pipe(owner: &str, readers: &[&str]) -> Result<String, SddlError> {
     let o = sid(owner)?;
     if readers.is_empty() {
@@ -83,6 +94,7 @@ pub fn ui_pipe(owner: &str, readers: &[&str]) -> Result<String, SddlError> {
     for r in readers {
         text.push_str(&client_ace(user(r)?));
     }
+    text.push_str(LABEL);
     Ok(text)
 }
 
@@ -106,7 +118,7 @@ mod tests {
             ui_pipe(PERFY_SERVICE, &[READER]).unwrap(),
             format!(
                 "O:{PERFY_SERVICE}D:P(A;;FA;;;{PERFY_SERVICE})(A;;0x0012008B;;;S-1-5-18)\
-                 (A;;0x0012008B;;;S-1-5-32-544)(A;;0x0012008B;;;{READER})"
+                 (A;;0x0012008B;;;S-1-5-32-544)(A;;0x0012008B;;;{READER})S:(ML;;NRNW;;;S-1-16-8192)"
             )
         );
         assert_eq!(
@@ -115,7 +127,9 @@ mod tests {
         );
         assert_eq!(
             console_host(READER).unwrap(),
-            format!("O:{READER}D:P(A;;FA;;;{READER})(A;;0x0012008B;;;S-1-5-18)")
+            format!(
+                "O:{READER}D:P(A;;FA;;;{READER})(A;;0x0012008B;;;S-1-5-18)S:(ML;;NRNW;;;S-1-16-8192)"
+            )
         );
     }
 
@@ -133,15 +147,23 @@ mod tests {
         }
     }
 
-    /// The OS parses every descriptor into the owner and protected DACL the design states.
+    /// The OS parses every descriptor into the owner, protected DACL and label (the SACL, `SE_SACL_PRESENT`) the
+    /// design states.
     #[test]
     fn os_descriptors_convert_with_the_client_mask() {
-        for (text, owner, aces) in [
-            (ui_pipe(PERFY_SERVICE, &[READER]).unwrap(), PERFY_SERVICE, 4),
-            (broker_pipe(), SYSTEM, 2),
-            (console_host(READER).unwrap(), READER, 2),
+        for (text, owner, aces, labelled) in [
+            (
+                ui_pipe(PERFY_SERVICE, &[READER]).unwrap(),
+                PERFY_SERVICE,
+                4,
+                true,
+            ),
+            (broker_pipe(), SYSTEM, 2, false),
+            (console_host(READER).unwrap(), READER, 2, true),
         ] {
             let sd = SecurityDescriptor::from_sddl(&text).unwrap();
+            let control = secdesc::control(sd.bytes()).unwrap();
+            assert_eq!(control & 0x0010 != 0, labelled, "{text}");
             let d = secdesc::parse(sd.bytes()).unwrap();
             assert_eq!(d.owner.as_deref(), Some(owner));
             let dacl = d.dacl.unwrap();

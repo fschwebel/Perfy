@@ -104,7 +104,13 @@ Rules for every Perfy pipe server:
    protected DACL (`D:P`). Clients get exactly `0x0012008B` (FILE_GENERIC_READ | FILE_WRITE_DATA). They never get
    GENERIC_WRITE or FILE_APPEND_DATA, which equals FILE_CREATE_PIPE_INSTANCE. The DACL builder grants full control to
    the token user of the creating process: the service SID or SYSTEM in production (descriptor unchanged), the current
-   user for a console host, so that a non-elevated server can create further instances.
+   user for a console host, so that a non-elevated server can create further instances. The UI, agent and
+   collector console-host pipes also carry the mandatory label `S:(ML;;NRNW;;;ME)` (item 726, SG2-F11): a program below
+   medium integrity has its user's SID, and Windows' default label stops it from writing only, so without this label it
+   could open the pipe to read and hold one of the connections of §6.5. Setting it needs no privilege, because the
+   server runs at medium integrity or above. Clients need nothing for it: the window, the agent and the command line run
+   at medium integrity or above, older versions included, and they read the owner only. The broker pipe has no label
+   (§8).
 2. **Instances**: the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`; every instance uses
    `PIPE_REJECT_REMOTE_CLIENTS`; no DACL contains a NETWORK ACE.
 3. **Listening-instance rule**: at least one listening instance exists at all times. The server creates the next
@@ -184,7 +190,8 @@ squatter holding SeImpersonatePrivilege (any service account) would obtain an im
 
 - Names: `perfy-dev-<pid>-<random>` or `perfy-test-<uuid>`, selected with `--pipe` or the environment variable
   `PERFY_PIPE`. Names starting with `Perfy.` are refused; the production names are used only by the installed services.
-- Owner: the current user. DACL: the current user and SYSTEM, no INTERACTIVE ACE.
+- Owner: the current user. DACL: the current user and SYSTEM, no INTERACTIVE ACE. Label: medium, no read up and no
+  write up (§3), which the current user may set on its own pipe.
 - Clients check the owner against the current user's SID; there is no service PID to compare.
 - Same codec and message sets as production. Used by every nextest end-to-end test
   ([architecture.md](architecture.md) §5).
@@ -194,8 +201,10 @@ squatter holding SeImpersonatePrivilege (any service account) would obtain an im
 ### 6.1 Security descriptor and readers
 
 ```
-O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)
+O:<Perfy SID>D:P(A;;FA;;;<Perfy SID>)(A;;0x0012008B;;;SY)(A;;0x0012008B;;;BA)(A;;0x0012008B;;;<reader SID>)S:(ML;;NRNW;;;ME)
 ```
+
+(The code writes every principal as a SID: `ME` is `S-1-16-8192`.)
 
 - One reader ACE per configured reader SID. Decision (DEC-18): the user's account only. The reader comes from the
   admin-only setting written by the MSI (`READER_SID`, [architecture.md](architecture.md) §7.3), which always sets
@@ -1121,7 +1130,10 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
 
 - Owner SYSTEM; DACL: SYSTEM and `NT SERVICE\Perfy` only. Following §3:
   `O:SYD:P(A;;FA;;;SY)(A;;0x0012008B;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)` (the same
-  descriptor as the string below, which spells SYSTEM as `S-1-5-18`).
+  descriptor as the string below, which spells SYSTEM as `S-1-5-18`). No mandatory label: no account that runs
+  low-integrity programs is in the DACL, so the DACL alone refuses them, to read as well
+  (`os_the_broker_dacl_admits_only_its_client_sid`). The broker's console host (development) names the developer's
+  account as the client and has no label either.
 - The broker parses only a fixed-size `Hello` and checks the client SID through a checked impersonation followed by
   `RevertToSelf`; anything else closes the connection.
 - Records: fixed-layout sample and status records, so SYSTEM code parses no variable-length data. The collector
@@ -1271,7 +1283,7 @@ true while the active console session (`WTSGetActiveConsoleSessionId`) has no re
   - T1: user SID and INTERACTIVE set deny-only: opening the UI pipe is denied.
   - T2: a stand-in reader opening with the explicit mask is allowed; GENERIC_WRITE is denied; `CreateNamedPipe` on the
     same name is denied; a non-reader is denied on the agent pipe.
-  - T3: low integrity: denied.
+  - T3: low integrity: denied, whether it asks to read and write, to read only or for no data access.
 - Squat-before-start: a standard user and a service account holding SeImpersonatePrivilege create the pipe names first;
   every client refuses, and nothing above identification level is obtained.
 - Churn: 1000 connects while another user loops `CreateNamedPipe`; the squatter never wins the name.
