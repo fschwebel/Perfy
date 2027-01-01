@@ -846,8 +846,8 @@ needs the Ryzen Master SDK (M4b) or PawnIO (M9).
     GPUVoltage (mV), GPUIntakeTemperature (°C);
   - `IADLXGPUMetrics1` (ADLX ≥ 1.3): GPUMemoryTemperature; `IADLXGPUMetrics2` (≥ 1.4): GPUSharedMemory (MB);
     `IADLXGPUMetrics3` (≥ 1.5): GPUFanDuty (%).
-  The Metrics1/2/3 and Support1/2/3 vtables are hand-added; deriving them from the AMD-licensed headers is a licence
-  grey zone to settle before any publication.
+  `amd-adlx` does not declare the Metrics1/2/3 and Support1/2/3 vtables: `perfy-gpu-amd/src/ext.rs` does, with the
+  names, the order and the C signatures of their methods, and nothing else of AMD's headers (kept: DEC-263).
 - Mode: current sample (`GetCurrentGPUMetrics`, below). ADLX's history mode (`StartPerformanceMetricsTracking`,
   reference-counted, and `GetGPUMetricsHistory`) is not used, because it changes a driver state.
 - Every metric is checked with its `IsSupported*` call; the supported metrics are logged per GPU at each open. RDNA 4

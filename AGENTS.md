@@ -238,7 +238,8 @@ Policy details: `docs/security/dependencies.md`. Summary:
   `perfy-gpu-amd`, `perfy-gpu-nvidia` (agent only, DEC-123) and `perfy-broker`.
 - `amd-adlx` is a git dependency pinned to a full commit SHA; its `AdlxHelper` is never referenced.
 - Licence-clean repository: no AMD SDK headers, AMD DLLs or header-derived bindings (except the MIT-licensed
-  `amd-adlx` and ADL headers), no stray binaries (`cargo xtask licence`).
+  `amd-adlx` and ADL headers, and the six ADLX interface tables of DEC-263), no stray binaries
+  (`cargo xtask licence`).
 
 ## 8. Confidentiality and privacy
 

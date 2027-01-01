@@ -4,8 +4,8 @@
 //! Each one extends the previous interface by appending methods, so its vtable is the `amd-adlx` vtable of
 //! the base interface followed by the added slots. Only the method order and C signatures are written
 //! here (no header text); they were checked against the ADLX SDK headers of the pinned `amd-adlx` commit
-//! during the M4a.0 audit. Deriving vtables from the AMD-licensed headers is the licence grey zone the
-//! sensors design records; it is settled before any publication.
+//! during the M4a.0 audit. They are kept as facts about an interface that a program needs to call it, not as a
+//! copy of AMD's files (DEC-263, which also says when they are removed).
 //!
 //! An extended vtable is used only for an object that `QueryInterface` returned for that exact interface
 //! name, never by assuming that a base object carries the longer vtable.
