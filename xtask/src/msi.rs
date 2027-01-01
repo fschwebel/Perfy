@@ -895,7 +895,11 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         used.msvc, used.sdk
     );
     let wix = tools::verified_wix()?;
-    println!("msi: WiX {} verified", wix.version()?);
+    println!(
+        "msi: WiX {} verified, runs on .NET {}",
+        wix.version()?,
+        wix.runtime
+    );
     let presentmon = crate::presentmon::verified_presentmon()?;
     println!(
         "msi: PresentMon {} verified (SHA-256 {}, signer {})",

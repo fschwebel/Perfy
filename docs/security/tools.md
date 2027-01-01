@@ -4,7 +4,7 @@ Versions, sources and verification of the tools used to build, test and vet Perf
 developer, never elevated. Update this file whenever a tool is installed or upgraded, and re-verify it at
 every security gate.
 
-Status: recorded 2026-10-03 (M0.5); WiX Toolset 7.0.0 added 2026-10-04 (M3b.10, DEC-83), 7.0.1 since 2026-11-19 (item 356); PresentMon 2.5.1 (bundled
+Status: recorded 2026-10-03 (M0.5); WiX Toolset 7.0.0 added 2026-10-04 (M3b.10, DEC-83), 7.0.1 since 2026-11-19 (item 356), run on .NET 10 since 2027-01-01 (item 712); PresentMon 2.5.1 (bundled
 executable, not a tool) added 2026-10-04 (M8.1, DEC-95), 2.6.0 since 2026-11-19 (item 357); PawnIO modules 0.2.11 (pinned vendor modules, not a tool)
 added 2026-10-05 (M9.1); Node.js 24.16.0 and playwright-core 1.63.0 (assisted Gigabyte session, a developer-only
 facts tool) added 2026-10-06 (DEC-113); cargo-mutants 27.1.0 and cargo-llvm-cov 0.9.1 with the rustup component
@@ -78,15 +78,28 @@ does not change what `cargo xtask msi` runs; the update keeps the pinned tool cu
   equal the committed list exactly (no missing, changed or additional file, no reparse point), `dotnet.exe` is the
   absolute `C:\Program Files\dotnet\dotnet.exe`, none of the .NET hook variables (`DOTNET_STARTUP_HOOKS`,
   `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`, `DOTNET_ROOT*`, `DOTNET_HOST_PATH`, `DOTNET_ROLL_FORWARD`,
-  `CORECLR_*` and `COR_*` profiler variables) is set, and `wix --version` reports `7.0.1+642f1a0`. WiX runs with a
-  cleared environment (System32 only on PATH, a private TEMP, `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`)
+  `CORECLR_*` and `COR_*` profiler variables) is set, no `wix.runtimeconfig.dev.json` lies next to
+  `installer/wix.runtimeconfig.json` (the host would read it), .NET 10 is installed (next point), and `wix --version`
+  reports `7.0.1+642f1a0`. WiX runs with a cleared environment (System32 only on PATH, a private TEMP, `DOTNET_CLI_TELEMETRY_OPTOUT=1`, `DOTNET_NOLOGO=1`)
   and `-acceptEula wix7` on every call; `wix eula accept` is never run, so nothing is written to the profile.
 - Re-acquisition: `cargo xtask tools wix-fetch` (refuses if the folder exists) repeats the download, the package
   SHA-256, the signature check with both fingerprints, the extraction and the per-file check.
-- Runtime: the tool targets net8.0 with RollForward=Major, so it runs on Microsoft.NETCore.App 8.0 while that is
-  installed and on the next installed major version once it is removed;
-  `DOTNET_ROLL_FORWARD` is never passed. .NET 8 support ended 2026-11-10. The decision for the time after that date is
-  .NET 10 with roll-forward (architecture.md §8.1); .NET 10 is installed, and removing the 8.0 runtime remains.
+- Runtime: .NET 10 since 2027-01-01 (item 712, DEC-88 item 8; supported until 2028-11-14), 10.0.16 on the
+  development PC. The package targets net8.0 with RollForward=Major, so the host chooses .NET 8 while it is installed
+  (8.0.34 until this change; its support ended on 2026-11-10). `xtask/src/tools.rs` therefore starts
+  `dotnet.exe exec --runtimeconfig <repository>\installer\wix.runtimeconfig.json <wix.dll>`: framework
+  Microsoft.NETCore.App 10.0.0 with rollForward LatestMinor (the newest installed 10.x, never another major version)
+  and the two `configProperties` of the package's own file. `tools wix-verify` and `cargo xtask msi` ask the host for
+  its runtimes (`dotnet --list-runtimes`, the same cleared environment), print the version WiX will run on, and refuse
+  to start WiX when no 10.x is installed in `C:\Program Files\dotnet\shared\Microsoft.NETCore.App`; the error says
+  what to install. `DOTNET_ROLL_FORWARD` is never passed, and the .NET 8 runtime can stay installed for other programs.
+  `--roll-forward LatestMajor` was not used: it takes the newest major version (11.0.1 here), not .NET 10.
+- Checked on 2027-01-01 (item 712): one build of the payload, packaged twice with the same version and arguments, once
+  started as before and once with the new configuration. The host trace (`COREHOST_TRACE`) shows 8.0.34 for the first
+  and 10.0.16 for the second, in `wix build` and in `wix msi validate`. The 38 tables and every stream are equal (the
+  cabinet and the custom-action DLL byte for byte), except the ProductCode, the package code and the two times of the
+  summary information, which every build makes new. Both pass the ICE validation with the same accepted warnings
+  (ICE61, ICE69, ICE86) and `perfy-msi-lint` with the same golden tables and payload hashes.
 - Before 7.0.1: 7.0.0 from 2026-10-04 (M3b.10) to 2026-11-19, package SHA-256
   `7f992e57c356dcbda2ea961bf3b348e1bd7d31d96795be4ac391e04cf140536d`, `wix --version` `7.0.0+b8977d6`, author
   certificate `D95336DD2022934D80E3F3A4F938DD66EC7076BBBA680F76C11F2B54B346D61D`; its manifest

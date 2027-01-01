@@ -1353,8 +1353,7 @@ Not built:
   fails the transaction after `PublishProduct`; the lint refuses it by its markers `PERFY_TEST_VARIANT` and
   `PerfyTestInjectedFailure`, and no lint record is written, so `cargo xtask stage` refuses it; SG2-42, C1-F01);
 - reproducible PE builds (`/Brepro`): payload hashes change with every build, so the audit compares the package with
-  the build it came from;
-- the move of WiX to .NET 10 with roll-forward (§8.1).
+  the build it came from.
 
 SG2 review list (M3b-MSI, 2026-10-04): the 11 exports of that date and `crates/perfy-broker/src/setup/` (data, plan,
 tree, jobs, system, lib); `build.rs` (static C runtime link arguments); the privileged tables in
@@ -1603,7 +1602,8 @@ what Perfy does are today's. Items not marked "verified locally" were taken from
   (`cargo xtask tools wix-verify` runs that check alone). Weaker alternative: a local tool manifest with a
   repository `nuget.config` (cleared sources, nuget.org only, `signatureValidationMode=require`, trustedSigners with
   owner `wixtoolset`, dedicated globalPackagesFolder) plus the same hash checks.
-- **Invocation**: `C:\Program Files\dotnet\dotnet.exe <tool>\pkg\tools\net8.0\any\wix.dll build -arch x64
+- **Invocation**: `C:\Program Files\dotnet\dotnet.exe exec --runtimeconfig <repository>\installer\wix.runtimeconfig.json
+  <tool>\pkg\tools\net8.0\any\wix.dll build -arch x64
   -d Version=<x.y.z> -bindpath bin=<folder> -bindpath icon=<folder> -intermediatefolder target\msi\obj
   -pdbtype none -o target\msi\perfy-<version>-x64.msi installer\perfy.wxs -acceptEula wix7`
   with no `-ext`, then `wix.dll msi validate` with the same EULA option. Absolute paths only, no PATH lookup, no
@@ -1616,9 +1616,11 @@ what Perfy does are today's. Items not marked "verified locally" were taken from
   in the Windows SDK x86 bin folder but not installed; no `.cub` file on disk; verified locally). `wix msi validate`
   runs the ICEs through the Windows Installer service and fails (WIX0216 / WIX0217) in non-interactive, non-elevated
   sessions. It works in the interactive non-elevated session under Administrator protection (§7.10).
-- **.NET runtime**: the tool targets net8.0 with RollForward=Major and runs on the installed runtime 8.0.34
-  (2026-11-19). .NET 8 support ended on 2026-11-10; .NET 10 is LTS until 2028-11-14. Moving WiX to .NET 10 (an admin
-  step to update it, then the roll-forward) is open ([../security/tools.md](../security/tools.md)).
+- **.NET runtime**: .NET 10 since 2027-01-01 (DEC-88 item 8, item 712), LTS until 2028-11-14. The tool targets net8.0
+  with RollForward=Major, which chooses .NET 8 while it is installed (its support ended on 2026-11-10), so the xtask
+  passes `installer/wix.runtimeconfig.json` (Microsoft.NETCore.App 10.0.0, rollForward LatestMinor). It prints the
+  runtime WiX runs on and refuses to start WiX without .NET 10. The package built on .NET 10 equals the one built on
+  .NET 8 but for its two new GUIDs and its times ([../security/tools.md](../security/tools.md)).
 - **Settings that need a custom action with any tool**:
   - Failure actions 5 s / 30 s / 60 s: Microsoft documents MsiServiceConfigFailureActions as "not working as expected"
     and recommends a custom action; WiX v7 still emits warning WIX1149 for this table family; WiX's

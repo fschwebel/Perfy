@@ -457,10 +457,12 @@ Build tool and wrapper:
   persistent `wix eula accept` file) is in [../decisions.md](../decisions.md). *Verify:* `xtask tools wix-verify`
   output; documents. *Source:* MSI tooling.
 - [ ] **SG2-38** **(DD3)** WiX: `wix build` runs without `-ext`; no WixUI, Burn, DTF or managed custom action; WiX is
-  launched as `C:\Program Files\dotnet\dotnet.exe <tool>\tools\net8.0\any\wix.dll` (absolute paths, no PATH lookup, no
+  launched as `C:\Program Files\dotnet\dotnet.exe exec --runtimeconfig <file> <tool>\tools\net8.0\any\wix.dll` (absolute paths, no PATH lookup, no
   `dotnet tool run`) with `DOTNET_CLI_TELEMETRY_OPTOUT=1` and `DOTNET_NOLOGO=1`, never elevated; the .NET runtime that
-  runs it is in support and patched (.NET 10; .NET 8 support ended on 2026-11-10, DEC-88 item 8;
-  [tools.md](tools.md) records the runtime in use); `wix msi validate` reports zero errors and only allow-listed,
+  runs it is in support and patched (.NET 10, DEC-88 item 8): met since 2027-01-01 (item 712), `exec --runtimeconfig
+  installer\wix.runtimeconfig.json` makes the host choose the newest installed 10.x (10.0.16 in its trace), and
+  `tools wix-verify` and `cargo xtask msi` print it and refuse to run WiX without .NET 10; the comparison with the .NET 8
+  build is in [tools.md](tools.md), "WiX Toolset 7.0.1"; `wix msi validate` reports zero errors and only allow-listed,
   reasoned warnings (`ALLOWED_ICE_WARNINGS` and `SUPPRESSED_ICES` of `xtask/src/msi.rs`). The golden table diff is
   reviewed line by line. *Verify:* `cargo xtask msi` output; golden diff in the report. *Source:* MSI tooling,
   MSI-C14.

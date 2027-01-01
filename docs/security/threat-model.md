@@ -827,8 +827,8 @@ confirmation is still needed, the item says so; this model records no decision t
 8. `perfy-collector --install/--uninstall`: not implemented; the MSI is the only installation path. Adding it later
    is privileged code under the major-change trigger (architecture.md §9 item 7).
 9. WiX: the OSMF EULA v1.1 was accepted by choosing DD3 option A (DEC-83, `-acceptEula wix7` per call). The tool
-   targets .NET 8 and runs on the installed runtime 8.0.34, whose support ended on 2026-11-10; the move to .NET 10
-   was decided (DEC-88 item 8) and is still open ([tools.md](tools.md)); checked at SG6 (G-07).
+   targets .NET 8 and runs on .NET 10 since 2027-01-01 (DEC-88 item 8, item 712); the build refuses to start it
+   without .NET 10 ([tools.md](tools.md)).
 10. Purge property: `PERFY_PURGE`, secure since item 211 so that the maintenance page can pass it, and refused for a
     user who is not an administrator (TM-43); the purge runs only as the commit action of a real uninstall.
 

@@ -621,6 +621,8 @@ The WiX step (`xtask/src/tools.rs`) has a check of its own: it refuses to run wh
 `DOTNET_HOOK_VARIABLES` is set (`DOTNET_STARTUP_HOOKS`, `DOTNET_ADDITIONAL_DEPS`, `DOTNET_SHARED_STORE`, `DOTNET_ROOT`
 and its `_X64` and `(x86)` forms, `DOTNET_HOST_PATH`, `DOTNET_ROLL_FORWARD`, and the `CORECLR_*` and `COR_*` profiler
 variables), clears the environment of the WiX process, and sets `DOTNET_CLI_TELEMETRY_OPTOUT=1` and `DOTNET_NOLOGO=1`.
+It also refuses to run without .NET 10 or with a `wix.runtimeconfig.dev.json` next to `installer/wix.runtimeconfig.json`
+([tools.md](tools.md), "WiX Toolset 7.0.1").
 
 Allowed build input: `PERFY_RMSDK_DIR` (broker shim with feature `rmsdk`; development build input only, never read at
 runtime). `AMDRMSDKPATH` is never read.
@@ -653,7 +655,7 @@ DD3 (M3b) chose WiX as the MSI build tool (DEC-83). Facts from the MSI tooling r
 | Signatures | nuget.org repository signature, certificate SHA-256 `1F4B311D9ACC115C8DC8018B5A49E00FCE6DA8E2855F9F014CA6F34570BC482D` (valid until 2027-05-18); author signature `CN=FireGiant`, certificate SHA-256 `3B1DB2FB5F2AA8D88962B1ADDBEFE9A740A571C3353B6F195F66B98ADBB603E2` (valid until 2027-10-09) |
 | Pinning | NuGet cannot hash-pin a tool package: pin by version, package SHA-512, signatures and a SHA-256 list of every extracted file, in a dedicated folder |
 | Licence | source MS-RL; binaries under the OSMF EULA v1.1, which every command requires accepting (`-acceptEula wix7`, error WIX7015 otherwise); accepting is a project decision; no fee for use outside revenue-generating activity |
-| Launch | `C:\Program Files\dotnet\dotnet.exe <tool folder>\tools\net8.0\any\wix.dll`, absolute paths, no PATH lookup, no `dotnet tool run` |
+| Launch | `C:\Program Files\dotnet\dotnet.exe exec --runtimeconfig <repository>\installer\wix.runtimeconfig.json <tool folder>\tools\net8.0\any\wix.dll`, on .NET 10 (item 712), absolute paths, no PATH lookup, no `dotnet tool run` |
 
 The alternative was own MSI authoring through `msi.dll` (`windows-sys` feature
 `Win32_System_ApplicationInstallationAndServicing`), which adds no crate and no tool (estimated 1-2 weeks of work).
