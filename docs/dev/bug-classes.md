@@ -13298,7 +13298,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   sent) and looks up each one's facts in the current inventory only. A device that is no longer connected, such as a
   USB stick plugged in last week, has no facts there, so a filter keyed on a fact (removable bus, device class)
   cannot exclude it and it falls into the "unknown" path, where it is named.
-- **Seen in**: live check of 0.2.5 (2026-11-15): D11 listed USB sticks and a virtual disk
+- **Seen in**: live check of 0.2.5 (2026-11-15): D11 listed six USB sticks and a virtual disk
   as "Whether ... is an SSD or a hard disk is not known: it is not judged", although item 250 had left removable and
   virtual disks out: their `disk.<i>.bus` was not in the current inventory.
 - **Search**: the telemetry-to-inventory lookups by model or entity (`rg -n "format!\(\"disk.\{i\}" crates/perfy-analyze/src
@@ -26715,3 +26715,15 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   Sandbox before the change is integrated.
 - **Regression test**: the lint's condition for InstallExecute (`msi_lint/rules.rs`); the Sandbox case `T10-baseline`.
 - **Instances**: 2027-01-01 (732), fixed.
+
+### BC-4005 A fact about the owner's PC written down as a fact about Perfy
+
+- **Class**: a record names what is installed or set on the PC where the work is done (a version and its date, a driver,
+  a group membership, a security setting) where the statement about Perfy does not need it, and the record is published.
+- **Seen in**: item 737, 2027-01-01: every release since October 2026 had a commit and a text in PROGRESS.md row 92 about
+  its installation; section 11 of the threat model listed the security settings and drivers of that PC.
+- **Search**: `rg -n "installed" docs` with a version, a date or the development PC beside it; the machine facts of the
+  security documents; the release procedure.
+- **Prevention**: the rule of AGENTS.md section 8; the leak check refuses the usual forms in files and messages.
+- **Regression test**: xtask `installs::tests`.
+- **Instances**: 2027-01-01 (737), fixed in the current files.

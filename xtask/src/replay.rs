@@ -543,6 +543,7 @@ fn problems(what: Check<'_>, ids: &[Identifier]) -> Vec<String> {
                 out.push(format!("the message contains: {}", found.join(", ")));
             }
             out.extend(crate::conversation::problem("the message", message));
+            out.extend(crate::installs::problem("the message", message));
             out
         }
         Check::Changed(files) => {

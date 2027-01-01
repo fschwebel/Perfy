@@ -154,7 +154,9 @@ The command needs a clean working tree, like section 3, and never pushes or cont
 
 ## Releasing a package
 
-A release is two commits around a staged upgrade (PROGRESS row 92), then its publication on GitHub and a third commit:
+A release is two commits around the package (PROGRESS row 92), then its publication on GitHub and a third commit. What
+is installed on a PC, and what a check of that installation shows, is reported outside the repository
+(AGENTS.md section 8):
 
 1. "Facts": `cargo xtask facts --dates` lists every fact built into Perfy that stops counting on a day (the newest
    BIOS releases, the processor line-up, the accepted versions of the graphics drivers' libraries), with what Perfy
@@ -178,7 +180,8 @@ A release is two commits around a staged upgrade (PROGRESS row 92), then its pub
 4. `cargo xtask stage msi-upgrade-pawnio --payload target/msi/perfy-0.<m>.<n>-x64.msi=<sha256>` prints the bootstrap
    the user pastes into an elevated `pwsh -NoProfile`; the result is
    `C:\ProgramData\PerfyAdmin-<UTC>-<hex>\results\msi-upgrade-pawnio-*.result.json` (exitCode, steps).
-5. "Register": `docs/dev/releases.tsv` and row 92; gate, commit.
+5. "Register": the package's row in `docs/dev/releases.tsv` (version, build date, commit) once it is built and
+   checked; gate, commit. The row says that the package exists, never that it is installed somewhere.
 6. "Publish": the user publishes the package as a GitHub release through the web interface (no `gh` command). Its
    notes, given in a fenced code block, start with one simple sentence that sums up the main changes or the focus of
    the version (the window, fixes, advice). Then they cover every CHANGELOG.md entry newer than the last version of

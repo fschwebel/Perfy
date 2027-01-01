@@ -24,6 +24,9 @@ parallel work in worktrees, long-run records, `security-review` of privileged ch
   replay refuse the dated form of a record of the exchange between the owner and the agents: "user" followed on
   the same line by a date, with only a comma, a colon, a parenthesis or a word such as "chose" or "request"
   between (`xtask/src/conversation.rs`, item 240).
+- **No install records in messages or files**: a release commit says that a package was built or published, never
+  that it is installed somewhere ([AGENTS.md](../../AGENTS.md) section 8). The same three checks refuse the usual
+  forms (`xtask/src/installs.rs`, item 737).
 - **Author**: the git identity already configured. Commits prepared for publication on GitHub use the GitHub noreply
   address ([publishing.md](publishing.md)).
 - **Integration**: the orchestrator gates the combined tree before committing an integration (BC-100): a branch's own

@@ -1,5 +1,5 @@
 # Releases of the bundled MSI: version, build date (UTC, from the version number) and stamped commit.
-# Written by the orchestrator when a package is staged (the commit is the lint record's commit); read by
+# Written by the orchestrator once a release package is built (the commit is the lint record's commit); read by
 # "cargo xtask changelog --draft" to find the commits since the previous release.
 # Columns are separated by one tab.
 0.1.86	2026-10-04	c15c470
@@ -47,6 +47,7 @@
 0.2.1039	2026-11-23	ce974a9
 0.2.1053	2026-11-24	70c049a
 0.2.1070	2026-11-25	6000de8
+0.2.1074	2026-11-25	e1c7d6b
 0.3.58	2026-12-06	4532848
 0.3.122	2026-12-07	79cacd7
 0.3.135	2026-12-09	8573b6c

@@ -29,6 +29,7 @@ mod hardening;
 mod hwinfo;
 mod icon;
 mod index;
+mod installs;
 mod inventory;
 mod json;
 mod leak;

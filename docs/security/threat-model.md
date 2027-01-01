@@ -742,7 +742,7 @@ As built at M3b.14 from the MSI research (checklist items MSI-C2 to MSI-C21 in
 ## 11. Facts about Windows and the PC that this model uses (read-only probes, 2026-10-03)
 
 Each bullet is a default of Windows 11 or a state that the model has to expect. The settings, the drivers and the
-programs of the PC where the probes ran are not recorded. Re-verified at SG6.
+programs of the PC where the probes ran are not recorded (AGENTS.md section 8). Re-verified at SG6.
 
 - Windows 11 with VBS and HVCI running, the vulnerable-driver blocklist on and Defender on (the baseline of this model).
 - **Administrator protection may be on** (`TypeOfAdminApprovalMode=2`, `EnableLUA=1`): elevation then runs as a

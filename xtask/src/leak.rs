@@ -743,6 +743,7 @@ fn file_problems(
         }
     }
     out.extend(crate::conversation::problem(&shown, &f.content));
+    out.extend(crate::installs::problem(&shown, &f.content));
     out
 }
 
@@ -856,6 +857,7 @@ pub fn message_problems(text: &[u8], ids: &[Identifier]) -> Vec<String> {
         out.push(format!("the commit message contains: {}", found.join(", ")));
     }
     out.extend(crate::conversation::problem("the commit message", text));
+    out.extend(crate::installs::problem("the commit message", text));
     out
 }
 

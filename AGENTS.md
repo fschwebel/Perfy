@@ -258,6 +258,12 @@ Policy details: `docs/security/dependencies.md`. Summary:
   Leakcheck enforces it for the terms listed as `doc: <term>` in the private terms file (below): such a term
   applies only to documents (`.md` and `.txt` files outside test data and goldens) and to commit messages, never
   to code ([publishing.md](docs/dev/publishing.md#1-rules), "Checks").
+- What the development PC has installed or set never enters files or commit messages: no Perfy version installed there
+  or its date, no check of that installation, no other program, driver, account membership or security setting found
+  on it. Such facts are reported outside the repository. The repository says which versions were built
+  (`docs/dev/releases.tsv`) and published (`docs/dev/github-releases.txt`), and a version in which something was seen
+  or measured is named as the version alone. Exception: the tools that build and check Perfy
+  (`docs/security/tools.md`). Leakcheck refuses the usual forms (`xtask/src/installs.rs`, item 737).
 - Personal activity, such as game names and the time of the user's actions, never enters files or commit messages;
   private terms are listed outside the repository (`%LOCALAPPDATA%\Perfy-dev\private-terms.txt`, read by leakcheck),
   and a commit message is checked with `cargo xtask leakcheck --message <file>` before the commit (the commit-msg
