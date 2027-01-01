@@ -111,13 +111,14 @@ function Test-InjectedFailure([string]$Log) {
 }
 
 function Get-RollbackSecond([string]$Log) {
-    # The seconds a rollback took: from the end of the InstallFinalize that failed to the end of the whole run; -1 when
-    # the log shows none. The last pair counts: the removal nested in an upgrade writes into the same log.
+    # The seconds from the start of the InstallFinalize that failed to the end of the whole run, the rollback included;
+    # -1 when the log shows none. Its end is no start for the count: after a failure at the commit it is logged when the
+    # rollback has ended. The last start counts: the removal nested in an upgrade writes into the same log.
     if (-not (Test-Path -LiteralPath $Log -PathType Leaf)) { return -1 }
     $text = [System.IO.File]::ReadAllText($Log)
-    $failed = @([regex]::Matches($text, '(?m)^Action ended ([0-9]+):([0-9]+):([0-9]+): InstallFinalize\. Return value 3'))
+    $failed = @([regex]::Matches($text, '(?m)^Action start ([0-9]+):([0-9]+):([0-9]+): InstallFinalize\.'))
     $ended = @([regex]::Matches($text, '(?m)^Action ended ([0-9]+):([0-9]+):([0-9]+): INSTALL\. Return value 3'))
-    if (($failed.Count -eq 0) -or ($ended.Count -eq 0)) { return -1 }
+    if (($failed.Count -eq 0) -or ($ended.Count -eq 0) -or ($text -cnotmatch '(?m)^Action ended [0-9:]+: InstallFinalize\. Return value 3')) { return -1 }
     $at = @(foreach ($m in $failed[-1], $ended[-1]) { ([int]$m.Groups[1].Value * 60 + [int]$m.Groups[2].Value) * 60 + [int]$m.Groups[3].Value })
     # A run over midnight.
     return ($at[1] - $at[0] + 86400) % 86400
@@ -372,7 +373,7 @@ function Get-BothServiceState {
 function Add-RollbackCheck([System.Collections.IList]$Checks, [string]$Log) {
     # 732: a rollback that waits for a service that refuses to start takes about 4 minutes.
     $seconds = Get-RollbackSecond $Log
-    Add-CaseCheck -Checks $Checks -Name 'the rollback does not wait for a service that cannot start' -Expected 'less than 60 s' -Observed ([string]$seconds + ' s') -Ok (($seconds -ge 0) -and ($seconds -lt 60))
+    Add-CaseCheck -Checks $Checks -Name 'the rollback does not wait for a service that cannot start' -Expected 'less than 60 s' -Observed ([string]$seconds + ' s from the start of InstallFinalize to the end of the run') -Ok (($seconds -ge 0) -and ($seconds -lt 60))
 }
 
 function Invoke-CaseT3Removal([string]$Name, [System.Collections.IList]$Checks) {
