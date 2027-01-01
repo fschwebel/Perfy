@@ -772,13 +772,14 @@ perfy-collector.exe --console --data-dir <dir> [--pipe <name>] [--broker-pipe <n
     package opened again), item 211 (D-05): Change components (the two boxes against the installed states, then
     `PERFY_RECONFIGURE=1`, so the feature custom actions run), Repair (`ReinstallMode amus`, `Reinstall ALL`: files,
     registry values, shortcut and services; no Perfy custom action runs, DQ-3), Remove Perfy (`Remove ALL`, with the
-    check box `PERFY_PURGE` for the data). The exit page says what was done. 211c (MSI-T25): for a user who is not an
-    administrator (`AdminUser` unset) the intro says that changing components and deleting the data need an
-    administrator's approval and points to Change components in Perfy's window (Settings, Installation), and Change
-    components, its two boxes and the data box are disabled; Repair stays. The engine runs a standard
-    user's removal elevated (MSI-T25 of 0.1.982), so the package refuses it, and the same changes from a command
-    line (`PerfyRefuseStandardUserChange`, below). R475-F9 (2026-12-06): Remove is disabled for that user too, since
-    the package refuses every removal of such a user, and the intro and the refusal message name removing Perfy.
+    check box `PERFY_PURGE` for the data). The exit page says what was done. 211c (MSI-T25): where User
+    Account Control is off, the package refuses every change of a user who is not an administrator (`AdminUser`
+    unset; `PerfyRefuseStandardUserChange`, §7.3). For that user the intro says that changing components, removing
+    Perfy and deleting the data need an administrator's approval and points to Change components in Perfy's window
+    (the About page), and Change components, its two boxes, the data box and Remove (R475-F9) are disabled. Repair
+    stays enabled and is refused there too (716). Where User Account Control is on, Windows Installer sets
+    `AdminUser` in this client for every user (measured, 716): every choice is offered, and Windows asks for an
+    administrator's approval.
   - User-interface setters (type 51, client-side, after MigrateFeatureStates, before the dialogs; no code):
     `PERFY_SENSORS_FOUND` (the SDK on an AMD CPU, or PawnIO), `PERFY_UI_READER` (`[UserSID]`, see §7.3),
     `PERFY_UI_FRAMETIMING` and `PERFY_UI_SENSORS` (the setup dialog's boxes), `PERFY_UI_CHANGE_FRAMETIMING` and
@@ -844,9 +845,10 @@ perfy-collector.exe --console --data-dir <dir> [--pipe <name>] [--broker-pipe <n
   after CostFinalize): `&Broker=3` (being installed), `&FrameTiming=2` (being removed), `!Broker=3` (installed).
 - `FILEADDLOCAL`, `FILEADDSOURCE` and `INSTALLLEVEL` are restricted public properties that a standard user may pass,
   and maintenance of a per-machine product runs elevated. Microsoft does not document whether the engine lets a
-  standard user add an optional feature (and so the LocalSystem broker or the 559 membership); it does (MSI-T25,
-  Sandbox run of 0.1.981), so the package refuses the change itself (`PerfyRefuseStandardUserChange` and
-  `PerfyRefuseUnreconfiguredChange`, §7.3, §7.10). The MSI security research recommended one non-optional feature plus
+  standard user add an optional feature (and so the LocalSystem broker or the 559 membership); it does where User
+  Account Control is off (MSI-T25, Sandbox run of 0.1.981), and it did where it is on through a removal that added
+  the feature (MSI-T25 of 0.3.485), so the package refuses the change itself (`PerfyRefuseStandardUserChange`,
+  `PerfyRefuseMixedRemoval` and `PerfyRefuseUnreconfiguredChange`, §7.3, §7.10). The MSI security research recommended one non-optional feature plus
   a separate `perfy-broker.msi`; the approved design keeps three features. MSI-T9 (standard-user FILEADDLOCAL,
   ADDLOCAL=ALL, TRANSFORMS and PATCH attempts change nothing) is scripted; its state is in
   [../dev/msi-tests.md](../dev/msi-tests.md).
@@ -885,29 +887,45 @@ perfy-collector.exe --console --data-dir <dir> [--pipe <name>] [--broker-pipe <n
   applied instead. Items 211 (DEC-194) and 485 make `PERFY_UI_READER`, `PERFY_RECONFIGURE`, `PERFY_PURGE` and
   `PERFY_START_EMPTY` Secure, so that the non-elevated client of a double-click or of Modify passes them:
   SecureCustomProperties is `PERFY_PURGE;PERFY_RECONFIGURE;PERFY_START_EMPTY;PERFY_UI_READER` and the two upgrade
-  ActionProperty names. 211c: the engine does not refuse a standard user's feature change: it runs the maintenance of
-  this per-machine product elevated without a prompt, and MSI-T25 (Sandbox run of 0.1.981) added the broker and removed
-  Frame timing as the standard account. The package refuses it itself: the error action `PerfyRefuseStandardUserChange`
-  (type 19, between CostFinalize and `PerfyRefuseUnreconfiguredChange`, condition
-  `Installed AND NOT AdminUser AND NOT   (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR`
-  any feature whose action state differs from its installed state`)`, item 214) ends a maintenance run of a user who is
-  not an administrator that passes either property or changes a feature, and says to use Change components in Perfy's
-  window, which starts `msiexec /i {ProductCode}` with Windows' administrator approval. A repair passes neither and
-  changes no feature, so it stays allowed; the old product's removal in a major upgrade is excluded, and only it:
-  MSI-T25 of 0.1.993 showed that a standard user's command line passes `UPGRADINGPRODUCTCODE` (with
-  `ADDLOCAL=Broker PERFY_RECONFIGURE=1` it installed the broker), so the exclusion needs `REMOVE~="ALL"` too (214b,
-  BC-2935), and every feature must go absent in it (`PerfyRefuseStandardUserUpgradeChange`, 214c: a feature-request
-  property evaluated after REMOVE could keep or add the broker). Residual: a standard user can remove Perfy by naming
-  `UPGRADINGPRODUCTCODE` with `REMOVE=ALL`; the uninstall actions then skip their clean-up (`NOT UPGRADINGPRODUCTCODE`).
-  It grants nothing and an administrator reinstalls. MSI-T19 measured `AdminUser` set for an administrator's upgrade
-  under Administrator protection (2026-11-11, item 217), so the exclusion can go; the package still has it (item 716).
-  `AdminUser`, not `Privileged`: Microsoft documents both as equal since Windows Vista, but the engine sets `Privileged`
-  for a standard user's maintenance of a per-machine product (the Sandbox log) and leaves `AdminUser` unset; it sets
-  `AdminUser` for an elevated administrator and in the non-elevated client of an administrator under Administrator
-  protection (measured 2026-11-10); `MSIUSEREALADMINDETECTION` is not set (it would read a non-elevated administrator as
-  no administrator). ICE86 (AdminUser used) is accepted with this reason. The two properties stay Secure: the guard
-  makes a standard user's value refused, and an administrator's elevated run passes public properties anyway. A repair
-  still runs no Perfy custom action whatever they hold (every condition excludes REINSTALL).
+  ActionProperty names.
+- **A standard user's maintenance** (211c, 214, 716; measured in Windows Sandbox, MSI-T25). Windows Installer runs the
+  maintenance of this per-machine product elevated for a standard user too. What stops a change depends on User
+  Account Control:
+  - **Off** (`EnableLUA` 0, the state a Windows Sandbox starts with): `AdminUser` is unset for a standard user. MSI-T25
+    of 0.1.981 added the broker and removed Frame timing as the standard account. The error action
+    `PerfyRefuseStandardUserChange` (type 19, between CostFinalize and `PerfyRefuseUnreconfiguredChange`, condition
+    `Installed AND NOT AdminUser AND (PERFY_RECONFIGURE OR PERFY_PURGE OR` any feature whose action state differs from
+    its installed state`)`) ends such a run and says to use Change components in Perfy's window, which starts
+    `msiexec /i {ProductCode}` with Windows' administrator approval. It ends a repair too: the action state of a
+    reinstalled feature is 5 (§7.10).
+  - **On** (Windows' default): the engine sets `AdminUser` in the server for every maintenance of a per-machine
+    product, whoever starts it, so that guard never acts. The engine asks for an administrator itself when a run
+    removes the product or schedules one of Perfy's elevated actions, and ends a silent run with error 1730 (exit code
+    1603). A run that does neither goes on without a question: a repair, and, up to 0.3.485, `REMOVE=ALL` with
+    `UPGRADINGPRODUCTCODE` (no Perfy action runs) and a property the engine evaluates after REMOVE (`REINSTALL`,
+    `ADDSOURCE`, `ADDDEFAULT`, `FILEADDLOCAL`). MSI-T25 of 0.3.485 removed Core and Frame timing and installed the
+    LocalSystem broker that way as the standard account. The error action `PerfyRefuseMixedRemoval` (716) ends it: a
+    run with `REMOVE=ALL` must set every installed feature absent, for every user, since `AdminUser` tells nobody apart
+    there.
+  - No run is left out as the old product's removal in an upgrade (716). A client passes `UPGRADINGPRODUCTCODE` and
+    `REMOVE=ALL` too (BC-2935), and the nested removal has `AdminUser` in every upgrade measured: by an administrator,
+    with elevation, without it and under Administrator protection, by SYSTEM, and by a standard user who gives an
+    administrator's password (MSI-T19, MSI-T29,
+    [the review of 716](../security/audits/R716-review-2027-01-01.md)). Up to 0.3.485 the guard left that command line
+    out; the engine refused a standard user's plain removal in that form with error 1730, with User Account Control on
+    or off, so it removed nothing.
+  - `AdminUser`, not `Privileged` or `MsiTrueAdminUser`: `Privileged` is set for a standard user's maintenance in both
+    states. `MsiTrueAdminUser` is unset in the runs that a standard user starts with an administrator's password and in
+    those that an administrator starts without elevation, upgrades included, so a condition on it would end them.
+    `MSIUSEREALADMINDETECTION` is not set (it would read a non-elevated administrator as no administrator). ICE86
+    (AdminUser used) is accepted with this reason.
+  - Residual: where User Account Control is on, a standard user's `PERFY_RECONFIGURE=1` with a feature change is ended
+    by the engine alone. Where an administrator's policy switches that protection off (`DisableLUAInRepair`, or
+    Perfy's product code in `SecureRepairWhitelist`), the run added the broker and removed Frame timing without a
+    question (measured, 716); a Windows without the updates that brought the protection does the same *(inferred)*.
+    No condition tells that run from one an administrator approved: both have the same properties.
+  - The two properties stay Secure: an administrator's run needs them, and a repair runs no Perfy custom action
+    whatever they hold (every condition excludes REINSTALL).
 - None of these properties appears in a table that a repair re-applies (Registry, MsiLockPermissionsEx, ServiceInstall
   Arguments). The custom action writes them to `HKLM\SOFTWARE\Perfy`; the remember-property pattern through a Registry
   row is not used.
@@ -971,7 +989,8 @@ Custom actions (one first-party Rust DLL):
 
 ### 7.5 Repair attack surface
 
-- Any standard user can start a repair of a per-machine product (`msiexec /fa <cached package or ProductCode>`); the
+- Any standard user can start a repair of a per-machine product (`msiexec /fa <cached package or ProductCode>`; where
+  User Account Control is off, `PerfyRefuseStandardUserChange` ends it, §7.3); the
   cached packages under `C:\Windows\Installer` are readable by Everyone. During a repair the execute script runs as
   SYSTEM: standard actions plus every deferred no-impersonate custom action. Published abuse classes: windows of
   SYSTEM child processes (CVE-2023-26078, CVE-2024-38014), SYSTEM custom actions loading code from user-writable
@@ -980,7 +999,7 @@ Custom actions (one first-party Rust DLL):
   maintenance (§7.4); `READER_SID`, `RMSDK_DIR` and `PAWNIO_DIR` are never Secure, and the four secure properties
   (`PERFY_PURGE`, `PERFY_RECONFIGURE`, `PERFY_START_EMPTY`, `PERFY_UI_READER`, §7.3) do nothing in a repair (no Perfy
   custom action runs with `REINSTALL`); in a non-admin maintenance run the first two are refused
-  (`PerfyRefuseStandardUserChange`) and the last two are not read; custom actions open no window and use no temporary
+  (`PerfyRefuseStandardUserChange`, or the engine where User Account Control is on, §7.3) and the last two are not read; custom actions open no window and use no temporary
   folder.
 - Operating-system layers, not relied upon: MS14-049 secure repair (hash of the install source checked before a
   repair); since the servicing of 2025-10-28, an elevated custom action that executes during a repair needs admin
@@ -1147,7 +1166,7 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
     sequence; the detection properties appear only in AppSearch, in ControlCondition and in the conditions of the
     setters `SetPerfySensorsFound`, `SetPerfyUiReader`, `SetPerfyRmsdkDefault` and `SetPerfyPawnioDefault`.
   - Service SDDL uses literal SIDs and contains no `[`, `%` or `<`.
-- Test suite: [../dev/msi-tests.md](../dev/msi-tests.md) holds every case (MSI-T1 to MSI-T28) with its state. The
+- Test suite: [../dev/msi-tests.md](../dev/msi-tests.md) holds every case (MSI-T1 to MSI-T29) with its state. The
   first 16: T1 install (all `sc` queries and memberships checked by SID, ProgramData SDDL
   and owner, event-source key, custom-action DLL location in the log); T2 installs that must fail closed (no
   READER_SID, non-elevated launch, standard user with `ALLUSERS=""` or `MSIINSTALLPERUSER=1`); T3 injected-failure
@@ -1258,8 +1277,8 @@ install with the fixed layout and fail on a difference.
 | `PerfyRefusePurgeWithoutRollback` (19) | 1401, after InstallValidate | `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled` | no code: ends a removal that would delete the recorded data while the `DisableRollback` policy is set, before anything changes (MSI-T23) |
 | `PerfyRefuseCoreRemoval` (19) | after CostFinalize, before InstallValidate | `Installed AND NOT REMOVE~="ALL" AND (&Core=2)` | no code: ends a maintenance run that would remove Core alone (`REMOVE=Core`, or every feature named instead of `ALL`) with "Perfy's core feature cannot be removed on its own; uninstall Perfy instead." (C1-F03: UIDisallowAbsent binds only the selection UI, and the uninstall actions are keyed on `REMOVE~="ALL"`, so such a run would delete the services and keep the memberships, `ReaderSid` and the key) |
 | `PerfyRefuseUnreconfiguredChange` (19, M4b.10, SG4-F09) | after `PerfyRefuseCoreRemoval`, before InstallValidate | `Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (FrameTiming or Broker added or removed)`, the feature terms `((&F=3) AND NOT (!F=3))` and `((&F=2) AND (!F=3))` | no code: ends a maintenance run that would add or remove FrameTiming or Broker while their custom actions, keyed on `PERFY_RECONFIGURE="1"`, do not run. The engine truth table showed `ADDLOCAL=Broker` alone installing the LocalSystem service without `RmsdkDir`, failure actions or read-back, and `REMOVE=FrameTiming` alone keeping the 559 membership; a standard user's `ADDLOCAL=Broker` (MSI-T9) is ended the same way |
-| `PerfyRefuseStandardUserChange` (19, 211c, MSI-T25) | after `PerfyRefuseCoreRemoval`, before `PerfyRefuseUnreconfiguredChange` | `Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker))` (233 characters; the column holds 255, ICE03) | no code: ends a maintenance run of a user who is not an administrator that passes `PERFY_RECONFIGURE` or `PERFY_PURGE` or changes the state of any feature, Core included (214: any action state other than the installed one, so a Core-only removal is refused by the package too, not only by the engine's error 1730; the engine runs it elevated without a prompt: MSI-T25 of 0.1.981 added the broker as a standard user); its message points to Change components in Perfy's window (§7.3) |
-| `PerfyRefuseStandardUserUpgradeChange` (19, 214c) | after `PerfyRefuseStandardUserChange`, before `PerfyRefuseUnreconfiguredChange` | `Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&Core>0 AND &Core<>2) OR (&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2))` | no code: the run that `PerfyRefuseStandardUserChange` leaves out as an upgrade's removal must set every feature absent. A feature-request property the engine evaluates after REMOVE (ADDSOURCE, ADDDEFAULT, FILEADDLOCAL) overrides `REMOVE=ALL` for one feature while REMOVE still reads ALL (the review of 214b, H1); the same message |
+| `PerfyRefuseStandardUserChange` (19, 211c, MSI-T25) | after `PerfyRefuseCoreRemoval`, before `PerfyRefuseUnreconfiguredChange` | `Installed AND NOT AdminUser AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker))` (the column holds 255 characters, ICE03) | no code: where User Account Control is off, ends a maintenance run of a user who is not an administrator that passes `PERFY_RECONFIGURE` or `PERFY_PURGE` or gives any feature, Core included, an action state other than its installed one (214: a change, a removal, a repair); its message points to Change components in Perfy's window (§7.3). 716: no run is left out as an upgrade's removal |
+| `PerfyRefuseMixedRemoval` (19, 716) | after `PerfyRefuseStandardUserChange`, before `PerfyRefuseUnreconfiguredChange` | `Installed AND REMOVE~="ALL" AND ((&Core>0 AND &Core<>2) OR (&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2))` | no code: ends, for every user, a run with `REMOVE=ALL` that does not set every installed feature absent. A property the engine evaluates after REMOVE (REINSTALL, ADDSOURCE, ADDDEFAULT, FILEADDLOCAL) overrides `REMOVE=ALL` for one feature while REMOVE still reads ALL; with `UPGRADINGPRODUCTCODE` and User Account Control on, neither the engine nor the guard above then stopped a standard user (§7.3). Before 716 the same feature terms stood in `PerfyRefuseStandardUserUpgradeChange` (214c) under `NOT AdminUser AND UPGRADINGPRODUCTCODE` |
 
 The journal (`HKLM\SOFTWARE\Perfy\Setup`, value `Journal`) holds `<action>:<step>` entries; a rollback twin undoes
 only its own action's steps, newest first, and never fails. A replaced or removed `ReaderSid` is journaled whole

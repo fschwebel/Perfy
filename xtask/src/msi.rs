@@ -338,8 +338,9 @@ pub const ALLOWED_ICE_WARNINGS: [(&str, &str); 3] = [
     (
         "ICE86",
         "AdminUser on purpose (211c, MSI-T25): Privileged is set for a standard user's maintenance of this \
-         per-machine package, which Windows Installer runs elevated; AdminUser tells that the user is not an \
-         administrator, and the maintenance page and PerfyRefuseStandardUserChange refuse that user's changes",
+         per-machine package, which Windows Installer runs elevated; where User Account Control is off, AdminUser \
+         tells that the user is not an administrator, and the maintenance page and PerfyRefuseStandardUserChange \
+         refuse that user's changes (where it is on, Windows Installer itself asks for an administrator, 716)",
     ),
 ];
 

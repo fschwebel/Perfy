@@ -1340,7 +1340,7 @@ message and the record is then thrown (SG1S-F02). The `probe-service` and `rm-pr
 One per-machine MSI serves every install, upgrade and uninstall (since the first service install, M3b); it is built
 with WiX Toolset 7.0.1 (DD3, DEC-83). The package design, tables, conditions, tests and DD3 inputs are in
 [architecture.md](architecture.md) §7-§8; the lint rules MSI-C1 to MSI-C21 and tests MSI-T1 to MSI-T16 are in
-[../security/gate-checklists.md](../security/gate-checklists.md); the runs, MSI-T1 to MSI-T28, are in
+[../security/gate-checklists.md](../security/gate-checklists.md); the runs, MSI-T1 to MSI-T29, are in
 [../dev/msi-tests.md](../dev/msi-tests.md). The security rules are:
 
 1. **Agents only through the staged flow.** A staged step runs `msiexec` from the admin-only staging folder with a
@@ -1379,12 +1379,14 @@ with WiX Toolset 7.0.1 (DD3, DEC-83). The package design, tables, conditions, te
    no Perfy custom action in its verbose log and changes nothing. Property injection, feature additions
    (`FILEADDLOCAL`, `ADDLOCAL=ALL`), transforms and patches by a standard user change nothing (MSI-T7, MSI-T9); this
    matters because the Broker feature installs a LocalSystem service. The engine runs a standard user's maintenance
-   elevated without a prompt, so the package itself refuses it: `PerfyRefuseStandardUserChange` and
-   `PerfyRefuseStandardUserUpgradeChange` end a run without `AdminUser` that changes a feature, a removal included, or
-   passes `PERFY_RECONFIGURE` or `PERFY_PURGE`. Residual (accepted, TM-55): a standard user can remove Perfy by naming
-   `UPGRADINGPRODUCTCODE` with `REMOVE=ALL`. Windows' own repair hardening (MS14-049 secure
-   repair; admin authorization for elevated custom actions during repair since the 2025-10-28 servicing) is a second
-   layer that Perfy does not rely on.
+   elevated, so the package refuses a change itself: `PerfyRefuseStandardUserChange` ends a run without `AdminUser`
+   that changes a feature, a removal included, or passes `PERFY_RECONFIGURE` or `PERFY_PURGE`, and
+   `PerfyRefuseMixedRemoval` ends, for every user, a removal that keeps, adds or repairs a feature. Where User Account
+   Control is on the engine sets `AdminUser` for every user and asks for an administrator itself when a run removes the
+   product or schedules one of Perfy's elevated actions ([architecture.md](architecture.md) §7.3, item 716). Windows' own repair hardening: MS14-049 secure
+   repair is a second layer that Perfy does not rely on; the admin authorization for elevated custom actions (since the
+   2025-10-28 servicing) is what stops a standard user's `PERFY_RECONFIGURE=1` where User Account Control is on
+   (residual of TM-46).
 6. **One version, one transaction.** All binaries share one product version (the exact-match `Hello` never sees mixed
    versions); a failed upgrade rolls back to the previous version; downgrades are refused; no auto-updater (no network
    access).

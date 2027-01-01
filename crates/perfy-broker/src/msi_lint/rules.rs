@@ -93,6 +93,9 @@ pub const PURGE_WITHOUT_ROLLBACK_MESSAGE: &str = "Perfy's recorded data cannot b
 /// (211c; the removal named since R475-F9).
 pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval.";
 
+/// The message of the error action that refuses a removal which adds, keeps or repairs a component (716).
+pub const MIXED_REMOVAL_MESSAGE: &str = "Removing Perfy cannot be combined with adding, keeping or repairing a component. Nothing was changed. To remove Perfy, open Settings > Apps > Installed apps, find Perfy and choose Uninstall; to change its components, choose Modify.";
+
 /// A custom action as authored: name, type, source, target.
 pub struct Action {
     pub name: &'static str,
@@ -206,20 +209,20 @@ pub const ACTIONS: [Action; 27] = [
         source: "",
         target: UNRECONFIGURED_CHANGE_MESSAGE,
     },
-    // 211c (MSI-T25): a standard user's maintenance runs elevated; the package refuses its changes.
+    // 211c (MSI-T25): where User Account Control is off a standard user's maintenance runs elevated; the package
+    // refuses its changes.
     Action {
         name: "PerfyRefuseStandardUserChange",
         kind: ERROR_ACTION,
         source: "",
         target: STANDARD_USER_CHANGE_MESSAGE,
     },
-    // 214c (the review of 214b, H1): the run that PerfyRefuseStandardUserChange leaves out as an upgrade's removal
-    // must remove every feature.
+    // 716: a removal must remove every feature, whoever runs it.
     Action {
-        name: "PerfyRefuseStandardUserUpgradeChange",
+        name: "PerfyRefuseMixedRemoval",
         kind: ERROR_ACTION,
         source: "",
-        target: STANDARD_USER_CHANGE_MESSAGE,
+        target: MIXED_REMOVAL_MESSAGE,
     },
     // 486 (R475-F2 a): no commit action runs while rollback is disabled, so the purge would be skipped.
     Action {
@@ -355,30 +358,28 @@ pub fn condition_of(action: &str) -> String {
         "SetPerfyCommitKeep" => format!("NOT Installed OR ({reconfigure})"),
         // C1-F03: a maintenance run that would remove Core but is not a real uninstall.
         "PerfyRefuseCoreRemoval" => r#"Installed AND NOT REMOVE~="ALL" AND (&Core=2)"#.into(),
-        // 211c (MSI-T25): a maintenance run whose user is not an administrator (AdminUser unset) may repair, never
-        // change or remove a feature or pass PERFY_RECONFIGURE or PERFY_PURGE. 214 (review L1, I1): any action state
-        // that differs from the installed one is a change (local, absent, source, advertised), Core included, so a
-        // removal, Core-only included, is refused too. The engine does not refuse a standard user's removal itself:
-        // MSI-T25 of 0.1.982 ran `/x {ProductCode} PERFY_PURGE=1` as the standard account elevated, and this action
-        // ended it (1603); a plain uninstall stays refused for the same reason (214b, review M1 of 214: MSI-T19
-        // measures AdminUser for an administrator's Settings > Apps uninstall under Administrator protection). At
-        // most 255 characters (ICE03). 214b (MSI-T25 of 0.1.993): UPGRADINGPRODUCTCODE alone is no proof of an
-        // upgrade, a standard user's command line passes it (`ADDLOCAL=Broker PERFY_RECONFIGURE=1
-        // UPGRADINGPRODUCTCODE={any}` installed the broker); only the old product's removal in an upgrade, which
-        // always has REMOVE=ALL, is left out. BC-2935.
+        // 211c (MSI-T25): a maintenance run without AdminUser may not change or remove a feature or pass
+        // PERFY_RECONFIGURE or PERFY_PURGE. 214 (review L1, I1): any action state that differs from the installed one
+        // is a change (local, absent, source, advertised), Core included, so a removal, Core-only included, is
+        // refused too; so is a repair (action state 5, scripts/dev/msi-truth-table.ps1). At most 255 characters
+        // (ICE03). AdminUser tells a standard user from an administrator only where User Account Control is off;
+        // where it is on, the engine sets it in the server for every maintenance of a per-machine product and asks
+        // for an administrator itself (MSI-T25, 716). 716 (BC-2935): no run is left out as the old product's removal
+        // in an upgrade: a standard user's command line passes UPGRADINGPRODUCTCODE and REMOVE=ALL too, and that
+        // removal has AdminUser (MSI-T19, T29).
         "PerfyRefuseStandardUserChange" => concat!(
-            r#"Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND "#,
-            "(PERFY_RECONFIGURE OR PERFY_PURGE OR ",
+            "Installed AND NOT AdminUser AND (PERFY_RECONFIGURE OR PERFY_PURGE OR ",
             "(&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR ",
             "(&Broker>0 AND &Broker<>!Broker))"
         )
         .into(),
-        // 214c (the review of 214b, H1): a feature-request property evaluated after REMOVE (ADDSOURCE, ADDDEFAULT,
-        // FILEADDLOCAL, ...) overrides REMOVE=ALL for one feature while REMOVE still reads ALL, so the upgrade
-        // removal left out above could install the broker. The old product's removal in a real upgrade sets every
-        // feature absent; any other action state ends a standard user's run that names UPGRADINGPRODUCTCODE.
-        "PerfyRefuseStandardUserUpgradeChange" => concat!(
-            "Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&Core>0 AND &Core<>2) OR ",
+        // 716: a property evaluated after REMOVE (REINSTALL, ADDSOURCE, ADDDEFAULT, FILEADDLOCAL) overrides REMOVE=ALL
+        // for one feature while REMOVE still reads ALL. With UPGRADINGPRODUCTCODE no Perfy action runs either, and
+        // where User Account Control is on the engine then asks nobody although AdminUser is set: a standard account
+        // installed the broker (MSI-T25 of 0.3.485). A removal, the old product's in an upgrade included, sets every
+        // installed feature absent (2; -1 is a feature without an action); any other state is refused for every user.
+        "PerfyRefuseMixedRemoval" => concat!(
+            r#"Installed AND REMOVE~="ALL" AND ((&Core>0 AND &Core<>2) OR "#,
             "(&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2))"
         )
         .into(),
@@ -897,8 +898,8 @@ pub fn sequences(p: &Package) -> Vec<String> {
         "PerfyRefuseUnreconfiguredChange",
     );
     between(
-        "PerfyRefuseStandardUserUpgradeChange",
-        "CostFinalize",
+        "PerfyRefuseMixedRemoval",
+        "PerfyRefuseStandardUserChange",
         "PerfyRefuseUnreconfiguredChange",
     );
     // 486: before anything changes, so a refused removal changes nothing; R475b-6: after InstallValidate, which may
@@ -4757,6 +4758,7 @@ mod tests {
                     || c.contains("NOT REINSTALL")
                     || (a.kind == ERROR_ACTION && c.ends_with("(&Core=2)"))
                     || (a.kind == ERROR_ACTION && c.starts_with("Installed AND NOT AdminUser AND "))
+                    || (a.kind == ERROR_ACTION && c.starts_with(r#"Installed AND REMOVE~="ALL" AND (("#))
                     || (a.kind == ERROR_ACTION
                         && c.starts_with(
                             r#"Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND "#
@@ -4880,13 +4882,13 @@ mod tests {
         }
     }
 
-    /// 211c (MSI-T25, Sandbox run of 0.1.981): a standard user's maintenance (AdminUser unset; Windows Installer runs
-    /// it elevated without a prompt) is refused when it changes a feature, passes PERFY_RECONFIGURE or removes with
-    /// PERFY_PURGE (a removal too: the engine refuses it already); a repair, an administrator's change and the
-    /// removal of the old product in an upgrade are not. Sequenced before PerfyRefuseUnreconfiguredChange, whose
+    /// 211c (MSI-T25, Sandbox run of 0.1.981): a standard user's maintenance (AdminUser unset where User Account
+    /// Control is off; Windows Installer runs it elevated without a prompt) is refused when it changes a feature,
+    /// passes PERFY_RECONFIGURE, repairs or removes the product; an administrator's change and the removal of the old
+    /// product in an upgrade (it has AdminUser) are not. Sequenced before PerfyRefuseUnreconfiguredChange, whose
     /// message would point a standard user to a way that is refused.
     #[test]
-    fn a_standard_users_maintenance_may_repair_but_never_change() {
+    fn a_standard_users_maintenance_is_refused_and_an_administrators_is_not() {
         let c = condition_of("PerfyRefuseStandardUserChange");
         assert!(c.len() <= 255, "ICE03: {} characters", c.len());
         let run = |admin: bool, props: &[(&str, &str)], broker: (i32, i32)| {
@@ -4924,29 +4926,44 @@ mod tests {
             run(false, &[("PERFY_RECONFIGURE", "0")], (-1, 3)),
             "\"0\" is a value"
         );
-        // Allowed: a repair (also of a package without the broker), an administrator's change and removal with the
-        // data, the old product's removal in an upgrade.
-        assert!(!run(false, &[("REINSTALL", "ALL")], (3, 3)));
-        assert!(!run(false, &[("REINSTALL", "ALL")], (-1, 2)));
+        // A reinstalled feature's action state is 5 (the engine's, scripts/dev/msi-truth-table.ps1).
+        assert!(run(false, &[("REINSTALL", "ALL")], (5, 3)));
+        // Allowed: an administrator's repair, change and removal with the data, the old product's removal in an
+        // upgrade.
+        assert!(!run(true, &[("REINSTALL", "ALL")], (5, 3)));
         assert!(!run(true, &[("PERFY_RECONFIGURE", "1")], (3, 2)));
         assert!(!run(
             true,
             &[("REMOVE", "ALL"), ("PERFY_PURGE", "1")],
             (2, 3)
         ));
-        assert!(!run(
-            false,
-            &[
-                ("REMOVE", "ALL"),
-                (
-                    "UPGRADINGPRODUCTCODE",
-                    "{11111111-2222-4333-8444-555555555555}"
-                )
-            ],
-            (2, 3)
-        ));
+        let upgrade = [
+            ("REMOVE", "ALL"),
+            (
+                "UPGRADINGPRODUCTCODE",
+                "{11111111-2222-4333-8444-555555555555}",
+            ),
+        ];
+        assert!(!run(true, &upgrade, (2, 3)));
+        // Regression (716, BC-2935): the same command line without AdminUser is a standard user's, not an upgrade's.
+        assert!(run(false, &upgrade, (2, 3)));
         type Edit = fn(&mut Package);
         let variants: Vec<(&str, Edit)> = vec![
+            // Regression (716): the exclusion a client can pass.
+            ("PerfyRefuseStandardUserChange runs on", |p| {
+                let c = condition_of("PerfyRefuseStandardUserChange").replace(
+                    "NOT AdminUser AND ",
+                    r#"NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND "#,
+                );
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "PerfyRefuseStandardUserChange",
+                    "Condition",
+                    s(&c),
+                );
+            }),
             ("CustomAction: missing PerfyRefuseStandardUserChange", |p| {
                 p.tables
                     .get_mut("CustomAction")
@@ -5133,7 +5150,8 @@ mod tests {
             assert!(run(f, 4, 3), "{f}: run from source");
             assert!(run(f, 3, 2), "{f}: added");
             assert!(run(f, 1, 2), "{f}: added as advertised");
-            assert!(!run(f, 3, 3), "{f}: reinstalled (repair)");
+            assert!(run(f, 5, 3), "{f}: reinstalled (repair)");
+            assert!(!run(f, 3, 3), "{f}: no change");
             assert!(!run(f, -1, 3), "{f}: no action");
             assert!(!run(f, -1, 2), "{f}: absent, no action");
         }
@@ -5151,9 +5169,10 @@ mod tests {
             cond::eval(&c, &s).unwrap()
         };
         assert!(uninstall(false), "a plain uninstall");
-        // 214b (MSI-T25 of 0.1.993, BC-2935): a client's UPGRADINGPRODUCTCODE is no upgrade; the old product's
-        // removal in a real upgrade (REMOVE=ALL with it) is left out.
-        let upgrade = |remove_all: bool| {
+        assert!(uninstall(true), "an uninstall that deletes the data");
+        // 214b (MSI-T25 of 0.1.993), 716, BC-2935: a client's UPGRADINGPRODUCTCODE is no upgrade, with REMOVE=ALL or
+        // without it.
+        for remove_all in [true, false] {
             let mut s = cond::State::default();
             s.set("Installed", "00/00/0000");
             s.set(
@@ -5166,68 +5185,115 @@ mod tests {
                 s.action.insert("Core".into(), 2);
             } else {
                 s.set("ADDLOCAL", "Broker");
-                s.set("PERFY_RECONFIGURE", "1");
                 s.installed.insert("Broker".into(), 2);
                 s.action.insert("Broker".into(), 3);
             }
-            cond::eval(&c, &s).unwrap()
-        };
-        assert!(
-            upgrade(false),
-            "ADDLOCAL=Broker with a passed UPGRADINGPRODUCTCODE"
-        );
-        assert!(!upgrade(true), "the old product's removal in an upgrade");
-        // 214c (the review of 214b, H1): REMOVE=ALL overridden for one feature by a later feature-request property.
-        let second = condition_of("PerfyRefuseStandardUserUpgradeChange");
-        assert!(second.len() <= 255, "ICE03: {} characters", second.len());
-        let removal = |admin: bool, broker: (i32, i32)| {
+            assert!(cond::eval(&c, &s).unwrap(), "REMOVE=ALL: {remove_all}");
+        }
+    }
+
+    /// 716 (MSI-T25 of 0.3.485; 214c, the review of 214b, H1): a property evaluated after REMOVE keeps, adds or
+    /// repairs one feature while REMOVE reads ALL. Where User Account Control is on the engine sets AdminUser for a
+    /// standard user too, so such a run is refused for every user, with UPGRADINGPRODUCTCODE or without it; a real
+    /// removal and the old product's removal in an upgrade set every installed feature absent and pass.
+    #[test]
+    fn a_removal_that_leaves_a_feature_is_refused_for_every_user() {
+        let c = condition_of("PerfyRefuseMixedRemoval");
+        assert!(c.len() <= 255, "ICE03: {} characters", c.len());
+        // The action states of Core, Frame timing and the broker.
+        let run = |remove: &str, admin: bool, upgrading: bool, states: [i32; 3]| {
             let mut s = cond::State::default();
             s.set("Installed", "00/00/0000");
+            s.set("REMOVE", remove);
             if admin {
                 s.set("AdminUser", "1");
             }
-            s.set(
-                "UPGRADINGPRODUCTCODE",
-                "{11111111-2222-4333-8444-555555555555}",
-            );
-            s.set("REMOVE", "ALL");
-            for f in ["Core", "FrameTiming"] {
-                s.installed.insert(f.into(), 3);
-                s.action.insert(f.into(), 2);
+            if upgrading {
+                s.set(
+                    "UPGRADINGPRODUCTCODE",
+                    "{11111111-2222-4333-8444-555555555555}",
+                );
             }
-            s.action.insert("Broker".into(), broker.0);
-            s.installed.insert("Broker".into(), broker.1);
-            (
-                cond::eval(&c, &s).unwrap(),
-                cond::eval(&second, &s).unwrap(),
-            )
+            for (f, state) in ["Core", "FrameTiming", "Broker"].into_iter().zip(states) {
+                s.action.insert(f.into(), state);
+            }
+            cond::eval(&c, &s).unwrap()
         };
-        for broker_state in [3, 4, 1] {
-            let (first, refused) = removal(false, (broker_state, 2));
-            assert!(!first, "left out by the first guard");
+        for (admin, upgrading) in [(false, false), (false, true), (true, false), (true, true)] {
+            let who = format!("AdminUser {admin}, UPGRADINGPRODUCTCODE {upgrading}");
+            for state in [1, 3, 4, 5] {
+                assert!(
+                    run("ALL", admin, upgrading, [2, 2, state]),
+                    "the broker at {state}: {who}"
+                );
+                assert!(
+                    run("all", admin, upgrading, [2, state, -1]),
+                    "Frame timing at {state}: {who}"
+                );
+                assert!(
+                    run("ALL", admin, upgrading, [state, 2, -1]),
+                    "Core at {state}: {who}"
+                );
+            }
+            assert!(!run("ALL", admin, upgrading, [2, 2, 2]), "removal: {who}");
             assert!(
-                refused,
-                "the broker at {broker_state} in an upgrade removal"
+                !run("ALL", admin, upgrading, [2, -1, -1]),
+                "removal of Core alone installed: {who}"
             );
         }
-        assert_eq!(
-            removal(false, (2, 3)),
-            (false, false),
-            "a real upgrade, broker installed"
-        );
-        assert_eq!(
-            removal(false, (-1, 2)),
-            (false, false),
-            "a real upgrade, no broker"
-        );
-        assert_eq!(removal(true, (3, 2)), (false, false), "an administrator");
-        assert!(uninstall(true), "an uninstall that deletes the data");
+        // Not a removal: a feature change and a repair are judged by the other guards.
+        assert!(!run("FrameTiming", true, false, [-1, 2, -1]));
+        assert!(!run("", true, false, [5, 5, 5]));
+        type Edit = fn(&mut Package);
+        let variants: Vec<(&str, Edit)> = vec![
+            ("CustomAction: missing PerfyRefuseMixedRemoval", |p| {
+                p.tables
+                    .get_mut("CustomAction")
+                    .unwrap()
+                    .rows
+                    .retain(|r| r[0] != s("PerfyRefuseMixedRemoval"));
+            }),
+            // Regression (716): the condition of 214c, which a standard user with AdminUser set passed.
+            ("PerfyRefuseMixedRemoval runs on", |p| {
+                let c = condition_of("PerfyRefuseMixedRemoval").replace(
+                    r#"Installed AND REMOVE~="ALL""#,
+                    "Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE",
+                );
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "PerfyRefuseMixedRemoval",
+                    "Condition",
+                    s(&c),
+                );
+            }),
+            ("PerfyRefuseMixedRemoval (1450) is not between", |p| {
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "PerfyRefuseMixedRemoval",
+                    "Sequence",
+                    Field::Int(1450),
+                );
+            }),
+        ];
+        for (what, edit) in variants {
+            let mut p = reviewed();
+            edit(&mut p);
+            let found = check(&p, EMPTY, EMPTY);
+            assert!(
+                found.iter().any(|f| f.contains(what)),
+                "variant {what}: {found:#?}"
+            );
+        }
     }
 
-    /// 214b (review L3 of 214): the standard user's guard names every feature of the package, so a feature added
-    /// later cannot be changed by a standard user without the guard noticing.
+    /// 214b (review L3 of 214), 716: the standard user's guard and the mixed removal's name every feature of the
+    /// package, so a feature added later cannot be changed or kept without them noticing.
     #[test]
-    fn the_standard_users_guard_names_every_feature() {
+    fn both_guards_name_every_feature() {
         let c = condition_of("PerfyRefuseStandardUserChange");
         let p = reviewed();
         let features: Vec<String> = p
@@ -5242,12 +5308,15 @@ mod tests {
             })
             .collect();
         assert!(features.len() >= 3, "{features:?}");
-        let second = condition_of("PerfyRefuseStandardUserUpgradeChange");
+        let second = condition_of("PerfyRefuseMixedRemoval");
         for f in &features {
             let term = format!("(&{f}>0 AND &{f}<>!{f})");
             assert!(c.contains(&term), "missing {term}");
             let term = format!("(&{f}>0 AND &{f}<>2)");
-            assert!(second.contains(&term), "the upgrade guard misses {term}");
+            assert!(
+                second.contains(&term),
+                "the mixed removal's guard misses {term}"
+            );
         }
     }
 

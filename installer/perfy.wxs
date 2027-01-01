@@ -313,19 +313,27 @@
       2026-10-16). First installs, major upgrades, repairs and real uninstalls are not affected.
     -->
     <!--
-      211c (MSI-T25, Sandbox run of 0.1.981): Windows Installer runs the maintenance of a per-machine product elevated
-      for a standard user, with no prompt; with the secure PERFY_RECONFIGURE a standard account added the LocalSystem
-      broker and removed Frame timing. The package itself refuses, in a maintenance run whose user is not an
-      administrator (AdminUser unset: measured unset for a standard account in the server, set for an elevated
-      administrator, and in the client of an administrator's non-elevated window), any feature change or removal,
-      PERFY_RECONFIGURE and PERFY_PURGE (the engine does not refuse a standard user's removal: MSI-T25 of 0.1.982
-      ran it elevated and this action ended it). A repair,
-      which runs no Perfy custom action, stays allowed. The removal of the old product in a major upgrade is not
-      concerned (UPGRADINGPRODUCTCODE).
+      211c (MSI-T25, Sandbox run of 0.1.981), 716: where User Account Control is off, Windows Installer runs the
+      maintenance of a per-machine product elevated for a standard user, with no prompt; with the secure
+      PERFY_RECONFIGURE a standard account added the LocalSystem broker and removed Frame timing. The package itself
+      refuses, in a maintenance run without AdminUser, any feature change or removal, PERFY_RECONFIGURE and
+      PERFY_PURGE; a repair is ended there too (a reinstalled feature's action state is 5). AdminUser tells a standard
+      user from an administrator only there: where User Account Control is on, the engine sets it to 1 in the server for
+      every maintenance of a per-machine product, and asks for an administrator itself (error 1730 in a silent run)
+      when the run removes the product or schedules one of Perfy's elevated actions; it runs a repair (MSI-T25).
+      716: no run is left out. The removal of the old product in an upgrade has AdminUser (the upgrade runs as an
+      administrator or as SYSTEM, or User Account Control is on), and a client passes UPGRADINGPRODUCTCODE.
     -->
-    <!-- 214c (the review of 214b, H1): see PerfyRefuseStandardUserUpgradeChange in the execute sequence. -->
-    <CustomAction Id="PerfyRefuseStandardUserUpgradeChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval." />
     <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval." />
+    <!--
+      716: REMOVE=ALL with a property that keeps, adds or repairs one feature (REINSTALL, ADDSOURCE, ADDDEFAULT,
+      FILEADDLOCAL: the engine evaluates them after REMOVE). With UPGRADINGPRODUCTCODE no Perfy action runs either, so
+      where User Account Control is on the engine asked nobody: a standard account removed Core and Frame timing and
+      added the LocalSystem broker, or removed Frame timing alone (MSI-T25 of 0.3.485). A removal sets every installed
+      feature absent, the old product's removal in an upgrade included; anything else is refused for every user, since
+      AdminUser does not tell them apart there.
+    -->
+    <CustomAction Id="PerfyRefuseMixedRemoval" Error="Removing Perfy cannot be combined with adding, keeping or repairing a component. Nothing was changed. To remove Perfy, open Settings &gt; Apps &gt; Installed apps, find Perfy and choose Uninstall; to change its components, choose Modify." />
     <CustomAction Id="PerfyRefuseUnreconfiguredChange" Error="Perfy's components change only through Modify for Perfy in Settings &gt; Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair." />
     <!--
       486 (R475-F2 a, decided 2026-12-06): Windows Installer runs no commit custom action while rollback is
@@ -509,9 +517,10 @@
         <Control Id="Intro" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
                  ShowCondition="AdminUser" HideCondition="NOT AdminUser"
                  Text="Perfy is installed. Each choice asks Windows for administrator approval." />
-        <!-- 211c: a user who is not an administrator can repair here; the rest is refused by the package
-             (PerfyRefuseStandardUserChange), so it is disabled, with the way that works. R475-F9: Remove too
-             (the package refuses that user's removal as well, MSI-T25). -->
+        <!-- 211c: where User Account Control is off, the package refuses the changes of a user who is not an
+             administrator (PerfyRefuseStandardUserChange), so they are disabled, with the way that works; R475-F9:
+             Remove too. Where User Account Control is on, AdminUser is set in this client too: every choice
+             is offered and Windows asks for an administrator (measured, 716). -->
         <Control Id="IntroUser" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
                  ShowCondition="NOT AdminUser" HideCondition="AdminUser"
                  Text="Changing components, removing Perfy and deleting the data need administrator approval: open Perfy, go to About and click Change components." />
@@ -763,16 +772,14 @@
       <!-- 211c: before PerfyRefuseUnreconfiguredChange, so that a standard user's feature change is told the way that
            works. Written short: the Condition column holds at most 255 characters (ICE03). 214: any feature whose
            action state differs from its installed state is a change, Core included, so every removal is refused by
-           the package itself (the engine runs a standard user's removal elevated, MSI-T25 of 0.1.982). 214b (MSI-T25 of
-           0.1.993, BC-2935): a client passes UPGRADINGPRODUCTCODE, so only the old product's removal in an
-           upgrade (REMOVE=ALL with it) is left out, not any run that names it. -->
+           the package itself. 716 (BC-2935): a client passes UPGRADINGPRODUCTCODE and REMOVE=ALL too, so no run is
+           left out as an upgrade's removal. -->
       <Custom Action="PerfyRefuseStandardUserChange" Before="PerfyRefuseUnreconfiguredChange"
-              Condition="Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~=&quot;ALL&quot;) AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&amp;Core&gt;0 AND &amp;Core&lt;&gt;!Core) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;!FrameTiming) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;!Broker))" />
-      <!-- 214c (the review of 214b, H1): a feature-request property evaluated after REMOVE (ADDSOURCE, ADDDEFAULT,
-           FILEADDLOCAL) overrides REMOVE=ALL for one feature; the old product's removal in a real upgrade sets every
-           feature absent, so a standard user's run naming UPGRADINGPRODUCTCODE with any other state is ended. -->
-      <Custom Action="PerfyRefuseStandardUserUpgradeChange" After="PerfyRefuseStandardUserChange"
-              Condition="Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&amp;Core&gt;0 AND &amp;Core&lt;&gt;2) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;2) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;2))" />
+              Condition="Installed AND NOT AdminUser AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&amp;Core&gt;0 AND &amp;Core&lt;&gt;!Core) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;!FrameTiming) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;!Broker))" />
+      <!-- 716: a removal that leaves a feature in another state than absent (2); no action state (-1) is a feature
+           that is absent already. -->
+      <Custom Action="PerfyRefuseMixedRemoval" After="PerfyRefuseStandardUserChange"
+              Condition="Installed AND REMOVE~=&quot;ALL&quot; AND ((&amp;Core&gt;0 AND &amp;Core&lt;&gt;2) OR (&amp;FrameTiming&gt;0 AND &amp;FrameTiming&lt;&gt;2) OR (&amp;Broker&gt;0 AND &amp;Broker&lt;&gt;2))" />
       <Custom Action="PerfyRefuseUnreconfiguredChange" After="PerfyRefuseCoreRemoval"
               Condition="Installed AND NOT REMOVE~=&quot;ALL&quot; AND (NOT PERFY_RECONFIGURE=&quot;1&quot; OR REINSTALL) AND (((&amp;FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&amp;FrameTiming=2) AND (!FrameTiming=3)) OR ((&amp;Broker=3) AND NOT (!Broker=3)) OR ((&amp;Broker=2) AND (!Broker=3)))" />
       <!-- 486, R475b-6: after InstallValidate, which may disable rollback itself (too little disk space for the

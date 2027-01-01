@@ -18,6 +18,11 @@
 # action must succeed), the costing actions and MigrateFeatureStates (which copies the installed product's feature
 # states, since no ADDLOCAL is given).
 #
+# The evaluating session is this non-elevated process: AdminUser is set in it for an administrator and, with User
+# Account Control on, for every user of a per-machine product (item 716). The rows therefore set AdminUser themselves
+# (the property of an administrator, a system account, or a standard user with User Account Control on) or clear it
+# (a standard user with it off), and say so.
+#
 # Every row states the actions that must run; any other result (another action true, an expected one false, an
 # evaluation error) fails the run with exit code 1.
 #
@@ -40,7 +45,8 @@ Set-StrictMode -Version 3.0
 $Reader = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
 $RmsdkDir = 'C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin'
 $PawnioDir = 'C:\Program Files\PawnIO'
-$Actions = @('PerfyRefuseCoreRemoval', 'PerfyRefuseUnreconfiguredChange', 'SetPerfyConfigure', 'PerfyConfigure', 'PerfyFrameTimingOn',
+$Actions = @('PerfyRefuseCoreRemoval', 'PerfyRefuseStandardUserChange', 'PerfyRefuseMixedRemoval', 'PerfyRefuseUnreconfiguredChange',
+    'PerfyRefusePurgeWithoutRollback', 'SetPerfyConfigure', 'PerfyConfigure', 'PerfyFrameTimingOn',
     'PerfyFrameTimingOff', 'SetPerfyBrokerOn', 'PerfyBrokerOn', 'PerfyBrokerOff', 'PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit')
 
 function Get-SequenceCondition([string]$Path) {
@@ -97,7 +103,7 @@ function Invoke-Scenario([pscustomobject]$Scenario) {
         $row[$c.Name] = [int]$session.EvaluateCondition($text)
     }
     $context = [ordered]@{}
-    foreach ($n in 'Installed', 'REINSTALL', 'REMOVE', 'ADDLOCAL', 'UPGRADINGPRODUCTCODE', 'WIX_UPGRADE_DETECTED', 'PERFY_RECONFIGURE', 'Preselected', 'OriginalDatabase') {
+    foreach ($n in 'Installed', 'AdminUser', 'REINSTALL', 'REMOVE', 'ADDLOCAL', 'UPGRADINGPRODUCTCODE', 'WIX_UPGRADE_DETECTED', 'PERFY_RECONFIGURE', 'Preselected', 'OriginalDatabase') {
         $context[$n] = [string]$session.Property($n)
     }
     return [ordered]@{ actions = $status; features = $features; context = $context; conditions = $row }
@@ -127,8 +133,8 @@ if ($InstalledPackage -ne '') {
 $cost = @('CostInitialize', 'FileCost', 'CostFinalize')
 $sim = { param($installed, $action) [ordered]@{ '!Broker' = 'PERFYTT_IBROKER'; '&Broker' = 'PERFYTT_ABROKER'; installedValue = $installed; actionValue = $action } }
 $scenarios = New-Object System.Collections.ArrayList
-function Add-Scenario($Name, $Path, $Flags, $Properties, $Costing, $Conditions, [string[]]$Expect, $Simulated = $null, $Source = 'new package', [string]$Annotation = '', $FeatureRequests = @{}, [string[]]$Skipped = @()) {
-    $props = [ordered]@{}
+function Add-Scenario($Name, $Path, $Flags, $Properties, $Costing, $Conditions, [string[]]$Expect, $Simulated = $null, $Source = 'new package', [string]$Annotation = '', $FeatureRequests = @{}, [string[]]$Skipped = @(), [bool]$AdminUser = $true) {
+    $props = [ordered]@{ AdminUser = $(if ($AdminUser) { '1' } else { '' }) }
     foreach ($k in $Properties.Keys) { $props[$k] = $Properties[$k] }
     $substitute = [ordered]@{}
     $requests = [ordered]@{}
@@ -191,6 +197,8 @@ if ($null -ne $installedFeatures) {
     Add-Scenario -Name ('staged-style upgrade, ADDLOCAL=Core,FrameTiming (Preselected), then MigrateFeatureStates, ' + $machine + ': Broker not migrated') -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming'; Preselected = '1' } -Costing $interactive -Conditions $new.conditions -Expect ($install + $noBroker) -Annotation 'Preselected set' -Skipped @('MigrateFeatureStates')
 }
 if ($null -ne $old) {
+    # An upgrade's removal has AdminUser: the upgrade runs as an administrator or as SYSTEM, or User Account Control is
+    # on (MSI-T25, T29). The same command line without it is a standard user's.
     $upgrading = @{ REMOVE = 'ALL'; UPGRADINGPRODUCTCODE = $new.productCode }
     Add-Scenario -Name 'upgrade: removal of the installed version (its own conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $old.conditions -Expect $none -Simulated $null -Source 'installed package'
     Add-Scenario -Name 'upgrade: removal of an installed version (these conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $none
@@ -214,6 +222,20 @@ if ($null -ne $old) {
     Add-Scenario -Name 'REMOVE=Core,FrameTiming,Broker' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'Core,FrameTiming,Broker' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseCoreRemoval', 'PerfyRefuseUnreconfiguredChange')
     Add-Scenario -Name 'real uninstall, REMOVE=ALL' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyUnconfigure', 'PerfyCommit')
     Add-Scenario -Name 'real uninstall, REMOVE=ALL PERFY_PURGE=1, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; PERFY_PURGE = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit') -Simulated (& $sim 3 2)
+    Add-Scenario -Name 'real uninstall, REMOVE=ALL PERFY_PURGE=1 while rollback is disabled (486)' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; PERFY_PURGE = '1'; RollbackDisabled = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefusePurgeWithoutRollback', 'PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit')
+    # 716: REMOVE=ALL with a property that keeps, adds or repairs one feature: refused for every user, whatever
+    # Perfy's own actions would do.
+    $uninstall = @('PerfyUnconfigure', 'PerfyCommit')
+    Add-Scenario -Name 'upgrade: removal that keeps FrameTiming, ADDDEFAULT=FrameTiming (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ ADDDEFAULT = 'FrameTiming' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseMixedRemoval')
+    Add-Scenario -Name 'upgrade: removal that reinstalls Core, REINSTALL=Core (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ REINSTALL = 'Core' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseMixedRemoval')
+    Add-Scenario -Name 'upgrade: removal that adds the broker, ADDSOURCE=Broker, Broker absent (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ ADDSOURCE = 'Broker' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseMixedRemoval') -Simulated (& $sim 2 3)
+    Add-Scenario -Name 'REMOVE=ALL ADDSOURCE=Broker, Broker absent (716)' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; ADDSOURCE = 'Broker' } -Costing $cost -Conditions $new.conditions -Expect (@('PerfyRefuseMixedRemoval') + $uninstall) -Simulated (& $sim 2 3)
+    # 211c, 716: a maintenance run without AdminUser (a standard user where User Account Control is off).
+    $standard = @('PerfyRefuseStandardUserChange')
+    Add-Scenario -Name 'standard user: REMOVE=ALL UPGRADINGPRODUCTCODE (716)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $standard -AdminUser $false -Annotation 'no AdminUser'
+    Add-Scenario -Name 'standard user: REMOVE=ALL' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL' } -Costing $cost -Conditions $new.conditions -Expect ($standard + $uninstall) -AdminUser $false -Annotation 'no AdminUser'
+    Add-Scenario -Name 'standard user: ADDLOCAL=Broker PERFY_RECONFIGURE=1, Broker absent' -Path $oldCopy -Flags 0 -Properties @{ ADDLOCAL = 'Broker'; PERFY_RECONFIGURE = '1'; RMSDK_DIR = $RmsdkDir } -Costing $cost -Conditions $new.conditions -Expect ($standard + $broker + 'PerfyCommit') -Simulated (& $sim 2 3) -AdminUser $false -Annotation 'no AdminUser'
+    Add-Scenario -Name 'standard user: repair, REINSTALL=ALL' -Path $oldCopy -Flags 0 -Properties @{ REINSTALL = 'ALL'; REINSTALLMODE = 'omus' } -Costing $cost -Conditions $new.conditions -Expect $standard -AdminUser $false -Annotation 'no AdminUser'
 }
 
 $shell = (Get-Process -Id $PID).Path

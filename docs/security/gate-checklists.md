@@ -496,7 +496,7 @@ Agent stub and autostart:
   collector never sends `Maintenance` (it cannot tell an MSI upgrade from a stop; Restart Manager's `WM_CLOSE` covers
   the upgrade, MSI-T14), the elevated start (needs an elevated token: staged), and a check that the worker's token has
   no privilege beyond the supervisor's (same token by construction: `CreateProcess` without a token).
-- [ ] **SG2-42** The MSI-T plan ([../dev/msi-tests.md](../dev/msi-tests.md), MSI-T1 to MSI-T28; SG2-43 onwards for T1
+- [ ] **SG2-42** The MSI-T plan ([../dev/msi-tests.md](../dev/msi-tests.md), MSI-T1 to MSI-T29; SG2-43 onwards for T1
   to T15) is implemented, and the test-only package variant used by MSI-T3 is rejected by the release lint. *Verify:*
   test list; lint run on the test variant. *Source:* MSI-T3.
 
@@ -519,8 +519,8 @@ Post-install verification (M3b.7, results appended to the SG2 report):
   the recreated source path (refused, nothing changed). *Verify:* test logs. *Source:* MSI-T6.
 - [ ] **SG2-47** MSI-T7 to MSI-T9: standard-user maintenance and repair with `READER_SID`, `INSTALLFOLDER` or
   `TARGETDIR` log "Ignoring disallowed property" for each and change nothing; with `PERFY_RECONFIGURE` or
-  `PERFY_PURGE`, which are secure properties (SG2-18), `PerfyRefuseStandardUserChange` ends the run and nothing
-  changes; standard-user `msiexec /x` is refused (MSI-T8); standard-user `FILEADDLOCAL`, `ADDLOCAL=ALL`, `TRANSFORMS`
+  `PERFY_PURGE`, which are secure properties (SG2-18), `PerfyRefuseStandardUserChange` (User Account Control off) or
+  the engine's error 1730 (on) ends the run and nothing changes; standard-user `msiexec /x` is refused (MSI-T8); standard-user `FILEADDLOCAL`, `ADDLOCAL=ALL`, `TRANSFORMS`
   and `PATCH` attempts add no service, membership, file or configuration (MSI-T9). *Verify:* test logs. *Source:* MSI-T7
   to MSI-T9.
 - [ ] **SG2-48** `sc.exe qprivs Perfy` lists only SeChangeNotifyPrivilege, and the doctor's live token dump of the
@@ -726,7 +726,7 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
   folders by the cleanup's rule, owned by Administrators or SYSTEM and aged by creation time, a staging name another
   account created recorded and not judged, and a listing that failed a problem: R474-F2, R474-F8). *Source:* ADV
   threat-model checklist, MSI-T12/T13.
-- [ ] **SG6-07** The full MSI-T suite ([../dev/msi-tests.md](../dev/msi-tests.md), MSI-T1 to MSI-T28) passes on the
+- [ ] **SG6-07** The full MSI-T suite ([../dev/msi-tests.md](../dev/msi-tests.md), MSI-T1 to MSI-T29) passes on the
   release package. *Verify:* test results. *Source:* MSI research.
 - [ ] **SG6-08** Machine facts re-verified: service SID constants (`sc.exe showsid`), PATH ACLs, KnownDLLs and VC
   runtime, Administrator protection state, Windows Installer policies, `msi.dll` version. *Verify:* the commands and

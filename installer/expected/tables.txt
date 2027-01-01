@@ -291,9 +291,9 @@ row: PerfyFrameTimingOn | 3073 | PerfySetup | PerfyFrameTimingOn |
 row: PerfyFrameTimingOnRollback | 3329 | PerfySetup | PerfyFrameTimingOnRollback | 
 row: PerfyPurge | 3585 | PerfySetup | PerfyPurge | 
 row: PerfyRefuseCoreRemoval | 19 |  | Perfy's core feature cannot be removed on its own; uninstall Perfy instead. | 
+row: PerfyRefuseMixedRemoval | 19 |  | Removing Perfy cannot be combined with adding, keeping or repairing a component. Nothing was changed. To remove Perfy, open Settings > Apps > Installed apps, find Perfy and choose Uninstall; to change its components, choose Modify. | 
 row: PerfyRefusePurgeWithoutRollback | 19 |  | Perfy's recorded data cannot be deleted while Windows Installer rollback is turned off by the DisableRollback policy. Remove Perfy without deleting its data, then delete C:\\ProgramData\\Perfy as an administrator, or have the policy cleared first. | 
 row: PerfyRefuseStandardUserChange | 19 |  | Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval. | 
-row: PerfyRefuseStandardUserUpgradeChange | 19 |  | Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval. | 
 row: PerfyRefuseUnreconfiguredChange | 19 |  | Perfy's components change only through Modify for Perfy in Settings > Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair. | 
 row: PerfyUnconfigure | 3073 | PerfySetup | PerfyUnconfigure | 
 row: PerfyUnconfigureRollback | 3329 | PerfySetup | PerfyUnconfigureRollback | 
@@ -422,9 +422,9 @@ row: PerfyFrameTimingOn | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Ins
 row: PerfyFrameTimingOnRollback | (&FrameTiming=3) AND NOT (!FrameTiming=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5856
 row: PerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 6598
 row: PerfyRefuseCoreRemoval | Installed AND NOT REMOVE~="ALL" AND (&Core=2) | 1001
+row: PerfyRefuseMixedRemoval | Installed AND REMOVE~="ALL" AND ((&Core>0 AND &Core<>2) OR (&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2)) | 1003
 row: PerfyRefusePurgeWithoutRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled | 1401
-row: PerfyRefuseStandardUserChange | Installed AND NOT AdminUser AND NOT (UPGRADINGPRODUCTCODE AND REMOVE~="ALL") AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker)) | 1002
-row: PerfyRefuseStandardUserUpgradeChange | Installed AND NOT AdminUser AND UPGRADINGPRODUCTCODE AND ((&Core>0 AND &Core<>2) OR (&FrameTiming>0 AND &FrameTiming<>2) OR (&Broker>0 AND &Broker<>2)) | 1003
+row: PerfyRefuseStandardUserChange | Installed AND NOT AdminUser AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker)) | 1002
 row: PerfyRefuseUnreconfiguredChange | Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (((&FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3)) OR ((&Broker=3) AND NOT (!Broker=3)) OR ((&Broker=2) AND (!Broker=3))) | 1004
 row: PerfyUnconfigure | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1904
 row: PerfyUnconfigureRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1903

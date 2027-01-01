@@ -73,6 +73,13 @@ try {
         Assert-That (($LASTEXITCODE -eq 2) -and $refused.Contains('run only inside the Windows Sandbox') -and -not (Test-Path -LiteralPath (Join-Path $work 'refused-results'))) ('the cases refuse to run outside the Sandbox in ' + $shell + ': ' + $refused)
         $again = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Out $out 2>&1 | Out-String
         Assert-That (($LASTEXITCODE -eq 2) -and $again.Contains('exists already')) ('an existing folder is refused in ' + $shell)
+        Assert-That (-not $wsb.Configuration.LogonCommand.Command.Contains('-UserAccountControl')) ('User Account Control stays as the Sandbox has it without the switch in ' + $shell)
+        # Item 716: -UserAccountControl reaches the cases, which restart the Sandbox with User Account Control on.
+        $uac = $out + '-uac'
+        $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Out $uac -UserAccountControl 2>&1 | Out-String
+        Assert-That ($LASTEXITCODE -eq 0) ('the configuration with User Account Control on is written in ' + $shell + ': ' + $w)
+        $wsb = [xml][System.IO.File]::ReadAllText((Join-Path $uac 'perfy-msi-tests.wsb'))
+        Assert-That ($wsb.Configuration.LogonCommand.Command.EndsWith(' -UserAccountControl', [System.StringComparison]::Ordinal)) ('the logon command passes -UserAccountControl in ' + $shell)
         # Item 207: -UpgradeFrom copies the older package and passes it to the cases; the same file name is refused.
         $up = $out + '-upgrade'
         $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -UpgradeFrom $older -Out $up 2>&1 | Out-String
@@ -92,7 +99,7 @@ try {
         # The cases inside the Sandbox: -WhatIf lists them and changes nothing.
         $cases = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -Results (Join-Path $work 'sandbox-results') -WhatIf 2>&1 | Out-String
         Assert-That ($cases.Contains('setup: Smart App Control off in this Sandbox')) ('-WhatIf names the Smart App Control setup in ' + $shell)
-        Assert-That (($LASTEXITCODE -eq 0) -and $cases.Contains('T10-file-held-no-share-delete (user)') -and $cases.Contains('T13-purge-junction-in-data (admin)') -and $cases.Contains('T17-upgrade-closes-agent (none)') -and $cases.Contains('T17b-upgrade-other-account-agent (user)') -and $cases.Contains('T18-double-click-first-install (none)')) ('the Sandbox cases are listed in ' + $shell + ': ' + $cases)
+        Assert-That (($LASTEXITCODE -eq 0) -and $cases.Contains('T10-file-held-no-share-delete (user)') -and $cases.Contains('T13-purge-junction-in-data (admin)') -and $cases.Contains('T17-upgrade-closes-agent (none)') -and $cases.Contains('T17b-upgrade-other-account-agent (user)') -and $cases.Contains('T18-double-click-first-install (none)') -and $cases.Contains('T25-standard-user-maintenance (user)') -and $cases.Contains('T29-upgrade-by-account (none)')) ('the Sandbox cases are listed in ' + $shell + ': ' + $cases)
         $one = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -UpgradeFrom $older -Results (Join-Path $work 'sandbox-results') -Cases 'T17-upgrade-closes-agent' -WhatIf 2>&1 | Out-String
         Assert-That (($LASTEXITCODE -eq 0) -and (@($one.Trim() -split [char]10)[-1].Trim().StartsWith('T17-upgrade-closes-agent (none)')) -and -not $one.Contains('T10')) ('-Cases selects the upgrade case in ' + $shell + ': ' + $one)
         Assert-That (-not (Test-Path -LiteralPath (Join-Path $work 'sandbox-results'))) ('-WhatIf writes no Sandbox results in ' + $shell)
@@ -130,6 +137,36 @@ try {
     Assert-That ($press.Contains('PostMessageW($dialog, 0x0111') -and $press.Contains('IsWindow($dialog)')) 'Invoke-SetupButton posts WM_COMMAND to the dialog and waits until the dialog is gone'
     $agent = if ($functionText.ContainsKey('Invoke-AgentProcess')) { $functionText['Invoke-AgentProcess'] } else { '' }
     Assert-That ($agent.Contains('-LogonType Interactive -RunLevel Limited') -and -not $agent.Contains('runas')) 'the same-account agent starts through an interactive, limited scheduled task'
+    # Item 716: a run is judged from the action that refused it or the engine's error 1730, whose exit code is 1603
+    # (with User Account Control on, the attempts on 0.3.485 that the engine refused had no name in the result).
+    Assert-That ($functionText.ContainsKey('Add-StandardUserRun') -and $functionText.ContainsKey('Get-ProductState')) 'sandbox-cases.ps1 defines Add-StandardUserRun'
+    if ($functionText.ContainsKey('Add-StandardUserRun')) {
+        . ([scriptblock]::Create($functionText['Add-StandardUserRun']))
+        # The product's state never changes here, and a run only writes the log it is given.
+        function Get-ProductState { return [ordered]@{ products = [string[]]@('{11111111-2222-4333-8444-555555555555}') } }
+        $script:fakeExit = '1603'; $script:fakeLog = ''
+        function Invoke-AsStandardUser([string]$Arguments, [int]$Seconds) {
+            $null = $Seconds
+            [System.IO.File]::WriteAllText($Arguments.Substring($Arguments.LastIndexOf('/l*vx ', [System.StringComparison]::Ordinal) + 6), $script:fakeLog)
+            return $script:fakeExit
+        }
+        $judge = {
+            param([string]$Exit, [string]$Log)
+            $script:fakeExit = $Exit; $script:fakeLog = $Log
+            $runs = New-Object System.Collections.ArrayList
+            Set-Variable -Name 'logs' -Value $work
+            Add-StandardUserRun -Runs $runs -Name 'judged' -Arguments '/x {c}' -ZeroAccepted $false
+            return $runs[0]
+        }
+        $engine = & $judge '1603' "MSI (s) (C8:A4) [11:22:40:035]: Note: 1: 1730 `r`n"
+        Assert-That (($engine.refusedBy -ceq 'engine 1730') -and (@($engine.problems).Count -eq 0)) ('the engine''s error 1730 is a refusal: ' + $engine.refusedBy)
+        $mixed = & $judge '1603' "Action ended 11:22:40: PerfyRefuseMixedRemoval. Return value 3.`r`n"
+        Assert-That (($mixed.refusedBy -ceq 'PerfyRefuseMixedRemoval') -and (@($mixed.problems).Count -eq 0)) ('the mixed removal''s guard is a refusal: ' + $mixed.refusedBy)
+        $silent = & $judge '1603' 'no refusal'
+        Assert-That (@($silent.problems).Count -eq 1) 'exit code 1603 without a refusal in the log is a failure'
+        $done = & $judge '0' ''
+        Assert-That ((@($done.problems).Count -eq 1) -and ([string]$done.problems[0]).Contains('not refused')) 'exit code 0 is a failure'
+    }
     # R474-F9: the planting account's password draws each character by rejection sampling, not a byte modulo the 68
     # characters (which drew the first 52 a third more often). The functions are taken from the script and run here:
     # a draw at or above the largest multiple of 68 below 2^32 is refused and drawn again.

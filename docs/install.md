@@ -241,13 +241,14 @@ Modify opens "Change, repair or remove Perfy"; each choice asks Windows for admi
 | **Repair** | restores Perfy's files, registry values, shortcut and services; no Perfy setup action runs (architecture.md §7.5), so group memberships, the data folder's permissions and the reader are not re-checked | the components, the reader, the settings and the data |
 | **Remove Perfy** | removes Perfy as `msi-uninstall` below; with **Also delete Perfy's recorded data and settings** checked, also `C:\ProgramData\Perfy` and the `C:\ProgramData\Perfy.quarantine-*` folders that hold Perfy's own data (as `msi-uninstall-purge`) | the per-user files below |
 
-For an account that is not an administrator, Windows runs this page without asking for approval; Change
-components, Remove Perfy and the data box are then disabled (Remove since R475-F9), and the page says to open Perfy,
-go to About and click **Change components** (the packages up to 0.3.485 name Settings instead of About). It asks for an
-administrator's approval (an administrator's name and password on a standard account) and opens the same page with
-every choice. The package refuses a feature change, a removal, `PERFY_RECONFIGURE` or `PERFY_PURGE` from a command
-line of such an account too (211c, 214, MSI-T25); Uninstall in Settings runs the same `msiexec /x` and is refused
-for such an account the same way. Repair stays available.
+On an account that is not an administrator, Windows asks for an administrator's name and password before this page
+changes components and before Uninstall in Settings removes Perfy. A silent command line of such an account cannot
+ask, so Windows Installer refuses it (error 1730). Repair runs without a question.
+
+On a PC where User Account Control is turned off, Windows asks nobody. Perfy's package then refuses a change, a removal
+and a repair by such an account (MSI-T25). The page disables Change components, Remove Perfy and the data box, and
+says to open Perfy, go to About and click **Change components** (the packages up to 0.3.485 name Settings instead of
+About). An administrator makes the change from an administrator's account.
 
 Uninstall in Settings removes Perfy and keeps `C:\ProgramData\Perfy`; the last page of Remove says so. To delete the
 data afterwards, delete that folder from an administrator window, or use Modify, Remove with the box checked instead.

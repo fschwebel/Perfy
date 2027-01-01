@@ -3,9 +3,13 @@
 # this machine. Non-elevated, by the user, after the staged step sandbox-feature-enable and a restart:
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\dev\sandbox-msi-tests.ps1 -Package <perfy.msi>
 #       [-Out <folder>] [-UpgradeFrom <older perfy.msi>] [-FailingPackage <perfy-...-test-injected-failure.msi>]
+#       [-UserAccountControl]
 # -UpgradeFrom (item 207) adds an older package for T17-upgrade-closes-agent, which installs it, runs its agent and
-# upgrades to -Package through the full user interface; without it that case is skipped.
+# upgrades to -Package through the full user interface, for T29-upgrade-by-account (item 716) and for some cases of
+# item 727; without it these cases are skipped.
 # -FailingPackage (item 727) adds the package that fails on purpose (`cargo xtask msi --test-variant`) for the T3 cases.
+# -UserAccountControl (item 716) runs the cases with User Account Control on, as Windows has it by default: a Sandbox
+# starts with it off, so the cases first switch it on and restart the Sandbox. T25 must pass both ways.
 # It copies the packages, scripts\dev\sandbox-cases.ps1 and what its cases use (sandbox-installer-cases.ps1,
 # sandbox-probe.ps1, msi-standard-user.ps1, scripts\admin\PerfyAdmin.psm1) into <Out>\in (no Visual C++ runtime: the package carries
 # it, DEC-186, and a Sandbox has none, so the run proves it), makes <Out>\results, and writes <Out>\perfy-msi-tests.wsb:
@@ -22,12 +26,15 @@ param(
     [string[]]$Cases = @(),
     # Keep the Sandbox open after the cases (by default it shuts itself down, so the next run can start).
     [switch]$KeepOpen,
-    # An older package that T17-upgrade-closes-agent upgrades from (item 207), and some cases of item 727.
+    # An older package that T17-upgrade-closes-agent and T29-upgrade-by-account upgrade from (items 207 and 716), and
+    # some cases of item 727.
     [string]$UpgradeFrom = '',
     # The package that fails on purpose, for the T3 cases (item 727).
     [string]$FailingPackage = '',
     # Give the Sandbox a virtual GPU, which Perfy's window needs (OpenGL 2); off by default (item 727).
-    [switch]$VirtualGpu
+    [switch]$VirtualGpu,
+    # Run the cases with User Account Control on (item 716).
+    [switch]$UserAccountControl
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,6 +91,7 @@ $logon = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\PerfyIn\san
 if ($olderName -ne '') { $logon += ' -UpgradeFrom C:\PerfyIn\' + $olderName }
 if ($Cases.Count -gt 0) { $logon += ' -Cases ' + ($Cases -join ',') }
 if (-not $KeepOpen) { $logon += ' -ShutdownWhenDone' }
+if ($UserAccountControl) { $logon += ' -UserAccountControl' }
 $wsb = @(
     '<Configuration>',
     '  <Networking>Disable</Networking>',

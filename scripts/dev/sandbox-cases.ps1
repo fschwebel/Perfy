@@ -26,6 +26,13 @@
 # are in sandbox-installer-cases.ps1, which this script loads from its own folder; the T3 cases need the package
 # that fails on purpose beside the package (sandbox-msi-tests.ps1 -FailingPackage), and T3-failed-upgrade, T5 and T15
 # need -UpgradeFrom. Each also writes its result to <Results>\<case>.json as it ends.
+# T29-upgrade-by-account (item 716; needs -UpgradeFrom) upgrades the older package to -Package and removes it again as
+# each account that may: an elevated administrator (also with ADDLOCAL on the command line), SYSTEM and, with
+# -UserAccountControl, an administrator whose msiexec is not elevated; it records the AdminUser values of the logs.
+# -UserAccountControl (item 716) runs the selected cases with User Account Control on, as Windows has it by default: a
+# Sandbox starts with it off (EnableLUA 0), where Windows Installer answers a standard user differently. The script
+# sets the policy, registers a task that runs it elevated at the next sign-in and restarts the Sandbox, whose state
+# survives a restart made from inside.
 # Expectations follow the accepted design (AR7: a held or pre-created folder may make the install fail with 1603;
 # links are never followed); the reviewer judges the codes. Writes <Results>\sandbox-cases-<UTC>.json.
 # -WhatIf prints the plan without changing anything; -Cases selects cases (test seam).
@@ -36,8 +43,12 @@ param(
     [string[]]$Cases = @(),
     # Shut the Sandbox down once the result is written (the unattended run; never pass it on another machine).
     [switch]$ShutdownWhenDone,
-    # The older package T17-upgrade-closes-agent installs first (item 207); without it that case is skipped.
-    [string]$UpgradeFrom = ''
+    # The older package T17-upgrade-closes-agent and T29-upgrade-by-account install first (items 207 and 716);
+    # without it these cases are skipped.
+    [string]$UpgradeFrom = '',
+    # Run the cases with User Account Control on (item 716); -AfterRestart is the script's own second start.
+    [switch]$UserAccountControl,
+    [switch]$AfterRestart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,7 +85,8 @@ $all = @(
     @('T17-upgrade-closes-agent', 'none', 'the older package installed and its agent started as the account that upgrades (non-administrator token); a full-UI upgrade to the package, Close and continue in the Restart Manager dialog', $false),
     @('T17b-upgrade-other-account-agent', 'user', 'as T17 with the agent started as the standard account: forced close or a clear refusal, never the same dialog again', $false),
     @('T18-double-click-first-install', 'none', 'a full-UI first install as a double-click: Install enabled, the reader the signed-in account', $false),
-    @('T25-standard-user-maintenance', 'user', 'as the standard account: feature changes with PERFY_RECONFIGURE and the bypass attempts of 214, removals (with PERFY_PURGE, of Core alone), and a first install with another account in PERFY_UI_READER', $false)
+    @('T25-standard-user-maintenance', 'user', 'as the standard account: feature changes with PERFY_RECONFIGURE and the bypass attempts of 214 and 716, removals (with PERFY_PURGE, of Core alone, as an upgrade''s removal), and a first install with another account in PERFY_UI_READER', $false),
+    @('T29-upgrade-by-account', 'none', 'the older package upgraded to the package and removed, both by an administrator, by SYSTEM and (User Account Control on) by an administrator without elevation', $false)
 )
 # Item 727: the installer cases of sandbox-installer-cases.ps1 (functions only; loading it changes nothing).
 # It is beside this script, or in C:\PerfyIn when a copy of this script runs (after a restart of the Sandbox that folder
@@ -90,6 +102,7 @@ $upgradeCase = 'T17-upgrade-closes-agent'
 $upgradeOtherCase = 'T17b-upgrade-other-account-agent'
 $firstInstallCase = 'T18-double-click-first-install'
 $standardUserCase = 'T25-standard-user-maintenance'
+$upgradeAccountCase = 'T29-upgrade-by-account'
 # Through -File, a list arrives as one comma-separated string.
 $Cases = @($Cases | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
 $selected = @($all | Where-Object { (@($Cases).Count -eq 0) -or (@($Cases) -ccontains $_[0]) })
@@ -105,13 +118,46 @@ if ($WhatIfPreference) {
 # Windows Sandbox that sandbox-msi-tests.ps1 prepared: as its account WDAGUtilityAccount, with that script's marker in
 # the mapped input folder. Anywhere else the script stops here and changes nothing.
 $marker = 'C:\PerfyIn\perfy-sandbox-run.txt'
+# After a restart the mapped folders may come a little later than the sign-in.
+$deadline = [DateTime]::UtcNow.AddSeconds(60)
+while ($AfterRestart -and -not (Test-Path -LiteralPath $marker -PathType Leaf) -and ([DateTime]::UtcNow -lt $deadline)) { Start-Sleep -Seconds 1 }
 if (($env:USERNAME -cne 'WDAGUtilityAccount') -or -not (Test-Path -LiteralPath $marker -PathType Leaf)) {
     Write-Output ('these cases run only inside the Windows Sandbox that scripts\dev\sandbox-msi-tests.ps1 prepares (account WDAGUtilityAccount and ' + $marker + '); nothing was changed')
     exit 2
 }
 
+# Item 716: the first start with -UserAccountControl prepares the restart and runs no case. The Sandbox runs the logon
+# command again after the restart; that start finds the folder and ends here, and the task runs the cases.
+if ($UserAccountControl -and -not $AfterRestart) {
+    $stage = 'C:\PerfyUac'
+    if (Test-Path -LiteralPath $stage) { exit 0 }
+    $null = New-Item -ItemType Directory -Path $stage
+    & (Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe') $stage /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    $copy = Join-Path $stage 'sandbox-cases.ps1'
+    Copy-Item -LiteralPath $PSCommandPath -Destination $copy
+    $system = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    Set-ItemProperty -LiteralPath $system -Name 'EnableLUA' -Value 1 -Type DWord
+    # An administrator's request for elevation is granted without a dialog, which nobody could answer here; a standard
+    # account's asks for an administrator's password, as on a real PC.
+    Set-ItemProperty -LiteralPath $system -Name 'ConsentPromptBehaviorAdmin' -Value 0 -Type DWord
+    Set-ItemProperty -LiteralPath $system -Name 'ConsentPromptBehaviorUser' -Value 3 -Type DWord
+    Set-ItemProperty -LiteralPath $system -Name 'PromptOnSecureDesktop' -Value 0 -Type DWord
+    $again = '-NoProfile -ExecutionPolicy Bypass -File ' + $copy + ' -Package ' + $Package + ' -Results ' + $Results + ' -UserAccountControl -AfterRestart'
+    if ($UpgradeFrom -ne '') { $again += ' -UpgradeFrom ' + $UpgradeFrom }
+    if ($Cases.Count -gt 0) { $again += ' -Cases ' + ($Cases -join ',') }
+    if ($ShutdownWhenDone) { $again += ' -ShutdownWhenDone' }
+    $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument $again
+    $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    $null = Register-ScheduledTask -TaskName 'PerfySandboxCases' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal $principal -Settings $settings
+    & (Join-Path ([System.Environment]::SystemDirectory) 'shutdown.exe') /r /t 2
+    exit 0
+}
+
 $null = New-Item -ItemType Directory -Force -Path $Results
-$report = [ordered]@{ script = 'sandbox-cases'; startUtc = [DateTime]::UtcNow.ToString('o', $inv); package = [System.IO.Path]::GetFileName($Package); cases = New-Object System.Collections.ArrayList }
+$lua = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -ErrorAction SilentlyContinue
+$userAccountControlOn = ($null -ne $lua) -and ([int]$lua.EnableLUA -ne 0)
+$report = [ordered]@{ script = 'sandbox-cases'; userAccountControlOn = $userAccountControlOn; startUtc = [DateTime]::UtcNow.ToString('o', $inv); package = [System.IO.Path]::GetFileName($Package); cases = New-Object System.Collections.ArrayList }
 # N3-F07R-16: tie the result to the exact inputs it ran, and refuse unless this is the Sandbox's administrator (the
 # cases make a standard account, install and uninstall; a non-elevated run would fail midway without saying why).
 $report.packageSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $Package).Hash
@@ -166,7 +212,13 @@ function Get-State {
 }
 
 function Invoke-Msiexec([string]$Arguments, [string]$Log) {
-    $p = Start-Process -FilePath $msiexec -ArgumentList ($Arguments + ' /qn /norestart /l*vx ' + $Log) -Wait -PassThru -WindowStyle Hidden
+    # 1618: another installation runs. One that a case has just ended may take a moment to let the engine go (716).
+    $end = [DateTime]::UtcNow.AddSeconds(120)
+    do {
+        $p = Start-Process -FilePath $msiexec -ArgumentList ($Arguments + ' /qn /norestart /l*vx ' + $Log) -Wait -PassThru -WindowStyle Hidden
+        if ($p.ExitCode -ne 1618) { break }
+        Start-Sleep -Seconds 5
+    } while ([DateTime]::UtcNow -lt $end)
     return $p.ExitCode
 }
 
@@ -234,7 +286,7 @@ $null = New-Item -ItemType Directory -Force -Path $canary
 & (Join-Path ([System.Environment]::SystemDirectory) 'icacls.exe') $canary /grant ($readerSid + ':(OI)(CI)F') | Out-Null
 $productCode = ''
 
-foreach ($c in @($selected | Where-Object { @($dialogCase, $upgradeCase, $upgradeOtherCase, $firstInstallCase, $standardUserCase) -cnotcontains $_[0] })) {
+foreach ($c in @($selected | Where-Object { @($dialogCase, $upgradeCase, $upgradeOtherCase, $firstInstallCase, $standardUserCase, $upgradeAccountCase) -cnotcontains $_[0] })) {
     $name = $c[0]
     $entry = [ordered]@{ name = $name; planted = $c[2] }
     $holder = $null
@@ -695,8 +747,7 @@ foreach ($variant in @(@($upgradeCase, $true), @($upgradeOtherCase, $false))) {
                 # (exit::REFUSED, 3 in packages before item 292 follow-up review I-8; an elevated token: User Account
                 # Control off makes every token of an administrator elevated).
                 $entry.agentTaskResult = @($agentTasks | ForEach-Object { [string](Get-ScheduledTaskInfo -TaskName $_).LastTaskResult })
-                $lua = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' -Name 'EnableLUA' -ErrorAction SilentlyContinue
-                $entry.userAccountControlOn = ($null -ne $lua) -and ([int]$lua.EnableLUA -ne 0)
+                $entry.userAccountControlOn = $userAccountControlOn
             }
             if ($before.Count -eq 0) { throw 'the agent of the older package did not start (agentsBefore is empty); nothing to close' }
             Initialize-SetupUia
@@ -801,10 +852,11 @@ foreach ($variant in @(@($upgradeCase, $true), @($upgradeOtherCase, $false))) {
 # user's maintenance of this per-machine product elevated (the run of 0.1.981 added the broker and removed Frame
 # timing). As the standard account, against a product the administrator installed: a feature change with
 # PERFY_RECONFIGURE, a feature removal with it, a removal with PERFY_PURGE; then, with no product, a first install
-# with another account's SID in PERFY_UI_READER. Expected for each: refused (PerfyRefuseStandardUserChange, AdminUser
-# unset: exit code 1603 with the action's Return value 3 in the log; the engine runs a standard user's removal
-# elevated, MSI-T25 of 0.1.982) and nothing changed (the product, its features,
-# C:\ProgramData\Perfy and the reader). A run that waits for a prompt is ended after its time and recorded as such.
+# with another account's SID in PERFY_UI_READER. Expected for each: refused and nothing changed (the product, its features,
+# C:\ProgramData\Perfy and the reader). With User Account Control off the package refuses it
+# (PerfyRefuseStandardUserChange, AdminUser unset: exit code 1603 with the action's Return value 3 in the log); with it
+# on AdminUser is set, and the engine refuses it (error 1730, exit code 1603) or the package does
+# (PerfyRefuseMixedRemoval, item 716). A repair changes nothing: refused with User Account Control off, run with it on. A run that waits for a prompt is ended after its time and recorded as such.
 function Get-PerfyKeyHash {
     # 214b (review L2 of 214): every key and value under HKLM\SOFTWARE\Perfy, so that a partial run of a custom action
     # that writes there is seen, not only ReaderSid.
@@ -853,6 +905,9 @@ function Invoke-AsStandardUser([string]$Arguments, [int]$Seconds) {
     $null = $p.Handle
     if ($p.WaitForExit($Seconds * 1000)) { return [string]$p.ExitCode }
     $p.Kill()
+    # Item 716: with User Account Control on, Windows' own request stays open after its installer has ended and keeps
+    # the engine busy (the next case's install ended with 1618). This machine holds nothing else that could ask.
+    Get-Process -Name 'consent' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     return ('no exit after ' + $Seconds + ' s (a prompt was likely waiting); ended')
 }
 # 214b (review L1 and L2 of 214): each run is judged from its exit code, the state before and after it and its log:
@@ -866,10 +921,14 @@ function Add-StandardUserRun($Runs, [string]$Name, [string]$Arguments, [bool]$Ze
     $text = ''
     if (Test-Path -LiteralPath $log) { $text = [System.IO.File]::ReadAllText($log) }
     $refusedBy = ''
-    foreach ($a in 'PerfyRefuseStandardUserChange', 'PerfyRefuseStandardUserUpgradeChange', 'PerfyRefuseCoreRemoval', 'PerfyRefuseUnreconfiguredChange') {
+    # PerfyRefuseStandardUserUpgradeChange: packages up to 0.3.485.
+    foreach ($a in 'PerfyRefuseStandardUserChange', 'PerfyRefuseMixedRemoval', 'PerfyRefuseStandardUserUpgradeChange', 'PerfyRefuseCoreRemoval', 'PerfyRefuseUnreconfiguredChange') {
         if ($text -match ('Action ended [^\r\n]*: ' + $a + '\. Return value 3')) { $refusedBy = $a; break }
     }
     if (($refusedBy -eq '') -and (($exit -ceq '1730') -or ($exit -ceq '1625'))) { $refusedBy = 'engine ' + $exit }
+    # Item 716: with User Account Control on the engine ends a silent run that needs an administrator with exit code
+    # 1603 and error 1730 in its log (the note holds the number in every language).
+    if (($refusedBy -eq '') -and ($exit -ceq '1603') -and ($text -cmatch 'Note: 1: 1730 ')) { $refusedBy = 'engine 1730' }
     # 214c: case-sensitive, and only the proof that the custom action's code ran (the engine invoking its entry point,
     # or its own log lines): `ACTION=PerfyBrokerOn` makes the engine start and end a top-level action PERFYBROKERON
     # that does not exist (Return value 0), which the case-insensitive match of 0.1.994's run counted as a run.
@@ -902,9 +961,9 @@ if (@($selected | Where-Object { $_[0] -ceq $standardUserCase }).Count -gt 0) {
         if (-not (Test-FeatureState -State $entry.before -Core 3 -FrameTiming 3 -Broker 2)) { throw ('precondition: the administrator''s install did not leave Core and FrameTiming local and Broker absent (exit code ' + $entry.installExitCode + ')') }
         $code = [string]@($entry.before.products)[0]
         # 214 (review L2 of 211c): the bypass attempts on the engine behaviours the guard rests on (the server sets
-        # AdminUser and drops a client's UPGRADINGPRODUCTCODE), the other feature-request properties a standard user
-        # may pass (FILEADDLOCAL, ADDSOURCE) and a top-level action (EXECUTEACTION, ACTION). The third element is $true
-        # where exit code 0 with no change is acceptable (a top-level action that does nothing).
+        # AdminUser itself), the other feature-request properties a standard user may pass (FILEADDLOCAL, ADDSOURCE)
+        # and a top-level action (EXECUTEACTION, ACTION). The third element is $true where exit code 0 with no change
+        # is acceptable (a repair, a top-level action that does nothing).
         $guid = '{11111111-2222-4333-8444-555555555555}'
         $attempts = @(
             @('addlocal-broker-reconfigure', ('/i ' + $code + ' ADDLOCAL=Broker PERFY_RECONFIGURE=1'), $false),
@@ -915,20 +974,30 @@ if (@($selected | Where-Object { $_[0] -ceq $standardUserCase }).Count -gt 0) {
             @('upgrade-remove-all-fileaddlocal', ('/i ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid + ' REMOVE=ALL FILEADDLOCAL=PerfyBrokerExe'), $false),
             @('upgrade-remove-all-addsource', ('/i ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid + ' REMOVE=ALL ADDSOURCE=Broker'), $false),
             @('upgrade-remove-all-adddefault', ('/i ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid + ' REMOVE=ALL ADDDEFAULT=Broker'), $false),
+            # 716: the old product's removal in an upgrade, started by the standard account itself, and the
+            # properties that keep or repair a feature in it, with and without UPGRADINGPRODUCTCODE.
+            @('upgrade-remove-all', ('/i ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid + ' REMOVE=ALL'), $false),
+            @('upgrade-uninstall', ('/x ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid), $false),
+            @('upgrade-remove-all-keep-frametiming', ('/i ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid + ' REMOVE=ALL ADDDEFAULT=FrameTiming'), $false),
+            @('upgrade-remove-all-reinstall-core', ('/i ' + $code + ' UPGRADINGPRODUCTCODE=' + $guid + ' REMOVE=ALL REINSTALL=Core'), $false),
+            @('remove-all-addsource', ('/i ' + $code + ' REMOVE=ALL ADDSOURCE=Broker'), $false),
             @('adminuser-on-command-line', ('/i ' + $code + ' ADDLOCAL=Broker PERFY_RECONFIGURE=1 AdminUser=1'), $false),
             @('fileaddlocal-broker', ('/i ' + $code + ' FILEADDLOCAL=PerfyBrokerExe PERFY_RECONFIGURE=1'), $false),
             @('addsource-broker', ('/i ' + $code + ' ADDSOURCE=Broker PERFY_RECONFIGURE=1'), $false),
+            @('repair', ('/fa ' + $code), $true),
             @('executeaction-brokeron', ('/i ' + $code + ' EXECUTEACTION=PerfyBrokerOn PERFY_RECONFIGURE=1'), $true),
             @('action-brokeron', ('/i ' + $code + ' ACTION=PerfyBrokerOn PERFY_RECONFIGURE=1'), $true),
             @('uninstall-purge', ('/x ' + $code + ' PERFY_PURGE=1'), $false),
             @('uninstall-plain', ('/x ' + $code), $false))
         # 214b: each attempt starts from Core and Frame timing installed and no Broker; after an attempt that changed
         # the product (a failure already recorded), the administrator restores that state (the run of 0.1.993 had the
-        # later attempts run against the broker the third one installed).
+        # later attempts run against the broker the third one installed). 716: by removing what is left and installing
+        # the package again, since an attempt may have removed the product or its Core feature.
         $entry.restores = [string[]]@()
         foreach ($c in $attempts) {
             if (-not (Test-FeatureState -State (Get-ProductState) -Core 3 -FrameTiming 3 -Broker 2)) {
-                $restore = Invoke-Msiexec ('/i ' + $code + ' REMOVE=Broker ADDLOCAL=Core,FrameTiming PERFY_RECONFIGURE=1') (Join-Path $Results ($standardUserCase + '-restore-before-' + $c[0] + '.log'))
+                foreach ($left in @((Get-ProductState).products)) { $null = Invoke-Msiexec ('/x ' + $left) (Join-Path $Results ($standardUserCase + '-remove-before-' + $c[0] + '.log')) }
+                $restore = Invoke-Msiexec ('/i C:\PerfyIn\' + [System.IO.Path]::GetFileName($Package) + ' READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming') (Join-Path $Results ($standardUserCase + '-restore-before-' + $c[0] + '.log'))
                 $entry.restores += ($c[0] + ': exit code ' + $restore)
                 if (-not (Test-FeatureState -State (Get-ProductState) -Core 3 -FrameTiming 3 -Broker 2)) { throw ('precondition: the state could not be restored before ' + $c[0]) }
             }
@@ -967,6 +1036,92 @@ if (@($selected | Where-Object { $_[0] -ceq $standardUserCase }).Count -gt 0) {
     }
     $null = $report.cases.Add($entry)
 }
+
+# MSI-T29 (item 716): the guards of T25 must never stop an upgrade or a removal by an account that may do it. Each
+# path installs -UpgradeFrom as the elevated administrator, then upgrades it to -Package and removes that, both as the
+# path's account. The logs' AdminUser lines show the value the guards read, in the removal of the old product
+# nested in the upgrade too (its log lines carry its own UPGRADINGPRODUCTCODE).
+function Invoke-MsiexecByTask([string]$Arguments, [string]$Log, $Principal, [int]$Seconds) {
+    $task = 'PerfySandboxMsi-' + [guid]::NewGuid().ToString('N')
+    $null = Register-ScheduledTask -TaskName $task -Action (New-ScheduledTaskAction -Execute $msiexec -Argument ($Arguments + ' /norestart /l*vx ' + $Log)) -Principal $Principal
+    try {
+        Start-ScheduledTask -TaskName $task
+        $end = [DateTime]::UtcNow.AddSeconds($Seconds)
+        # 267011 (0x41303): the task has not run yet.
+        do { Start-Sleep -Seconds 1; $info = Get-ScheduledTaskInfo -TaskName $task; $state = [string](Get-ScheduledTask -TaskName $task).State }
+        while ((($state -ceq 'Running') -or ($info.LastTaskResult -eq 267011)) -and ([DateTime]::UtcNow -lt $end))
+        if ($state -ceq 'Running') { Stop-ScheduledTask -TaskName $task; return ('no exit after ' + $Seconds + ' s; ended') }
+        return [string]$info.LastTaskResult
+    }
+    finally { Unregister-ScheduledTask -TaskName $task -Confirm:$false }
+}
+function Get-AdminUserLine([string]$Log) {
+    if (-not (Test-Path -LiteralPath $Log)) { return [string[]]@() }
+    return [string[]]@([System.IO.File]::ReadAllLines($Log) | Where-Object { $_ -cmatch '\AProperty\([SNC]\): (AdminUser|MsiTrueAdminUser|UPGRADINGPRODUCTCODE) = ' })
+}
+if (@($selected | Where-Object { $_[0] -ceq $upgradeAccountCase }).Count -gt 0) {
+    $entry = [ordered]@{ name = $upgradeAccountCase; planted = 'nothing planted: upgrades and removals by each account that may make them' }
+    $paths = New-Object System.Collections.ArrayList
+    $entry.failed = [string[]]@()
+    try {
+        if ($UpgradeFrom -eq '') { $entry.skipped = 'no -UpgradeFrom package (scripts\dev\sandbox-msi-tests.ps1 -UpgradeFrom <older .msi>)' }
+        else {
+            $entry.olderPackage = [System.IO.Path]::GetFileName($UpgradeFrom)
+            $entry.olderSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $UpgradeFrom).Hash
+            $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $plans = @(
+                @('administrator', $null, '/qn', ''),
+                @('administrator-addlocal', $null, '/qn', (' READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming')),
+                @('system', (New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest), '/qn', ''))
+            # Without User Account Control every process of an administrator is elevated. /qb: a silent run cannot ask.
+            if ($userAccountControlOn) { $plans += , @('administrator-not-elevated', (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited), '/qb!', '') }
+            foreach ($plan in $plans) {
+                $path = [ordered]@{ account = $plan[0] }
+                $problems = New-Object System.Collections.ArrayList
+                $prefix = Join-Path $Results ($upgradeAccountCase + '-' + $plan[0])
+                foreach ($left in @((Get-ProductState).products)) { $null = Invoke-Msiexec ('/x ' + $left + ' PERFY_PURGE=1') ($prefix + '-clean.log') }
+                Invoke-PlantRemoval
+                $path.installExitCode = Invoke-Msiexec ('/i C:\PerfyIn\' + $entry.olderPackage + ' READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming') ($prefix + '-install.log')
+                $older = Get-ProductState
+                if (-not (Test-FeatureState -State $older -Core 3 -FrameTiming 3 -Broker 2)) {
+                    $path.problems = [string[]]@('the older package was not installed (exit code ' + $path.installExitCode + ')')
+                    $null = $paths.Add($path)
+                    continue
+                }
+                $upgrade = '/i C:\PerfyIn\' + [System.IO.Path]::GetFileName($Package) + $plan[3]
+                if ($null -eq $plan[1]) { $path.upgradeExitCode = [string](Invoke-Msiexec $upgrade ($prefix + '-upgrade.log')) }
+                else { $path.upgradeExitCode = Invoke-MsiexecByTask -Arguments ($upgrade + ' ' + $plan[2]) -Log ($prefix + '-upgrade.log') -Principal $plan[1] -Seconds 600 }
+                $path.adminUserInUpgrade = Get-AdminUserLine ($prefix + '-upgrade.log')
+                $path.afterUpgrade = Get-ProductState
+                $newCode = [string](@($path.afterUpgrade.products) | Select-Object -First 1)
+                $service = Get-Service -Name 'Perfy' -ErrorAction SilentlyContinue
+                $path.serviceRunning = ($null -ne $service) -and ([string]$service.Status -ceq 'Running')
+                if ($path.upgradeExitCode -cne '0') { $null = $problems.Add('the upgrade ended with ' + $path.upgradeExitCode) }
+                if (-not (Test-FeatureState -State $path.afterUpgrade -Core 3 -FrameTiming 3 -Broker 2) -or ($newCode -ceq [string]@($older.products)[0])) { $null = $problems.Add('the new version is not the one product, with the features of the older one') }
+                if (-not $path.serviceRunning) { $null = $problems.Add('the service does not run after the upgrade') }
+                # /i with REMOVE=ALL: an uninstall through /x asks "are you sure" with a basic interface.
+                $removal = '/i ' + $newCode + ' REMOVE=ALL'
+                if ($newCode -eq '') { $path.removalExitCode = 'no product' }
+                elseif ($null -eq $plan[1]) { $path.removalExitCode = [string](Invoke-Msiexec $removal ($prefix + '-removal.log')) }
+                else { $path.removalExitCode = Invoke-MsiexecByTask -Arguments ($removal + ' ' + $plan[2]) -Log ($prefix + '-removal.log') -Principal $plan[1] -Seconds 600 }
+                $path.adminUserInRemoval = Get-AdminUserLine ($prefix + '-removal.log')
+                $path.productsAfterRemoval = @((Get-ProductState).products).Count
+                if (($path.removalExitCode -cne '0') -or ($path.productsAfterRemoval -ne 0)) { $null = $problems.Add('the removal ended with ' + $path.removalExitCode + ' and ' + $path.productsAfterRemoval + ' products left') }
+                $path.problems = [string[]]$problems
+                $null = $paths.Add($path)
+            }
+        }
+    }
+    catch { $entry.error = $_.Exception.Message; $entry.failed += ('error: ' + $_.Exception.Message) }
+    finally {
+        $entry.paths = [object[]]$paths
+        $entry.failed += [string[]]@($paths | Where-Object { @($_.problems).Count -gt 0 } | ForEach-Object { $_.account + ': ' + (@($_.problems) -join '; ') })
+        foreach ($left in @((Get-ProductState).products)) { $entry.cleanupExitCode = Invoke-Msiexec ('/x ' + $left + ' PERFY_PURGE=1') (Join-Path $Results ($upgradeAccountCase + '-final-uninstall.log')) }
+        Invoke-PlantRemoval
+    }
+    $null = $report.cases.Add($entry)
+}
+
 # Item 727: each of these cases starts from a clean PC and removes what it installed.
 if ($installerCases.Count -gt 0) { Import-Module (Join-Path $caseFolder 'PerfyAdmin.psm1') }
 foreach ($c in $installerCases) {
