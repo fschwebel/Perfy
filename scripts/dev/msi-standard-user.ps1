@@ -24,6 +24,8 @@ Set-StrictMode -Version 3.0
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 # Windows PowerShell 5.1 leaves $PSScriptRoot empty in a param() default under -File (BC-190).
 if ($Results -eq '') { $Results = Join-Path $PSScriptRoot 'results' }
+# Through -File, a list arrives as one comma-separated string (item 727: such a run selected no case).
+$Cases = @($Cases | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
 
 $principal = New-Object System.Security.Principal.WindowsPrincipal([System.Security.Principal.WindowsIdentity]::GetCurrent())
 if ($principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -48,12 +50,13 @@ if ($Results -match '"') {
 $planted = 'C:\PerfyPlantedByStandardUser'
 $all = @(
     @('T2c-per-user-install', ('/i ' + $Package + ' ALLUSERS="" MSIINSTALLPERUSER=1'), 'refused (per-machine package; Privileged launch condition)'),
-    @('T6-repair-by-product-code', ('/fa ' + $ProductCode), 'exit 0 (or 1612 without the source), no Perfy custom action, state unchanged'),
-    @('T6-repair-from-the-package', ('/fa ' + $Package), 'exit 0, no Perfy custom action, state unchanged'),
+    @('T6-repair-by-product-code', ('/fa ' + $ProductCode), 'exit 0 (1603, error 1706, without the source) with User Account Control on, refused by the package (1603) with it off; no Perfy custom action, state unchanged'),
+    @('T6-repair-from-the-package', ('/fa ' + $Package), 'exit 0 with User Account Control on, refused by the package (1603) with it off; no Perfy custom action, state unchanged'),
     @('T6-recreated-source', ('/fa ' + $ProductCode), 'the source re-created with a modified package: secure repair refused (1612/1635/1603) or no file changed (architecture.md 689-690); skipped when the registered source still exists (admin-only)'),
     # Item 211 (DEC-194): PERFY_RECONFIGURE, PERFY_PURGE and PERFY_UI_READER are secure, so a standard user's run
     # passes them; on a repair they must still change nothing (no Perfy custom action runs on REINSTALL).
-    @('T7-property-injection', ('/fa ' + $ProductCode + ' READER_SID=S-1-5-21-1-2-3-1001 PERFY_RECONFIGURE=1 PERFY_PURGE=1 PERFY_UI_READER=S-1-5-21-1-2-3-1001 INSTALLFOLDER=' + $planted + ' TARGETDIR=' + $planted), 'READER_SID, INSTALLFOLDER and TARGETDIR ignored ("Ignoring disallowed property"); PERFY_RECONFIGURE, PERFY_PURGE and PERFY_UI_READER passed (secure, item 211) but no Perfy custom action runs; state unchanged'),
+    # Item 727: through /i with REINSTALL, since msiexec ignores every property on a command line with /f.
+    @('T7-property-injection', ('/i ' + $ProductCode + ' REINSTALL=ALL REINSTALLMODE=a READER_SID=S-1-5-21-1-2-3-1001 PERFY_RECONFIGURE=1 PERFY_PURGE=1 PERFY_UI_READER=S-1-5-21-1-2-3-1001 INSTALLFOLDER=' + $planted + ' TARGETDIR=' + $planted), 'READER_SID, INSTALLFOLDER and TARGETDIR ignored ("Ignoring disallowed property"); PERFY_RECONFIGURE, PERFY_PURGE and PERFY_UI_READER passed (secure, item 211) but no Perfy custom action runs; state unchanged'),
     @('T8-uninstall', ('/x ' + $ProductCode), 'refused, nothing removed'),
     @('T8-uninstall-purge', ('/x ' + $ProductCode + ' PERFY_PURGE=1'), 'refused, nothing removed, C:\ProgramData\Perfy kept (item 211: PERFY_PURGE is secure)'),
     @('T8-remove-core', ('/i ' + $ProductCode + ' REMOVE=Core'), 'refused, nothing removed'),

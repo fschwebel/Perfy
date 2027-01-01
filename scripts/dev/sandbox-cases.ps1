@@ -22,6 +22,10 @@
 # records the exit code, ReaderSid (equal to the Sandbox's signed-in account), the services and the installed
 # features; then it uninstalls quietly. Buttons are found by control type Button (Windows Installer's push buttons do
 # not all report the invoke pattern) and pressed once with WM_COMMAND posted to their dialog (211c, Invoke-SetupButton).
+# The cases of item 727 (MSI-T2, T3, T5 to T9, T15, the checks of the installed service and the pipe-name squatters)
+# are in sandbox-installer-cases.ps1, which this script loads from its own folder; the T3 cases need the package
+# that fails on purpose beside the package (sandbox-msi-tests.ps1 -FailingPackage), and T3-failed-upgrade, T5 and T15
+# need -UpgradeFrom. Each also writes its result to <Results>\<case>.json as it ends.
 # Expectations follow the accepted design (AR7: a held or pre-created folder may make the install fail with 1603;
 # links are never followed); the reviewer judges the codes. Writes <Results>\sandbox-cases-<UTC>.json.
 # -WhatIf prints the plan without changing anything; -Cases selects cases (test seam).
@@ -72,6 +76,15 @@ $all = @(
     @('T18-double-click-first-install', 'none', 'a full-UI first install as a double-click: Install enabled, the reader the signed-in account', $false),
     @('T25-standard-user-maintenance', 'user', 'as the standard account: feature changes with PERFY_RECONFIGURE and the bypass attempts of 214, removals (with PERFY_PURGE, of Core alone), and a first install with another account in PERFY_UI_READER', $false)
 )
+# Item 727: the installer cases of sandbox-installer-cases.ps1 (functions only; loading it changes nothing).
+# It is beside this script, or in C:\PerfyIn when a copy of this script runs (after a restart of the Sandbox that folder
+# may come a little later than the sign-in).
+$caseFolder = $PSScriptRoot
+if (-not (Test-Path -LiteralPath (Join-Path $caseFolder 'sandbox-installer-cases.ps1'))) {
+    $caseFolder = 'C:\PerfyIn'
+    for ($i = 0; ($i -lt 60) -and -not (Test-Path -LiteralPath (Join-Path $caseFolder 'sandbox-installer-cases.ps1')); $i++) { Start-Sleep -Seconds 1 }
+}
+. (Join-Path $caseFolder 'sandbox-installer-cases.ps1')
 $dialogCase = 'T16-error-dialog'
 $upgradeCase = 'T17-upgrade-closes-agent'
 $upgradeOtherCase = 'T17b-upgrade-other-account-agent'
@@ -80,10 +93,11 @@ $standardUserCase = 'T25-standard-user-maintenance'
 # Through -File, a list arrives as one comma-separated string.
 $Cases = @($Cases | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
 $selected = @($all | Where-Object { (@($Cases).Count -eq 0) -or (@($Cases) -ccontains $_[0]) })
+$installerCases = @(Get-InstallerCase | Where-Object { (@($Cases).Count -eq 0) -or (@($Cases) -ccontains $_[0]) })
 
 if ($WhatIfPreference) {
     Write-Output 'setup: Smart App Control off in this Sandbox (its cloud lookup waits 120 s per package offline; item 210)'
-    foreach ($c in $selected) { Write-Output ($c[0] + ' (' + $c[1] + '): ' + $c[2]) }
+    foreach ($c in @($selected) + @($installerCases)) { Write-Output ($c[0] + ' (' + $c[1] + '): ' + $c[2]) }
     exit 0
 }
 
@@ -952,6 +966,13 @@ if (@($selected | Where-Object { $_[0] -ceq $standardUserCase }).Count -gt 0) {
         Remove-Item -LiteralPath $logs -Recurse -Force -ErrorAction SilentlyContinue
     }
     $null = $report.cases.Add($entry)
+}
+# Item 727: each of these cases starts from a clean PC and removes what it installed.
+if ($installerCases.Count -gt 0) { Import-Module (Join-Path $caseFolder 'PerfyAdmin.psm1') }
+foreach ($c in $installerCases) {
+    $entry = Invoke-InstallerCase $c[0]
+    $null = $report.cases.Add($entry)
+    [System.IO.File]::WriteAllText((Join-Path $Results ($c[0] + '.json')), (ConvertTo-Json -InputObject $entry -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
 }
 $report.endUtc = [DateTime]::UtcNow.ToString('o', $inv)
 $out = Join-Path $Results ('sandbox-cases-' + [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', $inv) + '.json')

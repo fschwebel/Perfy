@@ -33,6 +33,8 @@ try {
     [System.IO.File]::WriteAllText($package, 'placeholder')
     $older = Join-Path $work 'perfy-0.1.998-x64.msi'
     [System.IO.File]::WriteAllText($older, 'older placeholder')
+    $failing = Join-Path $work 'perfy-0.1.999-x64-test-injected-failure.msi'
+    [System.IO.File]::WriteAllText($failing, 'failing placeholder')
     $code = '{11111111-2222-4333-8444-555555555555}'
     foreach ($shell in @((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), [System.Diagnostics.Process]::GetCurrentProcess().Path)) {
         # The standard-user cases: the plan with -WhatIf (every case, each with its log and silent options).
@@ -48,6 +50,10 @@ try {
         Assert-That (-not (Test-Path -LiteralPath (Join-Path $work 'r'))) ('-WhatIf writes no results folder in ' + $shell)
         $one = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'msi-standard-user.ps1') -ProductCode $code -Package $package -Cases 'T8-uninstall' -WhatIf 2>&1 | Out-String
         Assert-That (@((Get-PlanJson $one).cases).Count -eq 1) ('-Cases selects one case in ' + $shell)
+        # Item 727: two names in one argument, as -File passes a list; and msiexec ignores properties after /f.
+        $two = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'msi-standard-user.ps1') -ProductCode $code -Package $package -Cases 'T8-uninstall,T6-recreated-source' -WhatIf 2>&1 | Out-String
+        Assert-That (@((Get-PlanJson $two).cases).Count -eq 2) ('-Cases takes a comma-separated list in ' + $shell + ': ' + $two)
+        Assert-That (@($plan.cases | Where-Object { ($_.arguments -cmatch '\A/f') -and ($_.arguments -cmatch ' [A-Z_]+=') }).Count -eq 0) ('no case passes a property with /f, which ignores it, in ' + $shell)
         $none = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'msi-standard-user.ps1') -ProductCode $code -Package (Join-Path $work 'absent.msi') -WhatIf 2>&1 | Out-String
         Assert-That (($LASTEXITCODE -eq 2) -and $none.Contains('no such package')) ('a missing package exits with 2 in ' + $shell + ': ' + $none)
         # The Sandbox configuration: written from the placeholders, refused over an existing folder.
@@ -55,12 +61,12 @@ try {
         $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -Out $out 2>&1 | Out-String
         Assert-That ($LASTEXITCODE -eq 0) ('the Sandbox configuration is written in ' + $shell + ': ' + $w)
         $wsb = [xml][System.IO.File]::ReadAllText((Join-Path $out 'perfy-msi-tests.wsb'))
-        Assert-That ($wsb.Configuration.Networking -ceq 'Disable') ('networking is off in ' + $shell)
+        Assert-That (($wsb.Configuration.Networking -ceq 'Disable') -and ($wsb.Configuration.vGPU -ceq 'Disable')) ('networking and the virtual GPU are off in ' + $shell)
         $maps = @($wsb.Configuration.MappedFolders.MappedFolder)
         Assert-That (($maps.Count -eq 2) -and ($maps[0].ReadOnly -ceq 'true') -and ($maps[1].ReadOnly -ceq 'false') -and ($maps[0].SandboxFolder -ceq 'C:\PerfyIn')) ('the input folder is read-only and the results writable in ' + $shell)
         Assert-That ($wsb.Configuration.LogonCommand.Command.Contains('C:\PerfyIn\sandbox-cases.ps1 -Package C:\PerfyIn\perfy-0.1.999-x64.msi -Results C:\PerfyResults')) ('the logon command runs the cases in ' + $shell)
-        Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $out 'in')).Count -eq 3) ('the input folder holds the package, the cases and the run marker only (no runtime installer, DEC-186) in ' + $shell)
-        foreach ($f in 'perfy-0.1.999-x64.msi', 'sandbox-cases.ps1', 'perfy-sandbox-run.txt') { Assert-That (Test-Path -LiteralPath (Join-Path $out ('in\' + $f))) ('the input folder holds ' + $f + ' in ' + $shell) }
+        Assert-That (@(Get-ChildItem -LiteralPath (Join-Path $out 'in')).Count -eq 7) ('the input folder holds the package, the scripts of the cases and the run marker only (no runtime installer, DEC-186) in ' + $shell)
+        foreach ($f in 'perfy-0.1.999-x64.msi', 'sandbox-cases.ps1', 'sandbox-installer-cases.ps1', 'sandbox-probe.ps1', 'msi-standard-user.ps1', 'PerfyAdmin.psm1', 'perfy-sandbox-run.txt') { Assert-That (Test-Path -LiteralPath (Join-Path $out ('in\' + $f))) ('the input folder holds ' + $f + ' in ' + $shell) }
         # 211b L3: outside the Sandbox (another account, no marker in C:\PerfyIn) the cases refuse to run and change
         # nothing, not even the results folder.
         $refused = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -Results (Join-Path $work 'refused-results') 2>&1 | Out-String
@@ -73,9 +79,16 @@ try {
         Assert-That ($LASTEXITCODE -eq 0) ('the upgrade configuration is written in ' + $shell + ': ' + $w)
         $wsb = [xml][System.IO.File]::ReadAllText((Join-Path $up 'perfy-msi-tests.wsb'))
         Assert-That ($wsb.Configuration.LogonCommand.Command.Contains('-Results C:\PerfyResults -UpgradeFrom C:\PerfyIn\perfy-0.1.998-x64.msi')) ('the logon command passes the older package in ' + $shell)
-        Assert-That ((@(Get-ChildItem -LiteralPath (Join-Path $up 'in')).Count -eq 4) -and (Test-Path -LiteralPath (Join-Path $up 'in\perfy-0.1.998-x64.msi'))) ('the input folder holds the older package too in ' + $shell)
+        Assert-That ((@(Get-ChildItem -LiteralPath (Join-Path $up 'in')).Count -eq 8) -and (Test-Path -LiteralPath (Join-Path $up 'in\perfy-0.1.998-x64.msi'))) ('the input folder holds the older package too in ' + $shell)
         $same = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -UpgradeFrom $package -Out ($out + '-same') 2>&1 | Out-String
         Assert-That (($LASTEXITCODE -eq 2) -and $same.Contains('another file name') -and -not (Test-Path -LiteralPath ($out + '-same'))) ('the same package as both is refused in ' + $shell + ': ' + $same)
+        # Item 727: -FailingPackage likewise, under its own file name.
+        $w = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -UpgradeFrom $older -FailingPackage $failing -VirtualGpu -Out ($out + '-failing') 2>&1 | Out-String
+        Assert-That ($LASTEXITCODE -eq 0) ('the configuration with a failing package is written in ' + $shell + ': ' + $w)
+        Assert-That ([System.IO.File]::ReadAllText(($out + '-failing\perfy-msi-tests.wsb')).Contains('<vGPU>Enable</vGPU>')) ('-VirtualGpu turns the virtual GPU on in ' + $shell)
+        Assert-That (Test-Path -LiteralPath ($out + '-failing\in\perfy-0.1.999-x64-test-injected-failure.msi')) ('the input folder holds the failing package in ' + $shell)
+        $same = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-msi-tests.ps1') -Package $package -FailingPackage $package -Out ($out + '-same') 2>&1 | Out-String
+        Assert-That (($LASTEXITCODE -eq 2) -and $same.Contains('-FailingPackage needs another file name')) ('the package as the failing one is refused in ' + $shell + ': ' + $same)
         # The cases inside the Sandbox: -WhatIf lists them and changes nothing.
         $cases = & $shell -NoProfile -NonInteractive -File (Join-Path $dev 'sandbox-cases.ps1') -Package $package -Results (Join-Path $work 'sandbox-results') -WhatIf 2>&1 | Out-String
         Assert-That ($cases.Contains('setup: Smart App Control off in this Sandbox')) ('-WhatIf names the Smart App Control setup in ' + $shell)
