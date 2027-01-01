@@ -12839,8 +12839,9 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   the safe direction for the purge; the skipped clean-up is the residual of architecture.md section 7.3), the
   first-install conditions on `WIX_UPGRADE_DETECTED` (a first install needs an administrator) and the dialogs'
   conditions (client-side texts; the refusals happen in the server).
-- **Prevention**: a relaxation keys on the whole shape of the engine's flow (`UPGRADINGPRODUCTCODE AND
-  REMOVE~="ALL"`), never on one property; MSI-T25 passes each such property from a standard user's command line.
+- **Prevention**: no condition takes a property that a client can pass (`UPGRADINGPRODUCTCODE`, `REMOVE`, ...), alone
+  or combined with others, as proof of an upgrade; MSI-T25 passes each such property from a standard user's command
+  line.
 - **Regression test**: `a_standard_users_guard_refuses_every_feature_state_change` (`msi_lint/rules.rs`, the spoofed
   upgrade) and MSI-T25's `upgradingproductcode` run (`scripts/dev/sandbox-cases.ps1`).
 - **Instances**:
@@ -12848,6 +12849,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   - 2026-11-11 (214c, the review of 214b, H1): the fix's own `REMOVE~="ALL"` read as "every feature is removed"
     while ADDSOURCE, ADDDEFAULT or FILEADDLOCAL, evaluated after REMOVE, can keep a feature; fixed with
     `PerfyRefuseStandardUserUpgradeChange`, which reads the features' action states, not the property.
+  - 2027-01-01 (716): the exclusion `UPGRADINGPRODUCTCODE AND REMOVE~="ALL"` itself (removed).
 
 ### BC-2936 A fixed-size text control whose text needs more lines than it has
 
@@ -26556,13 +26558,14 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Search**: every `Fact::new` without `.fixed()` or `.valid_for(...)`, and the `as_of` lines of the files in
   `crates/perfy-analyze/data`, with the day on which each expires or stops confirming "current".
 - **Prevention**: a figure that cannot change after the product's release is `Fact::fixed`; the others are checked again
-  before each release package. A check of the package build that names the facts about to expire is next step 724.
+  before each release package. `cargo xtask facts --dates` names every dated fact with its end (`advice::fact_dates`),
+  and `cargo xtask msi` refuses a package with an ended one.
 - **Regression test**: default tier, perfy-analyze
   `advice::facts::tests::a_graphics_cards_memory_specification_does_not_expire`,
   `advice::rules::facts_tests::fixed_specifications_do_not_expire_and_release_facts_keep_their_age`.
 - **Instances**:
   - item 709, 2026-12-31, fixed: the memory specification is fixed, the line-up checked again as of 2026-12-31.
-  - Open (next step 724): the BIOS facts of 2026-10-06 confirm "current" until 2027-02-03.
+  - item 724, 2027-01-01, fixed: the BIOS facts of 2026-10-06, which confirmed "current" until 2027-02-03.
 
 ### BC-3987 A reference in a document that nothing checks
 
@@ -26589,3 +26592,87 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
 - **Prevention**: a test name starts with `slow_` or `hw_` only for its tier.
 - **Regression test**: none.
 - **Instances**: item 710, 2026-12-31, fixed: the four tests are renamed and pass.
+
+### BC-3989 A privilege check measured only in the configuration where it works
+
+- **Class**: a guard tells users apart by a value that the platform sets (`AdminUser`), and is tested only where that
+  value differs (User Account Control off, the state in which a Windows Sandbox starts). In the default configuration
+  the value is the same for everybody, and the guard never acts.
+- **Seen in**: MSI-T25 of 0.3.485 with User Account Control on, 2027-01-01: a standard account removed features and
+  installed the LocalSystem broker without a prompt.
+- **Search**: installer conditions and code that read `AdminUser`, `Privileged` or a token's elevation; for each, a test
+  run with User Account Control off and one with it on.
+- **Prevention**: a privilege guard is measured in both states (`sandbox-msi-tests.ps1 -UserAccountControl`) and, where
+  possible, judges what the run does and not who runs it.
+- **Regression test**: `a_removal_that_leaves_a_feature_is_refused_for_every_user` (`msi_lint/rules.rs`); MSI-T25 with
+  `-UserAccountControl`.
+- **Instances**: 2027-01-01 (716): `PerfyRefuseStandardUserChange` and `PerfyRefuseStandardUserUpgradeChange`; fixed with
+  `PerfyRefuseMixedRemoval`.
+
+### BC-3995 A fact dated by the day of its download
+
+- **Class**: the as-of date of a fact is the day on which its source was downloaded, not the date that the source
+  states, so an old list reads as a fresh one.
+- **Seen in**: item 724, 2027-01-01: Dell's catalog states 2026-06-12 and was dated by its download, so a Dell BIOS would
+  have been called current until 2027-02-03.
+- **Search**: every `as_of` and every file time in `xtask/src/facts.rs`, `xtask/src/boards.rs` and the fetchers in
+  `scripts/dev/facts`.
+- **Prevention**: a fetcher writes the source's own date to `as_of.txt` and refuses a source without one; a fact whose
+  source was already old on the day it was read says so (`Fact::read_on`, the `# read_on` line of `oem.tsv`) and is a
+  lower bound only.
+- **Regression test**: `xtask` `facts::tests::the_date_beside_the_input_wins_over_the_day_of_the_download`;
+  `scripts/dev/tests/OemFetchers.Tests.ps1`.
+- **Instances**: item 724, 2027-01-01, fixed.
+
+### BC-3996 A fetcher that finds nothing and reports success
+
+- **Class**: a script that collects data finds nothing, or gets a web page in place of data, writes an empty table and
+  exits 0; the build then drops everything it knew from that source.
+- **Seen in**: item 724, 2027-01-01: the NZXT fetcher wrote a header alone; the EVGA one took a closure notice for data.
+- **Search**: every table export in `scripts/dev/facts`.
+- **Prevention**: a fetcher stops on an empty table; the build keeps the committed rows and their date when an input has
+  no row, and reports each row lost.
+- **Regression test**: `xtask` `boards_tests::an_input_without_rows_keeps_the_committed_boards_and_date`,
+  `facts::tests::an_input_without_rows_keeps_the_committed_systems_and_losses_are_reported`; `NzxtFetcher.Tests.ps1` and
+  `EvgaFetcher.Tests.ps1` in `scripts/dev/tests`.
+- **Instances**: item 724, 2027-01-01, fixed.
+
+### BC-3997 A minimum version taken from the first bulletin found
+
+- **Class**: a minimum version or revision entered by hand comes from the first security bulletin found, not from the
+  vendor's newest one, so a version open to a later attack reads as good.
+- **Seen in**: item 724, 2027-01-01: the minimum of HP Support Assistant was the version of a bulletin of 2022.
+- **Search**: every `Fact::new` with a literal version or revision in `crates/perfy-analyze/src/advice` (`oemtool.rs`,
+  `facts.rs`, `cpus.rs`).
+- **Prevention**: start from the vendor's newest advisory (the README of `scripts/dev/facts`, "Facts entered by hand"); a
+  later fix whose version is not known goes in `MicrocodeFix::later`, and the advice says so.
+- **Regression test**: perfy-analyze `oemtool::tests::an_hpsa_below_the_newest_bulletin_is_advised_to_update`,
+  `facts::tests::the_built_in_amd_microcode_fix_names_both_advisories_and_the_later_one`.
+- **Instances**: item 724, 2027-01-01, fixed: HP Support Assistant and the AMD microcode.
+
+### BC-3998 An empty PowerShell pipeline compared with an empty string
+
+- **Class**: in PowerShell, `[string]` of a pipeline without output is null and not `''`, so `-eq ''` is false and a guard
+  that should stop the script lets it go on.
+- **Seen in**: item 727, 2027-01-01: the guard that keeps a Sandbox case from running on the PC itself did not act in a
+  draft, whose clean-up then ran outside the Sandbox.
+- **Search**: `[string]` of a command or a pipeline compared with `''` in every `.ps1` and `.psm1`. The only other use
+  (`scripts/dev/facts/fetch-evga.ps1`) does no harm.
+- **Prevention**: `Get-FirstText` of `scripts/dev/sandbox-installer-cases.ps1` returns a text in every case; a function that
+  stops, installs or removes something checks the Sandbox's account and marker file itself.
+- **Regression test**: `scripts/dev/tests/StandardAndSandbox.Tests.ps1`.
+- **Instances**: item 727, 2027-01-01, fixed.
+
+### BC-3999 A rollback that restores an object without its later configuration
+
+- **Class**: a transaction's undo creates an object again from the record of its creation, and the settings applied to it
+  afterwards by another step are lost.
+- **Seen in**: item 727, 2027-01-01 ([msi-tests.md](msi-tests.md) section 8.1): after a failed upgrade, Windows Installer
+  creates the earlier version's service without its required privileges, SID type, preshutdown time and failure
+  actions, and the service refuses to start.
+- **Search**: every object that `installer/perfy.wxs` or the setup library changes after Windows Installer created it
+  (services, folders, registry keys), with what its rollback gives back.
+- **Prevention**: the step that applies such a setting has its own undo, and a test makes the transaction fail after it.
+- **Regression test**: the Sandbox case `T3-failed-upgrade` (`scripts/dev/sandbox-installer-cases.ps1`), which fails until
+  item 732 is done.
+- **Instances**: 2027-01-01 (727): the services `Perfy` and, deduced, `PerfyBroker`; open (item 732).
