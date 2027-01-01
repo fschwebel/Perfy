@@ -19,7 +19,7 @@ $null = New-Item -ItemType Directory -Path $tmp
 # whose earliest listed BIOS predates 2020 (dropped), a driver package (not BIOS) and a Chromebook (excluded).
 $fixture = @'
 <?xml version="1.0" encoding="utf-8"?>
-<Manifest baseLocation="downloads.dell.com" dateTime="2026-09-30T00:00:00">
+<Manifest baseLocation="downloads.dell.com" dateTime="2026-09-30T20:00:00-05:00">
   <SoftwareComponent vendorVersion="1.20.0" dateTime="2026-05-14T10:00:00-05:00" path="FOLDER1/1/Latitude_7420_1.20.0.exe">
     <Name><Display lang="en"><![CDATA[Dell Latitude 7420 System BIOS]]></Display></Name>
     <ComponentType value="BIOS"><Display lang="en">BIOS</Display></ComponentType>
@@ -66,6 +66,19 @@ try {
         $expected = "Dell`t0A1F`tLatitude 7420`t1.20.0`t2026-05-14`thttps://downloads.dell.com/FOLDER1/1/Latitude_7420_1.20.0.exe"
         Assert-That ($lines[1] -ceq $expected) "dell.tsv row: newest non-beta release, upper-case key (got '$($lines[1])')"
     }
+    $asOf = Join-Path $tmp 'work\as_of.txt'
+    $text = if (Test-Path -LiteralPath $asOf) { [System.IO.File]::ReadAllText($asOf) } else { '(absent)' }
+    Assert-That ($text -ceq "2026-10-01`n") "as_of.txt is the UTC date the catalog states, not today (got '$text')"
+
+    # A catalog that states no date: its rows cannot be dated, so nothing is written.
+    $undated = Join-Path $tmp 'undated.xml'
+    [System.IO.File]::WriteAllText($undated, ($fixture -replace '(<Manifest [^>]*) dateTime="[^"]*"', '$1'),
+        (New-Object System.Text.UTF8Encoding($false)))
+    $outUndated = Join-Path $tmp 'undated.tsv'
+    $null = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-dell.ps1') `
+        -CatalogXml $undated -OutTsv $outUndated -OutDir (Join-Path $tmp 'undated')
+    Assert-That ($LASTEXITCODE -eq 8) "fetch-dell.ps1 refuses a catalog without a date (got exit code $LASTEXITCODE)"
+    Assert-That (-not (Test-Path -LiteralPath $outUndated)) 'an undated catalog writes no dell.tsv'
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

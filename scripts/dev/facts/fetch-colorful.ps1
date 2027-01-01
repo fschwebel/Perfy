@@ -364,6 +364,7 @@ $histRows = @(('vendor', 'model', 'smbios_product', 'bios_version', 'bios_date',
     @($sorted | ForEach-Object { $_.History })
 $noteRows = @(('model', 'listed_on', 'memory_type_from', 'newer_beta_excluded', 'gaps') -join "`t") +
     @($sorted | ForEach-Object { $_.Note })
+if ($sorted.Count -eq 0) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
 [IO.File]::WriteAllText((Join-Path $OutDir 'colorful.tsv'), (($rows -join "`n") + "`n"), $Utf8)
 [IO.File]::WriteAllText((Join-Path $OutDir 'colorful-bios-history.tsv'), (($histRows -join "`n") + "`n"), $Utf8)
 [IO.File]::WriteAllText((Join-Path $OutDir 'colorful-notes.tsv'), (($noteRows -join "`n") + "`n"), $Utf8)

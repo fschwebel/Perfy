@@ -411,3 +411,176 @@ fn a_committed_file_without_the_product_verified_column_reads_as_verified() {
     assert!(blocks[0].rows[0].verified);
     assert!(parse_output(&legacy.replace("\t-\n", "\t-\tperhaps\n")).is_err());
 }
+
+/// A folder of the temporary directory with one vendor's input, removed when dropped.
+struct InputDir(std::path::PathBuf);
+
+impl InputDir {
+    fn new(name: &str, dir: &str, file: &str, text: &str, as_of: &str) -> InputDir {
+        let root =
+            std::env::temp_dir().join(format!("perfy-xtask-boards-{name}-{}", std::process::id()));
+        let folder = root.join("boards").join(dir);
+        std::fs::create_dir_all(&folder).expect("dir");
+        std::fs::write(folder.join(file), text).expect("write");
+        if !as_of.is_empty() {
+            std::fs::write(folder.join("as_of.txt"), as_of).expect("write");
+        }
+        InputDir(root)
+    }
+
+    fn build(&self, committed: &str) -> (Vec<Block>, Vec<String>) {
+        build(&self.0, Some(committed), &[], day("2027-01-02")).expect("builds")
+    }
+}
+
+impl Drop for InputDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+type Memory<'a> = (Option<&'a str>, Option<u32>, Option<u32>);
+
+fn memory_of<'b>(blocks: &'b [Block], product: &str) -> Memory<'b> {
+    let r = blocks[0]
+        .rows
+        .iter()
+        .find(|r| r.product == product)
+        .unwrap_or_else(|| panic!("{product}"));
+    (r.memory.as_deref(), r.slots, r.max_gib)
+}
+
+/// Item 724: a refresh that does not read the user guides keeps what they said, for the same board only.
+#[test]
+fn an_empty_memory_field_keeps_the_committed_value_of_the_same_board() {
+    let board = |product: &str, memory: &str, bios: &str| {
+        msi_row(product, &format!("B650\tAM5\t{memory}\t{bios}"))
+    };
+    let committed = [
+        board("SAME (MS-7E01)", "DDR5\t4\t256", "1.A0\t2026-05-01"),
+        board("LINE (MS-7E01)", "DDR5\t4\t256", "1.A0\t2026-05-01"),
+        board("PART (MS-7E02)", "DDR5\t4\t256", "1.A0\t2026-05-01"),
+        board("REVISED (MS-7E03)", "DDR5\t4\t256", "1.A0\t2026-05-01"),
+        board("BARE (MS-7E04)", "\t\t", "1.A0\t2026-05-01"),
+        msi_row("CHIPSET (MS-7E05)", "B650\tAM5\tDDR5\t4\t256\t\t"),
+    ];
+    let refs: Vec<&str> = committed.iter().map(String::as_str).collect();
+    let committed = render(&[parsed(&MSI, &refs).block]);
+    let new = [
+        board("same (MS-7E01)", "\t\t", "1.B0\t2026-12-01"),
+        // Another board on the same MS code: a new BIOS line.
+        board("LINE (MS-7E01)", "\t\t", "2.A0\t2026-12-01"),
+        board("PART (MS-7E02)", "DDR5\t4\t", "1.B0\t2026-12-01"),
+        board("REVISED (MS-7E03)", "DDR5\t2\t", "1.B0\t2026-12-01"),
+        board("BARE (MS-7E04)", "\t\t", "1.B0\t2026-12-01"),
+        msi_row("CHIPSET (MS-7E05)", "B650E\tAM5\t\t\t\t\t"),
+        board("NEW (MS-7E06)", "\t\t", "1.B0\t2026-12-01"),
+    ];
+    let refs: Vec<&str> = new.iter().map(String::as_str).collect();
+    let dir = InputDir::new("memory", "msi", "msi.tsv", &input(&refs), "2027-01-01\n");
+    let (blocks, notes) = dir.build(&committed);
+    assert_eq!(blocks[0].as_of, "2027-01-01");
+    let none: Memory<'_> = (None, None, None);
+    for (product, expected) in [
+        ("same (MS-7E01)", (Some("DDR5"), Some(4), Some(256))),
+        ("LINE (MS-7E01)", none),
+        ("PART (MS-7E02)", (Some("DDR5"), Some(4), Some(256))),
+        ("REVISED (MS-7E03)", (Some("DDR5"), Some(2), None)),
+        ("BARE (MS-7E04)", none),
+        ("CHIPSET (MS-7E05)", none),
+        ("NEW (MS-7E06)", none),
+    ] {
+        assert_eq!(memory_of(&blocks, product), expected, "{product}");
+    }
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("MSI: 2 boards keep a committed")),
+        "{notes:#?}"
+    );
+}
+
+/// A value that two rows of one product state differently was stated: the committed one does not come back.
+#[test]
+fn conflicting_memory_fields_stay_empty_whatever_the_committed_file_says() {
+    let row = |slots: &str| {
+        format!(
+            "Maxsun\tm\tMS-X B650M\tB650\tAM5\tDDR5\t{slots}\t\t\t\thttps://www.maxsun.com.cn/a.html\tno"
+        )
+    };
+    let parse = |rows: &[&str]| parse_input(&MAXSUN, &verified_input(rows), day("2026-10-06"));
+    let committed = render(&[parse(&[&row("2")]).expect("valid").block]);
+    let (two, four) = (row("2"), row("4"));
+    let dir = InputDir::new(
+        "conflict",
+        "maxsun",
+        "maxsun.tsv",
+        &verified_input(&[&two, &four]),
+        "2027-01-01",
+    );
+    let (blocks, _) = dir.build(&committed);
+    assert_eq!(memory_of(&blocks, "MS-X B650M"), (Some("DDR5"), None, None));
+}
+
+/// Item 724: NZXT's fetcher found no article after the site changed and wrote the header alone.
+#[test]
+fn an_input_without_rows_keeps_the_committed_boards_and_date() {
+    let committed = render(&[parsed(&MSI, &[CARBON]).block]);
+    let header_only = InputDir::new("empty", "msi", "msi.tsv", &input(&[]), "");
+    let unusable = InputDir::new(
+        "unusable",
+        "msi",
+        "msi.tsv",
+        &input(&[&msi_row("PRO W790 WIFI", "W790\tLGA4677\t\t\t\t\t")]),
+        "2027-01-01",
+    );
+    for dir in [header_only, unusable] {
+        let (blocks, notes) = dir.build(&committed);
+        assert_eq!(render(&blocks), committed);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("kept 1 boards as of 2026-10-06")),
+            "{notes:#?}"
+        );
+    }
+}
+
+#[test]
+fn what_an_input_loses_against_the_committed_file_is_reported() {
+    let board =
+        |product: &str, bios: &str| msi_row(product, &format!("B650\tAM5\tDDR5\t4\t256\t{bios}"));
+    let committed = [
+        board("GONE (MS-7E01)", "1.A0\t2026-05-01"),
+        board("EMPTIED (MS-7E02)", "1.A0\t2026-05-01"),
+        board("OLDER (MS-7E03)", "1.B0\t2026-05-01"),
+        board("NEWER (MS-7E04)", "1.A0\t2026-05-01"),
+        board("OTHER (MS-7E05)", "1.A0\t2026-05-01"),
+    ];
+    let refs: Vec<&str> = committed.iter().map(String::as_str).collect();
+    let committed = render(&[parsed(&MSI, &refs).block]);
+    let new = [
+        board("EMPTIED (MS-7E02)", "\t"),
+        board("OLDER (MS-7E03)", "1.A0\t2026-01-01"),
+        board("NEWER (MS-7E04)", "1.B0\t2026-12-01"),
+        msi_row(
+            "OTHER (MS-7E05)",
+            "Z690\tLGA1700\tDDR5\t4\t256\t1.A0\t2026-05-01",
+        ),
+    ];
+    let refs: Vec<&str> = new.iter().map(String::as_str).collect();
+    let dir = InputDir::new("losses", "msi", "msi.tsv", &input(&refs), "2027-01-01");
+    let (_, notes) = dir.build(&committed);
+    for expected in [
+        "MSI: 1 committed rows are not in the input: GONE (MS-7E01)",
+        "MSI: 1 rows lose their BIOS release: EMPTIED (MS-7E02)",
+        "MSI: 1 rows list an older BIOS release than the committed one: OLDER (MS-7E03) (2026-01-01, was 2026-05-01)",
+        "MSI: 1 boards name another chipset than the committed row: OTHER (MS-7E05) (Z690, was B650)",
+    ] {
+        assert!(
+            notes.iter().any(|n| n == expected),
+            "{expected}: {notes:#?}"
+        );
+    }
+    assert!(!notes.iter().any(|n| n.contains("NEWER")), "{notes:#?}");
+}

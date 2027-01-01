@@ -37,17 +37,26 @@ function Read-Tsv([string]$Path) {
 $header = "vendor`tmodel`tsmbios_product`tchipset`tsocket`tmemory_type`tdimm_slots`tmax_memory_gib`tbios_version`tbios_date`tsource_url"
 
 try {
-    # ASUS: one board and an accessory (no chipset: excluded); the BIOS list has a newer beta (IsRelease=0,
-    # excluded), the newest release and an older one.
+    # ASUS: a board and an accessory (no chipset: excluded); the BIOS list has a newer beta (IsRelease=0,
+    # excluded), the newest release and an older one. Two more boards whose specification names another chipset than
+    # their name: one of the same socket (a revision built on another PCH) and one of another socket (a page error).
     $asus = Join-Path $tmp 'asus'
     $raw = Join-Path $asus 'raw'
     $list = 'https://odinapi.asus.com/recent-data/apiv2/SeriesFilterResult?SystemCode=asus&WebsiteCode=global' +
         '&ProductLevel1Code=motherboards-components&ProductLevel2Code=motherboards&PageSize=100&PageIndex=1' +
         '&CategoryName=&SeriesName=&SubSeriesName=&Spec=&SubTabName=&Sort=Recommend&siteID=www&sitelang='
     $page = 'https://www.asus.com/motherboards-components/motherboards/tuf-gaming/tuf-gaming-b850m-wifi/'
-    Write-Fixture (Get-AsusCachePath $raw $list) ('{"Result":{"TotalCount":2,"ProductList":[' +
+    Write-Fixture (Get-AsusCachePath $raw $list) ('{"Result":{"TotalCount":4,"ProductList":[' +
         '{"Name":"TUF GAMING B850M WIFI","ModelSpec":"AMD B850","ProductURL":"' + $page + '","PDWebPath":"tuf-gaming-b850m-wifi"},' +
+        '{"Name":"PRIME H510M-A R2.0","ModelSpec":"","ProductURL":"https://www.asus.com/h510/","PDWebPath":"h510"},' +
+        '{"Name":"ROG STRIX B650E-E","ModelSpec":"","ProductURL":"https://www.asus.com/b650e/","PDWebPath":"b650e"},' +
         '{"Name":"Hyper M.2 x16 Gen 4 Card","ModelSpec":"","ProductURL":"https://www.asus.com/x/","PDWebPath":"x"}]}}')
+    foreach ($other in @{ Path = 'h510'; Chipset = 'Intel H470' }, @{ Path = 'b650e'; Chipset = 'Intel Z690 Chipset' }) {
+        $otherSpec = 'https://odinapi.asus.com/recent-data/apiv2/PDTechSpec?SystemCode=asus&WebSiteCode=global' +
+            '&ProductWebPath=' + $other.Path + '&siteID=www&sitelang='
+        Write-Fixture (Get-AsusCachePath $raw $otherSpec) ('{"Result":{"SpecList":[{"Title":"Chipset","Content":"' +
+            $other.Chipset + '"},{"Title":"Memory","Content":"4 x DIMM, Max. 128GB"}]}}')
+    }
     $spec = 'https://odinapi.asus.com/recent-data/apiv2/PDTechSpec?SystemCode=asus&WebSiteCode=global' +
         '&ProductWebPath=tuf-gaming-b850m-wifi&siteID=www&sitelang='
     Write-Fixture (Get-AsusCachePath $raw $spec) ('{"Result":{"SpecList":[{"Title":"Chipset","Content":"AMD B850"},' +
@@ -62,13 +71,16 @@ try {
         -ParseOnly -OutDir $asus
     Assert-That ($LASTEXITCODE -eq 0) "fetch-asus.ps1 -ParseOnly exits 0 (got $LASTEXITCODE)"
     $lines = Read-Tsv (Join-Path $asus 'asus.tsv')
-    Assert-That ($lines.Count -eq 2) "asus.tsv has a header and one row (got $($lines.Count) lines)"
+    Assert-That ($lines.Count -eq 4) "asus.tsv has a header and three rows (got $($lines.Count) lines)"
     if ($lines.Count -ge 2) {
         Assert-That ($lines[0] -ceq $header) 'asus.tsv header'
         $expected = "ASUS`tTUF GAMING B850M WIFI`tTUF GAMING B850M WIFI`tB850`tAM5`tDDR5`t4`t256`t1681`t2026-08-04`t" +
             $page + 'helpdesk_bios/'
         Assert-That ($lines[1] -ceq $expected) "asus.tsv row: newest release, beta excluded (got '$($lines[1])')"
     }
+    $chipsets = @($lines | Select-Object -Skip 2 | ForEach-Object { ($_ -split "`t")[1, 3, 4] -join ' ' })
+    Assert-That ($chipsets -ccontains 'PRIME H510M-A R2.0 H470 LGA1200') "the spec's chipset of the same socket wins (got $chipsets)"
+    Assert-That ($chipsets -ccontains 'ROG STRIX B650E-E B650E AM5') "the spec's chipset of another socket is refused (got $chipsets)"
     Assert-That (Test-Path -LiteralPath (Join-Path $asus 'as_of.txt')) 'fetch-asus.ps1 writes as_of.txt'
 
     # MSI: one MS code with two BIOS lines (two boards); line 1 has a newer sub-release 1A91 (excluded); the ROM

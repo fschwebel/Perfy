@@ -6,14 +6,17 @@
 //! caps, an ISO BIOS date not before 2000, an `https` source on the vendor's catalog domains, no duplicate
 //! key. A row that fails is an error: nothing is dropped silently. A BIOS date after the as-of date (a vendor
 //! catalog error) keeps the row with `-` as BIOS fields and is named in the file's header and in the output.
-//! A vendor without an input file keeps its rows and as-of date from the committed file. The as-of date of a
-//! vendor is the modification date (UTC) of its downloaded catalog in `raw\`, or `--as-of <Vendor>=<date>`.
+//! A vendor without an input file, or whose input has no row (a fetcher that found nothing), keeps its rows and
+//! as-of date from the committed file. The as-of date of a vendor is `--as-of <Vendor>=<date>`, else the date in
+//! `as_of.txt` beside its TSV (Dell: the date the catalog itself states, since the vendor may leave an old catalog
+//! on its server), else the modification date (UTC) of its downloaded catalog in `raw\`. What an input loses against
+//! the committed file is reported: rows, BIOS releases, and releases older than the committed ones.
 //! The file is at most 256 KB; a larger result is an error that states the size.
 //!
 //! `cargo xtask facts --dates` builds nothing: it prints every built-in fact with an end date ([`crate::factdates`]).
 
 use crate::perfycsv::{civil_from_days, days_from_civil};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -242,6 +245,56 @@ pub fn parse_input(v: &Vendor, text: &str, as_of: i64) -> Result<Block, Vec<Stri
     }
 }
 
+/// Whether an input TSV has a row below its header. A fetcher whose vendor changed its site can find nothing and
+/// write the header alone: that input counts as absent, so that the vendor keeps its committed rows.
+pub fn has_rows(text: &str) -> bool {
+    text.lines().skip(1).any(|l| !l.trim().is_empty())
+}
+
+/// The date in the `as_of.txt` of an input folder: `None` when there is no such file, an error when it holds no date.
+pub fn as_of_file(dir: &Path) -> Result<Option<i64>, String> {
+    let file = dir.join("as_of.txt");
+    match std::fs::read_to_string(&file) {
+        Ok(text) => iso_days(text.trim())
+            .map(Some)
+            .ok_or_else(|| format!("{} is not an ISO date", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
+/// A row as [`losses`] compares it: its name and the date of its BIOS release.
+pub type Listed = BTreeMap<String, (String, Option<String>)>;
+
+/// What a vendor's new rows lose against the committed ones, for the review of a refresh, one note per kind: rows
+/// that are gone, BIOS releases that are gone, and BIOS releases older than the committed ones (withdrawn, or a
+/// fetcher that reads the wrong one).
+pub fn losses(vendor: &str, committed: &Listed, new: &Listed) -> Vec<String> {
+    let mut gone = Vec::new();
+    let mut without = Vec::new();
+    let mut older = Vec::new();
+    for (key, (name, date)) in committed {
+        match (new.get(key), date) {
+            (None, _) => gone.push(name.clone()),
+            (Some((_, None)), Some(_)) => without.push(name.clone()),
+            (Some((_, Some(n))), Some(d)) if n < d => older.push(format!("{name} ({n}, was {d})")),
+            _ => {}
+        }
+    }
+    [
+        ("committed rows are not in the input", gone),
+        ("rows lose their BIOS release", without),
+        (
+            "rows list an older BIOS release than the committed one",
+            older,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, names)| !names.is_empty())
+    .map(|(what, names)| format!("{vendor}: {} {what}: {}", names.len(), names.join(", ")))
+    .collect()
+}
+
 /// The blocks of a committed `oem.tsv` (to keep a vendor whose input is absent).
 pub fn parse_output(text: &str) -> Result<Vec<Block>, String> {
     let mut blocks: Vec<Block> = Vec::new();
@@ -329,6 +382,17 @@ pub fn render(blocks: &[Block]) -> String {
     out
 }
 
+/// The rows of a block for [`losses`], by key.
+fn listed(b: &Block) -> Listed {
+    b.rows
+        .iter()
+        .map(|r| {
+            let date = (r.date != "-").then(|| r.date.clone());
+            (r.key.clone(), (r.key.clone(), date))
+        })
+        .collect()
+}
+
 /// Today's UTC date as days since 1970-01-01.
 pub fn today() -> i64 {
     let secs = SystemTime::now()
@@ -408,11 +472,12 @@ pub fn build(
     for v in &VENDORS {
         let dir = input.join(v.dir);
         let tsv = dir.join(format!("{}.tsv", v.dir));
-        let Ok(text) = std::fs::read_to_string(&tsv) else {
-            match kept.iter().find(|b| b.vendor.name == v.name) {
+        let committed = kept.iter().find(|b| b.vendor.name == v.name);
+        let Some(text) = std::fs::read_to_string(&tsv).ok().filter(|t| has_rows(t)) else {
+            match committed {
                 Some(b) => {
                     notes.push(format!(
-                        "{}: no input at {}; kept {} rows as of {} from the committed file",
+                        "{}: no input with rows at {}; kept {} rows as of {} from the committed file",
                         v.name,
                         tsv.display(),
                         b.rows.len(),
@@ -421,17 +486,25 @@ pub fn build(
                     blocks.push(b.clone());
                 }
                 None => notes.push(format!(
-                    "{}: no input at {} and no committed rows",
+                    "{}: no input with rows at {} and no committed rows",
                     v.name,
                     tsv.display()
                 )),
             }
             continue;
         };
+        let stated = match as_of_file(&dir) {
+            Ok(d) => d,
+            Err(e) => {
+                errors.push(format!("{}: {e}", v.name));
+                continue;
+            }
+        };
         let date = as_of
             .iter()
             .find(|(n, _)| n == v.name)
             .map(|(_, d)| *d)
+            .or(stated)
             .or_else(|| mtime_days(&dir.join(v.catalog)));
         let Some(date) = date else {
             errors.push(format!(
@@ -472,6 +545,9 @@ pub fn build(
                         )
                     }
                 ));
+                if let Some(old) = committed {
+                    notes.extend(losses(v.name, &listed(old), &listed(&b)));
+                }
                 blocks.push(b);
             }
             Err(e) => errors.extend(e),
@@ -699,6 +775,70 @@ mod tests {
         assert_eq!(render(&blocks), committed);
         assert!(notes.iter().any(|n| n.starts_with("HP: no input")
             && n.ends_with("kept 1 rows as of 2026-10-06 from the committed file")));
+    }
+
+    /// Item 724: Dell's catalog is downloaded long after its own date; the facts are as of the catalog.
+    #[test]
+    fn the_date_beside_the_input_wins_over_the_day_of_the_download() {
+        let dir = std::env::temp_dir().join(format!("perfy-facts-asof-{}", std::process::id()));
+        let dell = dir.join("dell");
+        std::fs::create_dir_all(dell.join("raw")).expect("dir");
+        std::fs::write(
+            dell.join("dell.tsv"),
+            input(&[
+                "Dell\t0A1F\tLatitude 7420\t1.20.0\t2026-05-14\thttps://downloads.dell.com/x.exe",
+            ]),
+        )
+        .expect("write");
+        std::fs::write(dell.join("raw").join("CatalogPC.cab"), "cab").expect("write");
+        let as_of = |text: &str| {
+            std::fs::write(dell.join("as_of.txt"), text).expect("write");
+            build(&dir, None, &[], today())
+        };
+        let stated = as_of("2026-06-12\n");
+        let bad = as_of("June 2026\n");
+        std::fs::remove_file(dell.join("as_of.txt")).expect("remove");
+        let downloaded = build(&dir, None, &[], today());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(stated.expect("builds").0[0].as_of, "2026-06-12");
+        assert!(bad.is_err_and(|e| e[0].contains("is not an ISO date")));
+        assert_eq!(downloaded.expect("builds").0[0].as_of, iso_text(today()));
+    }
+
+    /// Item 724: an input with its header alone, or that lists an older release, never goes unnoticed.
+    #[test]
+    fn an_input_without_rows_keeps_the_committed_systems_and_losses_are_reported() {
+        let row =
+            |key: &str, bios: &str| format!("HP\t{key}\tModel {key}\t{bios}\thttps://ftp.hp.com/x");
+        let (a, b) = (
+            row("8871", "01.02.00\t2026-05-01"),
+            row("8872", "01.01.00\t2026-04-01"),
+        );
+        let committed =
+            render(&[parse_input(&HP, &input(&[&a, &b]), day("2026-10-06")).expect("valid")]);
+        let dir = std::env::temp_dir().join(format!("perfy-facts-rows-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("hp")).expect("dir");
+        let given = [("HP".to_owned(), day("2027-01-01"))];
+        let with = |rows: &[&str]| {
+            std::fs::write(dir.join("hp").join("hp.tsv"), input(rows)).expect("write");
+            build(&dir, Some(&committed), &given, day("2027-01-01")).expect("builds")
+        };
+        let (blocks, notes) = with(&[]);
+        let older = row("8871", "01.01.00\t2026-02-01");
+        let (_, lost) = with(&[&older]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(render(&blocks), committed);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("kept 2 rows as of 2026-10-06"))
+        );
+        for expected in [
+            "HP: 1 committed rows are not in the input: 8872",
+            "HP: 1 rows list an older BIOS release than the committed one: 8871 (2026-02-01, was 2026-05-01)",
+        ] {
+            assert!(lost.iter().any(|n| n == expected), "{expected}: {lost:#?}");
+        }
     }
 
     #[test]

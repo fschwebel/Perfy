@@ -198,6 +198,7 @@ foreach ($p in $platforms) {
 }
 
 # 3. Output
+if ($rows.Count -eq 0) { throw 'No system was found in the catalogs: nothing was written. Read progress.txt.' }
 $out = Join-Path $Root 'hp.tsv'
 $text = (@("vendor`tkey`tmodel`tbios_version`tbios_date`tsource_url") + ($rows | Sort-Object)) -join "`n"
 [IO.File]::WriteAllText($out, $text + "`n", [Text.UTF8Encoding]::new($false))

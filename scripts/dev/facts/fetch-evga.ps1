@@ -92,11 +92,23 @@ function Wait-NextRequest {
     $script:LastFetch = [DateTime]::UtcNow
 }
 
+function Assert-DownloadList([string]$Url, [string]$Text) {
+    # data.json must be JSON: on 2027-01-01 www.evga.com answered its address with the home page and HTTP 200.
+    if ($Url -ne $DataUrl -or $Text -eq '__HTTP404__') { return }
+    if ($Text.TrimStart([char]0xFEFF, ' ', "`t", "`r", "`n") -notmatch '^[{\[]') {
+        throw "$Url answered with a web page instead of the list of downloads (JSON): nothing was written. Run with -Refresh to ask again."
+    }
+}
+
 function Get-Cached([string]$Url) {
     # The cached response of $Url, fetched first unless -ParseOnly; $null when absent offline. A 404 is cached
     # as the marker __HTTP404__.
     $p = Get-CachePath $Url
-    if (Test-Path -LiteralPath $p) { return [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8) }
+    if (Test-Path -LiteralPath $p) {
+        $c = [IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)
+        Assert-DownloadList $Url $c
+        return $c
+    }
     if ($ParseOnly) { return $null }
     Wait-NextRequest
     $r = Invoke-WebRequest -Uri $Url -UserAgent $Ua -TimeoutSec 120 -MaximumRedirection 5 -SkipHttpErrorCheck `
@@ -107,6 +119,7 @@ function Get-Cached([string]$Url) {
     if ($code -eq 404) { [IO.File]::WriteAllText($p, '__HTTP404__', [Text.Encoding]::UTF8); return '__HTTP404__' }
     if ($code -ne 200) { throw "HTTP $code from $Url" }
     $c = [string]$r.Content
+    Assert-DownloadList $Url $c
     [IO.File]::WriteAllText($p, $c, [Text.Encoding]::UTF8)
     Set-Content -LiteralPath ($p + '.url') -Value $Url -Encoding ascii
     return $c
@@ -259,6 +272,8 @@ foreach ($code in @($batByCode.Keys | Sort-Object)) {
         $usedSmbios[(Get-SmbiosKey $m)] = $true
     }
 }
+
+if ($rows.Count -eq 0) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
 
 # 3. Rows sorted by socket, chipset, model (ordinal), written as UTF-8 without BOM with LF line ends.
 $keys = [Collections.Generic.List[string]]::new()

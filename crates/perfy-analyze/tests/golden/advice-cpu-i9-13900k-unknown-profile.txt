@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 7 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, free, confidence medium)
-  The installed BIOS is not older than 1836 dated 2026-05-08, the newest release for this board in the facts file (recorded on 2026-10-06), but the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time: update the BIOS once a newer release is published. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+  Update the BIOS: the BIOS is older than 1846 dated 2026-11-16, the newest release for this board in the facts file (recorded on 2027-01-01), and the processor runs microcode 0x12B, older than 0x12F, the revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time. Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1836
     - inventory bios.date: 2026-05-08
@@ -10,8 +10,7 @@ D1 BIOS update: advised (Warning, free, confidence medium)
     - inventory cpu.microcode: 0x0000012B
     - derived BIOS age: 149 days on 2026-10-04
     - inventory board.manufacturer: ASUSTeK COMPUTER INC.
-    - derived installed BIOS: bios.version shows the listed release 1836
-    - fact newest BIOS for this board: 1836 dated 2026-05-08, current as of 2026-10-06 (official ASUS support pages on www.asus.com and rog.asus.com)
+    - fact BIOS release known for this board: at least 1846 dated 2026-11-16 existed on 2027-01-01; a newer one may exist (official ASUS support pages on www.asus.com and rog.asus.com)
     - inventory cpu.vendor: GenuineIntel
     - fact CPU facts table: Core i9-13900K (Raptor Lake, 13th generation): 8P + 16E cores, 32 threads, 36 MiB L3, base power 125 W, maximum turbo power 253 W, default profile PL1 253 W and PL2 253 W, TjMax 100 °C, integrated graphics UHD Graphics 770 (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
     - inventory cpu.model: 0xB7

@@ -7,8 +7,9 @@
 # and reused):
 #   list : https://www.supermicro.com/sitemap/products/motherboard_sitemap.xml (motherboard sitemap) and
 #          https://www.supermicro.com/sites/default/files/system/search?...family=motherboards&page=all (the official
-#          product selector, which also lists the C9 gaming boards and CARAM5-M), plus four end-of-life boards probed
-#          by name (C9Z490-PG, C9Z490-PGW, C9Z590-CG, C9Z590-CGW)
+#          product selector), plus boards probed by name because neither lists them: four end-of-life boards
+#          (C9Z490-PG, C9Z490-PGW, C9Z590-CG, C9Z590-CGW) and six that both lists dropped between 2026-10-06 and
+#          2027-01-01 (C9B860-MW, C9Q870-M, C9Z790-CG, C9Z790-CGW, C9Z890-MW, CARAM5-M)
 #   spec : https://www.supermicro.com/en/products/motherboard/<name> (key features and the spec table)
 #   bios : https://www.supermicro.com/en/support/resources/downloadcenter/firmware/<MBD-SKU>/BIOS (the download
 #          center lists only the current entry; an entry whose title, file or revision says "beta" is skipped), and
@@ -63,7 +64,8 @@ New-Item -ItemType Directory -Force -Path $RawDir | Out-Null
 
 $SitemapUrl = 'https://www.supermicro.com/sitemap/products/motherboard_sitemap.xml'
 $SelectorUrl = 'https://www.supermicro.com/sites/default/files/system/search?block=&lang=en&family=motherboards&page=all'
-$EolProbe = 'c9z490-pg', 'c9z490-pgw', 'c9z590-cg', 'c9z590-cgw'
+$EolProbe = 'c9z490-pg', 'c9z490-pgw', 'c9z590-cg', 'c9z590-cgw', 'c9b860-mw', 'c9q870-m', 'c9z790-cg', 'c9z790-cgw',
+    'c9z890-mw', 'caram5-m'
 # Product families that can carry a desktop socket.
 $FamilyRegex = '^(x12s[act]|x13s[acr]|x14s[ab]|h1[234]s[ar]|h14sh|b4s|bh4s|c9|car|cip)'
 $SocketPattern = [ordered]@{
@@ -316,6 +318,8 @@ foreach ($name in $cands) {
         })
     $notes.Add(($name, $f.Model, $f.Socket, $f.Chip, 'yes', $f.Reason, ($gaps -join '; ')) -join "`t")
 }
+
+if ($rows.Count -eq 0) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
 
 # 3. Rows sorted by socket, chipset, model (ordinal), written as UTF-8 without BOM with LF line ends.
 $keys = [Collections.Generic.List[string]]::new()

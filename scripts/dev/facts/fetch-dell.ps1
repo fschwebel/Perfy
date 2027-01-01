@@ -18,6 +18,8 @@
   - 2020+ rule: a systemID is kept when the earliest BIOS dateTime listed for it in the
     catalog is on or after 2020-01-01 (the catalog usually lists only the newest BIOS,
     so this is a lower bound on age, not the launch date; see progress.txt).
+  - as_of.txt: the UTC date the catalog itself states (Manifest/@dateTime), not the day of the
+    download: Dell may leave the file unchanged for months, and its rows are no newer than that.
   - -CatalogXml <file> parses a local XML (tests, or an already expanded catalog).
 #>
 [CmdletBinding()]
@@ -157,6 +159,11 @@ $settings.DtdProcessing = 'Prohibit'
 $settings.XmlResolver = $null
 $reader = [System.Xml.XmlReader]::Create($CatalogXml, $settings)
 try { $doc.Load($reader) } finally { $reader.Close() }
+$stated = [datetime]::MinValue
+if (-not [datetime]::TryParse($doc.DocumentElement.GetAttribute('dateTime'), $inv, [System.Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$stated)) {
+  Write-Progress2 'STOP: the catalog states no date (Manifest/@dateTime), so the age of its rows is unknown; nothing written'
+  exit 8
+}
 $base = $doc.DocumentElement.GetAttribute('baseLocation')
 if (-not $base) { $base = 'downloads.dell.com' }
 
@@ -186,7 +193,8 @@ foreach ($sc in $doc.DocumentElement.SelectNodes('SoftwareComponent')) {
   }
 }
 
-$rows = $bySys.Values | Where-Object { $earliest[$_.key] -ge $MinDate } | Sort-Object key
+$rows = @($bySys.Values | Where-Object { $earliest[$_.key] -ge $MinDate } | Sort-Object key)
+if ($rows.Count -eq 0) { Write-Progress2 'STOP: no system found in the catalog; nothing written'; exit 9 }
 $sb = New-Object System.Text.StringBuilder
 [void]$sb.Append("vendor`tkey`tmodel`tbios_version`tbios_date`tsource_url`n")
 foreach ($r in $rows) {
@@ -195,5 +203,8 @@ foreach ($r in $rows) {
   [void]$sb.Append(($f -join "`t") + "`n")
 }
 [System.IO.File]::WriteAllText($OutTsv, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
-Write-Progress2 ('wrote {0}: {1} rows (systems seen {2}, dropped pre-2020 {3}, beta skipped {4})' -f $OutTsv, @($rows).Count, $bySys.Count, ($bySys.Count - @($rows).Count), $skipBeta)
+$asOf = $stated.ToString('yyyy-MM-dd', $inv)
+[System.IO.File]::WriteAllText((Join-Path $root 'as_of.txt'), "$asOf`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Progress2 ('wrote {0}: {1} rows (systems seen {2}, dropped pre-2020 {3}, beta skipped {4})' -f $OutTsv, $rows.Count, $bySys.Count, ($bySys.Count - $rows.Count), $skipBeta)
+Write-Progress2 "the catalog states $asOf as its date (as_of.txt)"
 Write-Progress2 ('brands: ' + (($brands.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '))

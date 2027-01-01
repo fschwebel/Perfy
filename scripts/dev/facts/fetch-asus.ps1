@@ -13,8 +13,8 @@
 # LGA1851; W680, W790 and Q-series boards are out of scope.
 # Columns of asus.tsv (the input of cargo xtask facts): vendor, model, smbios_product (the model name as the BIOS
 # API writes it, the SMBIOS type 2 product ASUS reports), chipset (from the name, the E suffix kept; the spec wins
-# when its base chipset differs), socket, memory_type, dimm_slots, max_memory_gib, bios_version, bios_date (the
-# release date the support page shows), source_url (the product's BIOS support page).
+# when it names another chipset of the same socket), socket, memory_type, dimm_slots, max_memory_gib, bios_version,
+# bios_date (the release date the support page shows), source_url (the product's BIOS support page).
 # as_of.txt: the UTC date of the oldest cached BIOS list used (the date the "newest release" was observed).
 #
 # Usage, from the repository root:
@@ -222,9 +222,13 @@ foreach ($b in $boards) {
         $notes.Add(($b.Model, $specSrc, '', '', '', 'excluded: no chipset in name or spec') -join "`t")
         continue
     }
-    # The name keeps the E suffix (B650E, X670E, X870E); the spec wins when its base chipset differs (R2.0 and
-    # R3.0 boards built on another PCH, for example PRIME H510M-A R2.0 = H470).
-    if ($csName -and $csSpec -and ($csName -replace 'E$', '') -ne ($csSpec -replace 'E$', '')) {
+    # The name keeps the E suffix (B650E, X670E, X870E); the spec wins when it names another chipset of the same
+    # socket (R2.0 and R3.0 boards built on another PCH, for example PRIME H510M-A R2.0 = H470). A chipset of another
+    # socket is an error of the page: on 2027-01-01 that of ROG STRIX B650E-E GAMING WIFI, an AM5 board, said Z690.
+    if ($csName -and $csSpec -and $SocketOf[$csName] -ne $SocketOf[$csSpec]) {
+        $gaps += "chipset from name ($csName): the spec names $csSpec, of another socket"
+        $chipset = $csName
+    } elseif ($csName -and $csSpec -and ($csName -replace 'E$', '') -ne ($csSpec -replace 'E$', '')) {
         $gaps += "chipset from spec ($csSpec) not name ($csName)"
         $chipset = $csSpec
     } elseif ($csName) { $chipset = $csName } else { $chipset = $csSpec }
@@ -272,6 +276,7 @@ foreach ($b in $boards) {
     $notes.Add(($b.Model, $specSrc, $csName, $csSpec, $betaNote, ($gaps -join '; ')) -join "`t")
 }
 
+if ($rows.Count -le 1) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
 $enc = [Text.UTF8Encoding]::new($false)
 [IO.File]::WriteAllText((Join-Path $OutDir 'asus.tsv'), (($rows -join "`n") + "`n"), $enc)
 [IO.File]::WriteAllText((Join-Path $OutDir 'asus-notes.tsv'), (($notes -join "`n") + "`n"), $enc)

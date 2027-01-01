@@ -15,11 +15,13 @@
 //! dropped; an implausible field (memory type, slots, capacity) is emptied; a BIOS release with an invalid version
 //! or date, or dated after the as-of date, is dropped from its row. Rows with the same vendor and product (compared
 //! without case or spaces, as Perfy matches them) are merged: fields that differ are emptied (a BIOS release that
-//! differs is dropped), and a product listed under two chipsets is dropped. Only facts are written (no model text
+//! differs is dropped), and a product listed under two chipsets is dropped. A memory type, slot count or maximum that
+//! no input row states keeps the committed value of the same board ([`keep_memory`]). Only facts are written (no model text
 //! beyond the product, no URL); the sources are named per vendor in the header. The file is at most
-//! [`crate::facts::MAX_BYTES`].
+//! [`crate::facts::MAX_BYTES`]. A vendor whose input is absent or has no usable row keeps its committed block, and
+//! what an input loses against the committed file is reported ([`crate::facts::losses`]).
 
-use crate::facts::{iso_days, iso_text};
+use crate::facts::{Listed, as_of_file, has_rows, iso_days, iso_text, losses};
 use crate::perfycsv::days_from_civil;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -251,6 +253,9 @@ pub fn socket_of(chipset: &str) -> Option<&'static str> {
 pub struct Parsed {
     pub block: Block,
     pub notes: Vec<String>,
+    /// By match key, whether an input row stated a memory type, a slot count and a maximum (an implausible or
+    /// conflicting value was stated too).
+    stated: BTreeMap<String, [bool; 3]>,
 }
 
 /// Validates and normalises a vendor's input TSV against `as_of` (days). Structural problems are errors; content
@@ -271,6 +276,7 @@ pub fn parse_input(v: &Vendor, text: &str, as_of: i64) -> Result<Parsed, Vec<Str
     let mut errors = Vec::new();
     let mut notes = Vec::new();
     let mut rows: Vec<Row> = Vec::new();
+    let mut stated: BTreeMap<String, [bool; 3]> = BTreeMap::new();
     let mut count = 0usize;
     let min_bios = days_from_civil(2019, 1, 1);
     for (i, line) in lines.enumerate() {
@@ -346,6 +352,10 @@ pub fn parse_input(v: &Vendor, text: &str, as_of: i64) -> Result<Parsed, Vec<Str
                 v.domains.join(", ")
             ));
             continue;
+        }
+        let seen = stated.entry(match_key(&product)).or_default();
+        for (s, value) in seen.iter_mut().zip([memory, slots, max]) {
+            *s |= !matches!(*value, "" | "-");
         }
         let mut field = |what: &str, value: &str| {
             notes.push(format!(
@@ -433,7 +443,95 @@ pub fn parse_input(v: &Vendor, text: &str, as_of: i64) -> Result<Parsed, Vec<Str
             rows,
         },
         notes,
+        stated,
     })
+}
+
+/// The BIOS line of an MSI BIOS version, the digit before the dot (`1` in `1.A50`): one MS code can carry a different
+/// board per line. `None` for the other vendors and without a release.
+fn bios_line(v: &Vendor, r: &Row) -> Option<char> {
+    let (version, _) = r.bios.as_ref().filter(|_| v.name == "MSI")?;
+    version.chars().next().filter(char::is_ascii_digit)
+}
+
+/// An empty memory field keeps the committed value of the same board: the memory type, slot count and maximum of a
+/// released board do not change, and a refresh may not read them again (MSI's are in user guides of several GB in
+/// all). The same board is the same product and chipset and, for MSI, the same BIOS line; a field that the input
+/// states keeps the input's value, and when that differs from the committed one the board was revised and none of the
+/// committed values is added. Returns the number of boards that keep a value.
+fn keep_memory(p: &mut Parsed, committed: &Block) -> usize {
+    let old: BTreeMap<String, &Row> = committed
+        .rows
+        .iter()
+        .map(|r| (match_key(&r.product), r))
+        .collect();
+    let v = p.block.vendor;
+    let mut boards = 0usize;
+    for row in &mut p.block.rows {
+        let key = match_key(&row.product);
+        let Some(old) = old
+            .get(&key)
+            .filter(|o| o.chipset == row.chipset && bios_line(&v, o) == bios_line(&v, row))
+        else {
+            continue;
+        };
+        let [memory, slots, max] = p.stated.get(&key).copied().unwrap_or_default();
+        let revised = (memory && old.memory.is_some() && old.memory != row.memory)
+            || (slots && old.slots.is_some() && old.slots != row.slots)
+            || (max && old.max_gib.is_some() && old.max_gib != row.max_gib);
+        if revised {
+            continue;
+        }
+        let before = row.clone();
+        if !memory {
+            row.memory.clone_from(&old.memory);
+        }
+        if !slots {
+            row.slots = old.slots;
+        }
+        if !max {
+            row.max_gib = old.max_gib;
+        }
+        boards += usize::from(*row != before);
+    }
+    boards
+}
+
+/// The boards whose chipset differs from the committed one: a released board keeps its chipset, so one of the two
+/// readings is wrong (a page of the vendor, or the fetcher).
+fn other_chipsets(committed: &Block, new: &Block) -> Option<String> {
+    let old: BTreeMap<String, &str> = committed
+        .rows
+        .iter()
+        .map(|r| (match_key(&r.product), r.chipset.as_str()))
+        .collect();
+    let changed: Vec<String> = new
+        .rows
+        .iter()
+        .filter_map(|r| {
+            let was = *old.get(&match_key(&r.product))?;
+            (was != r.chipset).then(|| format!("{} ({}, was {was})", r.product, r.chipset))
+        })
+        .collect();
+    (!changed.is_empty()).then(|| {
+        format!(
+            "{}: {} boards name another chipset than the committed row: {}",
+            new.vendor.name,
+            changed.len(),
+            changed.join(", ")
+        )
+    })
+}
+
+/// The rows of a block for [`losses`], by match key.
+fn listed(b: &Block) -> Listed {
+    b.rows
+        .iter()
+        .map(|r| {
+            let date = r.bios.as_ref().map(|(_, d)| d.clone());
+            (match_key(&r.product), (r.product.clone(), date))
+        })
+        .collect()
 }
 
 /// Merges rows with the same match key: equal fields are kept, differing ones emptied; two chipsets drop the
@@ -632,17 +730,16 @@ fn as_of_of(v: &Vendor, dir: &Path, given: &[(String, i64)]) -> Result<i64, Stri
     if let Some((_, d)) = given.iter().find(|(n, _)| n == v.name) {
         return Ok(*d);
     }
-    let file = dir.join("as_of.txt");
-    let text = std::fs::read_to_string(&file).map_err(|e| {
-        format!(
-            "{}: {}: {e}; pass --as-of {}=<yyyy-mm-dd>",
-            v.name,
-            file.display(),
-            v.name
-        )
-    })?;
-    iso_days(text.trim())
-        .ok_or_else(|| format!("{}: {} is not an ISO date", v.name, file.display()))
+    as_of_file(dir)
+        .map_err(|e| format!("{}: {e}", v.name))?
+        .ok_or_else(|| {
+            format!(
+                "{}: no as_of.txt in {}; pass --as-of {}=<yyyy-mm-dd>",
+                v.name,
+                dir.display(),
+                v.name
+            )
+        })
 }
 
 /// Builds the blocks from the inputs under `input` and the committed `previous` text.
@@ -674,24 +771,24 @@ pub fn build(
             ));
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&tsv) else {
-            match kept.iter().find(|b| b.vendor.name == v.name) {
-                Some(b) => {
-                    notes.push(format!(
-                        "{}: no input at {}; kept {} boards as of {} from the committed file",
-                        v.name,
-                        tsv.display(),
-                        b.rows.len(),
-                        b.as_of
-                    ));
-                    blocks.push(b.clone());
-                }
-                None => notes.push(format!(
-                    "{}: no input at {} and no committed rows",
+        let committed = kept.iter().find(|b| b.vendor.name == v.name);
+        let mut keep = |notes: &mut Vec<String>, why: String| match committed {
+            Some(b) => {
+                notes.push(format!(
+                    "{}: {why}; kept {} boards as of {} from the committed file",
                     v.name,
-                    tsv.display()
-                )),
+                    b.rows.len(),
+                    b.as_of
+                ));
+                blocks.push(b.clone());
             }
+            None => notes.push(format!("{}: {why} and no committed rows", v.name)),
+        };
+        let Some(text) = std::fs::read_to_string(&tsv).ok().filter(|t| has_rows(t)) else {
+            keep(
+                &mut notes,
+                format!("no input with rows at {}", tsv.display()),
+            );
             continue;
         };
         let date = match as_of_of(v, &dir, as_of) {
@@ -712,13 +809,22 @@ pub fn build(
         match parse_input(v, &text, date) {
             Ok(p) if p.block.rows.is_empty() => {
                 notes.extend(p.notes);
-                notes.push(format!(
-                    "{}: the input has no rows; vendor left out",
-                    v.name
-                ));
+                keep(&mut notes, "the input has no usable row".to_owned());
             }
-            Ok(p) => {
-                notes.extend(p.notes);
+            Ok(mut p) => {
+                notes.append(&mut p.notes);
+                if let Some(old) = committed {
+                    let boards = keep_memory(&mut p, old);
+                    if boards > 0 {
+                        notes.push(format!(
+                            "{}: {boards} boards keep a committed memory type, slot count or maximum that the input \
+                             does not state",
+                            v.name
+                        ));
+                    }
+                    notes.extend(losses(v.name, &listed(old), &listed(&p.block)));
+                    notes.extend(other_chipsets(old, &p.block));
+                }
                 notes.push(summary(&p.block));
                 blocks.push(p.block);
             }

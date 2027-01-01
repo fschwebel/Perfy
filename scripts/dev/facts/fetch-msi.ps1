@@ -485,6 +485,7 @@ function Export-MsiTable {
             }
         }
     }
+    if ($rows.Count -le 1) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
     $enc = [Text.UTF8Encoding]::new($false)
     [IO.File]::WriteAllText((Join-Path $OutDir 'msi.tsv'), (($rows -join "`n") + "`n"), $enc)
     [IO.File]::WriteAllText((Join-Path $OutDir 'msi-bios-detail.tsv'), (($detail -join "`n") + "`n"), $enc)

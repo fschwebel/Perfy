@@ -2321,20 +2321,20 @@ retail board name, so its BIOS fact is matched by system manufacturer plus the k
 
 | Vendor | `system.manufacturer` | Key (inventory) | Catalog | Rows |
 |---|---|---|---|---|
-| Dell | starts with `Dell` | system ID, 4 hexadecimal digits (`system.sku`, SMBIOS type 1 SKU) | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer Dell Technologies Inc.) | 610 systems as of 2026-10-06; robots.txt disallows the catalog, fetched with the override approved in DEC-113 |
-| HP | `HP`, or starts with `HP ` or `Hewlett-Packard` | platform ID, 4 hexadecimal digits (`board.product`) | HP Image Assistant `platformList.cab` (Authenticode) and `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml` | 322 platforms, 320 with a BIOS release, as of 2026-10-06 |
-| Lenovo | `LENOVO` | machine type, first 4 characters of `system.product` | CDRT `catalogv2.xml` (XML signature), Think-branded products only | 1,323 machine types, 1,320 with a BIOS release, as of 2026-11-12 |
+| Dell | starts with `Dell` | system ID, 4 hexadecimal digits (`system.sku`, SMBIOS type 1 SKU) | `downloads.dell.com/catalog/CatalogPC.cab` (Authenticode, signer Dell Technologies Inc.) | 610 systems as of 2026-06-12, the date the catalog read on 2027-01-01 states; robots.txt disallows the catalog, fetched with the override approved in DEC-113 |
+| HP | `HP`, or starts with `HP ` or `Hewlett-Packard` | platform ID, 4 hexadecimal digits (`board.product`) | HP Image Assistant `platformList.cab` (Authenticode) and `ftp.hp.com/pub/pcbios/<ID>/<ID>.xml` | 330 platforms, all with a BIOS release, as of 2027-01-01 |
+| Lenovo | `LENOVO` | machine type, first 4 characters of `system.product` | CDRT `catalogv2.xml` (XML signature), Think-branded products only | 1,329 machine types, 1,327 with a BIOS release, as of 2027-01-01 |
 
 - Scope: Dell and HP systems released from 2020 on, Lenovo models released from 2017 on (decided
   2026-11-12, item 224). The catalogs carry no launch date, so each fetcher applies a documented heuristic
   ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)); a few models just outside the scope pass, a few
   Lenovo desktops inside it are left out. Lenovo consumer lines (IdeaPad, Yoga, Legion, LOQ) are not in the catalog.
 - Data: `crates/perfy-analyze/data/oem.tsv` (vendor, key, model, BIOS version, BIOS date, source domain; one
-  `# as_of` line per vendor), at most 256 KB (177 KB today), built by `cargo xtask facts` with every row validated
+  `# as_of` line per vendor), at most 256 KB (178 KB today), built by `cargo xtask facts` with every row validated
   (key form per vendor, ISO dates, ASCII-printable text within length caps, `https` sources on the vendor's catalog
   domains); an invalid row fails the build, none is dropped. A row with `-` as BIOS fields names the system without a
-  BIOS claim: a Lenovo machine type listed under two models with different BIOS images (13E1, 30FR, 30H3), or a BIOS
-  dated after the as-of date (HP 8F81 and 8F92 list 2026-10-30; a `# future_bios` header line names them).
+  BIOS claim: a Lenovo machine type listed under two models with different BIOS images (13E1, 30FR), or a BIOS
+  dated after the as-of date (none today; a `# future_bios` header line names them).
 - Rule: the lower-bound table above, with one addition: catalog dates can be package dates, days after the ROM date
   that `bios.date` reports, so an installed `bios.version` that shows the listed release as a whole word (HP
   `T95 Ver. 01.25.00`; ThinkPad `N3BET48W (1.48 )` for `1.48_1.28`; ThinkCentre `M2WKT65A` for `M2WKT65A_1.101`) is
@@ -2347,8 +2347,10 @@ retail board name, so its BIOS fact is matched by system manufacturer plus the k
   product, the Lenovo machine type at the start of the type 1 product name, and the Dell system ID as the type 1 SKU
   (vendor documentation and a Dell community post), and the SMBIOS version forms above.
 - Refresh: run the fetchers (`pwsh -NoProfile -File scripts\dev\facts\fetch-<vendor>.ps1`, non-elevated; output in
-  `target\facts\oem\<vendor>\`), then `cargo xtask facts`, review the diff of `oem.tsv` and commit it. A vendor without
-  fresh input keeps its committed rows and as-of date. `fetch-lenovo.ps1 -Refresh` and `fetch-dell.ps1` stop at
+  `target\facts\oem\<vendor>\`), then `cargo xtask facts`, review the diff of `oem.tsv` and what the command reports
+  as lost, and commit it. A vendor without fresh input, or whose input has no row, keeps its committed rows and as-of
+  date. The as-of date is the day the source was read; for Dell it is the date the catalog itself states, since Dell
+  can leave an old one on its server (item 724). `fetch-lenovo.ps1 -Refresh` and `fetch-dell.ps1` stop at
   robots.txt unless the override switch is passed; it is approved for these two catalog files only (DEC-113,
   2026-10-06), at most once per release refresh.
 
@@ -2367,13 +2369,14 @@ capacity for the telemetry rules.
   model name that nobody has read in SMBIOS); `-` = not stated. One `# as_of` header line per vendor gives the as-of
   date (the date the newest releases were observed) and the official sources. No model text beyond the product, no
   URL and no vendor prose is stored.
-- Sources, official only, as of 2026-10-06:
+- Sources, official only; the as-of dates are in the file's header, and the last refresh is described in
+  [scripts/dev/facts/README.md](../../scripts/dev/facts/README.md) ("The refresh of 2027-01-01"):
 
   | Vendor | Sources | Boards (AM4 / AM5 / LGA1200 / LGA1700 / LGA1851) | BIOS / slots / maximum |
   |---|---|---|---|
-  | ASUS | www.asus.com listing and tech-spec APIs, rog.asus.com spec pages, the support page's BIOS list (betas excluded); release dates | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 84.9 % / 84.3 % |
+  | ASUS | www.asus.com listing and tech-spec APIs, rog.asus.com spec pages, the support page's BIOS list (betas excluded); release dates | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 85.9 % / 85.3 % |
   | MSI | download-2.msi.com only (www.msi.com answers HTTP 403): BIOS release notes and ROM entries in the BIOS archives, user guides; sub-releases (1A91) excluded; ROM build dates | 348 (31 / 118 / 66 / 83 / 50) | 99.7 % / 61.8 % / 61.8 % |
-  | Colorful | the JSON endpoints behind www.colorfulgroup.com/en and www.colorful.cn (list, specification, downloads); the BIOS archives sit behind a Referer check and are not fetched | 280 (16 / 45 / 67 / 126 / 26) | 99.3 % / 100 % / 100 % |
+  | Colorful | the JSON endpoints behind www.colorfulgroup.com/en and www.colorful.cn (list, specification, downloads); the BIOS archives sit behind a Referer check and are not fetched | 289 (16 / 54 / 67 / 126 / 26) | 99.3 % / 99.7 % / 99.7 % |
   | Maxsun | www.maxsun.com.cn download and product pages, the www.maxsun.com store catalogue | 231 (13 / 36 / 38 / 107 / 37) | 82.3 % / 68.0 % / 51.5 % |
   | Supermicro | www.supermicro.com product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | 38 (0 / 2 / 14 / 12 / 10) | 100 % / 100 % / 100 % |
   | EVGA | www.evga.com data.json, manuals (memory, as a fixed table: EVGA no longer makes boards) and the update.bat of each BIOS package | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % |
@@ -2410,7 +2413,7 @@ capacity for the telemetry rules.
   articles; not yet seen in an SMBIOS dump): the comparison ignores it on NZXT boards.
 - Expiry: a BIOS fact confirms "current" for 120 days after its as-of date and stays a lower bound afterwards; a
   capacity fact (slots, maximum memory) is valid 2 years (a BIOS update can raise the supported maximum).
-- Size budget: at most 256 KB, checked by `cargo xtask facts` (113,587 bytes today for 1,581 boards, about 72 bytes
+- Size budget: at most 256 KB, checked by `cargo xtask facts` (114,274 bytes today for 1,590 boards, about 72 bytes
   per board). The file is
   compiled into `perfy-analyze` and so into `perfy-collector`.
 - Validation (`cargo xtask facts`): the input's structure is strict (header, 11 fields or 12 with `smbios_verified`
@@ -2422,8 +2425,10 @@ capacity for the telemetry rules.
   "196 GB" for ROG STRIX B660-F GAMING WIFI); a BIOS release with a malformed version, a date before 2019 or after the
   as-of date is dropped from its row (Maxsun's `E1.2G&A9`). Rows with the same product are merged, differing fields
   emptied (MSI's PRO B660M-A CEC WIFI DDR4 sits on two BIOS lines: no single release; Maxsun board revisions share
-  one product: 262 rows give 231 boards), verified when any of them is. In Perfy the parser is bounded (1 MiB,
-  20,000 lines, 128-byte fields) and a property test feeds it mutated windows of the file.
+  one product: 262 rows give 231 boards), verified when any of them is. A
+  memory type, slot count or maximum that no input row states keeps the committed value of the same board (the same
+  product and chipset and, for MSI, the same BIOS line), unless the input states another of the three differently (item
+  724). In Perfy the parser is bounded (1 MiB, 20,000 lines, 128-byte fields) and a property test feeds it mutated windows of the file.
 - Gaps: ASUS states no slot count or maximum for about 100 older boards; MSI user guides were found for about 62 % of
   the rows; boards whose early MSI BIOS files were removed from the server can be missing (MS-7D76); MSI's beta status
   of sub-releases is inferred from the version form, not read on the blocked support page. Colorful's 3 X570 boards
@@ -2436,7 +2441,7 @@ capacity for the telemetry rules.
   scripts\dev\facts\fetch-asus.ps1 -Refresh` (about 15 minutes), `fetch-msi.ps1 -Refresh` (about 6 hours) and the
   same for `fetch-colorful.ps1`, `fetch-maxsun.ps1`, `fetch-supermicro.ps1`, `fetch-nzxt.ps1` and `fetch-evga.ps1`,
   non-elevated, output in `target\facts\boards\<vendor>\`; then `cargo xtask facts`, review the diff of
-  `boards.tsv`, re-bless the advice goldens (`PERFY_BLESS=1`: the D1 fact lines of the MSI fixtures change) and
+  `boards.tsv`, re-bless the advice goldens (`PERFY_BLESS=1`: the D1 fact lines of the MSI and ASUS fixtures change) and
   commit. A vendor without fresh input keeps its committed rows and as-of date.
 
 Facts used today (as of 2026-10-03):

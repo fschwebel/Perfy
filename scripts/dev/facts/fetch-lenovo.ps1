@@ -202,6 +202,7 @@ foreach ($g in ($rows | Group-Object key | Sort-Object Name)) {
     else { @('Lenovo', $g.Name, ($names -join ' / '), $best.ver, $best.date.ToString('yyyy-MM-dd', $Inv), $best.url) }
     $out.Add(($fields | ForEach-Object { $_ -replace "[`t`r`n]", ' ' }) -join "`t")
 }
+if ($out.Count -le 1) { throw 'No system was found in the catalog: nothing was written. Read progress.txt.' }
 [System.IO.File]::WriteAllText($OutTsv, (($out -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
 
 $sum = @(

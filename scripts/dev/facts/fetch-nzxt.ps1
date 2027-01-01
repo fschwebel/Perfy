@@ -200,6 +200,9 @@ foreach ($q in $Queries) {
     } while (Get-JsonText $j 'next_page')
 }
 Add-LogLine "board articles found: $($found.Count)"
+if ($found.Count -eq 0) {
+    throw 'The Help Center search returned no board article: nothing was written. Read fetch.log; the site may have changed.'
+}
 foreach ($id in $GuideIds) { $null = Get-CachedText (Get-ArticleUrl $id) '.json' }
 
 $boards = [ordered]@{}
@@ -280,6 +283,8 @@ foreach ($model in $boards.Keys) {
         Line = (($vals | ForEach-Object { ([string]$_) -replace '[\t\r\n]', ' ' }) -join "`t")
     })
 }
+
+if ($entries.Count -eq 0) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
 
 # 4. Output, sorted by socket, chipset and model (ordinal, case-insensitive).
 $entries.Sort([Comparison[object]] { param($x, $y) [string]::Compare($x.Key, $y.Key, [StringComparison]::OrdinalIgnoreCase) })

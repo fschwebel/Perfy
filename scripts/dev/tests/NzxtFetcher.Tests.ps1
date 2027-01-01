@@ -119,6 +119,16 @@ try {
     }
     $notes = Read-Tsv (Join-Path $out 'nzxt-notes.txt')
     Assert-That ($notes -ccontains "out of scope: N7 Z390 (socket 'LGA1151', chipset Z390)") 'nzxt-notes.txt names N7 Z390'
+
+    # A search without any board article (the Help Center moved, or nothing is cached): an error, and no file.
+    $none = Join-Path $tmp 'none'
+    $ErrorActionPreference = 'Continue'
+    $null = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-nzxt.ps1') `
+        -ParseOnly -OutDir $none 2>&1
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Assert-That ($code -ne 0) 'fetch-nzxt.ps1 fails when it finds no board article'
+    Assert-That (-not (Test-Path -LiteralPath (Join-Path $none 'nzxt.tsv'))) 'no board article: no nzxt.tsv'
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

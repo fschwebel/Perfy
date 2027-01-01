@@ -83,6 +83,19 @@ try {
         Assert-That ($lines[3] -ceq $want3) "row 3: the MB_Model string matching the model (got '$($lines[3])')"
     }
     Assert-That (Test-Path -LiteralPath (Join-Path $tmp 'as_of.txt')) 'fetch-evga.ps1 writes as_of.txt'
+
+    # data.json answered with a web page: an error that says so, and the earlier table stays as it was.
+    $before = [System.IO.File]::ReadAllText($tsv)
+    [System.IO.File]::WriteAllText((Get-EvgaCachePath 'https://www.evga.com/support/download/data.json'),
+        "`r`n<!DOCTYPE html><html><head><title>EVGA</title></head><body></body></html>", $utf8)
+    $ErrorActionPreference = 'Continue'
+    $said = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-evga.ps1') `
+        -ParseOnly -OutDir $tmp 2>&1 | Out-String
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = 'Stop'
+    Assert-That ($code -ne 0) 'fetch-evga.ps1 fails when data.json is a web page'
+    Assert-That (($said -replace '\s+', ' ') -match 'answered with a web page') "the error names the cause (got '$said')"
+    Assert-That ([System.IO.File]::ReadAllText($tsv) -ceq $before) 'a web page instead of data.json changes no evga.tsv'
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

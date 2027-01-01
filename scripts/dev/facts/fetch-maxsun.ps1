@@ -544,8 +544,8 @@ foreach ($r in $best.Values) {
     $lines.Add((($vals | ForEach-Object { ([string]$_) -replace '[\t\r\n]', ' ' }) -join "`t"))
     $sortKeys.Add(("{0}`t{1}`t{2}" -f $socket, $r.Chip, $r.Model))
 }
-$order = [int[]]@()
-if ($lines.Count -gt 0) { $order = [int[]](0..($lines.Count - 1)) }
+if ($lines.Count -eq 0) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
+$order = [int[]](0..($lines.Count - 1))
 [Array]::Sort($sortKeys.ToArray(), $order, [StringComparer]::Ordinal)
 $rowArr = @(foreach ($n in $order) { $lines[$n] })
 $cols = 'vendor', 'model', 'smbios_product', 'chipset', 'socket', 'memory_type', 'dimm_slots', 'max_memory_gib',

@@ -20,14 +20,47 @@ that day Perfy still names an older BIOS, but no longer says "current". Slot cou
 - The list (`crates/perfy-analyze/src/advice/fact_dates.rs`) holds no date of its own: it reads the facts and the
   constants, and its tests fail when a dated fact, an `# as_of` line or a library window is missing from it.
 
+## What `cargo xtask facts` does with the inputs
+
+- A vendor whose input is absent, holds its header alone or has no usable row keeps its committed rows and its as-of
+  date. A fetcher that finds nothing stops with an error and writes no table.
+- The as-of date is the day the source was read (`as_of.txt` beside the table, or the day of the download for HP and
+  Lenovo). Dell is the exception: its catalog states its own date, which `fetch-dell.ps1` writes, because Dell can leave
+  a catalog unchanged for months, and a row is no newer than its catalog.
+- An empty memory type, slot count or maximum keeps the committed value of the same board: the same product and
+  chipset and, for MSI, the same BIOS line. Nothing is kept when the input states one of the three with another value
+  (a revised board). The vendor's as-of date then covers these values too, so read the specifications again (for MSI
+  the user guides, `-Phase manuals`) at least every 2 years.
+- It prints what an input loses against the committed file: rows that are gone, rows without a BIOS release that had
+  one, and releases older than the committed ones. Explain each of them before the commit.
+
+## The refresh of 2027-01-01
+
+| Vendor | As of | Rows, before and after | BIOS releases | Lost, older or odd |
+|---|---|---|---|---|
+| Dell | 2026-06-12 | 610, 610 | none newer | Every row is unchanged: the catalog on Dell's server still states 2026-06-12 as its date (`Manifest/@dateTime`; newest BIOS 2026-05-08). The committed as-of date, 2026-10-06, was the day of the download, so Perfy would have said "current" for 116 days longer than the catalog allows. |
+| HP | 2027-01-01 | 322, 330 | 249 newer, 71 unchanged | Nothing lost. 8F81 and 8F92, which listed a date in the future in October, have a release again. |
+| Lenovo | 2027-01-01 | 1,323, 1,329 | 376 newer, 928 as old as before | Nothing lost. 18 ThinkStation types list an older release than in November, because Lenovo's catalog no longer lists the newer one: P5 (30G9, 30GA, 30GB, 30GF), P8 (30HF, 30HH, 30HJ, 30HM), P2 and P3 Tower Gen 2 (30JQ, 30JR, 30HS, 30HT, 30HX, 30J0) and P3 Ultra SFF Gen 2 (30J3 to 30J6). The table follows the catalog. |
+| ASUS | 2027-01-01 | 661, 661 | 452 newer, 209 unchanged | Nothing lost. 7 boards got a slot count and a maximum. The page of ROG STRIX B650E-E GAMING WIFI, an AM5 board, names the Intel chipset Z690: the script now keeps the chipset of the name when the page names one of another socket. |
+| Colorful | 2027-01-01 | 280, 289 | 48 newer, 1 new, 231 unchanged | Nothing lost. 9 AM5 boards added. The maximum of 21 AM5 boards rose from 192 to 256 GiB. |
+| Maxsun | 2026-10-06, kept | 231, 231 | not read | www.maxsun.com answered HTTP 429 (too many requests) to the first page of its store catalogue, twice. The cache is kept: start the script again on a later day, without `-Refresh`. |
+| Supermicro | 2027-01-01 | 38, 38 | 13 newer, 25 unchanged | Nothing lost. The sitemap and the product selector no longer list six boards whose pages still exist (C9B860-MW, C9Q870-M, C9Z790-CG, C9Z790-CGW, C9Z890-MW, CARAM5-M): the script now asks for them by name. |
+| EVGA | 2026-10-06, kept | 12, 12 | not read | www.evga.com answers the address of `data.json` with its home page and HTTP 200, and that page says that EVGA is closed until 2027-01-03. The script now refuses a page in place of the data. Start it again with `-Refresh` from 2027-01-04 on. |
+| NZXT | 2026-10-06, kept | 11, 11 | not read | The help center's API answers every request with HTTP 404. The script wrote an empty table without an error; it now stops. |
+| MSI | 2026-10-06, kept | 348, 348 | not read yet | The download takes about 6 hours and was still running. |
+
+A package with an ended fact needs an explicit acceptance. Until Dell publishes a newer catalog, that is
+`cargo xtask msi --accept-ended "Dell systems"`. From 2027-02-04 on, each vendor marked "kept" above that has not been
+read again needs one too, for example `--accept-ended NZXT`.
+
 ## OEM system BIOS fact fetchers
 
 Developer tools that read the official Dell, HP and Lenovo update catalogs and write one TSV per vendor
 (`vendor`, `key`, `model`, `bios_version`, `bios_date`, `source_url`), the input of `cargo xtask facts`, which
 builds `crates/perfy-analyze/data/oem.tsv` (DEC-113). They never run in Perfy itself, which has no network access.
 
-Status: 2026-10-06, Dell (610) and HP (322) rows built; 2026-11-12, Lenovo (1323) rows built from the scope widened
-to 2017 (item 224; 1000 rows with the 2020 scope); the Dell and Lenovo catalogs are fetched with
+Status: 2027-01-01, HP (330) and Lenovo (1,329) rows built, and Dell's (610) from a catalog of 2026-06-12. Lenovo's
+scope goes back to 2017 since 2026-11-12 (item 224). The Dell and Lenovo catalogs are fetched with
 the robots.txt override approved in DEC-113 (see below). Gigabyte boards: assisted browser session written
 and tested on local fixtures, not yet run against the site (see "Gigabyte (assisted session)"); checked against the
 code 2026-12-31 (0.3.485).
@@ -60,8 +93,11 @@ afterwards. A second Lenovo download was approved on 2026-11-12 (item 224, one r
 `fetch-lenovo.ps1 -Refresh -OverrideRobotsTxt`: robots.txt, then the catalog; signature valid, signer
 `CN=Lenovo, O=Lenovo`, SHA-256 `38AB0F58DE5950D85B29B5F50CA1DBC451B3AB819D6D1CCD26586ACE185C2FB2`). On
 2026-11-12 an agent also read three other files on `download.lenovo.com` without prior approval (`20M8_Win10.xml`,
-`r0ruj33w_2_.xml`, `r0ruj33w.html`); this was reported to the user. `hpia.hpcloud.hp.com` and `ftp.hp.com`
-publish no robots.txt.
+`r0ruj33w_2_.xml`, `r0ruj33w.html`); this was reported to the user. The refresh of 2027-01-01 (item 724)
+downloaded each catalog once, after robots.txt: Dell SHA-256
+`FCE9A017027A2AA845D59701D82F4B60B30C42D8D0862244E8C788A2F6DCF587`, Lenovo SHA-256
+`E9FBB97AF435A27DB6B4626944E0DB3F81048269C0C84436AF4E8A0AC85F42B0`, both signatures valid. `hpia.hpcloud.hp.com` and
+`ftp.hp.com` publish no robots.txt.
 
 ### Scope and keys
 
@@ -90,7 +126,8 @@ version, date and URL: no single release applies to them.
 ### Tests
 
 `scripts\dev\tests\OemFetchers.Tests.ps1` runs `fetch-dell.ps1` on a local catalog fixture (`-CatalogXml`), with
-no network access, in Windows PowerShell 5.1 and PowerShell 7 as part of `cargo xtask check`.
+no network access, in Windows PowerShell 5.1 and PowerShell 7 as part of `cargo xtask check`: the rows, the as-of date
+taken from the catalog, and the refusal of a catalog without a date.
 
 ## Gigabyte (assisted session)
 
@@ -213,13 +250,14 @@ Q470, Q470E, W580, Q570, W680, Q670, Q670E, R680E, Q870, W880).
 naming convention, the model name or an empty product (`cargo xtask facts` then stores the model name). An unverified
 product is stored and matched only by an equal inventory `board.product`; its facts carry a caveat in Perfy.
 
-Status, 2026-10-06 (boards in `boards.tsv`; AM4 / AM5 / LGA1200 / LGA1700 / LGA1851; BIOS / slots / maximum):
+Status, 2027-01-01 (boards in `boards.tsv`; AM4 / AM5 / LGA1200 / LGA1700 / LGA1851; BIOS / slots / maximum; the
+as-of dates are in "The refresh of 2027-01-01"):
 
 | Vendor | Script | Boards | Coverage | Product |
 |---|---|---|---|---|
-| ASUS | `fetch-asus.ps1` | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 84.9 % / 84.3 % | verified convention |
+| ASUS | `fetch-asus.ps1` | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 85.9 % / 85.3 % | verified convention |
 | MSI | `fetch-msi.ps1` | 348 (31 / 118 / 66 / 83 / 50) | 99.7 % / 61.8 % / 61.8 % | verified convention |
-| Colorful | `fetch-colorful.ps1` | 280 (16 / 45 / 67 / 126 / 26) | 99.3 % / 100 % / 100 % | unverified |
+| Colorful | `fetch-colorful.ps1` | 289 (16 / 54 / 67 / 126 / 26) | 99.3 % / 99.7 % / 99.7 % | unverified |
 | Maxsun | `fetch-maxsun.ps1` | 231 (13 / 36 / 38 / 107 / 37), from 262 rows | 82.3 % / 68.0 % / 51.5 % | 7 verified, the rest unverified |
 | Supermicro | `fetch-supermicro.ps1` | 38 (0 / 2 / 14 / 12 / 10), from 41 rows | 100 % / 100 % / 100 % | unverified |
 | EVGA | `fetch-evga.ps1` | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % | 10 verified |
@@ -241,7 +279,7 @@ Blocked vendors, no fetcher:
 | `fetch-msi.ps1` | `download-2.msi.com` only (www.msi.com answers HTTP 403): the release note and ROM entry in the first 4 KiB of each BIOS archive, and the user guides (text of the first 40 pages, with Git's `pdftotext`) | `-Refresh` (about 6 hours) | `-Phase parse` |
 | `fetch-colorful.ps1` | the JSON endpoints behind `www.colorfulgroup.com/en` and `www.colorful.cn` (`GetProductPageList`, `GetAttrbuteValue`, `GetProductDownload`), EN and CN merged; the BIOS archives sit behind a Referer check and are never fetched. Also writes `colorful-bios-history.tsv` (every release with its earliest date) | `-Refresh` (lists and downloads; specifications kept) | `-ParseOnly` |
 | `fetch-maxsun.ps1` | `www.maxsun.com.cn` download lists and pages (BIOS tables; GB18030) and product pages, the `www.maxsun.com` store catalogue (`products.json`) and product pages | `-Refresh` (lists and download pages; spec pages kept) | `-ParseOnly` |
-| `fetch-supermicro.ps1` | `www.supermicro.com` sitemap, product selector, product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | `-Refresh` (lists and download entries; product pages kept) | `-ParseOnly` |
+| `fetch-supermicro.ps1` | `www.supermicro.com` sitemap, product selector, ten boards asked for by name, product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | `-Refresh` (lists and download entries; product pages kept) | `-ParseOnly` |
 | `fetch-nzxt.ps1` | `support.nzxt.com` help-center API (article search, Downloads and Specs articles), `nzxt.com` product pages | `-Refresh` (search and articles; product pages kept) | `-ParseOnly` |
 | `fetch-evga.ps1` | `www.evga.com` support `data.json`, the manual index and the `update.bat` of each newest BIOS package (the zip is not kept); memory from a fixed table taken from the manuals | `-Refresh` (data.json and manual index) | `-ParseOnly` |
 
@@ -271,9 +309,10 @@ Tests, with no network access, in both shells as part of `cargo xtask check`: `s
 rebuilds the ASUS and MSI TSVs from cache fixtures (beta and sub-release exclusion, ROM date, two boards on one MS
 code); `ColorfulFetcher`, `MaxsunFetcher`, `SupermicroFetcher`, `NzxtFetcher` and `EvgaFetcher.Tests.ps1` rebuild
 each vendor's TSV from a small synthetic cache (beta exclusion, newest release, the product rule and
-`smbios_verified`, `as_of.txt`).
+`smbios_verified`, `as_of.txt`), and check that a source without any board (NZXT) or a web page in place of EVGA's
+`data.json` ends in an error.
 
-Known gaps (2026-10-06): ASUS states no slot count or maximum memory for about 100 older boards; MSI user guides
+Known gaps (2027-01-01): ASUS states no slot count or maximum memory for about 100 older boards; MSI user guides
 were found for about 62 % of the rows; MSI release notes carry typos copied as published (`MEG X670 ACE` for the
 X670E board, `MAG Z490 TOMAHAWKI`), which Perfy's match by MS code and BIOS line tolerates for the BIOS fact.
 Colorful's 3 X570 boards are outside its script's scope (not fetched yet). Maxsun: 22 boards are only on the store
