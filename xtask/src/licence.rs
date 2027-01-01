@@ -327,7 +327,8 @@ pub fn path_problems(rel: &str, content: &[u8], sibling_licence: Option<&[u8]>) 
 }
 
 /// The licence scan over the files of the git index and over the index with the working-tree changes laid over it
-/// (item 228); a problem found in both is reported once.
+/// (item 228), a problem found in both reported once; then the committed third-party notices against what the package
+/// ships (item 713).
 pub fn problems(repo: &Path) -> Vec<String> {
     let mut out = match crate::index::files(repo) {
         Ok(files) => problems_in(&files),
@@ -343,6 +344,7 @@ pub fn problems(repo: &Path) -> Vec<String> {
         }
         Err(e) => out.push(e),
     }
+    out.extend(crate::notices::problems(repo));
     out
 }
 

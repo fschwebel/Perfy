@@ -45,6 +45,8 @@ Status: v1, written 2026-10-03, checked against the code 2026-12-31 (0.3.485)
   [docs/dev/testing.md](docs/dev/testing.md#2-per-commit-gate-v1).
 - The gate checks the working tree, not the index. Before committing, make sure its closing note lists no path that
   belongs to the commit (an unstaged edit or an untracked file would be missing from it).
+- After a change of a dependency, a font, a bundled file or the Rust toolchain, run `cargo xtask licence --notices`
+  and commit `THIRD-PARTY-NOTICES.txt` with the change; the gate refuses an outdated one.
 - `cargo deny fetch` and `cargo vet` without `--frozen` access the network: run them only at the end of a
   sub-milestone and at gates.
 - Concurrency (sized for a development PC with 32 logical processors): up to 5 parallel tracks, each with `CARGO_BUILD_JOBS` of 6
@@ -70,9 +72,9 @@ Status: v1, written 2026-10-03, checked against the code 2026-12-31 (0.3.485)
   ([testing.md](docs/dev/testing.md#19-measuring-the-tests)).
 - `xtask` uses the standard library only. Commands: `bench-format`, `calibrate`, `changelog`, `check`,
   `compare-hwinfo`, `facts`, `gate-stamp` (run by the pre-commit hook), `graph`, `hardening` (`--list-imports`),
-  `icon` (`--check`), `leakcheck` (`--artefacts`), `licence`, `manifests`, `msi`, `screenshots`, `scrub`, `snapshot`
-  (the publication commit of [docs/dev/publishing.md](docs/dev/publishing.md); it never pushes, the user does),
-  `stage`, `tools`. Run `cargo xtask help` for what each one does.
+  `icon` (`--check`), `leakcheck` (`--artefacts`), `licence` (`--notices`), `manifests`, `msi`, `screenshots`,
+  `scrub`, `snapshot` (the publication commit of [docs/dev/publishing.md](docs/dev/publishing.md); it never pushes,
+  the user does), `stage`, `tools`. Run `cargo xtask help` for what each one does.
 
 ## 3. Tests
 
@@ -225,7 +227,8 @@ Policy details: `docs/security/dependencies.md`. Summary:
   the exact list recorded there) and certified with cargo-vet, in this order: the newest version covered by imported
   audits, a trusted-publisher entry with an end date at most 12 months away, or an own audit. Exemptions only for
   crates that link solely into `perfy.exe` or are dev-only, and that run no code at build time. Every build script,
-  proc-macro and build-dependency needs `safe-to-deploy`; dev-dependencies at least `safe-to-run`.
+  proc-macro and build-dependency needs `safe-to-deploy`; dev-dependencies at least `safe-to-run`. Then run
+  `cargo xtask licence --notices` (section 2).
 - Cooldown: no crate version younger than 14 days enters `Cargo.lock`, unless it fixes a RustSec advisory. It is
   checked at audits, and Cargo's resolver applies it through `[registry] global-min-publish-age = "14 days"` in
   `.cargo/config.toml` (DEC-244).

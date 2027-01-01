@@ -54,7 +54,9 @@ Adding or updating a crate (one commit per crate change):
 2. Choose the version (§3.3 step 1, §5), set minimal features, check the licence and RustSec.
 3. Certify it (§3): imported audit, trusted entry, own audit, or an exemption within §3.6.
 4. Update §10 (rows and recorded count), `deny.toml` (`[bans] allow`; `[bans.build]` when the crate has a build script
-   or archives) and, for `libsqlite3-sys`, the SQLite provenance record (§7).
+   or archives) and, for `libsqlite3-sys`, the SQLite provenance record (§7). Run `cargo xtask licence --notices`,
+   read the change of `THIRD-PARTY-NOTICES.txt` and commit it too. The command stops on a licence it does not know and
+   says where to add it, once its text is read.
 5. Run `cargo xtask check` (V1). For a privileged binary, the diff review also runs before any elevated or service run.
 
 ## 2. Per-binary allow-lists
@@ -436,7 +438,7 @@ sub-milestone end and before each gate.
 | `[graph]` | `targets` | `["x86_64-pc-windows-msvc"]` | same platform filter as cargo-vet |
 | `[graph]` | `all-features` | `true` | feature-gated code (`rmsdk`, `failpoints`) is checked too; builds never use `--all-features` |
 | `[licenses]` | `allow` | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` | permissive only; anything else fails, the GPL, AGPL and LGPL families included |
-| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); Settings, About names these licences; their texts belong in `THIRD-PARTY-NOTICES`, which does not exist yet (SG6-12, [publishing.md](../dev/publishing.md)) |
+| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); Settings, About names these licences; their texts are in `THIRD-PARTY-NOTICES.txt` (SG6-12, [publishing.md](../dev/publishing.md)) |
 | `[licenses]` | `confidence-threshold`, `unused-allowed-license` | `0.93`, `allow` | licence texts are matched strictly; an allowed licence no crate uses is no finding |
 | `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |
@@ -529,7 +531,7 @@ Behaviour of cargo-deny 0.20.2 that the file relies on:
 | graph test (from M0.3) | V1, code changes | a crate outside its package's allow-list in `cargo tree --locked --all-features` over normal and build edges (first-party crates included; a listed crate that is absent passes), so a proc-macro, an exempted or UI-only crate, or a third-party build script other than `libsqlite3-sys` in the collector, broker or agent tree; a test feature (`fault-battery`, `failpoints`, `test-dll`) enabled in a shipped tree |
 | `AdlxHelper` reference check (inside the licence step, `xtask/src/adlxref.rs`) | every commit (V1) | any tracked `.rs` line naming it, comments included |
 | environment-variable pin check | every commit (V1) | §8 |
-| `xtask licence` | every commit (V1) | AMD SDK headers (for example `ICPUEx.h`, `ADLX*.h`), stray binaries (`*.exe`, `*.dll`, `*.sys`, `*.lib`, `*.msi` and others, by extension and by content, outside an allow-list), AMD copyright outside vendored MIT code, PawnIO modules without their LGPL text |
+| `xtask licence` | every commit (V1) | AMD SDK headers (for example `ICPUEx.h`, `ADLX*.h`), stray binaries (`*.exe`, `*.dll`, `*.sys`, `*.lib`, `*.msi` and others, by extension and by content, outside an allow-list), AMD copyright outside vendored MIT code, PawnIO modules without their LGPL text, a `THIRD-PARTY-NOTICES.txt` that differs from a fresh build of the package's notices (`xtask/src/notices.rs`) |
 | `sqlite_build_is_pinned` test | V1 (nextest), changes that reach `perfy-store` | `sqlite_version()` or the full `PRAGMA compile_options` list differs from the golden file |
 | `cargo xtask hardening` | every release exe, gates | an import or delay import outside the per-exe allow-list (System32 DLLs only; no VC runtime DLL since DEC-186); a missing GUARD_CF, CETCOMPAT, DYNAMIC_BASE, HIGH_ENTROPY_VA or NX flag; static imports not limited to System32 (`DependentLoadFlags` 0x800); a missing or wrong manifest or icon; test-double code in the image; elevated tests whose source fails the name check (`xtask/src/elevnames.rs`, DEC-169; a passing release test binary gets the name-check record that `cargo xtask stage` requires) |
 | `cargo deny fetch`, `cargo vet` without `--frozen` | sub-milestone ends, gates | refresh only; the resulting diffs are reviewed |

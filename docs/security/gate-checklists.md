@@ -745,9 +745,11 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
   and an RFC 3161 timestamp; `signtool verify /pa /all /tw /v` is clean; manifest hashes are recomputed after signing;
   the signing key is not on a disk readable from the developer session; no self-signed root is added to the machine.
   *Verify:* signtool output; procedure record. *Source:* MSI-S1.
-- [ ] **SG6-12** Publication only: the licence scan passes and THIRD-PARTY-NOTICES (including the font licences) is
-  complete; the commit author addresses in the history are reviewed (GitHub noreply address if the user provides one).
-  *Verify:* `xtask licence`; `git log --format='%ae' | sort -u` reviewed by the user. *Source:* DEP-4, approved
+- [ ] **SG6-12** Publication only: the licence scan passes, which also compares `THIRD-PARTY-NOTICES.txt` (the font
+  licences included) with what the package ships; every file that `installer/perfy.wxs` installs is Perfy's own or is
+  named there; the commit author addresses in the history are reviewed (GitHub noreply address if the user provides one).
+  *Verify:* `cargo xtask licence`; xtask test `every_file_the_package_installs_is_perfys_own_or_is_named`;
+  `git log --format='%ae' | sort -u` reviewed by the user. *Source:* DEP-4, approved
   plan §8.
 
 ## 11. Major-change trigger (diff review)

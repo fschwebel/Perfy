@@ -35,6 +35,8 @@ mod licence;
 mod manifests;
 mod msi;
 mod msirecord;
+mod notices;
+mod noticetext;
 mod pawnio;
 mod pe;
 mod perfycsv;
@@ -116,7 +118,8 @@ commands:
              stream by stream and its cabinets expanded (work folder target/leakcheck); leakcheck --message
              <file>: the same check over a commit message
   licence    scan tracked files for vendor headers, binaries, licence notices and
-             control characters in text files (BC-38)
+             control characters in text files (BC-38), and compare THIRD-PARTY-NOTICES.txt with what the
+             package ships; licence --notices: write that file again (after a dependency change)
   screenshots
              render the README screenshots of the UI (one per main page, 1280 px wide, synthetic data):
              screenshots [--theme dark|light] [--out <dir>] (default dark, docs/screenshots)
@@ -202,7 +205,17 @@ fn main() -> ExitCode {
             Some(other) => report("leakcheck", vec![format!("unknown option {other:?}")]),
             None => report("leakcheck", leak::leakcheck(&repo_root())),
         }),
-        Some("licence") => status(report("licence", licence::problems(&repo_root()))),
+        Some("licence") => match &args[1..] {
+            [] => status(report("licence", licence::problems(&repo_root()))),
+            [option] if option == "--notices" => status(report(
+                "licence",
+                notices::write(&repo_root()).err().into_iter().collect(),
+            )),
+            other => status(report(
+                "licence",
+                vec![format!("unknown arguments {other:?} (only --notices)")],
+            )),
+        },
         Some("scrub") => status(leak::scrub(&args[1..])),
         Some("screenshots") => {
             status(envpins::require_clean("screenshots") && screenshots::run(&args[1..]))

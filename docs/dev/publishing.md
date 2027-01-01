@@ -49,11 +49,15 @@ Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-0
   (`perfy_win::helper::HARDWARE_SUPPORT_FORM`).
   Commit messages are published with the commits: `cargo xtask leakcheck --message <file>` applies the same check to
   a message before its commit; the commit-msg hook `scripts/dev/git-hooks/commit-msg` runs it on every commit.
-- **Third-party notices.** SG6-12 ([gate-checklists.md](../security/gate-checklists.md)) also asks for a complete
-  `THIRD-PARTY-NOTICES` with the font licence texts (DEC-59). The file does not exist yet. A source snapshot holds no
-  third-party crate, and its fonts carry their licence texts under `assets/fonts/` (`Cargo.lock` names the crates;
-  [dependencies.md](../security/dependencies.md) sections 10.2 and 11.4 list their licences); a binary
-  distribution (a package given to others) holds both and needs the file first.
+- **Third-party notices.** `THIRD-PARTY-NOTICES.txt` at the repository root names every third-party work in the
+  installer package, the files that hold it, its licence and the address of its source, and reproduces its copyright
+  lines and its licence text, those of the fonts included (DEC-59; SG6-12 in
+  [gate-checklists.md](../security/gate-checklists.md)). PresentMon and the PawnIO modules are listed with the name of
+  the licence file the package installs next to them. `cargo xtask licence --notices` writes the file
+  (`xtask/src/notices.rs`) from the crates' sources, the Rust toolchain's own notices, the fonts' licence files and
+  the pins of the bundled files. Run it after a change of a dependency, a font, a bundled file or the Rust toolchain,
+  read the difference, and commit the file with the change. The gate's licence step builds the same text, offline,
+  and refuses a file that differs from it.
 - **Who does what.** One publication per release, after its live audit. The user pushes; agents never push and
   never contact the remote.
 

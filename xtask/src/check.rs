@@ -51,7 +51,7 @@ pub const STEPS: [&str; 16] = [
 /// The lanes of the gate: the lanes run at the same time, the steps of a lane one after the other. The first lane
 /// holds every step that builds into the target directory (they would only wait for each other's build lock);
 /// the second the steps that read the manifests and the lock file; the PowerShell checks, the leak check and the
-/// licence scan read only the working tree or the index and run alone in theirs.
+/// licence scan (which also reads the crates' sources for the third-party notices) run alone in theirs.
 pub const LANES: [&[&str]; 7] = [
     &[
         "env pins",
