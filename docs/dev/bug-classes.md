@@ -13298,7 +13298,7 @@ when found. Search commands assume ripgrep (`rg`) at the repository root.
   sent) and looks up each one's facts in the current inventory only. A device that is no longer connected, such as a
   USB stick plugged in last week, has no facts there, so a filter keyed on a fact (removable bus, device class)
   cannot exclude it and it falls into the "unknown" path, where it is named.
-- **Seen in**: live check of 0.2.5 (2026-11-15): D11 listed six USB sticks and a virtual disk
+- **Seen in**: live check of 0.2.5 (2026-11-15): D11 listed USB sticks and a virtual disk
   as "Whether ... is an SSD or a hard disk is not known: it is not judged", although item 250 had left removable and
   virtual disks out: their `disk.<i>.bus` was not in the current inventory.
 - **Search**: the telemetry-to-inventory lookups by model or entity (`rg -n "format!\(\"disk.\{i\}" crates/perfy-analyze/src

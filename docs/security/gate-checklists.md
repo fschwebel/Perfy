@@ -730,7 +730,7 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
   release package. *Verify:* test results. *Source:* MSI research.
 - [ ] **SG6-08** Machine facts re-verified: service SID constants (`sc.exe showsid`), PATH ACLs, KnownDLLs and VC
   runtime, Administrator protection state, Windows Installer policies, `msi.dll` version. *Verify:* the commands and
-  a pass or a failure in the report, never the values of the PC; [threat-model.md](threat-model.md) §11 updated. *Source:* ADV threat-model checklist.
+  a pass or a failure in the report, never the values of the PC (AGENTS.md section 8); [threat-model.md](threat-model.md) §11 updated. *Source:* ADV threat-model checklist.
 - [ ] **SG6-09** V6: no network endpoint and no DNS lookup by any Perfy process for 24 h; the soak of DEC-141 (about
   2 h, M10-soak.md) passes, with its passive checks after the first night and after three days (amended by DEC-148
   item 3; the 72 h soak was replaced). *Verify:* the run records; the summary of `scripts/dev/network-watch.ps1`: 24 h

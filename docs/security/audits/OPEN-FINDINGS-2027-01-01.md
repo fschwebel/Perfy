@@ -56,7 +56,7 @@ P1: none.
 - No data is exposed: a connection receives nothing before its first message, and a read-only open cannot send one. The service closes such a connection after 2 s (`ipc/mod.rs:227`) and accepts 8 per Windows session (`:232`). That reopening keeps the window out is inferred from these limits, not tested.
 
 **SG4-F11.**
-- The documents say what the step does, not who is a member. Perfy's installer adds only the service account (`setup/jobs.rs:617`).
+- The documents say what the step does, not who is a member (item 737). Perfy's installer adds only the service account (`setup/jobs.rs:617`).
 - The step checks direct membership only and never checks a later session (`PerfyAdmin.psm1:9151-9279`), which is what the finding describes.
 
 **SG3B-F04.** The watch exists (`scripts/dev/network-watch.ps1`, 8203e527) and has not run. It covers a helper start only if the service starts while it runs. SG3b-08 does not say so.
