@@ -1172,7 +1172,9 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
 
 - Personal staged installs stay unsigned: integrity comes from the audited SHA-256 manifest and the admin-only staging
   folder, and no self-signed root is added to this machine.
-- Before publication (B5, SG6): sign every PE file and the custom-action DLL, build the MSI, sign it with
+- Published packages are not signed either (DEC-264): README.md and docs/install.md say what Windows then shows, and
+  that Smart App Control in enforce mode blocks the package.
+- If packages are signed later (SG6-11): sign every PE file and the custom-action DLL, build the MSI, sign it with
   `signtool sign /fd SHA256 /tr <RFC 3161 URL> /td SHA256 /d "Perfy <ver>"`, verify with
   `signtool verify /pa /all /tw /v`, then recompute the manifest hashes. The key never sits on a disk readable from
   the developer session (Artifact Signing, or an OV key on hardware).

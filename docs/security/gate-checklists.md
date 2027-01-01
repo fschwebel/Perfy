@@ -40,7 +40,7 @@ the SG2 items below state the as-built choice. Items marked **(DD3)** depend on 
 | SG3b | M4b, before the first broker install | broker service, broker pipe, helpers, Ryzen Master helper, broker packaging |
 | SG4 | M8, before the first PresentMon run in the service | PresentMon child, ETW session, FrameTiming membership |
 | SG5 | M9, before the first PawnIO run | PawnIO helper, bus mutexes, SPD5118 access, AIO cooler HID |
-| SG6 | M10, before production use of v1 and before any publication | full audit and every campaign, uninstall cleanliness, re-verification of machine facts, signing if publishing |
+| SG6 | M10, before production use of v1 and before any publication | full audit and every campaign, uninstall cleanliness, re-verification of machine facts, signing once packages are signed (not now: DEC-264) |
 | CP.2 | before the IntelMSR module is pinned and before any staged run of the IntelMSR lane | the module's and the driver's MSR semantics, the pin, the Intel start, the staged Intel batch (§13) |
 
 ## 2. Common items (every gate)
@@ -741,7 +741,7 @@ before the first PawnIO run (DEC-105 Q4); the installed broker gets `PawnioDir` 
   target\msi\perfy-<version>-x64.msi` (the package read stream by stream, its cabinet expanded; SG6D-F09), which
   `cargo xtask msi` also runs in its step 7 and fails on (SG6D-F11: the release builds remap the profile and
   repository paths). *Source:* MSI tooling, V8.
-- [ ] **SG6-11** Publication only (MSI-S1): every PE file, the custom-action DLL and the MSI are signed with SHA-256
+- [ ] **SG6-11** Only once packages are signed (MSI-S1; they are not, DEC-264): every PE file, the custom-action DLL and the MSI are signed with SHA-256
   and an RFC 3161 timestamp; `signtool verify /pa /all /tw /v` is clean; manifest hashes are recomputed after signing;
   the signing key is not on a disk readable from the developer session; no self-signed root is added to the machine.
   *Verify:* signtool output; procedure record. *Source:* MSI-S1.
