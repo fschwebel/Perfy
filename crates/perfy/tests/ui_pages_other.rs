@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use perfy_model::status::{ReasonCode, SourceStatus};
 use perfy_wire::ui::{ServiceState, SourceEntry, StatusReply};
 
@@ -441,6 +441,104 @@ fn about_names_the_fonts_and_opens_their_licences() {
     h.get_by_label("Hide font licences").click();
     h.run();
     assert!(!has_value(&h, "Font licence paragraph 1"), "closed again");
+}
+
+/// The third-party notices of the repository root, as the tests read them (not through the window's copy).
+const NOTICES_FILE: &str = include_str!("../../../THIRD-PARTY-NOTICES.txt");
+
+/// The rows of the opened third-party notices that are in the tree: their numbers and texts, in order.
+fn notice_rows(h: &egui_kittest::Harness<'static, perfy::ui::app::App>) -> Vec<(usize, String)> {
+    let mut rows: Vec<(usize, String)> = h
+        .query_all_by(|n| {
+            n.label()
+                .is_some_and(|l| l.starts_with("Third-party notices line "))
+        })
+        .filter_map(|n| {
+            let name = n.accesskit_node().label()?;
+            let number = name.rsplit(' ').next()?.parse().ok()?;
+            Some((number, n.value()?))
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// Item 713: the Third-party notices button of About opens the notices compiled into the window, every word of the
+/// repository's file but its rules, in their order, and closes them again, in both themes.
+#[test]
+fn about_opens_the_third_party_notices() {
+    let is_rule = |l: &str| l.len() == 80 && (l == "=".repeat(80) || l == "-".repeat(80));
+    let file: Vec<&str> = NOTICES_FILE.lines().filter(|l| !is_rule(l)).collect();
+    for look in [DARK, LIGHT] {
+        let mut h = trace_harness(look);
+        open(&mut h, "About");
+        tall(&mut h);
+        assert!(notice_rows(&h).is_empty(), "closed at first");
+        h.get_by_label("Third-party notices").click();
+        // High enough for all the rows: only those in view are in the tree.
+        h.set_size(eframe::egui::vec2(SIZE[0], 120_000.0));
+        h.run();
+        let shown: Vec<String> = notice_rows(&h).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(words(&shown.join(" ")), words(&file.join("\n")));
+        tall(&mut h);
+        h.get_by_label("Hide third-party notices").click();
+        h.run();
+        assert!(notice_rows(&h).is_empty(), "closed again");
+    }
+}
+
+/// Item 713: the opened notices name a work of each licence the package holds, with that licence under its name.
+#[test]
+fn the_third_party_notices_name_a_work_of_each_licence() {
+    let mut h = trace_harness(DARK);
+    open(&mut h, "About");
+    tall(&mut h);
+    h.get_by_label("Third-party notices").click();
+    h.set_size(eframe::egui::vec2(SIZE[0], 120_000.0));
+    h.run();
+    let rows: Vec<String> = notice_rows(&h).into_iter().map(|(_, text)| text).collect();
+    for (work, licence) in [
+        ("egui ", "MIT"),
+        ("accesskit ", "Apache-2.0"),
+        ("libloading ", "ISC"),
+        ("moxcms ", "BSD-3-Clause"),
+        ("foldhash ", "Zlib"),
+        ("error-code ", "BSL-1.0"),
+        ("unicode-ident ", "Unicode-3.0"),
+        ("Inter (font) ", "OFL-1.1"),
+        ("Ubuntu", "Ubuntu-font-1.0"),
+        ("PawnIO modules ", "LGPL-2.1-or-later"),
+        ("SQLite ", "public domain"),
+    ] {
+        let named = rows.windows(2).any(|w| {
+            w[0].starts_with(work) && w[1].starts_with("Licence: ") && w[1].contains(licence)
+        });
+        assert!(named, "{work}under {licence}");
+    }
+}
+
+/// Item 713: a pass lays out the rows in view only, whatever the length of the notices: at the bottom of their first
+/// screen, a few dozen of more than a thousand, each on a line of its own.
+#[test]
+fn only_the_visible_rows_of_the_third_party_notices_are_drawn() {
+    let mut h = trace_harness(DARK);
+    open(&mut h, "About");
+    h.get_by_label("Third-party notices").scroll_to_me();
+    h.run();
+    h.get_by_label("Third-party notices").click();
+    h.run();
+    for to in ["Hide third-party notices", "Font licences"] {
+        h.get_by_label(to).scroll_to_me();
+        h.run();
+        let rows = notice_rows(&h);
+        assert!(
+            (1..=60).contains(&rows.len()),
+            "{} rows at {to:?}",
+            rows.len()
+        );
+    }
+    let last = notice_rows(&h).last().map_or(0, |(n, _)| *n);
+    assert!(last > 1_000, "{last} rows in all");
 }
 
 /// An empty licence (a build without the text, never the case for the compiled one) says so instead of drawing

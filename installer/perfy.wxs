@@ -165,6 +165,12 @@
       <Component Id="Ui">
         <File Id="PerfyExe" Name="perfy.exe" Source="!(bindpath.bin)perfy.exe" KeyPath="yes" />
       </Component>
+
+      <!-- Item 713: the copyright notices and licence texts of the works Perfy contains. In Core, because every
+           feature's files hold some of them. Its own component: a text file has no version resource (WIX0367). -->
+      <Component Id="ThirdPartyNotices">
+        <File Id="ThirdPartyNotices" Name="THIRD-PARTY-NOTICES.txt" Source="!(bindpath.bin)THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <!-- The all-users Start-menu shortcut, not advertised, no arguments. Its KeyPath is an HKMU value (HKLM for

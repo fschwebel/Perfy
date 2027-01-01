@@ -1215,7 +1215,7 @@ Package as built (the reviewed golden is `installer/expected/tables.txt`):
 
 | Item | As built |
 |---|---|
-| Features | Core (Level 1, attributes 24: no advertising, cannot be absent): components Collector, Agent, Ui, StartMenu. FrameTiming (Level 1; components `PresentMon` (`PresentMon-2.6.0-x64.exe` since item 357, `PresentMon-2.5.1-x64.exe` before; unversioned, the pinned SHA-256 checked by `cargo xtask msi` before packaging, by the lint on the packed bytes and by `cargo xtask stage` in the lint record, M8.7) and `PresentMonLicence` (`PresentMon-LICENSE.txt`), one file each (WIX0367); before M8 its one component `FrameTimingMarker` was the fixed value `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1, kept, so that `!FrameTiming` reflects the feature: the installed state of a feature without components is not documented and `PerfyFrameTimingOff` depends on it, C1-F04). Broker (Level 1000, off unless `ADDLOCAL=Broker`, the setup page's box or Modify adds it): components Broker (`perfy-broker.exe`, the `PerfyBroker` service and its event source), `PawnioLpcIo` (`LpcIO.bin`), `PawnioAmdFamily17` (`AMDFamily17.bin`), `PawnioSmbusPiix4` (`SmbusPIIX4.bin`) and `PawnioCopying` (`COPYING`), the four PawnIO files in `pawnio\` (M9.13) |
+| Features | Core (Level 1, attributes 24: no advertising, cannot be absent): components Collector, Agent, Ui, StartMenu and `ThirdPartyNotices` (`THIRD-PARTY-NOTICES.txt`, item 713: the copyright notices and licence texts of the works Perfy contains; `cargo xtask msi` refuses a file that does not name what the package ships, and the lint checks its SHA-256 on the packed bytes). FrameTiming (Level 1; components `PresentMon` (`PresentMon-2.6.0-x64.exe` since item 357, `PresentMon-2.5.1-x64.exe` before; unversioned, the pinned SHA-256 checked by `cargo xtask msi` before packaging, by the lint on the packed bytes and by `cargo xtask stage` in the lint record, M8.7) and `PresentMonLicence` (`PresentMon-LICENSE.txt`), one file each (WIX0367); before M8 its one component `FrameTimingMarker` was the fixed value `HKLM\SOFTWARE\Perfy` `FrameTiming` = 1, kept, so that `!FrameTiming` reflects the feature: the installed state of a feature without components is not documented and `PerfyFrameTimingOff` depends on it, C1-F04). Broker (Level 1000, off unless `ADDLOCAL=Broker`, the setup page's box or Modify adds it): components Broker (`perfy-broker.exe`, the `PerfyBroker` service and its event source), `PawnioLpcIo` (`LpcIO.bin`), `PawnioAmdFamily17` (`AMDFamily17.bin`), `PawnioSmbusPiix4` (`SmbusPIIX4.bin`) and `PawnioCopying` (`COPYING`), the four PawnIO files in `pawnio\` (M9.13) |
 | Services | `Perfy`: own process, auto start, error control normal + Vital, `NT SERVICE\Perfy`, no password, Arguments `--service`, KeyPath `perfy-collector.exe`. `PerfyBroker`: LocalSystem, automatic start (since M4b.6; demand start before), `--service`, Broker feature only |
 | ServiceControl | `Perfy` and `PerfyBroker` 0xA3 (start on install, stop on install and uninstall, delete on uninstall), Wait; the broker was 0xA2 (no start) until M4b.6 |
 | MsiServiceConfig | both services, events install + reinstall: SID type unrestricted, `SeChangeNotifyPrivilege` only, preshutdown 10 000 ms, failure-actions flag |
@@ -1394,10 +1394,10 @@ uninstall cases is in msi-tests.md):
   TEMP/TMP in `<staging>\tmp` (admin-only). Exit codes 0 and 3010 are success (3010 is the step's exit code then);
   every other code fails the step. `-WhatIf` records the exact command line and runs nothing.
 - After an install (results in the JSON, each as a named step): the service state 20 s later (B2-F06: RUNNING is
-  reported before the start checks); the install folder holds exactly perfy-collector.exe, perfy-agent.exe and
-  perfy.exe (plus PresentMon-2.6.0-x64.exe, 2.5.1 before item 357, and PresentMon-LICENSE.txt with FrameTiming since
-  M8.7, and
-  perfy-broker.exe and the four files of `pawnio\` with Broker) with the SHA-256 of the lint record; the service's
+  reported before the start checks); the install folder holds exactly perfy-collector.exe, perfy-agent.exe,
+  perfy.exe and, since item 713, THIRD-PARTY-NOTICES.txt (plus PresentMon-2.6.0-x64.exe, 2.5.1 before item 357, and
+  PresentMon-LICENSE.txt with FrameTiming since M8.7, and perfy-broker.exe and the four files of
+  `pawnio\` with Broker) with the SHA-256 of the lint record; the service's
   registry configuration (type, start, error control, quoted image path with `--service`, `NT SERVICE\Perfy`, SID type
   1, SeChangeNotifyPrivilege only, preshutdown 10 s, RESTART 5/30/60 s with a one-day reset, non-crash flag, no command,
   no reboot message, no delayed start); the service DACL from `sc.exe sdshow`; the data tree's owners and exact DACLs;

@@ -110,7 +110,7 @@ as installed). Either way, the install creates the following items:
 
 | Item | Detail |
 |---|---|
-| `C:\Program Files\Perfy\` | the executables |
+| `C:\Program Files\Perfy\` | the executables, and `THIRD-PARTY-NOTICES.txt` (the copyright notices and licences of the works Perfy contains) |
 | Service `Perfy` | `perfy-collector.exe --service` as `NT SERVICE\Perfy`, automatic start, restarted after 5, 30 and 60 s |
 | Group memberships of `NT SERVICE\Perfy` | Performance Monitor Users; Performance Log Users with FrameTiming |
 | `C:\ProgramData\Perfy\` | `data\`, `logs\` and `config.toml`, closed to users |

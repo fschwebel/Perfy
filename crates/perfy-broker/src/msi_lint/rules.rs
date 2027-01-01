@@ -659,6 +659,7 @@ pub fn features(p: &Package) -> Vec<String> {
             "Core/Agent",
             "Core/Collector",
             "Core/StartMenu",
+            "Core/ThirdPartyNotices",
             "Core/Ui",
             "FrameTiming/FrameTimingMarker",
             "FrameTiming/PresentMon",
@@ -1183,6 +1184,8 @@ pub fn layout(p: &Package) -> Vec<String> {
             "PerfyCollectorExe Collector perfy-collector.exe",
             "PerfyAgentExe Agent perfy-agent.exe",
             "PerfyExe Ui perfy.exe",
+            // Item 713: the notices of the works Perfy contains (SHA-256 checked on the payload).
+            "ThirdPartyNotices ThirdPartyNotices THIRD-PARTY-NOTICES.txt",
             "PerfyBrokerExe Broker perfy-broker.exe",
             // M8: the bundled PresentMon (pinned SHA-256, checked on the payload) and its MIT licence text.
             "PresentMonExe PresentMon PresentMon-2.6.0-x64.exe",

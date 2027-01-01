@@ -114,6 +114,7 @@ function Initialize-StagingFixture([string]$Name, [string]$Lint = 'ok', [string]
         'payload perfy_setup.dll'       = ('E' * 64)
         'payload PresentMon-2.6.0-x64.exe' = ('F' * 64)
         'payload PresentMon-LICENSE.txt' = ('0' * 64)
+        'payload THIRD-PARTY-NOTICES.txt' = ('1' * 64)
     }
     $modules = & (Get-Module PerfyAdmin) { $script:PerfyPawnioModules }
     foreach ($m in $modules.Keys) { $record['payload ' + $m] = $modules[$m] }
@@ -241,8 +242,8 @@ try {
 
     # --- installed files against the audited hashes ---------------------------------------------------------------
     $expected = Get-PerfyExpectedFile -Record $staged.record -Features @('FrameTiming')
-    Assert-That ((@($expected.Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe,PresentMon-2.6.0-x64.exe,PresentMon-LICENSE.txt') 'Core files and PresentMon with FrameTiming, without the broker and never the setup DLL'
-    Assert-That ((@((Get-PerfyExpectedFile -Record $staged.record -Features @()).Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe') 'no PresentMon without FrameTiming'
+    Assert-That ((@($expected.Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe,THIRD-PARTY-NOTICES.txt,PresentMon-2.6.0-x64.exe,PresentMon-LICENSE.txt') 'Core files and PresentMon with FrameTiming, without the broker and never the setup DLL'
+    Assert-That ((@((Get-PerfyExpectedFile -Record $staged.record -Features @()).Keys) -join ',') -ceq 'perfy-collector.exe,perfy-agent.exe,perfy.exe,THIRD-PARTY-NOTICES.txt') 'the executables and the third-party notices, no PresentMon without FrameTiming'
     Assert-That (@((Get-PerfyExpectedFile -Record $staged.record -Features @('Broker')).Keys) -ccontains 'perfy-broker.exe') 'the broker only with Broker'
     $broker = Get-PerfyExpectedFile -Record $staged.record -Features @('Broker')
     Assert-That ((@($broker.Keys | Where-Object { $_.StartsWith('pawnio\') }) -join ',') -ceq 'pawnio\LpcIO.bin,pawnio\AMDFamily17.bin,pawnio\SmbusPIIX4.bin,pawnio\COPYING') 'the PawnIO modules in pawnio\ only with Broker'
@@ -250,7 +251,7 @@ try {
     $folder = Join-Path $work 'installed'
     $null = New-Item -ItemType Directory -Path $folder
     $hashes = [ordered]@{}
-    foreach ($n in 'perfy-collector.exe', 'perfy-agent.exe', 'perfy.exe') {
+    foreach ($n in 'perfy-collector.exe', 'perfy-agent.exe', 'perfy.exe', 'THIRD-PARTY-NOTICES.txt') {
         [System.IO.File]::WriteAllText((Join-Path $folder $n), $n)
         $hashes[$n] = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $folder $n)).Hash
     }
@@ -394,7 +395,7 @@ try {
         perfyKey    = [ordered]@{ values = [string[]]@('ReaderSid', 'StartMenuShortcut'); subkeys = [string[]]@(); reader = $reader; dacl = (ConvertTo-PerfyCanonicalDacl -Sddl 'D:P(A;CI;KA;;;S-1-5-18)(A;CI;KA;;;S-1-5-32-544)(A;CI;KR;;;S-1-5-32-545)(A;CI;KR;;;S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743)') }
         runValue    = '"C:\Program Files\Perfy\perfy-agent.exe" --supervise'
         eventSource = [ordered]@{ messageFile = '%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll'; types = 7 }
-        installFolder = [string[]]@('perfy-agent.exe', 'perfy-collector.exe', 'perfy.exe')
+        installFolder = [string[]]@('perfy-agent.exe', 'perfy-collector.exe', 'perfy.exe', 'THIRD-PARTY-NOTICES.txt')
         installFolderExists = $true
         dataEntries = [string[]]@('Perfy')
         products    = [string[]]@($code)

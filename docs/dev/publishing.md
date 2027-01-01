@@ -53,11 +53,12 @@ Status: v2, revised 2026-11-10 (process: DEC-156; replay: decisions of 2026-11-0
   installer package, the files that hold it, its licence and the address of its source, and reproduces its copyright
   lines and its licence text, those of the fonts included (DEC-59; SG6-12 in
   [gate-checklists.md](../security/gate-checklists.md)). PresentMon and the PawnIO modules are listed with the name of
-  the licence file the package installs next to them. `cargo xtask licence --notices` writes the file
+  the licence file the package installs next to them. The package installs the file in `C:\Program Files\Perfy`
+  with every choice of features, and About opens the same text. `cargo xtask licence --notices` writes the file
   (`xtask/src/notices.rs`) from the crates' sources, the Rust toolchain's own notices, the fonts' licence files and
   the pins of the bundled files. Run it after a change of a dependency, a font, a bundled file or the Rust toolchain,
   read the difference, and commit the file with the change. The gate's licence step builds the same text, offline,
-  and refuses a file that differs from it.
+  and refuses a file that differs from it; `cargo xtask msi` refuses it too.
 - **Who does what.** One publication per release, after its live audit. The user pushes; agents never push and
   never contact the remote.
 

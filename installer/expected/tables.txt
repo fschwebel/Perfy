@@ -68,6 +68,7 @@ row: PawnioSmbusPiix4 | {E45B0055-7DE2-5F9B-BE34-F5BF29407E7E} | PAWNIOFOLDER | 
 row: PresentMon | {3F7B216C-7E91-5A51-9B3B-B4ADA4978E54} | INSTALLFOLDER | 256 |  | PresentMonExe
 row: PresentMonLicence | {8D9946B7-DEB2-526B-ABB8-9626DE5C576F} | INSTALLFOLDER | 256 |  | PresentMonLicence
 row: StartMenu | {889069BA-5ECB-5FE2-8B4C-5C0C090A41FA} | ProgramMenuFolder | 260 |  | regzkCk0n2TDBIKOb1uY0YvgNfCuU0
+row: ThirdPartyNotices | {8D302BFE-3AD1-5CBE-9FC5-327035B21812} | INSTALLFOLDER | 256 |  | ThirdPartyNotices
 row: Ui | {F8459EF9-2B8E-5B75-ADE6-5ED3A7507FB1} | INSTALLFOLDER | 256 |  | PerfyExe
 
 [Control]
@@ -366,6 +367,7 @@ row: Broker | PawnioSmbusPiix4
 row: Core | Agent
 row: Core | Collector
 row: Core | StartMenu
+row: Core | ThirdPartyNotices
 row: Core | Ui
 row: FrameTiming | FrameTimingMarker
 row: FrameTiming | PresentMon
@@ -373,16 +375,17 @@ row: FrameTiming | PresentMonLicence
 
 [File]
 columns: File:s72 | Component_:s72 | FileName:l255 | FileSize:i4 | Version:S72 | Language:S20 | Attributes:I2 | Sequence:i4
-row: PawnioAmdFamily17Bin | PawnioAmdFamily17 | lxkindnu.bin\|AMDFamily17.bin | <size> |  |  | 512 | 7
-row: PawnioCopying | PawnioCopying | COPYING | <size> |  |  | 512 | 8
-row: PawnioLpcIoBin | PawnioLpcIo | LpcIO.bin | <size> |  |  | 512 | 9
-row: PawnioSmbusPiix4Bin | PawnioSmbusPiix4 | igvqvzoe.bin\|SmbusPIIX4.bin | <size> |  |  | 512 | 10
-row: PerfyAgentExe | Agent | 95vtrciq.exe\|perfy-agent.exe | <size> |  |  | 512 | 3
-row: PerfyBrokerExe | Broker | -fvvg7zp.exe\|perfy-broker.exe | <size> |  |  | 512 | 4
-row: PerfyCollectorExe | Collector | dp3dpqlq.exe\|perfy-collector.exe | <size> |  |  | 512 | 5
-row: PerfyExe | Ui | perfy.exe | <size> |  |  | 512 | 6
+row: PawnioAmdFamily17Bin | PawnioAmdFamily17 | lxkindnu.bin\|AMDFamily17.bin | <size> |  |  | 512 | 8
+row: PawnioCopying | PawnioCopying | COPYING | <size> |  |  | 512 | 9
+row: PawnioLpcIoBin | PawnioLpcIo | LpcIO.bin | <size> |  |  | 512 | 10
+row: PawnioSmbusPiix4Bin | PawnioSmbusPiix4 | igvqvzoe.bin\|SmbusPIIX4.bin | <size> |  |  | 512 | 11
+row: PerfyAgentExe | Agent | 95vtrciq.exe\|perfy-agent.exe | <size> |  |  | 512 | 4
+row: PerfyBrokerExe | Broker | -fvvg7zp.exe\|perfy-broker.exe | <size> |  |  | 512 | 5
+row: PerfyCollectorExe | Collector | dp3dpqlq.exe\|perfy-collector.exe | <size> |  |  | 512 | 6
+row: PerfyExe | Ui | perfy.exe | <size> |  |  | 512 | 7
 row: PresentMonExe | PresentMon | hsanwpz5.exe\|PresentMon-2.6.0-x64.exe | <size> |  |  | 512 | 1
 row: PresentMonLicence | PresentMonLicence | _ltdvu6w.txt\|PresentMon-LICENSE.txt | <size> |  |  | 512 | 2
+row: ThirdPartyNotices | ThirdPartyNotices | yefnzelj.txt\|THIRD-PARTY-NOTICES.txt | <size> |  |  | 512 | 3
 
 [Icon]
 columns: Name:s72 | Data:v0
@@ -486,7 +489,7 @@ columns: Property:s72 | Order:i2 | Value:s64 | Text:L64
 
 [Media]
 columns: DiskId:i2 | LastSequence:i4 | DiskPrompt:L64 | Cabinet:S255 | VolumeLabel:S32 | Source:S72
-row: 1 | 10 |  | #cab1.cab |  | 
+row: 1 | 11 |  | #cab1.cab |  | 
 
 [MsiFileHash]
 columns: File_:s72 | Options:i2 | HashPart1:i4 | HashPart2:i4 | HashPart3:i4 | HashPart4:i4
@@ -500,6 +503,7 @@ row: PerfyCollectorExe | 0 | <hash> | <hash> | <hash> | <hash>
 row: PerfyExe | 0 | <hash> | <hash> | <hash> | <hash>
 row: PresentMonExe | 0 | <hash> | <hash> | <hash> | <hash>
 row: PresentMonLicence | 0 | <hash> | <hash> | <hash> | <hash>
+row: ThirdPartyNotices | 0 | <hash> | <hash> | <hash> | <hash>
 
 [MsiLockPermissionsEx]
 columns: MsiLockPermissionsEx:s72 | LockObject:s72 | Table:s32 | SDDLText:s0 | Condition:S255

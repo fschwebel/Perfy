@@ -159,16 +159,44 @@ fn about(ui: &mut egui::Ui, app: &App) {
     let _ = widgets::named_value(ui, "Licence notice", crate::ui::licence::NOTICE, false);
     licence(ui);
     ui.label(THIRD_PARTY);
+    third_party(ui);
     font_licences(ui);
     ui.label("Perfy makes no network connection; all data stays on this computer.");
     changelog(ui);
 }
 
 /// The third-party line of About.
-pub const THIRD_PARTY: &str = "Third-party notices: egui and eframe (MIT or Apache-2.0); egui's bundled fonts under \
-     OFL-1.1 and Ubuntu-font-1.0; the Inter font, Copyright 2016 The Inter Project Authors, under OFL-1.1; the \
-     Lucide icons, Copyright 2026 Lucide Icons and Contributors, under ISC, those derived from Feather Copyright \
-     2013-present Cole Bemis under MIT; clipboard-win and error-code under BSL-1.0.";
+pub const THIRD_PARTY: &str = "Perfy contains libraries and fonts made by other people. The Third-party notices \
+     button below names each of them, with its copyright and its licence. Fonts: Inter, Copyright 2016 The Inter \
+     Project Authors, under OFL-1.1; the Lucide icons, Copyright 2026 Lucide Icons and Contributors, under ISC, \
+     those derived from Feather Copyright 2013-present Cole Bemis under MIT; egui's bundled fonts under OFL-1.1, \
+     Ubuntu-font-1.0 and MIT.";
+
+/// The button that shows the notices of everything Perfy contains.
+pub const THIRD_PARTY_NOTICES: &str = "Third-party notices";
+
+/// The Third-party notices button of About and, once opened, the notices compiled into the window (item 713): every
+/// library, font and other work the package contains, with its copyright lines and the text of its licence. Open or
+/// closed is kept in egui's memory for the session, as for the licence.
+fn third_party(ui: &mut egui::Ui) {
+    let key = egui::Id::unique("perfy-about-notices-open");
+    let open = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let button = ui
+        .button(if open {
+            "Hide third-party notices"
+        } else {
+            THIRD_PARTY_NOTICES
+        })
+        .on_hover_text(
+            "The libraries, fonts and other works that Perfy contains, with their copyright and licence texts",
+        );
+    let open = if button.clicked() { !open } else { open };
+    ui.ctx().data_mut(|d| d.insert_temp(key, open));
+    if open {
+        ui.add_space(4.0);
+        crate::ui::notices::draw(ui, crate::ui::notices::compiled());
+    }
+}
 
 /// The button that shows the licence texts of the embedded fonts.
 pub const FONT_LICENCES: &str = "Font licences";

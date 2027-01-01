@@ -4232,10 +4232,11 @@ function Get-PerfyExpectedFile {
     <#
     .SYNOPSIS
     The files the install folder must hold, with their SHA-256 from the lint record: perfy-collector.exe,
-    perfy-agent.exe and perfy.exe (Core), the bundled PresentMon-2.6.0-x64.exe and PresentMon-LICENSE.txt only
-    with the FrameTiming feature (M8), perfy-broker.exe and pawnio\<module> (the pinned PawnIO modules and COPYING,
-    M9.14) only with the Broker feature. perfy_setup.dll is never installed (it runs from the Binary table). A
-    record whose module hash differs from the pin is refused, whatever the lint said.
+    perfy-agent.exe, perfy.exe and THIRD-PARTY-NOTICES.txt (Core; the notices since item 713), the bundled
+    PresentMon-2.6.0-x64.exe and PresentMon-LICENSE.txt only with the FrameTiming feature (M8), perfy-broker.exe
+    and pawnio\<module> (the pinned PawnIO modules and COPYING, M9.14) only with the Broker feature.
+    perfy_setup.dll is never installed (it runs from the Binary table). A record whose module hash differs from the
+    pin is refused, whatever the lint said.
     #>
     [CmdletBinding()]
     [OutputType([System.Collections.Specialized.OrderedDictionary])]
@@ -4243,7 +4244,7 @@ function Get-PerfyExpectedFile {
         [Parameter(Mandatory)][System.Collections.IDictionary]$Record,
         [string[]]$Features = @()
     )
-    $names = @('perfy-collector.exe', 'perfy-agent.exe', 'perfy.exe')
+    $names = @('perfy-collector.exe', 'perfy-agent.exe', 'perfy.exe', 'THIRD-PARTY-NOTICES.txt')
     if ($Features -ccontains 'FrameTiming') { $names += @('PresentMon-2.6.0-x64.exe', 'PresentMon-LICENSE.txt') }
     if ($Features -ccontains 'Broker') { $names += 'perfy-broker.exe' }
     $out = [ordered]@{}

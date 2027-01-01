@@ -428,6 +428,18 @@ fn scenes() -> Vec<Scene> {
             "relabel",
             "About, Perfy's own cost while the relabel after a classifier upgrade is paused by a game",
         ),
+        // The top of them only: the whole text is dozens of screens long.
+        Scene {
+            actions: &[Action::Click("Third-party notices")],
+            scroll: false,
+            ..scene(
+                About,
+                "about",
+                Full,
+                "full-notices",
+                "About, the third-party notices opened with their button",
+            )
+        },
         scene(
             Learn,
             "learn",

@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 /// and the build tools (`crates`, `xtask`, `installer` with its golden tables and third-party texts, the Cargo and
 /// toolchain files) and, since R475-F1, what the build compiles in or binds from outside them: `assets` (the fonts and
 /// the window icon compiled into `perfy.exe`, the icon resource linked into `perfy.exe` and `perfy-agent.exe`,
-/// `perfy.ico` bound into the package), `CHANGELOG.md` (About) and `LICENSE` (the licence page). The test
+/// `perfy.ico` bound into the package), `CHANGELOG.md` (About), `LICENSE` (the licence page) and
+/// `THIRD-PARTY-NOTICES.txt` (About and the install folder, item 713). The test
 /// `every_file_the_package_is_built_from_is_a_build_input` scans the sources for such inputs.
-pub const BUILD_INPUTS: [&str; 10] = [
+pub const BUILD_INPUTS: [&str; 11] = [
     "crates",
     "xtask",
     "installer",
@@ -31,6 +32,7 @@ pub const BUILD_INPUTS: [&str; 10] = [
     "rust-toolchain.toml",
     "CHANGELOG.md",
     "LICENSE",
+    crate::notices::FILE,
 ];
 
 /// Whether the repository-relative `path` (`/` or `\` separated) is one of [`BUILD_INPUTS`] or inside one (the tests'
@@ -427,6 +429,7 @@ mod tests {
             r"assets\icon\perfy.ico",
             "CHANGELOG.md",
             "LICENSE",
+            "THIRD-PARTY-NOTICES.txt",
             "crates/perfy/src/main.rs",
             "installer/third-party/PresentMon-LICENSE.txt",
             ".cargo/config.toml",

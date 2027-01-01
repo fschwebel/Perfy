@@ -347,5 +347,5 @@ apply to every change.
 
 Perfy is free software under the GNU General Public License, version 3 or (at your option) any later version (SPDX
 `GPL-3.0-or-later`, see [LICENSE](LICENSE)). It comes with no warranty ([DEC-155](docs/decisions.md)). Third-party
-components keep their own licences: [docs/security/dependencies.md](docs/security/dependencies.md) lists each crate
-with its licence, and About names the UI framework, the bundled fonts and icons and the two crates under BSL-1.0.
+components keep their own licences: [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) names each of them, with its
+copyright notice and its licence text. The setup installs this file, and About in Perfy shows it.

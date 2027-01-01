@@ -27,6 +27,7 @@ pub mod licence;
 pub mod local;
 pub mod look;
 pub mod model;
+pub mod notices;
 pub mod off;
 pub mod pages;
 pub mod palette;

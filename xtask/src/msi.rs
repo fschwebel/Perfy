@@ -7,7 +7,8 @@
 //!    `docs/security/tools.md` (`toolset::verify`, item 172: the VC runtime is linked into the executables,
 //!    DEC-186; a mismatch is refused), then the WiX tool's per-use check (`tools::verified_wix`) and the bundled
 //!    PresentMon executable (`presentmon::verified_presentmon`: size, SHA-256, Authenticode signer and thumbprint,
-//!    M8); no VC runtime pin since DEC-186 (the executables link it statically);
+//!    M8); no VC runtime pin since DEC-186 (the executables link it statically); the committed third-party notices
+//!    against what the package ships (`notices::current`, item 713; a file that differs is refused);
 //! 2. a `--locked --offline` release build of the shipped binaries and of `perfy_setup.dll` in a fresh target
 //!    folder (`target\msi\cargo`, emptied first); with `PERFY_RMSDK_DIR` set, `perfy-broker.exe` is built with
 //!    feature `rmsdk` (the Ryzen Master shim compiled against the SDK headers under that folder) in a target folder
@@ -22,7 +23,8 @@
 //!    shim when it was built with it; and of the custom-action DLL: image flags, imports within its own allow-list and no C runtime
 //!    DLL, exports exactly the entry points; the PresentMon executable (third-party, not hardened by Perfy's
 //!    flags) and its licence text are copied into the release folder and must keep their pinned SHA-256; so are
-//!    the three pinned PawnIO modules and their licence text (`pawnio::verified_modules`, M9.12);
+//!    the three pinned PawnIO modules and their licence text (`pawnio::verified_modules`, M9.12) and the
+//!    third-party notices, which must equal the text of step 1;
 //! 4. `wix build` of `installer\perfy.wxs` (core schema, no `-ext`) with a monotonic development version;
 //! 5. `wix msi validate` (ICE): zero errors, warnings only from [`ALLOWED_ICE_WARNINGS`], suppressed ICEs only
 //!    from [`SUPPRESSED_ICES`], each with its reason;
@@ -761,6 +763,23 @@ pub fn bundle_presentmon(
     Ok(hashes)
 }
 
+/// The third-party notices (item 713), copied from the repository into the release folder the package binds. Refuses
+/// a copy that is not `text`, the notices checked at the start of the build (the copy is read again).
+pub fn bundle_notices(repo: &Path, release: &Path, text: &str) -> Result<(String, String), String> {
+    let name = crate::notices::FILE;
+    let (from, to) = (repo.join(name), release.join(name));
+    if to.exists() {
+        return Err(format!("{} exists before the copy", to.display()));
+    }
+    std::fs::copy(&from, &to)
+        .map_err(|e| format!("{} to {}: {e}", from.display(), to.display()))?;
+    let bytes = std::fs::read(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    if bytes != text.as_bytes() {
+        return Err(format!("{name} changed during the build: build again"));
+    }
+    Ok((name.to_owned(), hex(&sha256(&bytes))))
+}
+
 /// The pinned PawnIO modules and their licence text (M9.12, DEC-105), from the verified
 /// `pawnio-modules-<release>` folder, copied into the release folder the package binds. Refuses a copy whose size
 /// or SHA-256 differs from the pin (the copy is hashed again).
@@ -890,6 +909,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         crate::pawnio::RELEASE,
         crate::pawnio::FILES.len()
     );
+    let notices = crate::notices::current(&repo)?;
+    println!("msi: {} names what the package ships", crate::notices::FILE);
 
     // R475-F1: the commit and the state of the build inputs at the start, compared with the end's before the record
     // is written.
@@ -915,6 +936,8 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let mut hashes = audit_binaries(&release, sdk.is_some())?;
     hashes.extend(bundle_presentmon(&repo, &release, &presentmon)?);
     hashes.extend(bundle_pawnio(&release, &pawnio_modules)?);
+    let notices = bundle_notices(&repo, &release, &notices)?;
+    hashes.push(notices.clone());
     for (file, hash) in &hashes {
         println!("msi: {file} ok, sha256 {hash}");
     }
@@ -1033,6 +1056,9 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     for (name, _, sha) in crate::pawnio::FILES {
         cmd.arg("--pinned").arg(format!("{name}={sha}"));
     }
+    // Item 713: the notices, of step 3's SHA-256, are in the package.
+    cmd.arg("--pinned")
+        .arg(format!("{}={}", notices.0, notices.1));
     if options.bless {
         cmd.arg("--bless");
     }
@@ -1361,6 +1387,27 @@ mod tests {
         std::fs::write(&fake, b"MZ not the pinned file").expect("fake");
         let e = bundle_presentmon(&crate::repo_root(), &release, &fake).expect_err("refused");
         assert!(e.contains("differs from the pin"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Item 713: the notices are bound into the package only when they are the text checked at the start, and never
+    /// over a file that is there already.
+    #[test]
+    fn notices_that_changed_during_the_build_are_refused() {
+        let dir = std::env::temp_dir().join(format!("perfy-xtask-notices-{}", std::process::id()));
+        let (repo, release) = (dir.join("repo"), dir.join("release"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&repo).expect("repo");
+        std::fs::create_dir_all(&release).expect("release");
+        std::fs::write(repo.join(crate::notices::FILE), "notices\n").expect("write");
+        let (name, sha) = bundle_notices(&repo, &release, "notices\n").expect("copied");
+        assert_eq!(name, "THIRD-PARTY-NOTICES.txt");
+        assert_eq!(sha, hex(&sha256(b"notices\n")));
+        let e = bundle_notices(&repo, &release, "notices\n").expect_err("there already");
+        assert!(e.contains("exists before the copy"), "{e}");
+        std::fs::remove_file(release.join(crate::notices::FILE)).expect("remove");
+        let e = bundle_notices(&repo, &release, "other notices\n").expect_err("changed");
+        assert!(e.contains("changed during the build"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

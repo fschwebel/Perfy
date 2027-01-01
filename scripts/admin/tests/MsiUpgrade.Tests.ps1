@@ -111,6 +111,7 @@ function Initialize-StagingFixture([string]$Name, [string]$BrokerFeatures = 'rms
         'payload perfy.exe'           = ('C' * 64)
         'payload perfy-broker.exe'    = ('D' * 64)
         'payload perfy_setup.dll'     = ('E' * 64)
+        'payload THIRD-PARTY-NOTICES.txt' = ('1' * 64)
     }
     foreach ($m in $modules.Keys) { $record['payload ' + $m] = $modules[$m] }
     if ($BrokerFeatures -ne '') { $record['broker_features'] = $BrokerFeatures }

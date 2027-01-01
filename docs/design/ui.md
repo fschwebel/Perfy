@@ -2480,10 +2480,15 @@ licence, the changelog, the frames dropped), `ui_sensors`, `ui_sensors_cost`, `u
   "Failed" (a fault). Now's off notice opens Components at What Perfy reads (§3.6), which holds the same lines for
   the source and whose "Show in Sources" opens About scrolled to the source's row.
 
-- Version and licence: version and build id, third-party notices and font licences (OFL-1.1, Ubuntu-font-1.0; BSL-1.0 for
-  `clipboard-win` and `error-code`). The embedded Inter font and Lucide icons (DEC-174) are named
-  with their copyright lines, and a "Font licences" button opens their licence texts, compiled into the window from
-  `assets/fonts/` (`Font licence paragraph <n>`).
+- Version and licence: version and build id, third-party notices and font licences. One line says that Perfy contains
+  libraries and fonts made by other people and names the licences of the fonts (OFL-1.1, Ubuntu-font-1.0; DEC-59);
+  the embedded Inter font and Lucide icons (DEC-174) are named there with their copyright lines. Under it, a
+  "Third-party notices" button opens the whole `THIRD-PARTY-NOTICES.txt` of the repository root, compiled into the
+  window (item 713): every library, font and other work the package contains, `clipboard-win` and `error-code`
+  (BSL-1.0) among them, with its copyright lines and the text of its licence. The text is wrapped to the page once
+  per width and only the rows in view are laid out (`ui/notices.rs`; `Third-party notices line <n>`). A "Font
+  licences" button opens the licence texts of Inter and Lucide alone, compiled into the window from `assets/fonts/`
+  (`Font licence paragraph <n>`).
 - Licence (DEC-155, the Appropriate Legal Notices of GPL-3.0 sections 0 and 5(d)): the card states "Copyright (C) 2026
   the Perfy authors", that Perfy may be redistributed and modified under the GNU General Public License, version 3
   or any later version, and that it comes with no warranty; a Licence button opens the full text, compiled into

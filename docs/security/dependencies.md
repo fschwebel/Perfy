@@ -438,7 +438,7 @@ sub-milestone end and before each gate.
 | `[graph]` | `targets` | `["x86_64-pc-windows-msvc"]` | same platform filter as cargo-vet |
 | `[graph]` | `all-features` | `true` | feature-gated code (`rmsdk`, `failpoints`) is checked too; builds never use `--all-features` |
 | `[licenses]` | `allow` | `MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `MPL-2.0` | permissive only; anything else fails, the GPL, AGPL and LGPL families included |
-| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); Settings, About names these licences; their texts are in `THIRD-PARTY-NOTICES.txt` (SG6-12, [publishing.md](../dev/publishing.md)) |
+| `[licenses]` | `exceptions` | `clipboard-win` 5.4.3 and `error-code` 3.4.0: `BSL-1.0`; `epaint_default_fonts` 0.37.0 (0.36.2 until item 352): `OFL-1.1` and `Ubuntu-font-1.0` (written M5.0.2, exact versions) | crate-scoped (decision DEC-59); their texts are in `THIRD-PARTY-NOTICES.txt`, which the package installs and About opens (SG6-12, [publishing.md](../dev/publishing.md)) |
 | `[licenses]` | `confidence-threshold`, `unused-allowed-license` | `0.93`, `allow` | licence texts are matched strictly; an allowed licence no crate uses is no finding |
 | `[licenses.private]` | `ignore` | `true` | the first-party members (`publish = false`) are Perfy itself, GPL-3.0-or-later (DEC-155, `LICENSE`); the allow-list above stays a list of third-party licences, so a GPL dependency still fails |
 | `[bans]` | `allow` | exactly the crates of §10 | true allow-list: any other crate fails |

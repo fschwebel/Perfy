@@ -479,6 +479,37 @@ fn the_opened_licence_fits_the_narrowest_window() {
     assert_none(&found);
 }
 
+/// Item 713: the third-party notices, opened as a user does, fit the narrowest window in both themes: their rows are
+/// wrapped again at each width and end left of the page's scroll bar.
+#[test]
+fn the_opened_third_party_notices_fit_the_narrowest_window() {
+    let mut found = Vec::new();
+    for look in [common::DARK, common::LIGHT] {
+        let mut h = window(Data::Machine, NARROWEST[0], 1.0, look);
+        open_at(&mut h, Page::About, NARROWEST[0], HEIGHT);
+        h.get_by_label("Third-party notices").scroll_to_me();
+        h.run_steps(3);
+        h.get_by_label("Third-party notices").click();
+        h.run_steps(3);
+        for &w in &NARROWEST {
+            h.set_size(egui::vec2(w, HEIGHT));
+            h.get_by_label("Hide third-party notices").scroll_to_me();
+            h.run_steps(3);
+            assert!(
+                h.query_all_by_label_contains("Third-party notices line ")
+                    .count()
+                    > 3,
+                "the notices are open at {w}"
+            );
+            let under = under_the_scroll_bar(&h).unwrap_or_default();
+            for f in common::layout::faults(&h).into_iter().chain(under) {
+                found.push(format!("({w}, {:?}): {f}", look.theme));
+            }
+        }
+    }
+    assert_none(&found);
+}
+
 /// How many of Now's cards share the CPU card's row (BC-305's column count, read from the `Card: <title>` nodes).
 fn cards_beside_cpu(h: &Harness<'static, App>) -> usize {
     let cpu = h.get_by_label("Card: CPU").rect();

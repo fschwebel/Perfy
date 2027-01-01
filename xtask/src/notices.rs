@@ -1105,13 +1105,17 @@ pub fn difference(have: &str, want: &str) -> Option<String> {
 
 /// Problems of the working tree's [`FILE`] against a fresh build.
 pub fn problems(repo: &Path) -> Vec<String> {
-    let want = match build(repo) {
-        Ok(text) => text,
-        Err(e) => return vec![format!("{FILE}: {e}")],
-    };
-    match std::fs::read_to_string(repo.join(FILE)) {
-        Ok(have) => difference(&have, &want).into_iter().collect(),
-        Err(e) => vec![format!("{FILE}: {e}. Run `{COMMAND}` and commit the file")],
+    current(repo).err().into_iter().collect()
+}
+
+/// The working tree's [`FILE`], which the package installs, when it names what the package ships.
+pub fn current(repo: &Path) -> Result<String, String> {
+    let want = build(repo).map_err(|e| format!("{FILE}: {e}"))?;
+    let have = std::fs::read_to_string(repo.join(FILE))
+        .map_err(|e| format!("{FILE}: {e}. Run `{COMMAND}` and commit the file"))?;
+    match difference(&have, &want) {
+        None => Ok(have),
+        Some(problem) => Err(problem),
     }
 }
 

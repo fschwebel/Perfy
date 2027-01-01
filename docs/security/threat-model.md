@@ -601,8 +601,9 @@ driver; see §12.4 for how their allow-list is pinned.
 Approved plan:
 
 - Per-machine `perfy-<version>-x64.msi`, built by `cargo xtask msi` from a `--locked --offline` release build.
-  Features: Core (collector, agent, UI, shortcut, event source), FrameTiming (PresentMon and Performance Log Users; on
-  by default), Broker (only when Ryzen Master or PawnIO is configured). `READER_SID` is required.
+  Features: Core (collector, agent, UI, shortcut, event source, third-party notices), FrameTiming (PresentMon and
+  Performance Log Users; on by default), Broker (only when Ryzen Master or PawnIO is configured). `READER_SID` is
+  required.
 - Native MSI tables for services, service configuration and permissions; agent autostart through an HKLM Run value
   with a supervisor; a few Rust custom actions (group membership, ProgramData creation and quarantine, purge) that are
   deferred, no-impersonate, rolled back on failure, never run on repair and open no windows. The plan's "run only from
