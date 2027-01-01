@@ -72,6 +72,9 @@ pub const RESET_PERIOD_S: u32 = 86_400;
 pub const PRESHUTDOWN_MS: u32 = 10_000;
 pub const REQUIRED_PRIVILEGES: [&str; 1] = ["SeChangeNotifyPrivilege"];
 
+/// `SERVICE_SID_TYPE_UNRESTRICTED`.
+pub const SID_TYPE: u32 = 1;
+
 /// The expected configuration of one service, compared field by field with what the SCM reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Expected {
@@ -150,7 +153,11 @@ pub fn settings_problems(got: &ServiceSettings, expected: &Expected) -> Vec<Stri
         got.required_privileges == REQUIRED_PRIVILEGES,
         format!("{:?}", got.required_privileges),
     );
-    differ("the SID type", got.sid_type == 1, got.sid_type.to_string());
+    differ(
+        "the SID type",
+        got.sid_type == SID_TYPE,
+        got.sid_type.to_string(),
+    );
     differ(
         "the preshutdown timeout",
         got.preshutdown_ms == PRESHUTDOWN_MS,
@@ -181,6 +188,38 @@ pub fn settings_problems(got: &ServiceSettings, expected: &Expected) -> Vec<Stri
         format!("{:?}", got.dacl.dacl),
     );
     out
+}
+
+/// What the rollback of a removal finds under the name of one of Perfy's services (item 732).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// Windows Installer's basic record: it created the deleted service again from what CreateService takes, so the
+    /// required privileges, the SID type, the preshutdown timeout and the failure actions are missing.
+    Basic,
+    /// The service was not deleted, or its settings are back: nothing to do.
+    Complete,
+    /// Not the service Perfy installs: why. It is never changed.
+    Foreign(String),
+}
+
+/// Which [`Record`] `got` is. A service is Perfy's only with the program in the install folder, the command line, the
+/// account and the type that the package gives it. The sign of a basic record is an empty list of required privileges:
+/// every Perfy package sets one, so a service that has a list keeps all its settings, also those of another version.
+pub fn record_of(got: &ServiceSettings, expected: &Expected) -> Record {
+    if !got.binary_path.eq_ignore_ascii_case(&expected.binary_path) {
+        return Record::Foreign(format!("its command line is {:?}", got.binary_path));
+    }
+    if !got.account.eq_ignore_ascii_case(expected.account) {
+        return Record::Foreign(format!("its account is {:?}", got.account));
+    }
+    if got.kind != 0x10 {
+        return Record::Foreign(format!("its type is {:#x}", got.kind));
+    }
+    if got.required_privileges.is_empty() {
+        Record::Basic
+    } else {
+        Record::Complete
+    }
 }
 
 #[cfg(test)]
@@ -216,6 +255,63 @@ pub(crate) mod tests {
                 owner: None,
                 dacl: aces_of(SERVICE_SDDL),
             },
+        }
+    }
+
+    /// `expected` as Windows Installer's rollback creates it again (measured with 0.3.485, item 727): the values of
+    /// CreateService and the permissions, nothing of `ChangeServiceConfig2W`.
+    pub(crate) fn basic(expected: &Expected) -> ServiceSettings {
+        ServiceSettings {
+            required_privileges: Vec::new(),
+            sid_type: 0,
+            preshutdown_ms: 180_000,
+            failure_actions: FailureActions {
+                reset_period_s: 0,
+                reboot_message: String::new(),
+                command: String::new(),
+                actions: Vec::new(),
+            },
+            failure_actions_on_non_crash: false,
+            ..designed(expected)
+        }
+    }
+
+    /// Item 732: only a service with Perfy's program, command line, account and type is Perfy's, and only one
+    /// without a list of required privileges is the basic record.
+    #[test]
+    fn only_perfys_service_without_privileges_is_a_basic_record() {
+        for expected in [Expected::collector(), Expected::broker()] {
+            assert_eq!(record_of(&basic(&expected), &expected), Record::Basic);
+            assert_eq!(record_of(&designed(&expected), &expected), Record::Complete);
+            // Another version's settings are its own.
+            let mut other = designed(&expected);
+            other.required_privileges = vec!["SeOtherPrivilege".to_owned()];
+            other.failure_actions.actions.clear();
+            assert_eq!(record_of(&other, &expected), Record::Complete);
+            let paths = [
+                r#""C:\Users\x\perfy-collector.exe" --service"#,
+                r#""C:\Program Files\Perfy\other.exe" --service"#,
+                r"C:\Program Files\Perfy\perfy-collector.exe --service",
+                "",
+            ];
+            for path in paths {
+                let mut s = basic(&expected);
+                s.binary_path = path.to_owned();
+                assert!(
+                    matches!(record_of(&s, &expected), Record::Foreign(why) if why.contains("command line")),
+                    "{path}"
+                );
+            }
+            let mut s = basic(&expected);
+            s.account = r".\somebody".to_owned();
+            assert!(
+                matches!(record_of(&s, &expected), Record::Foreign(why) if why.contains("account"))
+            );
+            let mut s = basic(&expected);
+            s.kind = 0x20;
+            assert!(
+                matches!(record_of(&s, &expected), Record::Foreign(why) if why.contains("type"))
+            );
         }
     }
 

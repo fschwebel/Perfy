@@ -46,7 +46,7 @@ $Reader = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
 $RmsdkDir = 'C:\Program Files\AMD\RyzenMasterMonitoringSDK\bin'
 $PawnioDir = 'C:\Program Files\PawnIO'
 $Actions = @('PerfyRefuseCoreRemoval', 'PerfyRefuseStandardUserChange', 'PerfyRefuseMixedRemoval', 'PerfyRefuseUnreconfiguredChange',
-    'PerfyRefusePurgeWithoutRollback', 'SetPerfyConfigure', 'PerfyConfigure', 'PerfyFrameTimingOn',
+    'PerfyRefusePurgeWithoutRollback', 'PerfyServicesRollback', 'SetPerfyConfigure', 'PerfyConfigure', 'PerfyFrameTimingOn',
     'PerfyFrameTimingOff', 'SetPerfyBrokerOn', 'PerfyBrokerOn', 'PerfyBrokerOff', 'PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit')
 
 function Get-SequenceCondition([string]$Path) {
@@ -157,15 +157,18 @@ $none = @()
 $noFrameTiming = @('SetPerfyConfigure', 'PerfyConfigure', 'PerfyFrameTimingOff', 'PerfyCommit')
 # SG5-F14: a new product without Broker runs BrokerOff (a no-op unless RmsdkDir or PawnioDir is stored).
 $noBroker = @('PerfyBrokerOff')
+# 732: every run that deletes a service, an upgrade and its removal of the older version included, records the
+# rollback that gives the services their settings back.
+$rollback = @('PerfyServicesRollback')
 Add-Scenario -Name 'first install, no ADDLOCAL' -Path $newCopy -Flags 1 -Properties @{ READER_SID = $Reader } -Costing $cost -Conditions $new.conditions -Expect ($install + $noBroker)
 Add-Scenario -Name 'first install, ADDLOCAL=Core,FrameTiming' -Path $newCopy -Flags 1 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming' } -Costing $cost -Conditions $new.conditions -Expect ($install + $noBroker)
 Add-Scenario -Name 'first install, ADDLOCAL=Core' -Path $newCopy -Flags 1 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core' } -Costing $cost -Conditions $new.conditions -Expect ($noFrameTiming + $noBroker)
 Add-Scenario -Name 'first install, ADDLOCAL=Core,FrameTiming,Broker' -Path $newCopy -Flags 1 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming,Broker'; RMSDK_DIR = $RmsdkDir } -Costing $cost -Conditions $new.conditions -Expect ($install + $broker)
-Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,FrameTiming,Broker' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming,Broker'; RMSDK_DIR = $RmsdkDir } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($install + $broker)
-Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,FrameTiming,Broker, PAWNIO_DIR' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming,Broker'; RMSDK_DIR = $RmsdkDir; PAWNIO_DIR = $PawnioDir } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($install + $broker)
-Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,FrameTiming (SG5-F14)' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming' } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($install + $noBroker)
-Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core (SG4-F08, SG5-F14)' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core' } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($noFrameTiming + $noBroker)
-Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,Broker (SG4-F08)' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,Broker'; RMSDK_DIR = $RmsdkDir } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($noFrameTiming + $broker)
+Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,FrameTiming,Broker' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming,Broker'; RMSDK_DIR = $RmsdkDir } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($rollback + $install + $broker)
+Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,FrameTiming,Broker, PAWNIO_DIR' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming,Broker'; RMSDK_DIR = $RmsdkDir; PAWNIO_DIR = $PawnioDir } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($rollback + $install + $broker)
+Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,FrameTiming (SG5-F14)' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming' } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($rollback + $install + $noBroker)
+Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core (SG4-F08, SG5-F14)' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core' } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($rollback + $noFrameTiming + $noBroker)
+Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Core,Broker (SG4-F08)' -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,Broker'; RMSDK_DIR = $RmsdkDir } -Costing (@('FindRelatedProducts') + $cost) -Conditions $new.conditions -Expect ($rollback + $noFrameTiming + $broker)
 # Interactive upgrade (DEC-114): a double-clicked package gives no property, so MigrateFeatureStates keeps the
 # installed product's features. The machine rows follow this machine's installed features (3 = local); the
 # combination rows (M3b.19) set the request states MigrateFeatureStates would set for the other combinations, after
@@ -173,7 +176,7 @@ Add-Scenario -Name 'upgrade from the installed version: new product, ADDLOCAL=Co
 $installedFeatures = Get-InstalledFeature -UpgradeCode $new.upgradeCode
 # (Parameter names differ from $broker: PowerShell variable names ignore case.)
 function Get-KeptAction([int]$FrameTimingState, [int]$BrokerState) {
-    $keep = @('SetPerfyConfigure', 'PerfyConfigure', 'PerfyCommit')
+    $keep = @('PerfyServicesRollback', 'SetPerfyConfigure', 'PerfyConfigure', 'PerfyCommit')
     $keep += if ($FrameTimingState -eq 3) { 'PerfyFrameTimingOn' } else { 'PerfyFrameTimingOff' }
     $keep += if ($BrokerState -eq 3) { $broker } else { $noBroker }
     return $keep
@@ -194,15 +197,17 @@ if ($null -ne $installedFeatures) {
     # so an installed Broker that ADDLOCAL does not name is dropped; the staged steps name every installed feature.
     # A property set in this session does not set Preselected, so the row sets it as the command line would; the
     # engine then skips MigrateFeatureStates (it returns 0, NoAction).
-    Add-Scenario -Name ('staged-style upgrade, ADDLOCAL=Core,FrameTiming (Preselected), then MigrateFeatureStates, ' + $machine + ': Broker not migrated') -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming'; Preselected = '1' } -Costing $interactive -Conditions $new.conditions -Expect ($install + $noBroker) -Annotation 'Preselected set' -Skipped @('MigrateFeatureStates')
+    Add-Scenario -Name ('staged-style upgrade, ADDLOCAL=Core,FrameTiming (Preselected), then MigrateFeatureStates, ' + $machine + ': Broker not migrated') -Path $newCopy -Flags 0 -Properties @{ READER_SID = $Reader; ADDLOCAL = 'Core,FrameTiming'; Preselected = '1' } -Costing $interactive -Conditions $new.conditions -Expect ($rollback + $install + $noBroker) -Annotation 'Preselected set' -Skipped @('MigrateFeatureStates')
 }
 if ($null -ne $old) {
     # An upgrade's removal has AdminUser: the upgrade runs as an administrator or as SYSTEM, or User Account Control is
     # on (MSI-T25, T29). The same command line without it is a standard user's.
     $upgrading = @{ REMOVE = 'ALL'; UPGRADINGPRODUCTCODE = $new.productCode }
-    Add-Scenario -Name 'upgrade: removal of the installed version (its own conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $old.conditions -Expect $none -Simulated $null -Source 'installed package'
-    Add-Scenario -Name 'upgrade: removal of an installed version (these conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $none
-    Add-Scenario -Name 'upgrade: removal of an installed version with Broker (these conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $none -Simulated (& $sim 3 2)
+    # An installed package of 0.3.485 or older has no PerfyServicesRollback.
+    $oldRollback = @($rollback | Where-Object { $old.conditions.Contains($_) })
+    Add-Scenario -Name 'upgrade: removal of the installed version (its own conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $old.conditions -Expect $oldRollback -Simulated $null -Source 'installed package'
+    Add-Scenario -Name 'upgrade: removal of an installed version (these conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $rollback
+    Add-Scenario -Name 'upgrade: removal of an installed version with Broker (these conditions)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $rollback -Simulated (& $sim 3 2)
     Add-Scenario -Name 'repair, REINSTALL=ALL' -Path $oldCopy -Flags 0 -Properties @{ REINSTALL = 'ALL'; REINSTALLMODE = 'omus' } -Costing $cost -Conditions $new.conditions -Expect $none
     Add-Scenario -Name 'repair, REINSTALL=ALL with PERFY_RECONFIGURE=1' -Path $oldCopy -Flags 0 -Properties @{ REINSTALL = 'ALL'; REINSTALLMODE = 'omus'; PERFY_RECONFIGURE = '1' } -Costing $cost -Conditions $new.conditions -Expect $none
     Add-Scenario -Name 'repair, REINSTALL=ALL with PERFY_RECONFIGURE=1, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REINSTALL = 'ALL'; REINSTALLMODE = 'omus'; PERFY_RECONFIGURE = '1' } -Costing $cost -Conditions $new.conditions -Expect $none -Simulated (& $sim 3 3)
@@ -210,7 +215,7 @@ if ($null -ne $old) {
     Add-Scenario -Name 'feature change: ADDLOCAL=Broker, PERFY_RECONFIGURE=1, Broker absent' -Path $oldCopy -Flags 0 -Properties @{ ADDLOCAL = 'Broker'; PERFY_RECONFIGURE = '1'; RMSDK_DIR = $RmsdkDir } -Costing $cost -Conditions $new.conditions -Expect ($broker + 'PerfyCommit') -Simulated (& $sim 2 3)
     Add-Scenario -Name 'feature change: ADDLOCAL=Broker, PERFY_RECONFIGURE=1, PAWNIO_DIR, Broker absent' -Path $oldCopy -Flags 0 -Properties @{ ADDLOCAL = 'Broker'; PERFY_RECONFIGURE = '1'; RMSDK_DIR = $RmsdkDir; PAWNIO_DIR = $PawnioDir } -Costing $cost -Conditions $new.conditions -Expect ($broker + 'PerfyCommit') -Simulated (& $sim 2 3)
     Add-Scenario -Name 'ADDLOCAL=Broker without PERFY_RECONFIGURE, Broker absent' -Path $oldCopy -Flags 0 -Properties @{ ADDLOCAL = 'Broker'; RMSDK_DIR = $RmsdkDir } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseUnreconfiguredChange') -Simulated (& $sim 2 3)
-    Add-Scenario -Name 'feature change: REMOVE=Broker, PERFY_RECONFIGURE=1, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'Broker'; PERFY_RECONFIGURE = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyBrokerOff', 'PerfyCommit') -Simulated (& $sim 3 2)
+    Add-Scenario -Name 'feature change: REMOVE=Broker, PERFY_RECONFIGURE=1, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'Broker'; PERFY_RECONFIGURE = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyBrokerOff', 'PerfyCommit') -Simulated (& $sim 3 2)
     Add-Scenario -Name 'REMOVE=Broker without PERFY_RECONFIGURE, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'Broker' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseUnreconfiguredChange') -Simulated (& $sim 3 2)
     Add-Scenario -Name 'feature change: REMOVE=FrameTiming, PERFY_RECONFIGURE=1' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'FrameTiming'; PERFY_RECONFIGURE = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyFrameTimingOff', 'PerfyCommit')
     Add-Scenario -Name 'REMOVE=FrameTiming without PERFY_RECONFIGURE' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'FrameTiming' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseUnreconfiguredChange')
@@ -220,20 +225,20 @@ if ($null -ne $old) {
     Add-Scenario -Name 'ADDLOCAL=Broker REINSTALL=Core PERFY_RECONFIGURE=1, Broker absent (SG4-F09)' -Path $oldCopy -Flags 0 -Properties @{ ADDLOCAL = 'Broker'; REINSTALL = 'Core'; REINSTALLMODE = 'omus'; PERFY_RECONFIGURE = '1'; RMSDK_DIR = $RmsdkDir } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseUnreconfiguredChange') -Simulated (& $sim 2 3)
     Add-Scenario -Name 'REMOVE=Core' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'Core' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseCoreRemoval')
     Add-Scenario -Name 'REMOVE=Core,FrameTiming,Broker' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'Core,FrameTiming,Broker' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseCoreRemoval', 'PerfyRefuseUnreconfiguredChange')
-    Add-Scenario -Name 'real uninstall, REMOVE=ALL' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyUnconfigure', 'PerfyCommit')
-    Add-Scenario -Name 'real uninstall, REMOVE=ALL PERFY_PURGE=1, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; PERFY_PURGE = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit') -Simulated (& $sim 3 2)
-    Add-Scenario -Name 'real uninstall, REMOVE=ALL PERFY_PURGE=1 while rollback is disabled (486)' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; PERFY_PURGE = '1'; RollbackDisabled = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefusePurgeWithoutRollback', 'PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit')
+    Add-Scenario -Name 'real uninstall, REMOVE=ALL' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyUnconfigure', 'PerfyCommit')
+    Add-Scenario -Name 'real uninstall, REMOVE=ALL PERFY_PURGE=1, Broker installed' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; PERFY_PURGE = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit') -Simulated (& $sim 3 2)
+    Add-Scenario -Name 'real uninstall, REMOVE=ALL PERFY_PURGE=1 while rollback is disabled (486)' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; PERFY_PURGE = '1'; RollbackDisabled = '1' } -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyRefusePurgeWithoutRollback', 'PerfyUnconfigure', 'PerfyPurge', 'PerfyCommit')
     # 716: REMOVE=ALL with a property that keeps, adds or repairs one feature: refused for every user, whatever
     # Perfy's own actions would do.
     $uninstall = @('PerfyUnconfigure', 'PerfyCommit')
-    Add-Scenario -Name 'upgrade: removal that keeps FrameTiming, ADDDEFAULT=FrameTiming (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ ADDDEFAULT = 'FrameTiming' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseMixedRemoval')
-    Add-Scenario -Name 'upgrade: removal that reinstalls Core, REINSTALL=Core (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ REINSTALL = 'Core' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseMixedRemoval')
-    Add-Scenario -Name 'upgrade: removal that adds the broker, ADDSOURCE=Broker, Broker absent (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ ADDSOURCE = 'Broker' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyRefuseMixedRemoval') -Simulated (& $sim 2 3)
-    Add-Scenario -Name 'REMOVE=ALL ADDSOURCE=Broker, Broker absent (716)' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; ADDSOURCE = 'Broker' } -Costing $cost -Conditions $new.conditions -Expect (@('PerfyRefuseMixedRemoval') + $uninstall) -Simulated (& $sim 2 3)
+    Add-Scenario -Name 'upgrade: removal that keeps FrameTiming, ADDDEFAULT=FrameTiming (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ ADDDEFAULT = 'FrameTiming' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyRefuseMixedRemoval')
+    Add-Scenario -Name 'upgrade: removal that reinstalls Core, REINSTALL=Core (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ REINSTALL = 'Core' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyRefuseMixedRemoval')
+    Add-Scenario -Name 'upgrade: removal that adds the broker, ADDSOURCE=Broker, Broker absent (716)' -Path $oldCopy -Flags 0 -Properties ($upgrading + @{ ADDSOURCE = 'Broker' }) -Costing $cost -Conditions $new.conditions -Expect @('PerfyServicesRollback', 'PerfyRefuseMixedRemoval') -Simulated (& $sim 2 3)
+    Add-Scenario -Name 'REMOVE=ALL ADDSOURCE=Broker, Broker absent (716)' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL'; ADDSOURCE = 'Broker' } -Costing $cost -Conditions $new.conditions -Expect ($rollback + @('PerfyRefuseMixedRemoval') + $uninstall) -Simulated (& $sim 2 3)
     # 211c, 716: a maintenance run without AdminUser (a standard user where User Account Control is off).
     $standard = @('PerfyRefuseStandardUserChange')
-    Add-Scenario -Name 'standard user: REMOVE=ALL UPGRADINGPRODUCTCODE (716)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect $standard -AdminUser $false -Annotation 'no AdminUser'
-    Add-Scenario -Name 'standard user: REMOVE=ALL' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL' } -Costing $cost -Conditions $new.conditions -Expect ($standard + $uninstall) -AdminUser $false -Annotation 'no AdminUser'
+    Add-Scenario -Name 'standard user: REMOVE=ALL UPGRADINGPRODUCTCODE (716)' -Path $oldCopy -Flags 0 -Properties $upgrading -Costing $cost -Conditions $new.conditions -Expect ($rollback + $standard) -AdminUser $false -Annotation 'no AdminUser'
+    Add-Scenario -Name 'standard user: REMOVE=ALL' -Path $oldCopy -Flags 0 -Properties @{ REMOVE = 'ALL' } -Costing $cost -Conditions $new.conditions -Expect ($rollback + $standard + $uninstall) -AdminUser $false -Annotation 'no AdminUser'
     Add-Scenario -Name 'standard user: ADDLOCAL=Broker PERFY_RECONFIGURE=1, Broker absent' -Path $oldCopy -Flags 0 -Properties @{ ADDLOCAL = 'Broker'; PERFY_RECONFIGURE = '1'; RMSDK_DIR = $RmsdkDir } -Costing $cost -Conditions $new.conditions -Expect ($standard + $broker + 'PerfyCommit') -Simulated (& $sim 2 3) -AdminUser $false -Annotation 'no AdminUser'
     Add-Scenario -Name 'standard user: repair, REINSTALL=ALL' -Path $oldCopy -Flags 0 -Properties @{ REINSTALL = 'ALL'; REINSTALLMODE = 'omus' } -Costing $cost -Conditions $new.conditions -Expect $standard -AdminUser $false -Annotation 'no AdminUser'
 }

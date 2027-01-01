@@ -161,8 +161,8 @@ reads "closed to this account (only administrators can open it)".
 
 There are two ways to upgrade. Both keep the data, the reader, the group memberships and the installed features
 (Core, FrameTiming, Broker) with their component folders. A failed upgrade rolls back to the installed version,
-whose service then needs a repair (§7), and the installer refuses an older package. Perfy is updated only by
-installing a newer package; it has no automatic updater.
+which then runs again (§7), and the installer refuses an older package. Perfy is updated only by installing a newer
+package; it has no automatic updater.
 
 ### 5.1 Staged upgrade
 
@@ -295,7 +295,7 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
 - A removal with the data box checked (or `PERFY_PURGE=1`) ends with "Perfy setup stopped" (exit code 1603) and Perfy
   stays installed: `C:\ProgramData\Perfy` is not Perfy's as installed (another owner, other permissions or a link),
   so Perfy did not delete it, and Windows Installer rolled the removal back (R475-F2; the rollback starts the
-  service again, which refuses that folder, and took about 4 minutes in the Sandbox run of MSI-T13). The verbose log's
+  service again, which refuses that folder, and can take about 4 minutes). The verbose log's
   `Perfy PerfyPurge: failed:` line names the reason. Remove Perfy without the data box, then have an administrator
   check that folder. A `C:\ProgramData\Perfy.quarantine-*` folder that is not Perfy's is kept by a removal that
   succeeds, and named in the log (`kept ...`).
@@ -313,13 +313,14 @@ first nightly maintenance: raw samples older than 30 days and 1-minute rollups o
   `Perfy PerfyUnconfigure: failed:` line names the group (`... is still a member of S-1-5-32-544`). Remove the
   membership from an elevated PowerShell window, then remove Perfy again:
   `Remove-LocalGroupMember -SID 'S-1-5-32-544' -Member 'S-1-5-80-571165717-1733123474-1306267671-3442470543-793156743'`.
-- After an upgrade that failed, Perfy's window says "The Perfy service is not running", and starting the service
-  fails. Windows Installer put the earlier version back, with its settings and recorded data, but without a part of
-  its service's configuration, and the service refuses to start that way (code 2 below;
-  [dev/msi-tests.md](dev/msi-tests.md) §8.1). As an administrator, open Settings > Apps > Installed apps, open the
-  menu beside Perfy, choose Modify, then Repair: the service will run again when the repair ends. Then install the
-  new version again: an upgrade that succeeds also gives back the automatic restart of the service after a crash,
-  which the repair does not.
+- After an upgrade that failed, Windows Installer puts the earlier version back with its settings and recorded data,
+  and its services run again when the setup ends. Install the new version again once the reason is gone. If Perfy's
+  window then says "The Perfy service is not running" and starting the service fails (code 2 below), the service came
+  back without a part of its configuration; a failed upgrade to version 0.3.485 or older leaves it that way
+  ([dev/msi-tests.md](dev/msi-tests.md) §8.1). As an administrator, open Settings > Apps > Installed apps, open the
+  menu beside Perfy, choose Modify, then Repair: the service will run again when the repair ends. Then install the new
+  version again: an upgrade that succeeds also gives back the automatic restart of the service after a crash, which the
+  repair does not.
 - The install ends with error 1920 ("Service 'Perfy' failed to start") and is rolled back: the collector service
   refused to start, and the rollback removes `C:\ProgramData\Perfy`, its log included. The reason stays in the
   Windows event logs. The System log's event 7024 gives the service's own exit code, but Windows prints it with the

@@ -7,8 +7,8 @@ cases use the staged admin flow (AGENTS.md section 6); non-elevated cases run in
 Status: v1, revised 2026-11-10 (MSI-T17, item 207; MSI-T18 to MSI-T25, item 211: the double-clicked first install,
 the setup's components and Modify in Settings > Apps, DEC-194). Run on the installed product: MSI-T1, MSI-T4 (the staged
 upgrades since). Run in Windows Sandbox: MSI-T10, T11, T13, the error dialog case (with T23 and T24), T17b, T18, T25,
-T29, and since 2027-01-01 T2, T3, T5, T6 to T9 and T15 (section 8; T3 over an installed version found an open defect,
-§8.1). Scripted, not yet run: T12 and T13 (staged steps);
+T29, and since 2027-01-01 T2, T3, T5, T6 to T9 and T15 (section 8; T3 over an installed version found a defect that
+item 732 fixes, §8.1). Scripted, not yet run: T12 and T13 (staged steps);
 MSI-T17's run tested nothing. Plan lines only: the other cases. The DEC-148 batch (section 7) is part of SG6; checked
 against the code 2026-12-31 (0.3.485).
 
@@ -49,7 +49,7 @@ Behaviour of the upgrade steps that the cases rely on:
 |---|---|---|---|---|
 | MSI-T1 install | staged | `msi-install` step; checks SG2-43, SG2-49 to SG2-51 in the result JSON; the verbose log shows the DLL under `C:\Windows\Installer\MSI*.tmp` (Binary table) | yes, run | read the log line for the DLL location by hand (SG2-43) |
 | MSI-T2 installs that must fail closed | staged and user session | (a) staged install without `READER_SID`; (b) `msiexec /i` from the user's non-elevated window (UAC prompt declined, then accepted: the package's `Privileged` launch condition); (c) a standard account with `ALLUSERS=""` and `MSIINSTALLPERUSER=1` | yes (section 8: (a), (c), and a silent (b) as a standard account) | run 2027-01-01, each refused and nothing changed (section 8); (b) with the prompt declined, then accepted: manual |
-| MSI-T3 injected failure | staged | the test-only variant over a clean machine, then over an installed product: exit 1603, pre-state equals post-state (`Get-PerfyMachineState`); C2-F01 is fixed (rollback leaves no `Setup` key) | yes (section 8; in Windows Sandbox, since `cargo xtask stage` refuses the variant, by design: no lint record) | run 2027-01-01: nothing is left on a clean PC; over an installed version its service does not start after the rollback (§8.1, open) |
+| MSI-T3 injected failure | staged | the test-only variant over a clean machine, then over an installed product: exit 1603, pre-state equals post-state (`Get-PerfyMachineState`); C2-F01 is fixed (rollback leaves no `Setup` key) | yes (section 8; in Windows Sandbox, since `cargo xtask stage` refuses the variant, by design: no lint record) | run 2027-01-01: nothing is left on a clean PC; over an installed version its service did not start after the rollback (§8.1, fixed by item 732) |
 | MSI-T4 major upgrade | staged | `msi-upgrade` or `msi-upgrade-pawnio` with a newer build over the installed one: one product before and one after with the package's ProductCode; ReaderSid, the 558 and 559 memberships and every name in `C:\ProgramData\Perfy\data` kept, except the FZ-6 rename (`perfy.v0.db` and its `-wal`, `-shm` and `-journal` may become `perfy.db` when `perfy.db` did not exist before; `Get-PerfyUpgradeProblem`); the verbose log shows `PerfyConfigure`, `PerfyFrameTimingOn`, `PerfyBrokerOn` and `PerfyCommit` run and `PerfyUnconfigure`, `PerfyUnconfigureRollback` and `PerfyPurge` skipped by their conditions; both services as designed (registry configuration, raw `sc.exe` queries, service DACLs), `PerfyBroker` running as LocalSystem and accepting exactly stop, shutdown, preshutdown and power events, its mitigations (and the rmsdk helper's if it runs) per the matrix, the collector connected to `Perfy.Broker.v1` (2 or more pipe instances within 90 s), no `RmsdkDisabled`, `RmsdkDir` the pinned folder, the `PerfyBroker` event source; the broker's events since the start are recorded, with a verified helper start holding SeChangeNotifyPrivilege only while the AMD driver runs (step `helper-running`), with `msi-upgrade-pawnio` a verified PawnIO helper start while its driver runs and no bus held after it (no event 5 within the 25 s its Running is kept; step `pawnio-helper-running`, item 473, review R-2) and an admitted collector (step `collector-admitted`, SG3B-F05) | yes, run at every staged upgrade | none |
 | MSI-T5 downgrade refused | staged | `msi-install` with an older build: exit 1603 with the downgrade message ("A newer version of Perfy is already installed."), state unchanged | yes (section 8) | run 2027-01-01, refused as expected |
 | MSI-T6 standard-user repair | standard user | `msiexec /fa {ProductCode} /qn` with the source present, deleted and modified; verbose log has no Perfy custom action; MsiInstaller event 11728 for a repair that ran; state unchanged | yes (sections 7 and 8) | run 2027-01-01 (section 8): with User Account Control on, exit 0 with the source, 1603 (error 1706) without it, 1603 with a modified one; with it off, the package refuses the repair |
@@ -97,7 +97,7 @@ One staged bootstrap per step; each prints its own SHA-256 and expected duration
    msiexec about 5 s, the checks and `sc.exe` queries; the waits for the collector's `host: service started` record,
    up to 20 s, and for its connection to the broker, up to 90 s, end as soon as they hold).
 3. Claude reads `results\msi-upgrade-<UTC>.json` and the verbose log `results\msi-upgrade.log`; a failed upgrade rolls
-   back to the installed version (MajorUpgrade `afterInstallInitialize`), and so does a broker that fails to start
+   back to the installed version (the removal of the old version is part of the transaction), and so does a broker that fails to start
    (ServiceControl start with Wait).
 
 ## 5. Engine truth table (SG2-23; M4b.11)
@@ -119,7 +119,11 @@ Run non-elevated in Windows PowerShell 5.1 and PowerShell 7 (identical output). 
 scenarios, `perfy-0.1.140-x64.msi` over 0.1.134) and 2026-10-16 (the two SG4-F09 rows, run on a patched
 copy of 0.1.361 before the fix was in `installer/perfy.wxs`), and 2027-01-01 (716: all 44 scenarios as expected in both
 shells, a package with the conditions of 716 over 0.3.485). From item 211c to 716 the script stopped on
-the guards it did not list. The table is its expected result.
+the guards it did not list. 2027-01-01 (732: 44 scenarios as expected in both shells, a package with
+`PerfyServicesRollback` over 0.3.485). The table is its expected result.
+
+`PerfyServicesRollback` (732) is scheduled in every upgrade row, every row with `REMOVE=ALL` and the row that removes the
+Broker with `PERFY_RECONFIGURE=1`, and in no other; the table leaves it out. It runs only when such a run fails.
 
 Feature states, installed->action: 2 absent, 3 local, 5 reinstall, -1 no action (a condition's `&Feature` reads the
 same values, 5 included). Action names are written without the
@@ -412,7 +416,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\dev\sandbox-msi-
 
 Then open the `.wsb` file that it names. Each case writes `<case>.json`: every check with what was expected, what was
 observed and whether both agree, and `failed`, the names of the checks that do not. Without `-UpgradeFrom` or
-`-FailingPackage`, a case that needs it is recorded as skipped. The eight cases take about 17 minutes.
+`-FailingPackage`, a case that needs it is recorded as skipped. The eight cases of item 727 take about 17 minutes.
 
 Before and after each attempt that must change nothing, a case reads the state of the PC and lists every difference:
 the product, its version and its features; each service's configuration, permissions and status; the members of
@@ -446,9 +450,9 @@ and 0.3.485 as the older package. All eight cases with User Account Control off;
 What the runs do not show: the elevation prompt itself (MSI-T2b "declined" and the prompt that a standard account gets),
 because the cases run silently; and the hardware sensors service, which needs hardware that a Sandbox has not.
 
-### 8.1 After a failed upgrade, the earlier version's service does not start (open)
+### 8.1 After a failed upgrade, the earlier version's service does not start (fixed by item 732)
 
-Case `T3-failed-upgrade`, three checks. The upgrade removes the earlier version first, inside the same transaction. When
+Case `T3-failed-upgrade`, three checks, with the packages of item 727. The upgrade removes the earlier version first, inside the same transaction. When
 it fails, Windows Installer puts that version back, but it creates the service again from its basic record: the required
 privileges, the service SID type, the preshutdown time and the failure actions are missing. The service's token then
 holds more privileges than SeChangeNotifyPrivilege, so the service refuses to start (service exit code 2, event 7024).
@@ -459,5 +463,10 @@ recorded until somebody acts. A repair by an administrator starts the service; i
 actions, so Windows will not restart the service after a crash. A later upgrade that succeeds gives back everything.
 
 The refusal is the designed answer to a service with too many privileges (TM-33), so this is a loss of availability,
-not of protection. A removal that is rolled back creates the service again in the same way; for that case, and for the
-hardware sensors service, this is deduced from Windows Installer's behaviour and was not measured.
+not not of protection. A removal that is rolled back creates the service again in the same way.
+
+Item 732 gives the settings back in the rollback (`PerfyServicesRollback`, [architecture.md](../design/architecture.md)
+§7.6). The new package does it, so an upgrade from 0.3.485 or older is protected too. A failed upgrade to 0.3.485 or
+older still ends as described above. `T3-failed-upgrade` now installs the older version with both services, and
+`T3-failed-removal` covers a removal that fails at its end and one of the hardware sensors service alone; both measure
+the time of the rollback. Their runs with a package of item 732 are pending.

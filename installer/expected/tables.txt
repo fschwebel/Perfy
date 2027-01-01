@@ -295,6 +295,7 @@ row: PerfyRefuseMixedRemoval | 19 |  | Removing Perfy cannot be combined with ad
 row: PerfyRefusePurgeWithoutRollback | 19 |  | Perfy's recorded data cannot be deleted while Windows Installer rollback is turned off by the DisableRollback policy. Remove Perfy without deleting its data, then delete C:\\ProgramData\\Perfy as an administrator, or have the policy cleared first. | 
 row: PerfyRefuseStandardUserChange | 19 |  | Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval. | 
 row: PerfyRefuseUnreconfiguredChange | 19 |  | Perfy's components change only through Modify for Perfy in Settings > Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair. | 
+row: PerfyServicesRollback | 3329 | PerfySetup | PerfyServicesRollback | 
 row: PerfyUnconfigure | 3073 | PerfySetup | PerfyUnconfigure | 
 row: PerfyUnconfigureRollback | 3329 | PerfySetup | PerfyUnconfigureRollback | 
 row: SetPerfyBrokerOn | 51 | PerfyBrokerOn | v=1;rmsdk=[RMSDK_DIR];pawnio=[PAWNIO_DIR] | 
@@ -401,6 +402,7 @@ row: CreateShortcuts |  | 4500
 row: DeleteServices | VersionNT | 2000
 row: FileCost |  | 900
 row: FindRelatedProducts |  | 25
+row: InstallExecute | NOT Installed | 1503
 row: InstallFiles |  | 4000
 row: InstallFinalize |  | 6600
 row: InstallInitialize |  | 1500
@@ -426,28 +428,29 @@ row: PerfyRefuseMixedRemoval | Installed AND REMOVE~="ALL" AND ((&Core>0 AND &Co
 row: PerfyRefusePurgeWithoutRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled | 1401
 row: PerfyRefuseStandardUserChange | Installed AND NOT AdminUser AND (PERFY_RECONFIGURE OR PERFY_PURGE OR (&Core>0 AND &Core<>!Core) OR (&FrameTiming>0 AND &FrameTiming<>!FrameTiming) OR (&Broker>0 AND &Broker<>!Broker)) | 1002
 row: PerfyRefuseUnreconfiguredChange | Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND (((&FrameTiming=3) AND NOT (!FrameTiming=3)) OR ((&FrameTiming=2) AND (!FrameTiming=3)) OR ((&Broker=3) AND NOT (!Broker=3)) OR ((&Broker=2) AND (!Broker=3))) | 1004
-row: PerfyUnconfigure | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1904
-row: PerfyUnconfigureRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1903
+row: PerfyServicesRollback | REMOVE~="ALL" OR (NOT Installed AND WIX_UPGRADE_DETECTED) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 1502
+row: PerfyUnconfigure | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1999
+row: PerfyUnconfigureRollback | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1998
 row: ProcessComponents |  | 1600
 row: PublishFeatures |  | 6300
 row: PublishProduct |  | 6400
 row: RegisterProduct |  | 6100
 row: RegisterUser |  | 6000
-row: RemoveExistingProducts |  | 1501
+row: RemoveExistingProducts |  | 1504
 row: RemoveFiles |  | 3500
 row: RemoveFolders |  | 3600
 row: RemoveRegistryValues |  | 2600
 row: RemoveShortcuts |  | 3200
 row: SetPerfyBrokerOn | (&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")) | 5862
 row: SetPerfyCommitKeep | NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL") | 5853
-row: SetPerfyCommitRemove | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1902
+row: SetPerfyCommitRemove | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE | 1997
 row: SetPerfyConfigure | NOT Installed | 5852
 row: SetPerfyPawnioDefault | NOT REINSTALL AND NOT PAWNIO_DIR AND PERFY_PAWNIO | 5861
-row: SetPerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 1901
+row: SetPerfyPurge | REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" | 1996
 row: SetPerfyReaderFromUi | NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT READER_SID AND PERFY_UI_READER AND PERFY_UI_READER=UserSID | 5851
 row: SetPerfyRmsdkDefault | NOT REINSTALL AND NOT RMSDK_DIR AND PERFY_CPU_VENDOR="AuthenticAMD" | 5860
 row: StartServices | VersionNT | 5900
-row: StopServices | VersionNT | 1900
+row: StopServices | VersionNT | 1501
 row: UnpublishFeatures |  | 1800
 row: ValidateProductID |  | 700
 row: WriteRegistryValues |  | 5000

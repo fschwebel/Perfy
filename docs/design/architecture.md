@@ -957,7 +957,8 @@ Custom actions (one first-party Rust DLL):
   before StartServices; uninstall jobs run before DeleteServices and RemoveFiles (memberships are removed by SID before
   the service is deleted). Each deferred action has a rollback twin sequenced before
   it that undoes only what this transaction journaled in `HKLM\SOFTWARE\Perfy\Setup`; a commit action clears the
-  journal. Purge runs only as a commit action. READER_SID validation is the first step of the deferred
+  journal. One rollback action has no deferred action: `PerfyServicesRollback` (732), right after StopServices, gives a
+  deleted service its settings back (§7.6). Purge runs only as a commit action. READER_SID validation is the first step of the deferred
   `PerfyConfigure` (§7.10, choice 1). Data reaches deferred actions only through CustomActionData (type-51 setters).
 - Conditions (never on repair):
 
@@ -969,7 +970,8 @@ Custom actions (one first-party Rust DLL):
   | purge (commit) | unconfigure condition `AND PERFY_PURGE="1"` |
 
   No Perfy custom action runs on `REINSTALL=ALL`, on maintenance carrying only secure properties, or on the uninstall
-  of the old product during a major upgrade.
+  of the old product during a major upgrade that succeeds. That uninstall schedules one rollback action,
+  `PerfyServicesRollback` (732), which runs only when the upgrade fails.
 - Code rules: reads only CustomActionData and `MsiGetMode`; no environment variables, current directory, relative paths
   or temporary folders; starts no process; shows no window or message box; never touches user profiles, `%TEMP%`,
   `C:\Windows\Temp` or `C:\Users\Public`; compares CustomActionData with the fixed canonical paths and fails if it
@@ -1070,11 +1072,15 @@ Custom actions (one first-party Rust DLL):
   (items 226 and 287), so a package of a later commit upgrades one of an earlier commit; two builds of one commit
   share the version and may replace each other (AllowSameVersionUpgrades). Windows Installer compares only the first
   three fields.
-- MajorUpgrade `Schedule=afterInstallInitialize`: the removal of the old product runs inside the new transaction and is
-  rolled back if the upgrade fails (the default `afterInstallValidate` runs it outside). A `DowngradeErrorMessage`
-  refuses downgrades (MSI-T5).
-- Services: the old product's StopServices and DeleteServices remove both services; the new product recreates and
-  reconfigures them. `sc qc`, `qprivs`, `qsidtype`, `qfailure`, `qfailureflag` and `sdshow` must be identical before
+- MajorUpgrade `Schedule=afterInstallExecute`: the removal of the old product runs inside the new transaction and is
+  rolled back if the upgrade fails (the default `afterInstallValidate` runs it outside). Four actions follow
+  InstallInitialize without a gap: StopServices (1501), `PerfyServicesRollback` (1502), InstallExecute (1503, in every
+  install and upgrade, never in maintenance) and RemoveExistingProducts (1504). InstallExecute is there because Windows
+  Installer accepts RemoveExistingProducts after actions that wrote to its script only once that script has run;
+  otherwise it ends the run with error 2613, a first install included. Until item 732 the removal came first
+  (`afterInstallInitialize`). A `DowngradeErrorMessage` refuses downgrades (MSI-T5).
+- Services: the new product's StopServices stops the old product's services, which have the same names, the old
+  product's removal deletes them, and the new product recreates and reconfigures them. `sc qc`, `qprivs`, `qsidtype`, `qfailure`, `qfailureflag` and `sdshow` must be identical before
   and after. Data, READER_SID and memberships survive; the old product's unconfigure actions do not run
   (`NOT UPGRADINGPRODUCTCODE`).
 - Restart Manager: a silent (`/qn`) install always uses it to shut down applications that hold files being replaced.
@@ -1088,9 +1094,19 @@ Custom actions (one first-party Rust DLL):
   wrong account in any case.
 - Rollback: if any step fails, including a custom action returning 1603, Windows Installer restores the previous
   version (MSI-T3 uses a test-only package variant with an injected failure; the release lint rejects that variant).
-  Measured on 2027-01-01 (MSI-T3, [../dev/msi-tests.md](../dev/msi-tests.md) §8.1), open: the previous version's service
-  comes back without its required privileges, SID type, preshutdown time and failure actions, and refuses to start
-  until a repair or an upgrade that succeeds.
+  The engine creates a deleted service again from its basic record, without its required privileges, SID type,
+  preshutdown time and failure actions, and Perfy's service refuses to start that way (TM-33; measured with 0.3.485,
+  MSI-T3, [../dev/msi-tests.md](../dev/msi-tests.md) §8.1). `PerfyServicesRollback` (732) gives these settings back:
+  - It is scheduled in every run that deletes a service: a removal, the removal nested in an upgrade, the removal of the
+    Broker feature, and the upgrade itself. A rollback runs the actions in reverse, so its place right after
+    StopServices means: after the services exist again, before the engine starts the ones it had stopped.
+  - In an upgrade the new product has stopped the old services before the nested removal begins. That removal finds them
+    stopped, so its own rollback starts neither; the new product's part of the rollback comes last, gives the settings
+    back and then starts them. This also protects an upgrade from 0.3.485 or older, whose package has no such action,
+    and avoids the wait of about 4 minutes for a service that refuses to start.
+  - Known limit: when the command line of an upgrade from 0.3.485 or older leaves the Broker out and that upgrade fails,
+    the new product did not stop `PerfyBroker`. The old removal's rollback then tries to start it before it has its
+    settings, waits, and goes on; the settings come back after it, and the service starts with the next Windows start.
 - No auto-updater: Perfy has no network access by design. An update is one staged `msiexec` run, or (DEC-114,
   M3b.18; DEC-115) a double-clicked newer package opened from any folder (§7.5, [docs/install.md](../install.md)
   §5.2): a full-UI run without command-line properties, elevated by the Windows
@@ -1228,7 +1244,7 @@ the text `perfy-rmsdk-shim/1`, which only a build with the shim carries (`SHIM_M
 without the feature is refused), and of `perfy_setup.dll`
 (image flags, imports within kernel32, ntdll, bcryptprimitives, advapi32, msi, netapi32 and the API sets, no C
 runtime DLL, no denied imported function and every environment, command-line, current-directory or code-loading
-import listed with its reason in `SETUP_REASONED_IMPORTS`, exactly the 14 exports); `wix build` of `installer/perfy.wxs` (core schema, no `-ext`)
+import listed with its reason in `SETUP_REASONED_IMPORTS`, exactly the 15 exports); `wix build` of `installer/perfy.wxs` (core schema, no `-ext`)
 with the version `0.<months since 2026-09>.<commits of that month>` (items 226 and 287; before item 226
 `0.1.<hours since 2026-10-01T00:00Z>`); ICE validation through `wix msi validate` (it works in
 the interactive non-elevated session; zero errors, ICE57 suppressed, ICE61, ICE69 and ICE86 warnings and the WIX1149 build
@@ -1247,7 +1263,7 @@ Package as built (the reviewed golden is `installer/expected/tables.txt`):
 | Shortcut | one, all-users ProgramMenuFolder, target `[#PerfyExe]`, not advertised, no arguments, icon `perfy.ico` from the Icon table (M5.9) |
 | Icon | one row `perfy.ico`, the committed `assets/icon/perfy.ico` (the lint compares its SHA-256); `ARPPRODUCTICON` = `perfy.ico` for Apps and features (M5.9) |
 | Directories | TARGETDIR, ProgramFiles64Folder, INSTALLFOLDER (`Perfy`), PAWNIOFOLDER (`pawnio` under INSTALLFOLDER), ProgramMenuFolder; no CreateFolder table |
-| Upgrade | MajorUpgrade `afterInstallInitialize` (RemoveExistingProducts at InstallInitialize + 1), MigrateFeatures, AllowSameVersionUpgrades, downgrade refused through the `NOT WIX_DOWNGRADE_DETECTED` launch condition |
+| Upgrade | MajorUpgrade `afterInstallExecute` (RemoveExistingProducts at InstallInitialize + 4, §7.6; + 1 until item 732), MigrateFeatures, AllowSameVersionUpgrades, downgrade refused through the `NOT WIX_DOWNGRADE_DETECTED` launch condition |
 | Launch conditions | `Privileged`, `NOT RollbackDisabled OR (Installed AND REMOVE~="ALL")`, `NOT WIX_DOWNGRADE_DETECTED`, `Installed OR (VersionNT64 AND PERFY_OS_BUILD >= 22000)` (Windows 11, below; item 211, D-06: a removal is never refused, lint `launch_conditions`); no VC runtime prerequisite (DEC-186) |
 | Windows 11 check (M5.242) | AppSearch with one RegLocator: `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion`, value `CurrentBuildNumber`, raw (REG_SZ, read as is), 64-bit view (Type 18); it sets only `PERFY_OS_BUILD`. Windows Installer reports VersionNT 603 and WindowsBuild 9600 on Windows 10 and 11 alike (`msiexec.exe` declares Windows 8.1 compatibility only), so neither property can tell them apart. A value of digits compares as an integer; a missing or other value fails the condition, which refuses the install with "Perfy needs 64-bit Windows 11 (build 22000 or later)" |
 | VC runtime | None needed (DEC-186): every executable links the VC runtime statically and imports the Universal CRT through its API sets (the hybrid CRT); `cargo xtask hardening` refuses any `vcruntime140*` or `msvcp140*` import. DEC-86's launch condition and file search are removed, and the lint's exact sets refuse them |
@@ -1255,7 +1271,7 @@ Package as built (the reviewed golden is `installer/expected/tables.txt`):
 | Dialogs (DEC-79, DEC-114, DEC-194) | `PerfySetupDlg` (InstallUISequence 1297, `NOT Installed`; it replaced `PerfySdkDlg` at item 211), `PerfyMaintenanceDlg` (1298, `Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ADDLOCAL`), the seven user-interface setters (1201 to 1207, after MigrateFeatureStates), `PerfyProgressDlg` (1299, both UI sequences), `PerfyExitDlg` (-1), `PerfyUserExitDlg` (-2), `PerfyFatalErrorDlg` (-3), `PerfyErrorDlg` (`ErrorDialog`), `FilesInUse`, `MsiRMFilesInUse`; text styles `PerfyFont` (Segoe UI 9, `DefaultUIFont`) and `PerfyTitleFont` (Segoe UI 12 bold); 39 ControlEvent rows (the setup page's Install sets the features by its boxes, the maintenance page's Change, Repair and Remove set `PERFY_RECONFIGURE`, `REINSTALL` or `REMOVE`); 70 ControlCondition rows (among them: the AMD texts on an AMD CPU only, the link hidden when the SDK is found or when `MsiRunningElevated`; Install enabled by `PERFY_UI_READER`, by `READER_SID` with `MsiRunningElevated`, or by an upgrade, `WIX_UPGRADE_DETECTED`, opened from any folder, M3b.18, DEC-115); six CheckBox rows; one Hyperlink control with the fixed AMD address; ListBox table empty; one Error row, the text of message 1611; the only custom actions in a UI sequence are the seven setters (type 51, no DLL) |
 
 Custom actions: `perfy_setup.dll` (the `perfy_setup` cdylib target of the `perfy-broker` package: no new crate, the
-broker's windows-sys-only graph policy, `unsafe` limited to the 14 `#[unsafe(no_mangle)]` exports, 11 until M4b.6), streamed from the
+broker's windows-sys-only graph policy, `unsafe` limited to the 15 `#[unsafe(no_mangle)]` exports, 11 until M4b.6), streamed from the
 Binary table (`PerfySetup`; §9 item 1: a commit-time purge runs after RemoveFiles, so the DLL cannot be the installed
 copy). Every export checks its run mode, reads only `CustomActionData` (strict parser, at most 1024 characters) and
 returns 0 or 1603 behind `catch_unwind`. Setters (type 51) pass `root=[CommonAppDataFolder]Perfy`,
@@ -1272,6 +1288,7 @@ install with the fixed layout and fail on a difference.
 | `SetPerfyBrokerOn` (51), `PerfyBrokerOnRollback` (3329), `PerfyBrokerOn` (3073) | same | `(&Broker=3) AND NOT (!Broker=3) AND (NOT Installed OR (...reconfigure...))` | CustomActionData `v=1;rmsdk=[RMSDK_DIR];pawnio=[PAWNIO_DIR]`; `PAWNIO_DIR`, optional, must equal the pinned PawnIO folder and is written as `PawnioDir` (journaled) after `RmsdkDir` (M9.12); the folder must equal the pinned SDK `bin` folder (empty: the stored `RmsdkDir`, itself checked; nothing stored: not configured, item 211, D-03), checked before any change; then the broker's failure actions and read-back of every setting (start type automatic); then `RmsdkDir` (`REG_SZ`) in `HKLM\SOFTWARE\Perfy`, journaled; then a running collector is restarted (it starts its broker client only when the broker service exists at its start, so an admin feature change would otherwise leave it unconnected; at a first install or upgrade it is not running yet); the rollback restores the previous value or deletes it; the engine's rollback deletes the service |
 | `PerfyBrokerOffRollback` (3329), `PerfyBrokerOff` (3073) | same | `(NOT Installed AND NOT (&Broker=3)) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")` | admin removal of the feature, or a new product without Broker (first install, or a major upgrade that drops it, SG5-F14; nothing to remove on a first install): `RmsdkDir` and `PawnioDir` deleted (journaled, restored by the rollback); `RmsdkDisabled` and `PawnioDisabled` kept; the engine stops and deletes the service and its event source |
 | `PerfyUnconfigureRollback`, `PerfyUnconfigure` | after StopServices, before DeleteServices | `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE` | 558 and 559 removed by SID, none may remain in 544, 558 or 559; `ReaderSid` removed; the leftovers of the broker's helper image in `C:\Program Files\Perfy\helpers` removed (R475-F8) |
+| `PerfyServicesRollback` (3329), 732 | right after StopServices, before InstallExecute and everything that deletes a service | `REMOVE~="ALL" OR (NOT Installed AND WIX_UPGRADE_DETECTED) OR` the condition of an administrator's removal of the Broker. `NOT Installed`: a client can pass `WIX_UPGRADE_DETECTED`, a secure property | rollback only: for `Perfy` and `PerfyBroker`, when the service exists with Perfy's own command line, account and type and with no required privileges (the engine's basic record), sets the SID type, the preshutdown time, the failure actions and last the required privileges, from the constants that `PerfyConfigure` checks. It creates, starts and deletes no service, changes no other service, reads nothing from CustomActionData, logs what it did or could not do, and never fails (§7.6) |
 | `PerfyPurge` (3585) | before InstallFinalize | uninstall condition `AND PERFY_PURGE="1"` | deletes a trusted tree only, then the trusted quarantine folders next to it; a tree that is not trusted or cannot be renamed aside is kept and fails the action, with the reason in the log, so Perfy stays installed (R475-F2) |
 | `PerfyCommit` (3585) | before InstallFinalize | first install, real uninstall or reconfiguration (never REINSTALL) | clears the journal; after a real uninstall deletes `HKLM\SOFTWARE\Perfy`, except the broker's safety marks `RmsdkDisabled` and `PawnioDisabled`: a key that holds one stays with the marks only (484) |
 | `PerfyRefusePurgeWithoutRollback` (19) | 1401, after InstallValidate | `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE="1" AND RollbackDisabled` | no code: ends a removal that would delete the recorded data while the `DisableRollback` policy is set, before anything changes (MSI-T23) |

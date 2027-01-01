@@ -183,7 +183,7 @@ pub fn rmsdk_build_problems(bytes: &[u8]) -> Vec<String> {
 }
 
 /// The custom-action DLL's exports (`perfy-broker/src/setup/lib.rs`), sorted as in the export table.
-pub const SETUP_EXPORTS: [&str; 14] = [
+pub const SETUP_EXPORTS: [&str; 15] = [
     "PerfyBrokerOff",
     "PerfyBrokerOffRollback",
     "PerfyBrokerOn",
@@ -196,6 +196,7 @@ pub const SETUP_EXPORTS: [&str; 14] = [
     "PerfyFrameTimingOn",
     "PerfyFrameTimingOnRollback",
     "PerfyPurge",
+    "PerfyServicesRollback",
     "PerfyUnconfigure",
     "PerfyUnconfigureRollback",
 ];

@@ -12,6 +12,7 @@
 //! | `PerfyBrokerOn` / `...Rollback` | deferred / rollback | `RMSDK_DIR` validated (the pinned SDK folder only) and written as `RmsdkDir`; `PAWNIO_DIR`, optional, validated (the pinned PawnIO folder only) and written as `PawnioDir` (M9.12); broker failure actions and read-back, restart of a running collector |
 //! | `PerfyBrokerOff` / `...Rollback` | deferred / rollback | `RmsdkDir` and `PawnioDir` removed (admin feature change); the helper-image leftovers removed (R475-F8) |
 //! | `PerfyUnconfigure` / `...Rollback` | deferred / rollback | memberships and reader removed; the helper-image leftovers removed (R475-F8) |
+//! | `PerfyServicesRollback` | rollback | the settings that Windows Installer does not give back to a service it deleted (item 732) |
 //! | `PerfyPurge` | commit | trusted data tree and trusted quarantine folders deleted (`PERFY_PURGE=1`); a tree kept fails it (R475-F2) |
 //! | `PerfyCommit` | commit | journal cleared; key deleted after a real uninstall, except the broker's safety marks (484) |
 //!
@@ -184,6 +185,11 @@ export!(
     RunMode::Rollback,
     jobs::unconfigure_rollback
 );
+export!(
+    PerfyServicesRollback,
+    RunMode::Rollback,
+    jobs::services_rollback
+);
 export!(PerfyPurge, RunMode::Commit, jobs::purge);
 export!(PerfyCommit, RunMode::Commit, jobs::commit);
 
@@ -263,6 +269,7 @@ mod tests {
     fn os_exports_refuse_a_foreign_handle() {
         assert_eq!(PerfyConfigure(0x7fff_0002), FAILURE);
         assert_eq!(PerfyPurge(0x7fff_0003), FAILURE);
+        assert_eq!(PerfyServicesRollback(0x7fff_0004), FAILURE);
         assert_eq!(PerfyCommit(0), FAILURE);
     }
 

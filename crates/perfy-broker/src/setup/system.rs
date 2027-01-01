@@ -18,6 +18,9 @@ pub trait System {
     fn remove_member(&self, group: &str, member: &str) -> Result<bool, String>;
     fn members(&self, group: &str) -> Result<Vec<String>, String>;
     fn set_failure_actions(&self, service: &str) -> Result<(), String>;
+    fn set_sid_type(&self, service: &str) -> Result<(), String>;
+    fn set_preshutdown(&self, service: &str) -> Result<(), String>;
+    fn set_required_privileges(&self, service: &str) -> Result<(), String>;
     fn read_back(&self, service: &str) -> Result<Option<ServiceSettings>, String>;
     fn restart_if_running(&self, service: &str) -> Result<bool, String>;
 }
@@ -60,6 +63,19 @@ impl System for Windows {
             super::plan::RESET_PERIOD_S,
         )
         .map_err(|e| e.to_string())
+    }
+
+    fn set_sid_type(&self, service: &str) -> Result<(), String> {
+        svcsetup::set_sid_type(service, super::plan::SID_TYPE).map_err(|e| e.to_string())
+    }
+
+    fn set_preshutdown(&self, service: &str) -> Result<(), String> {
+        svcsetup::set_preshutdown(service, super::plan::PRESHUTDOWN_MS).map_err(|e| e.to_string())
+    }
+
+    fn set_required_privileges(&self, service: &str) -> Result<(), String> {
+        svcsetup::set_required_privileges(service, &super::plan::REQUIRED_PRIVILEGES)
+            .map_err(|e| e.to_string())
     }
 
     fn read_back(&self, service: &str) -> Result<Option<ServiceSettings>, String> {

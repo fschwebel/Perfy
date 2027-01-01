@@ -342,7 +342,7 @@ MSI package (table lint, run on every build of the package):
 
 - [ ] **SG2-17** Summary information: Template `x64;1033`; Word Count bit 0x8 clear; Security = 2; Page Count at least
   500; the PackageCode is a GUID and differs from every previous build. Package: per-machine, cabinet embedded,
-  `MajorUpgrade` scheduled `afterInstallInitialize` (the previous version is removed inside the transaction, so a
+  `MajorUpgrade` scheduled `afterInstallExecute` (732; the previous version is removed inside the transaction, so a
   failed upgrade rolls back to it) with a downgrade error. *Verify:* MSI table lint; for the PackageCode, which the
   lint does not compare with earlier builds, the summary information of both packages. *Source:* MSI-C2, MSI
   tooling.

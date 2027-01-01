@@ -51,6 +51,16 @@ try {
     [System.IO.File]::WriteAllText($log, (@($lines[0], $lines[2], $lines[3]) -join "`r`n"), [System.Text.Encoding]::Unicode)
     Assert-That (-not (Test-InjectedFailure $log)) 'another failure of InstallFinalize is not taken for it'
 
+    # The rollback's time: from the last InstallFinalize that failed to the end of the run, over midnight too; the
+    # nested removal of an upgrade ends before it in the same log and is not taken for it.
+    $nested = @('Action ended 9:59:58: InstallFinalize. Return value 1.', 'Action ended 9:59:59: INSTALL. Return value 1.')
+    foreach ($t in @(@('12:33:11', '12:37:18', 247), @('23:59:50', '0:00:05', 15))) {
+        [System.IO.File]::WriteAllText($log, (($nested + @(('Action ended ' + $t[0] + ': InstallFinalize. Return value 3.'), ('Action ended ' + $t[1] + ': INSTALL. Return value 3.'))) -join "`r`n"), [System.Text.Encoding]::Unicode)
+        Assert-That ((Get-RollbackSecond $log) -eq $t[2]) ('the rollback from ' + $t[0] + ' to ' + $t[1] + ' took ' + $t[2] + ' s: ' + (Get-RollbackSecond $log))
+    }
+    [System.IO.File]::WriteAllText($log, ($nested -join "`r`n"), [System.Text.Encoding]::Unicode)
+    Assert-That ((Get-RollbackSecond $log) -eq -1) 'a run that succeeded has no rollback'
+
     # The processes that descend from Windows Installer: a console started by a custom action's server is seen, a
     # program started by someone else is not, and an id that another program reuses leaves the tree.
     $starts = @(

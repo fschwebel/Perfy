@@ -7,6 +7,9 @@
 //! [`restart_if_running`] stops and starts a running service after a group-membership change (the service's
 //! token keeps its groups until it restarts).
 //!
+//! [`set_sid_type`], [`set_preshutdown`] and [`set_required_privileges`] write what `MsiServiceConfig` writes, for the
+//! rollback of a removal: Windows Installer creates the deleted service again without these settings (item 732).
+//!
 //! `scm.rs` stays query-only; every write of the installer is here.
 
 #![deny(
@@ -162,6 +165,77 @@ pub fn set_failure_actions(name: &str, delays_ms: &[u32], reset_period_s: u32) -
     } == 0
     {
         return Err(Error::last("ChangeServiceConfig2W(FAILURE_ACTIONS_FLAG)"));
+    }
+    Ok(())
+}
+
+/// Sets the service SID type (`SERVICE_SID_TYPE_*`; 1 is unrestricted).
+pub fn set_sid_type(name: &str, sid_type: u32) -> Result<()> {
+    let service = require(name, SERVICE_CHANGE_CONFIG)?;
+    let info = SERVICE_SID_INFO {
+        dwServiceSidType: sid_type,
+    };
+    // SAFETY: the handle has SERVICE_CHANGE_CONFIG; `info` lives for the call.
+    if unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_SERVICE_SID_INFO,
+            std::ptr::from_ref(&info).cast(),
+        )
+    } == 0
+    {
+        return Err(Error::last("ChangeServiceConfig2W(SERVICE_SID_INFO)"));
+    }
+    Ok(())
+}
+
+/// Sets how long Windows waits for the service after the preshutdown notification, in milliseconds.
+pub fn set_preshutdown(name: &str, timeout_ms: u32) -> Result<()> {
+    let service = require(name, SERVICE_CHANGE_CONFIG)?;
+    let info = SERVICE_PRESHUTDOWN_INFO {
+        dwPreshutdownTimeout: timeout_ms,
+    };
+    // SAFETY: the handle has SERVICE_CHANGE_CONFIG; `info` lives for the call.
+    if unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_PRESHUTDOWN_INFO,
+            std::ptr::from_ref(&info).cast(),
+        )
+    } == 0
+    {
+        return Err(Error::last("ChangeServiceConfig2W(PRESHUTDOWN_INFO)"));
+    }
+    Ok(())
+}
+
+/// `privileges` as the double-NUL-terminated list of `SERVICE_REQUIRED_PRIVILEGES_INFOW`.
+fn privilege_list(privileges: &[&str]) -> Vec<u16> {
+    let mut list: Vec<u16> = privileges.iter().flat_map(|p| wide_z(p)).collect();
+    list.push(0);
+    list
+}
+
+/// Sets the privileges that the service's token keeps, from the next start on: exactly `privileges`.
+pub fn set_required_privileges(name: &str, privileges: &[&str]) -> Result<()> {
+    let service = require(name, SERVICE_CHANGE_CONFIG)?;
+    let mut list = privilege_list(privileges);
+    let info = SERVICE_REQUIRED_PRIVILEGES_INFOW {
+        pmszRequiredPrivileges: list.as_mut_ptr(),
+    };
+    // SAFETY: the handle has SERVICE_CHANGE_CONFIG; `info` and the double-NUL-terminated list it points to live for
+    // the call.
+    if unsafe {
+        ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_REQUIRED_PRIVILEGES_INFO,
+            std::ptr::from_ref(&info).cast(),
+        )
+    } == 0
+    {
+        return Err(Error::last(
+            "ChangeServiceConfig2W(REQUIRED_PRIVILEGES_INFO)",
+        ));
     }
     Ok(())
 }
@@ -487,16 +561,43 @@ mod tests {
         let name = format!("perfy-test-{}", std::process::id());
         assert_eq!(read_back(&name).unwrap(), None);
         assert!(!restart_if_running(&name, Duration::from_secs(1)).unwrap());
-        assert!(set_failure_actions(&name, &[5000], 86_400).is_err());
+        for result in [
+            set_failure_actions(&name, &[5000], 86_400),
+            set_sid_type(&name, 1),
+            set_preshutdown(&name, 10_000),
+            set_required_privileges(&name, &["SeChangeNotifyPrivilege"]),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.code().map(|(_, c)| c),
+                Some(ERROR_SERVICE_DOES_NOT_EXIST),
+                "{err}"
+            );
+        }
     }
 
     /// A standard user cannot change another service's configuration.
     #[test]
-    fn os_a_standard_user_cannot_set_failure_actions() {
+    fn os_a_standard_user_cannot_change_a_service() {
         if crate::process::token_dump().unwrap().elevated {
             return;
         }
-        let err = set_failure_actions("EventLog", &[5000], 86_400).unwrap_err();
-        assert_eq!(err.code().map(|(_, c)| c), Some(5), "{err}");
+        for result in [
+            set_failure_actions("EventLog", &[5000], 86_400),
+            set_sid_type("EventLog", 1),
+            set_preshutdown("EventLog", 10_000),
+            set_required_privileges("EventLog", &["SeChangeNotifyPrivilege"]),
+        ] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code().map(|(_, c)| c), Some(5), "{err}");
+        }
+    }
+
+    /// Item 732: each privilege ends with a NUL and the list with a second one.
+    #[test]
+    fn a_privilege_list_ends_with_two_nuls() {
+        let text = |list: &[u16]| String::from_utf16(list).unwrap();
+        assert_eq!(text(&privilege_list(&["SeA", "SeB"])), "SeA\0SeB\0\0");
+        assert_eq!(text(&privilege_list(&["SeA"])), "SeA\0\0");
     }
 }

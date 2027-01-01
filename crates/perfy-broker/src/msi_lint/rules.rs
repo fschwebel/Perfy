@@ -131,7 +131,7 @@ const fn dll(name: &'static str, kind: i32) -> Action {
 }
 
 /// Every row of the CustomAction table sequenced in InstallExecuteSequence; [`UI_ACTIONS`] are the others.
-pub const ACTIONS: [Action; 27] = [
+pub const ACTIONS: [Action; 28] = [
     dll("PerfyConfigure", DEFERRED),
     dll("PerfyConfigureRollback", ROLLBACK),
     dll("PerfyFrameTimingOn", DEFERRED),
@@ -144,6 +144,8 @@ pub const ACTIONS: [Action; 27] = [
     dll("PerfyBrokerOff", DEFERRED),
     dll("PerfyUnconfigure", DEFERRED),
     dll("PerfyUnconfigureRollback", ROLLBACK),
+    // 732: a rollback without a deferred action of its own: what it undoes is the engine's.
+    dll("PerfyServicesRollback", ROLLBACK),
     dll("PerfyPurge", COMMIT),
     dll("PerfyCommit", COMMIT),
     Action {
@@ -348,6 +350,11 @@ pub fn condition_of(action: &str) -> String {
         "PerfyUnconfigure" | "PerfyUnconfigureRollback" | "SetPerfyCommitRemove" => {
             uninstall.into()
         }
+        // 732: every run that deletes a service: a removal (the old product's in an upgrade too), the upgrade
+        // itself, the removal of the broker.
+        "PerfyServicesRollback" => format!(
+            r#"REMOVE~="ALL" OR ({UPGRADE}) OR ((&Broker=2) AND (!Broker=3) AND {reconfigure})"#
+        ),
         "PerfyPurge" | "SetPerfyPurge" => format!(r#"{uninstall} AND PERFY_PURGE="1""#),
         // 486 (R475-F2 a): the purge's own condition while rollback is disabled (no commit action runs then,
         // Microsoft Learn, Commit Custom Actions; RollbackDisabled).
@@ -394,6 +401,21 @@ pub fn condition_of(action: &str) -> String {
         _ => String::new(),
     }
 }
+
+/// The condition of an upgrade in the new package (732). `NOT Installed`: WIX_UPGRADE_DETECTED is secure, so a standard
+/// user's maintenance run can pass it, and must not take an upgrade's way.
+pub const UPGRADE: &str = "NOT Installed AND WIX_UPGRADE_DETECTED";
+
+/// What follows InstallInitialize without a gap (732). StopServices, then PerfyServicesRollback, then the removal of the
+/// old product (and, later, DeleteServices): a rollback runs them in reverse, so that the services exist again, have
+/// their settings, and only then start. InstallExecute runs the script so far: RemoveExistingProducts may not follow
+/// actions that wrote to it otherwise (error 2613), and StopServices writes to it in a first install too.
+pub const FIRST_CHANGES: [&str; 4] = [
+    "StopServices",
+    "PerfyServicesRollback",
+    "InstallExecute",
+    "RemoveExistingProducts",
+];
 
 /// Rollback twin and its deferred action (the twin must come right before it).
 pub const TWINS: [(&str, &str); 6] = [
@@ -947,8 +969,29 @@ pub fn sequences(p: &Package) -> Vec<String> {
             }
         }
     }
-    if at("RemoveExistingProducts") != at("InstallInitialize") + 1 {
-        out.push("RemoveExistingProducts is not scheduled right after InstallInitialize".into());
+    for (offset, name) in (1..).zip(FIRST_CHANGES) {
+        if at(name) != at("InstallInitialize") + offset {
+            out.push(format!(
+                "{name} ({}) is not action {offset} after InstallInitialize ({})",
+                at(name),
+                at("InstallInitialize")
+            ));
+        }
+    }
+    for (name, allowed) in [
+        ("StopServices", &["", "VersionNT"] as &[&str]),
+        ("InstallExecute", &["NOT Installed"]),
+        ("RemoveExistingProducts", &[""]),
+    ] {
+        if let Some(row) = p.find(ies, "Action", name) {
+            let got = p.cell(ies, row, "Condition");
+            if !allowed.contains(&got.as_str()) {
+                out.push(format!("{name} runs on {got:?}, not on {allowed:?}"));
+            }
+        }
+    }
+    if p.find(ies, "Action", "InstallExecuteAgain").is_some() {
+        out.push(format!("InstallExecuteAgain is in {ies}"));
     }
     out
 }
@@ -963,13 +1006,21 @@ pub fn services(p: &Package) -> Vec<String> {
         &set_of(p, t, "ServiceInstall"),
         &names(&["PerfyService", "PerfyBrokerService"]),
     );
+    // The custom actions check and write the same constants (`plan::Expected`, 732).
+    let (collector, broker) = (plan::Expected::collector(), plan::Expected::broker());
     for (id, name, start, account, component) in [
-        ("PerfyService", "Perfy", 2, r"NT SERVICE\Perfy", "Collector"),
+        (
+            "PerfyService",
+            collector.name,
+            2,
+            collector.account,
+            "Collector",
+        ),
         (
             "PerfyBrokerService",
-            "PerfyBroker",
+            broker.name,
             2,
-            "LocalSystem",
+            broker.account,
             "Broker",
         ),
     ] {
@@ -1040,14 +1091,16 @@ pub fn services(p: &Package) -> Vec<String> {
         ));
     }
     let mut want = BTreeSet::new();
-    for (service, component) in [("Perfy", "Collector"), ("PerfyBroker", "Broker")] {
+    let (sid_type, preshutdown) = (plan::SID_TYPE.to_string(), plan::PRESHUTDOWN_MS.to_string());
+    let privileges = plan::REQUIRED_PRIVILEGES.join("[~]");
+    for (service, component) in [(collector.name, "Collector"), (broker.name, "Broker")] {
         // Event 5 = install and reinstall. 4: failure-actions flag; 5: SID type unrestricted; 6: required
         // privileges; 7: preshutdown timeout in ms.
         for (kind, arg) in [
             (4, "1"),
-            (5, "1"),
-            (6, plan::REQUIRED_PRIVILEGES[0]),
-            (7, "10000"),
+            (5, sid_type.as_str()),
+            (6, privileges.as_str()),
+            (7, preshutdown.as_str()),
         ] {
             want.insert(format!("{service} 5 {kind} {arg} {component}"));
         }
@@ -3396,7 +3449,7 @@ mod tests {
                     s("[%TEMP]"),
                 );
             }),
-            ("RemoveExistingProducts", |p| {
+            ("RemoveExistingProducts (6650) is not action 4", |p| {
                 set_cell(
                     p,
                     "InstallExecuteSequence",
@@ -3404,6 +3457,60 @@ mod tests {
                     "RemoveExistingProducts",
                     "Sequence",
                     Field::Int(6650),
+                );
+            }),
+            // Regression (732): the place of StopServices up to 0.3.485, where the older product's removal stops the
+            // services itself, and its rollback starts them without their settings.
+            ("StopServices (1900) is not action 1", |p| {
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "StopServices",
+                    "Sequence",
+                    Field::Int(1900),
+                );
+            }),
+            ("StopServices runs on \"NOT UPGRADINGPRODUCTCODE\"", |p| {
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "StopServices",
+                    "Condition",
+                    s("NOT UPGRADINGPRODUCTCODE"),
+                );
+            }),
+            // 732: run before StopServices, the rollback action would come after the engine has started the services.
+            ("PerfyServicesRollback (1499) is not action 2", |p| {
+                set_cell(
+                    p,
+                    "InstallExecuteSequence",
+                    "Action",
+                    "PerfyServicesRollback",
+                    "Sequence",
+                    Field::Int(1499),
+                );
+            }),
+            // 732: skipped in a first install, RemoveExistingProducts ended it with error 2613 (Windows Sandbox).
+            (
+                "InstallExecute runs on \"NOT Installed AND WIX_UPGRADE_DETECTED\"",
+                |p| {
+                    set_cell(
+                        p,
+                        "InstallExecuteSequence",
+                        "Action",
+                        "InstallExecute",
+                        "Condition",
+                        s(UPGRADE),
+                    );
+                },
+            ),
+            ("InstallExecuteAgain is in", |p| {
+                push_row(
+                    p,
+                    "InstallExecuteSequence",
+                    vec![s("InstallExecuteAgain"), Field::Null, Field::Int(6500)],
                 );
             }),
             (
@@ -4764,6 +4871,9 @@ mod tests {
                             r#"Installed AND NOT REMOVE~="ALL" AND (NOT PERFY_RECONFIGURE="1" OR REINSTALL) AND "#
                         ))
                     || c.starts_with(r#"REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE"#)
+                    || c == format!(
+                        r#"REMOVE~="ALL" OR ({UPGRADE}) OR ((&Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE="1" AND NOT REINSTALL AND NOT REMOVE~="ALL")"#
+                    )
                     || c.contains(
                         r#"AND (NOT Installed OR (PERFY_RECONFIGURE="1" AND NOT REINSTALL"#
                     ),
@@ -4778,6 +4888,91 @@ mod tests {
                 !rest.contains("UserSID") && !rest.contains("LogonUser"),
                 "{}",
                 a.name
+            );
+        }
+    }
+
+    /// 732: the services' rollback is scheduled in every run that deletes a service and in no other, whatever the
+    /// client passes.
+    #[test]
+    fn the_services_rollback_runs_where_a_service_is_deleted() {
+        let rollback = condition_of("PerfyServicesRollback");
+        assert!(
+            rollback.len() <= 255,
+            "ICE03: {} characters",
+            rollback.len()
+        );
+        // The properties, and the broker's action and installed states.
+        let run = |condition: &str, properties: &[&str], action: i32, installed: i32| {
+            let mut s = cond::State::default();
+            for name in properties {
+                let (name, value) = name.split_once('=').unwrap_or((name, "1"));
+                s.set(name, value);
+            }
+            s.action.insert("Broker".into(), action);
+            s.installed.insert("Broker".into(), installed);
+            cond::eval(condition, &s).unwrap()
+        };
+        // What runs, its properties, the broker's two states, and whether the action runs.
+        type Case = (&'static str, &'static [&'static str], i32, i32, bool);
+        let cases: [Case; 10] = [
+            ("a first install", &[], 3, -1, false),
+            ("an upgrade", &["WIX_UPGRADE_DETECTED"], 3, -1, true),
+            ("a removal", &["Installed", "REMOVE=ALL"], 2, 3, true),
+            (
+                "the old product's removal in an upgrade",
+                &["Installed", "REMOVE=ALL", "UPGRADINGPRODUCTCODE"],
+                2,
+                3,
+                true,
+            ),
+            (
+                "the removal of the broker",
+                &["Installed", "REMOVE=Broker", "PERFY_RECONFIGURE=1"],
+                2,
+                3,
+                true,
+            ),
+            (
+                "the addition of the broker",
+                &["Installed", "ADDLOCAL=Broker", "PERFY_RECONFIGURE=1"],
+                3,
+                2,
+                false,
+            ),
+            (
+                "the removal of Frame timing",
+                &["Installed", "REMOVE=FrameTiming", "PERFY_RECONFIGURE=1"],
+                -1,
+                3,
+                false,
+            ),
+            ("a repair", &["Installed", "REINSTALL=ALL"], 5, 3, false),
+            (
+                "a repair with every secure property",
+                &[
+                    "Installed",
+                    "REINSTALL=ALL",
+                    "PERFY_RECONFIGURE=1",
+                    "WIX_UPGRADE_DETECTED",
+                ],
+                5,
+                3,
+                false,
+            ),
+            (
+                "a maintenance run that changes nothing",
+                &["Installed", "WIX_UPGRADE_DETECTED"],
+                -1,
+                3,
+                false,
+            ),
+        ];
+        for (what, properties, action, installed, gives_back) in cases {
+            assert_eq!(
+                run(&rollback, properties, action, installed),
+                gives_back,
+                "{what}"
             );
         }
     }

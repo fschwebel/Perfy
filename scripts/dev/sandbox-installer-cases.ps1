@@ -22,7 +22,8 @@ function Get-InstallerCase {
     return @(
         @('T2-installs-that-fail-closed', 'admin and user', 'a clean PC: an install without READER_SID, one without the service (ADDLOCAL=FrameTiming), and a standard account''s install with and without READER_SID and per user; each refused, nothing changed', $false, $false),
         @('T3-failed-install', 'admin', 'a clean PC: the package that fails on purpose; 1603 and nothing left', $false, $true),
-        @('T3-failed-upgrade', 'admin', 'the older package installed and recording: an upgrade that fails on purpose leaves it as it was, then the upgrade to the package succeeds and keeps the recorded data', $true, $true),
+        @('T3-failed-upgrade', 'admin', 'the older package installed with both services and recording: an upgrade that fails on purpose leaves it as it was and running (732), then the upgrade to the package succeeds and keeps the recorded data', $true, $true),
+        @('T3-failed-removal', 'admin', 'the package installed with both services: a removal that fails at its end, then a removal of the hardware sensors service alone that fails, leave it as it was and running (732)', $false, $false),
         @('T5-older-package', 'admin', 'the package installed: the older package is refused and nothing changes; then each version''s program reads the other version''s service', $true, $false),
         @('T6-T9-standard-user', 'user', 'the cases of scripts\dev\msi-standard-user.ps1 as the standard account, with the install source present and then deleted; then the administrator''s removals of the service alone', $false, $false),
         @('T15-processes-and-windows', 'admin and user', 'the processes (Microsoft-Windows-Kernel-Process trace) and windows seen during an install, a standard user''s repair, an uninstall and an upgrade', $true, $false),
@@ -108,6 +109,19 @@ function Test-InjectedFailure([string]$Log) {
     return ([System.IO.File]::ReadAllText($Log) -cmatch 'CustomAction PerfyTestInjectedFailure returned actual error code') -and ((Get-RefusalAction $Log) -ceq 'InstallFinalize')
 }
 
+function Get-RollbackSecond([string]$Log) {
+    # The seconds a rollback took: from the end of the InstallFinalize that failed to the end of the whole run; -1 when
+    # the log shows none. The last pair counts: the removal nested in an upgrade writes into the same log.
+    if (-not (Test-Path -LiteralPath $Log -PathType Leaf)) { return -1 }
+    $text = [System.IO.File]::ReadAllText($Log)
+    $failed = @([regex]::Matches($text, '(?m)^Action ended ([0-9]+):([0-9]+):([0-9]+): InstallFinalize\. Return value 3'))
+    $ended = @([regex]::Matches($text, '(?m)^Action ended ([0-9]+):([0-9]+):([0-9]+): INSTALL\. Return value 3'))
+    if (($failed.Count -eq 0) -or ($ended.Count -eq 0)) { return -1 }
+    $at = @(foreach ($m in $failed[-1], $ended[-1]) { ([int]$m.Groups[1].Value * 60 + [int]$m.Groups[2].Value) * 60 + [int]$m.Groups[3].Value })
+    # A run over midnight.
+    return ($at[1] - $at[0] + 86400) % 86400
+}
+
 function Get-TreeState([string]$Folder, [bool]$Hash, [string]$NamesOnly = '') {
     # Each entry under a folder (itself included) -> its permissions, and for a file its SHA-256 when -Hash. The entries
     # whose relative path matches -NamesOnly (files the service replaces while it runs) are left out.
@@ -175,11 +189,11 @@ function Get-InstalledCode {
     return [string]$codes[0]
 }
 
-function Wait-ServiceState([string]$Status, [int]$Seconds = 60) {
-    # Waits for the Perfy service to reach a state; returns the state it is in.
+function Wait-ServiceState([string]$Status, [int]$Seconds = 60, [string]$Service = 'Perfy') {
+    # Waits for a service (Perfy by default) to reach a state; returns the state it is in.
     $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
     while ($true) {
-        $s = Get-Service -Name 'Perfy' -ErrorAction SilentlyContinue
+        $s = Get-Service -Name $Service -ErrorAction SilentlyContinue
         $now = if ($null -eq $s) { 'absent' } else { [string]$s.Status }
         if (($now -ceq $Status) -or ([DateTime]::UtcNow -ge $deadline)) { return $now }
         Start-Sleep -Milliseconds 500
@@ -347,9 +361,62 @@ function Invoke-CaseT3Clean([string]$Name, [System.Collections.IList]$Checks) {
     Add-CaseCheck -Checks $Checks -Name 'nothing is left' -Expected 'the state before the install' -Observed ($change -join '; ') -Ok ($change.Count -eq 0)
 }
 
+$script:bothRunning = 'Perfy Running, PerfyBroker Running'
+
+function Get-BothServiceState {
+    # The state of both services once they run, or after a minute each.
+    return 'Perfy ' + (Wait-ServiceState 'Running') + ', PerfyBroker ' + (Wait-ServiceState -Status 'Running' -Service 'PerfyBroker')
+}
+
+function Add-RollbackCheck([System.Collections.IList]$Checks, [string]$Log) {
+    # 732: a rollback that waits for a service that refuses to start takes about 4 minutes.
+    $seconds = Get-RollbackSecond $Log
+    Add-CaseCheck -Checks $Checks -Name 'the rollback does not wait for a service that cannot start' -Expected 'less than 60 s' -Observed ([string]$seconds + ' s') -Ok (($seconds -ge 0) -and ($seconds -lt 60))
+}
+
+function Invoke-CaseT3Removal([string]$Name, [System.Collections.IList]$Checks) {
+    # Two removals that fail after the services were deleted, and what Windows Installer's rollback leaves (732).
+    $exit = Invoke-PackageInstall -File $Package -Log ($Name + '-install.log') -More ('READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming,Broker')
+    $both = Get-BothServiceState
+    Add-CaseCheck -Checks $Checks -Name 'the package installs' -Expected 'exit code 0, both services Running' -Observed ('exit code ' + $exit + ', ' + $both) -Ok (($exit -eq 0) -and ($both -ceq $script:bothRunning))
+    $code = Get-InstalledCode
+    Start-Sleep -Seconds 15
+    # The whole product: an open file keeps PerfyPurge, the last action, from moving the data aside.
+    $before = Get-InstallerState
+    $held = [System.IO.File]::Open((Join-Path $script:dataFolder 'config.toml'), [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try { $exit = Invoke-Msiexec ('/x ' + $code + ' PERFY_PURGE=1') (Join-Path $Results ($Name + '-removal.log')) } finally { $held.Dispose() }
+    Add-FailedRemovalCheck -Checks $Checks -What 'the removal' -Reason 'PerfyPurge: failed:' -Log (Join-Path $Results ($Name + '-removal.log')) -Exit $exit -Before $before
+    # The hardware sensors service alone: PerfyBrokerOff, which runs after DeleteServices, refuses a stored folder that
+    # is no text.
+    $null = New-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Perfy' -Name 'RmsdkDir' -PropertyType DWord -Value 1 -Force
+    $before = Get-InstallerState
+    $exit = Invoke-Msiexec ('/i ' + $code + ' REMOVE=Broker PERFY_RECONFIGURE=1') (Join-Path $Results ($Name + '-broker-removal.log'))
+    Add-FailedRemovalCheck -Checks $Checks -What 'the removal of the hardware sensors service' -Reason 'PerfyBrokerOff: failed:' -Log (Join-Path $Results ($Name + '-broker-removal.log')) -Exit $exit -Before $before
+    Remove-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Perfy' -Name 'RmsdkDir'
+    $exit = Invoke-Msiexec ('/i ' + $code + ' REMOVE=Broker PERFY_RECONFIGURE=1') (Join-Path $Results ($Name + '-broker-removal-2.log'))
+    $left = @(Get-Service -Name 'PerfyBroker' -ErrorAction SilentlyContinue).Count
+    Add-CaseCheck -Checks $Checks -Name 'the hardware sensors service can then be removed' -Expected 'exit code 0, no PerfyBroker, Perfy Running' -Observed ('exit code ' + $exit + ', ' + $left + ' PerfyBroker, Perfy ' + (Wait-ServiceState 'Running')) -Ok (($exit -eq 0) -and ($left -eq 0) -and ((Wait-ServiceState 'Running') -ceq 'Running'))
+    $exit = Invoke-Msiexec ('/x ' + $code + ' PERFY_PURGE=1') (Join-Path $Results ($Name + '-removal-2.log'))
+    $left = @(Get-Service -Name 'Perfy*' -ErrorAction SilentlyContinue).Count
+    Add-CaseCheck -Checks $Checks -Name 'Perfy can then be removed' -Expected 'exit code 0, no service, no data folder' -Observed ('exit code ' + $exit + ', ' + $left + ' services, data folder ' + $(if (Test-Path -LiteralPath $script:dataFolder) { 'kept' } else { 'gone' })) -Ok (($exit -eq 0) -and ($left -eq 0) -and -not (Test-Path -LiteralPath $script:dataFolder))
+}
+
+function Add-FailedRemovalCheck([System.Collections.IList]$Checks, [string]$What, [string]$Reason, [string]$Log, [int]$Exit, $Before) {
+    $text = [System.IO.File]::ReadAllText($Log)
+    Add-CaseCheck -Checks $Checks -Name ($What + ' fails') -Expected ('exit code 1603, "' + $Reason + '"') -Observed ('exit code ' + $Exit + ', ' + $(if ($text.Contains($Reason)) { 'that text' } else { 'another reason' })) -Ok (($Exit -eq 1603) -and $text.Contains($Reason))
+    Add-RollbackCheck $Checks $Log
+    $both = Get-BothServiceState
+    Start-Sleep -Seconds 15
+    $change = @(Compare-InstallerState $Before (Get-InstallerState))
+    Add-CaseCheck -Checks $Checks -Name ('after it, Perfy is as it was') -Expected 'both services Running, no difference' -Observed ($both + $(if ($change.Count -gt 0) { '; ' + ($change -join '; ') } else { '' })) -Ok (($both -ceq $script:bothRunning) -and ($change.Count -eq 0))
+    $new = Wait-NewSample ([DateTime]::UtcNow)
+    Add-CaseCheck -Checks $Checks -Name ('after it, the service records') -Expected 'new rows' -Observed ([string]$new.rows + ' new rows') -Ok ($new.rows -gt 0)
+}
+
 function Invoke-CaseT3Upgrade([string]$Name, [System.Collections.IList]$Checks) {
-    $exit = Invoke-PackageInstall -File $UpgradeFrom -Log ($Name + '-older-install.log') -More ('READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming')
-    Add-CaseCheck -Checks $Checks -Name 'the older package installs' -Expected 'exit code 0, service Running' -Observed ('exit code ' + $exit + ', service ' + (Wait-ServiceState 'Running')) -Ok ($exit -eq 0)
+    $exit = Invoke-PackageInstall -File $UpgradeFrom -Log ($Name + '-older-install.log') -More ('READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming,Broker')
+    $both = Get-BothServiceState
+    Add-CaseCheck -Checks $Checks -Name 'the older package installs' -Expected 'exit code 0, both services Running' -Observed ('exit code ' + $exit + ', ' + $both) -Ok (($exit -eq 0) -and ($both -ceq $script:bothRunning))
     $minute = Wait-RecordedMinute
     $from = $minute.from; $to = $minute.to; $data = $minute.data
     Add-CaseCheck -Checks $Checks -Name 'the older service records' -Expected 'exit code 0 and rows' -Observed ('exit code ' + $data.exitCode + ', ' + $data.rows + ' rows') -Ok (($data.exitCode -ceq '0') -and ($data.rows -gt 30))
@@ -363,6 +430,7 @@ function Invoke-CaseT3Upgrade([string]$Name, [System.Collections.IList]$Checks) 
     $by = Test-InjectedFailure $log
     $removed = [System.IO.File]::ReadAllText($log) -cmatch 'Action ended [0-9:.]+: RemoveExistingProducts\. Return value 1'
     Add-CaseCheck -Checks $Checks -Name 'the upgrade fails late' -Expected 'exit code 1603, ended by PerfyTestInjectedFailure after the older product was removed' -Observed ('exit code ' + $exit + ', ended by ' + $(if ($by) { 'it' } else { Get-RefusalAction $log }) + ', older product ' + $(if ($removed) { 'removed first' } else { 'not removed' }) + ', ' + $took + ' s in all') -Ok (($exit -eq 1603) -and $by -and $removed)
+    Add-RollbackCheck $Checks $log
     $running = Wait-ServiceState 'Running'
     Start-Sleep -Seconds 15
     $after = Get-InstallerState
@@ -371,7 +439,7 @@ function Invoke-CaseT3Upgrade([string]$Name, [System.Collections.IList]$Checks) 
     $new = Wait-NewSample ([DateTime]::UtcNow)
     $events = @(Get-FailureEvent $since | Where-Object { $_ -cmatch ' (Service Control Manager 70\d\d|Perfy \d+): ' } | Select-Object -First 2)
     Add-CaseCheck -Checks $Checks -Name 'the older service runs and records again' -Expected 'Running, new rows' -Observed ($running + ', ' + $new.rows + ' new rows' + $(if ($running -ceq 'Running') { '' } else { '; last events: ' + ($events -join ' || ') })) -Ok (($running -ceq 'Running') -and ($new.rows -gt 0))
-    # A repair by the administrator brings back what the rollback did not.
+    # A repair by the administrator after the rollback, as the guide says for an upgrade of an older package, is harmless.
     $exit = Invoke-Msiexec ('/f ' + (Get-InstalledCode)) (Join-Path $Results ($Name + '-repair.log'))
     $running = Wait-ServiceState 'Running'
     Start-Sleep -Seconds 15
@@ -868,6 +936,7 @@ function Invoke-InstallerCase([string]$Name) {
             'T2-installs-that-fail-closed' { Invoke-CaseT2 $Name $checks }
             'T3-failed-install' { Invoke-CaseT3Clean $Name $checks }
             'T3-failed-upgrade' { Invoke-CaseT3Upgrade $Name $checks }
+            'T3-failed-removal' { Invoke-CaseT3Removal $Name $checks }
             'T5-older-package' { Invoke-CaseT5 $Name $checks }
             'T6-T9-standard-user' { Invoke-CaseStandardUser $Name $checks }
             'T15-processes-and-windows' { Invoke-CaseT15 $Name $checks }

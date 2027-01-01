@@ -22,8 +22,9 @@
 
     <SummaryInformation Description="Perfy hardware and performance monitor" Manufacturer="Perfy" />
 
-    <!-- The previous version is removed inside this transaction, so a failed upgrade rolls back to it. -->
-    <MajorUpgrade Schedule="afterInstallInitialize"
+    <!-- The previous version is removed inside this transaction, so a failed upgrade rolls back to it. "After
+         InstallExecute" is right after InstallInitialize here: InstallExecuteSequence below (732). -->
+    <MajorUpgrade Schedule="afterInstallExecute"
                   AllowSameVersionUpgrades="yes"
                   MigrateFeatures="yes"
                   DowngradeErrorMessage="A newer version of Perfy is already installed." />
@@ -293,6 +294,8 @@
     <CustomAction Id="PerfyBrokerOffRollback" BinaryRef="PerfySetup" DllEntry="PerfyBrokerOffRollback" Execute="rollback" Impersonate="no" Return="check" />
     <CustomAction Id="PerfyUnconfigure" BinaryRef="PerfySetup" DllEntry="PerfyUnconfigure" Execute="deferred" Impersonate="no" Return="check" />
     <CustomAction Id="PerfyUnconfigureRollback" BinaryRef="PerfySetup" DllEntry="PerfyUnconfigureRollback" Execute="rollback" Impersonate="no" Return="check" />
+    <!-- 732: the rollback of every run that deletes a service; its place is in InstallExecuteSequence below. -->
+    <CustomAction Id="PerfyServicesRollback" BinaryRef="PerfySetup" DllEntry="PerfyServicesRollback" Execute="rollback" Impersonate="no" Return="check" />
     <CustomAction Id="PerfyPurge" BinaryRef="PerfySetup" DllEntry="PerfyPurge" Execute="commit" Impersonate="no" Return="check" />
     <CustomAction Id="PerfyCommit" BinaryRef="PerfySetup" DllEntry="PerfyCommit" Execute="commit" Impersonate="no" Return="check" />
 
@@ -786,6 +789,24 @@
            rollback files), and before InstallInitialize, before anything changes. -->
       <Custom Action="PerfyRefusePurgeWithoutRollback" After="InstallValidate"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE=&quot;1&quot; AND RollbackDisabled" />
+      <!--
+        732: a rollback runs the actions in reverse. Windows Installer then creates a deleted service again without its
+        required privileges, SID type, preshutdown time and failure actions, and Perfy's service refuses to start that
+        way (TM-33). PerfyServicesRollback gives them back; it must run once the services exist again and before the
+        engine starts those it had stopped, so it comes right after StopServices and before all that deletes a service:
+        DeleteServices, and in an upgrade RemoveExistingProducts.
+        In an upgrade, StopServices stops the older version's services (the names are the same) before that version is
+        removed, so its removal finds them stopped and its rollback starts neither; the engine starts them last, with
+        their settings. This protects the upgrade from a version whose own package has no PerfyServicesRollback.
+        RemoveExistingProducts may follow actions that wrote to the execution script only after InstallExecute has run
+        that script; otherwise it ends the run with error 2613, on a PC without an older version too. So InstallExecute
+        runs in every install and upgrade; in maintenance RemoveExistingProducts does nothing. The upgrade's part of
+        the first condition has NOT Installed because a client can pass WIX_UPGRADE_DETECTED.
+      -->
+      <StopServices Sequence="1501" Condition="VersionNT" />
+      <Custom Action="PerfyServicesRollback" After="StopServices"
+              Condition="REMOVE~=&quot;ALL&quot; OR (NOT Installed AND WIX_UPGRADE_DETECTED) OR ((&amp;Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE=&quot;1&quot; AND NOT REINSTALL AND NOT REMOVE~=&quot;ALL&quot;)" />
+      <InstallExecute After="PerfyServicesRollback" Condition="NOT Installed" />
       <!-- Configure, features: after MsiConfigureServices, before StartServices. -->
       <Custom Action="PerfyConfigureRollback" After="MsiConfigureServices" Condition="NOT Installed" />
       <Custom Action="PerfyConfigure" After="PerfyConfigureRollback" Condition="NOT Installed" />
@@ -811,8 +832,8 @@
       <Custom Action="PerfyBrokerOff" After="PerfyBrokerOffRollback"
               Condition="(NOT Installed AND NOT (&amp;Broker=3)) OR ((&amp;Broker=2) AND (!Broker=3) AND PERFY_RECONFIGURE=&quot;1&quot; AND NOT REINSTALL AND NOT REMOVE~=&quot;ALL&quot;)" />
       <!-- Real uninstall: memberships go before the service is deleted. -->
-      <Custom Action="PerfyUnconfigureRollback" After="StopServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="PerfyUnconfigure" After="PerfyUnconfigureRollback" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="PerfyUnconfigureRollback" Before="PerfyUnconfigure" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="PerfyUnconfigure" Before="DeleteServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <!-- Commit actions: run only when the whole transaction succeeded. -->
       <Custom Action="PerfyPurge" Before="PerfyCommit" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND PERFY_PURGE=&quot;1&quot;" />
       <Custom Action="PerfyCommit" Before="InstallFinalize"

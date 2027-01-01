@@ -11,8 +11,8 @@
 use super::data::{self, Data};
 use super::helpers;
 use super::plan::{
-    self, ADMINISTRATORS, Expected, GROUP_LOG, GROUP_MONITOR, JOURNAL_VALUE, READER_VALUE, SERVICE,
-    SERVICE_SID, SETUP_SUBKEY,
+    self, ADMINISTRATORS, Expected, GROUP_LOG, GROUP_MONITOR, JOURNAL_VALUE, READER_VALUE, Record,
+    SERVICE, SERVICE_SID, SETUP_SUBKEY,
 };
 use super::system::System;
 use super::tree::{self, Names, Trust};
@@ -922,6 +922,70 @@ pub fn unconfigure_rollback(ctx: &Ctx, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+// --- services after a rollback ------------------------------------------------------------------------------
+
+/// Rollback of every run that deletes a Perfy service: a real uninstall, the old product's removal in an upgrade, the
+/// removal of the broker, and the upgrade itself (item 732). Windows Installer creates a deleted service again from its
+/// basic record ([`plan::Record::Basic`]); with the privileges that Windows gives such a service, Perfy's service
+/// refuses to start (TM-33). This action runs in the rollback once the services exist again and before the engine
+/// starts those it had stopped, and gives them the settings of the package, from constants.
+///
+/// It changes a service only when it is Perfy's and has the basic record, creates and starts none, takes nothing from
+/// `CustomActionData`, and never fails: what it cannot do is logged. The required privileges come last: they are the
+/// sign that the settings are back.
+pub fn services_rollback(ctx: &Ctx, _text: &str) -> Result<(), String> {
+    for expected in [Expected::collector(), Expected::broker()] {
+        if let Err(e) = give_settings_back(ctx, &expected) {
+            ctx.log(&format!("rollback cannot read {}: {e}", expected.name));
+        }
+    }
+    Ok(())
+}
+
+fn give_settings_back(ctx: &Ctx, expected: &Expected) -> Result<(), String> {
+    let name = expected.name;
+    let Some(got) = ctx.sys.read_back(name)? else {
+        return Ok(());
+    };
+    match plan::record_of(&got, expected) {
+        Record::Foreign(why) => {
+            ctx.log(&format!("left the service {name} as it is: {why}"));
+            return Ok(());
+        }
+        Record::Complete => {
+            ctx.log(&format!("the service {name} has its settings"));
+            return Ok(());
+        }
+        Record::Basic => {}
+    }
+    for (what, result) in [
+        ("the SID type", ctx.sys.set_sid_type(name)),
+        ("the preshutdown timeout", ctx.sys.set_preshutdown(name)),
+        ("the failure actions", ctx.sys.set_failure_actions(name)),
+        (
+            "the required privileges",
+            ctx.sys.set_required_privileges(name),
+        ),
+    ] {
+        if let Err(e) = result {
+            ctx.log(&format!("rollback cannot set {what} of {name}: {e}"));
+        }
+    }
+    let problems = match ctx.sys.read_back(name)? {
+        Some(now) => plan::settings_problems(&now, expected),
+        None => vec![format!("{name} is gone")],
+    };
+    ctx.log(&if problems.is_empty() {
+        format!("gave the service {name} its settings back")
+    } else {
+        format!(
+            "the service {name} is not as designed after the rollback: {}",
+            problems.join("; ")
+        )
+    });
+    Ok(())
+}
+
 /// Commit of a real uninstall with `PERFY_PURGE=1`: deletes a trusted data tree, then the quarantine folders next to
 /// it that pass the same checks (an earlier install's quarantine of Perfy's own tree); any other is kept and named
 /// in the log.
@@ -1046,7 +1110,7 @@ fn remove_key_keeping_marks(ctx: &Ctx) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::plan::BROKER;
-    use crate::plan::tests::designed;
+    use crate::plan::tests::{basic, designed};
     use perfy_win::account::Account;
     use perfy_win::regsetup::{REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RawValue};
     use perfy_win::svcsetup::ServiceSettings;
@@ -1071,6 +1135,8 @@ mod tests {
         running: RefCell<BTreeSet<String>>,
         restarts: RefCell<Vec<String>>,
         fail_failure_actions: bool,
+        /// Each setting written to a service, `<service>: <setting>`, in order.
+        settings_set: RefCell<Vec<String>>,
         /// After each membership change, `HKCU\<this>` value `Journal` becomes a DWORD, so the next journal
         /// read or write fails (C2-F06).
         poison_journal: RefCell<Option<String>>,
@@ -1086,6 +1152,28 @@ mod tests {
                 .borrow_mut()
                 .insert(BROKER.into(), designed(&Expected::broker()));
             f
+        }
+
+        /// Writes the designed value of one setting, as the SCM would.
+        fn set_designed(
+            &self,
+            service: &str,
+            what: &str,
+            write: impl Fn(&mut ServiceSettings, ServiceSettings),
+        ) -> Result<(), String> {
+            let expected = if service == BROKER {
+                Expected::broker()
+            } else {
+                Expected::collector()
+            };
+            let mut services = self.services.borrow_mut();
+            if let Some(entry) = services.get_mut(service) {
+                write(entry, designed(&expected));
+            }
+            self.settings_set
+                .borrow_mut()
+                .push(format!("{service}: {what}"));
+            Ok(())
         }
 
         /// Sets the membership directly, without the journal poison.
@@ -1184,7 +1272,26 @@ mod tests {
                 return Err("injected failure".into());
             }
             self.failure_actions_set.borrow_mut().push(service.into());
-            Ok(())
+            self.set_designed(service, "failure actions", |s, d| {
+                s.failure_actions = d.failure_actions;
+                s.failure_actions_on_non_crash = true;
+            })
+        }
+
+        fn set_sid_type(&self, service: &str) -> Result<(), String> {
+            self.set_designed(service, "SID type", |s, d| s.sid_type = d.sid_type)
+        }
+
+        fn set_preshutdown(&self, service: &str) -> Result<(), String> {
+            self.set_designed(service, "preshutdown", |s, d| {
+                s.preshutdown_ms = d.preshutdown_ms;
+            })
+        }
+
+        fn set_required_privileges(&self, service: &str) -> Result<(), String> {
+            self.set_designed(service, "privileges", |s, d| {
+                s.required_privileges = d.required_privileges;
+            })
         }
 
         fn read_back(&self, service: &str) -> Result<Option<ServiceSettings>, String> {
@@ -1820,6 +1927,15 @@ mod tests {
                 unreachable!()
             }
             fn set_failure_actions(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn set_sid_type(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn set_preshutdown(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+            fn set_required_privileges(&self, _: &str) -> Result<(), String> {
                 unreachable!()
             }
             fn read_back(&self, _: &str) -> Result<Option<ServiceSettings>, String> {
@@ -2619,6 +2735,85 @@ mod tests {
         assert_eq!(std::fs::read(outside.join("victim.txt")).unwrap(), b"v");
         commit(&c, "v=1;remove=1").unwrap();
         assert!(regsetup::open_key(c.hive, &c.perfy_key).unwrap().is_none());
+    }
+
+    /// The services as a rollback finds them, and the log of `services_rollback` over them.
+    fn rolled_back(label: &str, sys: &Fake) -> Vec<String> {
+        let s = Scratch::new(label);
+        let names = FixedNames(RefCell::new(0));
+        let lines = RefCell::new(Vec::<String>::new());
+        let log = |t: &str| lines.borrow_mut().push(t.to_owned());
+        services_rollback(&ctx(&s, sys, &names, &log), "").unwrap();
+        lines.into_inner()
+    }
+
+    /// Item 732: the services Windows Installer created again get every setting of the package back, the required
+    /// privileges last, and are as designed; they are not started.
+    #[test]
+    fn a_rollback_gives_both_services_their_settings_back() {
+        let sys = Fake::installed();
+        for e in [Expected::collector(), Expected::broker()] {
+            sys.services.borrow_mut().insert(e.name.into(), basic(&e));
+        }
+        let lines = rolled_back("services-both", &sys);
+        for e in [Expected::collector(), Expected::broker()] {
+            let got = sys.services.borrow().get(e.name).cloned().unwrap();
+            assert_eq!(got, designed(&e));
+            assert!(
+                lines.contains(&format!("gave the service {} its settings back", e.name)),
+                "{lines:?}"
+            );
+        }
+        let set = sys.settings_set.borrow();
+        assert_eq!(set.len(), 8, "{set:?}");
+        assert_eq!(set[3], "Perfy: privileges");
+        assert_eq!(set[7], "PerfyBroker: privileges");
+        assert!(sys.restarts.borrow().is_empty());
+    }
+
+    /// Item 732: a service that kept its settings, one that is not Perfy's and one that does not exist are not
+    /// changed, and none is created.
+    #[test]
+    fn a_rollback_changes_no_other_service() {
+        let sys = Fake::installed();
+        let mut foreign = basic(&Expected::broker());
+        foreign.binary_path = r#""C:\Tools\perfy-broker.exe" --service"#.to_owned();
+        sys.services
+            .borrow_mut()
+            .insert(BROKER.into(), foreign.clone());
+        let lines = rolled_back("services-other", &sys);
+        assert!(sys.settings_set.borrow().is_empty());
+        assert_eq!(sys.services.borrow().get(BROKER), Some(&foreign));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("left the service PerfyBroker as it is")),
+            "{lines:?}"
+        );
+        let none = Fake::default();
+        assert!(rolled_back("services-none", &none).is_empty());
+        assert!(none.services.borrow().is_empty());
+    }
+
+    /// Item 732: one setting that cannot be written is logged and keeps none of the others from being written.
+    #[test]
+    fn a_setting_that_cannot_be_written_is_logged_and_the_others_are_set() {
+        let sys = Fake {
+            fail_failure_actions: true,
+            ..Fake::default()
+        };
+        let e = Expected::collector();
+        sys.services.borrow_mut().insert(SERVICE.into(), basic(&e));
+        let lines = rolled_back("services-failing", &sys);
+        let got = sys.services.borrow().get(SERVICE).cloned().unwrap();
+        assert_eq!(got.required_privileges, designed(&e).required_privileges);
+        assert_eq!(got.sid_type, 1);
+        for part in [
+            "cannot set the failure actions of Perfy: injected failure",
+            "not as designed after the rollback: Perfy: the failure actions",
+        ] {
+            assert!(lines.iter().any(|l| l.contains(part)), "{part}: {lines:?}");
+        }
     }
 
     /// A complete tree of Perfy's descriptors, made at the root and then renamed `name` next to it, as an install's
