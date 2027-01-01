@@ -26676,7 +26676,42 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   actions, and the service refuses to start.
 - **Search**: every object that `installer/perfy.wxs` or the setup library changes after Windows Installer created it
   (services, folders, registry keys), with what its rollback gives back.
-- **Prevention**: the step that applies such a setting has its own undo, and a test makes the transaction fail after it.
-- **Regression test**: the Sandbox case `T3-failed-upgrade` (`scripts/dev/sandbox-installer-cases.ps1`), which fails until
-  item 732 is done.
-- **Instances**: 2027-01-01 (727): the services `Perfy` and, deduced, `PerfyBroker`; open (item 732).
+- **Prevention**: a rollback action gives such settings back after the object exists again and before the engine uses it
+  (`PerfyServicesRollback`), and a test makes the transaction fail after the change.
+- **Regression test**: the Sandbox cases `T3-failed-upgrade` and `T3-failed-removal`
+  (`scripts/dev/sandbox-installer-cases.ps1`); `the_services_rollback_runs_where_a_service_is_deleted`
+  (`msi_lint/rules.rs`).
+- **Instances**: 2027-01-01 (732), fixed: the services `Perfy` and `PerfyBroker`.
+
+### BC-4002 A control of the setup that no run ever pressed
+
+- **Class**: the event of a button in the setup is checked as a table row only, and the engine does something else with
+  it: the event `Remove` with `ALL` is passed on as the names of the features.
+- **Seen in**: item 716, 2027-01-01: Remove Perfy on the maintenance page failed for every user, up to 0.3.485.
+- **Search**: each ControlEvent row of `installer/perfy.wxs` without a case that presses its control.
+- **Prevention**: a Sandbox case for every button; the package lint refuses the event `Remove` with `ALL`.
+- **Regression test**: the Sandbox case `T22-maintenance-page`; the forbidden variants of `msi_lint/rules.rs`.
+- **Instances**: 2027-01-01 (733), fixed.
+
+### BC-4003 A text that names a way which does not work where the text is shown
+
+- **Class**: a message that is shown in one state only tells the reader to do something that fails in that state.
+- **Seen in**: item 735, 2027-01-01: with User Account Control off, the setup's page and one refusal sent a standard
+  account to Change components, which opens the same page without administrator rights there.
+- **Search**: the texts behind a condition (`ShowCondition`, refusals, the window's notices), each with the state in which
+  it appears.
+- **Prevention**: the named way is tried in the state that shows the text.
+- **Regression test**: perfy `the_setups_texts_for_a_standard_user_name_a_way_that_works`.
+- **Instances**: 2027-01-01 (735), fixed; open: the two texts of item 736.
+
+### BC-4004 An action moved in the setup's sequence, checked only in the run it was moved for
+
+- **Class**: a change of the order or the condition of a standard action is tested in the run that needs it (an upgrade)
+  and breaks another one (a first install).
+- **Seen in**: item 732, 2027-01-01: InstallExecute with the condition of an upgrade ended every first install with error
+  2613, found by the first Sandbox run before the change was integrated.
+- **Search**: each standard action that `installer/perfy.wxs` moves or gives a condition, with the four kinds of run.
+- **Prevention**: after a change of the sequence, a first install, an upgrade, a repair and a removal run in Windows
+  Sandbox before the change is integrated.
+- **Regression test**: the lint's condition for InstallExecute (`msi_lint/rules.rs`); the Sandbox case `T10-baseline`.
+- **Instances**: 2027-01-01 (732), fixed.
