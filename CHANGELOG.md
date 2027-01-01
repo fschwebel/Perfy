@@ -3,6 +3,30 @@
 The main changes of Perfy per release, newest first, in plain words. A release is one version of the installer
 package; the date is the day the package was built (UTC). The window shows this file under About.
 
+## 0.4.24 - 2027-01-01
+
+- If an upgrade fails, the version you had runs again within seconds, with all its settings and its recorded data.
+  Before, its service stayed stopped and recorded nothing until an administrator repaired Perfy.
+- Remove Perfy on the setup's own page works: before, it ended with an error, and only Uninstall in Windows' Settings
+  removed Perfy. Repair is greyed out where Perfy's setup would refuse it.
+- Minor security fix: somebody with an account on the PC but without administrator rights could remove parts of Perfy,
+  or add its hardware sensors service, from a command line. They could not run a program of their own or read data that
+  way. The setup now refuses it.
+- Programs running with low integrity, such as a sandboxed browser process, can no longer open Perfy's connections to
+  its service.
+- BIOS advice knows the releases up to 1 January 2027 for HP and Lenovo systems and for ASUS, MSI, Colorful, Maxsun and
+  Supermicro boards. On Dell systems Perfy no longer says that a BIOS is the newest one, because Dell's public catalog
+  dates from June 2026.
+- Advice asks for HP Support Assistant 9.55.10.0 or later, the version that fixes the security flaw HP published in
+  September 2026. On Ryzen 9000 desktop processors, the BIOS advice checks for AMD's security fix AMD-SB-7055, and says
+  how to check for the one of August 2026, which Perfy cannot see.
+- The advice on AI models keeps its figures for the graphics card's memory bandwidth, and the advice on processors its
+  list of models for current AMD desktop boards; earlier versions leave both out from 2 January 2027.
+- About has a Third-party notices button: it shows every library, font and other work that Perfy contains, with its
+  copyright and licence. The setup also installs this text as THIRD-PARTY-NOTICES.txt in C:\Program Files\Perfy.
+- The setup's texts and Know your PC say what this version does: where the Change components button is, and which
+  processor limits Perfy reads.
+
 ## 0.3.485 - 2026-12-29
 
 - Time whose stored readings are damaged is shown as "Not read" on Bottlenecks and Measurements, with the cause, instead
