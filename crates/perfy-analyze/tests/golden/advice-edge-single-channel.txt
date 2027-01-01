@@ -2,7 +2,7 @@ Advice as of 2026-10-04; inventory taken 2026-10-04T12:00:00Z
 19 items, 3 to act on. Order: alerts, advice (free fixes first, in dependency order, low confidence last), watches, passed checks and information, not applicable, insufficient evidence.
 
 D1 BIOS update: advised (Warning, free, confidence medium)
-  Update the BIOS: the BIOS is older than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+  Update the BIOS: the BIOS is older than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06), and the processor runs microcode 0xB404027, older than 0xB404035, the first revision with AMD's security fixes AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
   Evidence:
     - inventory bios.version: 1.A50
     - inventory bios.date: 2025-02-14
@@ -11,7 +11,7 @@ D1 BIOS update: advised (Warning, free, confidence medium)
     - derived BIOS age: 597 days on 2026-10-04
     - inventory board.manufacturer: Micro-Star International Co., Ltd.
     - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
-    - fact first fixed microcode for this CPU: 0x0B404032, AMD-SB-7033 (EntrySign) (ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; revision number from secondary sources)
+    - fact first fixed microcode for this CPU: 0x0B404035, AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign) (Linux kernel patch of an AMD engineer, "x86/CPU/AMD: Add additional fixed RDSEED microcode revisions", as of 2025-11-13, read on 2027-01-01; AMD-SB-7073 and its AGESA versions are from search-engine excerpts of the bulletin, because amd.com did not answer)
   Actions:
     1. Confirm the newest BIOS for this board on MSI's support page (Perfy has no network access; the facts file can be outdated).
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.

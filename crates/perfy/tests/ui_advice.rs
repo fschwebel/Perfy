@@ -250,8 +250,8 @@ fn a_row_expands_in_place_and_several_can_be_open_in_both_themes() {
         assert_eq!(
             value_of(&h, "D1 finding"),
             "Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the \
-             facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404032, \
-             the first revision with AMD's security fix AMD-SB-7033 (EntrySign)."
+             facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404035, \
+             the first revision with AMD's security fixes AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign)."
         );
         assert_eq!(value_of(&h, "D1 cost"), "Setup \u{b7} Free");
         assert_eq!(

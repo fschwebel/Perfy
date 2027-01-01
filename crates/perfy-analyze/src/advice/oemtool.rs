@@ -640,10 +640,11 @@ fn fact_confidence(caveats: bool) -> ConfidenceClass {
     }
 }
 
-/// The minimum versions of advisor.md §3 D10, from the vendors' security advisories, read 2026-10-06. Lenovo has
-/// none: its advisory pages refuse automated reads, and the Vantage Service version is not the Vantage version
-/// that the advisories list.
-pub fn builtin_minimums(as_of: Date) -> Vec<Fact<ToolMinimum>> {
+/// The minimum versions of advisor.md §3 D10, each from the newest security advisory of its vendor for the tool
+/// (BC-3997), with the day it was read. Lenovo has none: its advisory pages refuse automated reads, and the Vantage
+/// Service version is not the Vantage version that the advisories list.
+pub fn builtin_minimums() -> Vec<Fact<ToolMinimum>> {
+    let day = |y, m, d| Date::new(y, m, d).unwrap_or_else(|| Date::from_days(0));
     vec![
         Fact::new(
             ToolMinimum {
@@ -651,7 +652,7 @@ pub fn builtin_minimums(as_of: Date) -> Vec<Fact<ToolMinimum>> {
                 version: vec![5, 7, 1],
                 advisory: "DSA-2026-309".to_owned(),
             },
-            as_of,
+            day(2026, 10, 6),
             "Dell security advisory DSA-2026-309 (dell.com KB 000501378, published 2026-08-18): Dell Command | \
              Update versions prior to 5.7.1 affected, 11 CVEs",
             None,
@@ -659,15 +660,15 @@ pub fn builtin_minimums(as_of: Date) -> Vec<Fact<ToolMinimum>> {
         Fact::new(
             ToolMinimum {
                 tool: Tool::HpSupportAssistant,
-                version: vec![9, 11],
-                advisory: "HPSBHF03809 (CVE-2022-38395)".to_owned(),
+                version: vec![9, 55, 10, 0],
+                advisory: "HPSBGN04141 (CVE-2026-19915)".to_owned(),
             },
-            as_of,
-            "HP security bulletin HPSBHF03809 rev. 2 (released 2022-09-06): HP Support Assistant versions earlier \
-             than 9.11 affected; HPSBGN03762 (2022-01-21) gives the same bound",
+            day(2027, 1, 1),
+            "HP's CVE record CVE-2026-19915 (cveawg.mitre.org, published 2026-09-22, updated 2026-09-29), which names \
+             HP security bulletin HPSBGN04141: HP Support Assistant versions prior to 9.55.10.0 affected",
             Some(
-                "read from search-engine excerpts of the support.hp.com bulletins, which did not load; the \
-                 HPSF.exe file version is taken as the HP Support Assistant version",
+                "the bulletin itself did not load (support.hp.com); the HPSF.exe file version is taken as the HP \
+                 Support Assistant version",
             ),
         ),
     ]

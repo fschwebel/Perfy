@@ -443,7 +443,7 @@ fn an_intel_row_names_its_limits_and_the_highest_of_them() {
 fn the_intel_microcode_fix_is_a_lower_bound_marked_unverified() {
     let f = MicrocodeGroup::RaptorLakeVmin.fix();
     assert_eq!(f.value.revision, 0x12F);
-    assert_eq!(f.as_of.to_string(), "2026-10-15");
+    assert_eq!(f.as_of.to_string(), "2027-01-01");
     assert!(
         f.caveat
             .as_deref()

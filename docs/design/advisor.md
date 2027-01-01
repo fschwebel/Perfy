@@ -78,9 +78,9 @@ the reference desktop's state (dummy values, as of 2026-10-03); at runtime each 
 
 ### D1 BIOS update
 
-- Evidence: BIOS 1.A50 is dated 2025-02-14. The running microcode 0x0B404027 is below 0x0B404032, the Granite Ridge
-  microcode reportedly shipped in ComboAM5PI 1.2.0.3c with the EntrySign fix (AMD-SB-7033) *(microcode number from
-  secondary sources)*. Exploitation needs local admin. The board facts (§6.4) list 1.A80 (ROM built 2026-01-08) as the
+- Evidence: BIOS 1.A50 is dated 2025-02-14. The running microcode 0x0B404027 is below 0x0B404035, the first Granite
+  Ridge revision with the fixes of AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign, whose exploitation needs local
+  admin). The board facts (§6.4) list 1.A80 (ROM built 2026-01-08) as the
   newest non-beta BIOS of the MPG X870E CARBON WIFI on MSI's download server as of 2026-10-06; the advice still tells
   the user to confirm on MSI's support page.
 - First step, where to confirm (item 441): on a retail board, "Confirm the newest BIOS for this board on ASUS's support
@@ -91,6 +91,11 @@ the reference desktop's state (dummy values, as of 2026-10-03); at runtime each 
   a newer BIOS". A Dell, HP or Lenovo system keeps its vendor's tools and support page (item 425).
 - Facts as lower bounds (DEC-113): a BIOS fact of any age still proves an older installed BIOS outdated; it confirms
   "current" only while at most 120 days old (§6.4). The same applies to the fixed-microcode fact.
+- AMD microcode (724): the fact is a lower bound only, because a later fix is known without its revision. A microcode
+  at or above 0x0B404035 therefore gets a note, never "current": it "includes AMD's security fixes AMD-SB-7055
+  (RDSEED) and AMD-SB-7033 (EntrySign)", AMD has since published AMD-SB-7073 (August 2026), Perfy does not know which
+  revision contains it, and a BIOS contains it when its release notes name AMD AGESA ComboAM5PI 1.2.0.3l, 1.3.0.1d or
+  a later version. A BIOS that is the newest known release stays ok with that note.
 - Order: update the BIOS before enabling EXPO (D2) and Re-Size BAR (D3), because flashing loads BIOS defaults.
 - Safety, BitLocker (when it protects a drive): before flashing, keep the recovery key (Microsoft account) and suspend
   BitLocker for one reboot (`Suspend-BitLocker -MountPoint C: -RebootCount 1` in an administrator PowerShell; the
@@ -123,13 +128,15 @@ the reference desktop's state (dummy values, as of 2026-10-03); at runtime each 
   dated 2026-08-01, the newest release for this board in the facts file (recorded on 2026-09-20, 14 days ago)"), as
   do the current and the stale verdicts; a fact not older than the day of the advice gets no age (382, BC-3081: it
   read "-2 days old"). An AMD microcode below its fix names both revisions and the fix ("the processor runs
-  microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign)").
+  microcode 0xB404027, older than 0xB404035, the first revision with AMD's security fixes AMD-SB-7055 (RDSEED) and
+  AMD-SB-7033 (EntrySign)").
 - Newest BIOS, old microcode (382): when the installed BIOS is not older than the newest release of the facts file
   (or newer than it) and the running microcode is below the fix, the item stays advised (Warning) and the summary
   says so: "The installed BIOS is not older than <release>, ..., but the processor runs microcode ...: update the
   BIOS once a newer release is published." The steps are unchanged; the first one confirms the newest release at the
   vendor. With a microcode that includes the fix and no BIOS fact, the insufficient-evidence summary says that the
-  microcode includes the fix and that the BIOS cannot be compared with a known release. The certainty reason names
+  microcode includes the fix and that the BIOS cannot be compared with a known release, and when a later fix may be
+  missing, that Perfy cannot say whether it has every later fix (724). The certainty reason names
   what was compared: both, the BIOS alone ("no microcode fact covers this processor" or "the microcode was not
   read"), or the microcode alone.
 - After the reboot Perfy checks: BIOS and microcode changed; VBS and HVCI still running; the Resizable BAR state;
@@ -154,16 +161,17 @@ the reference desktop's state (dummy values, as of 2026-10-03); at runtime each 
   D3's step does.
 - Intel (CS-C2, decision CS-D6 option a, [cpu-support.md](cpu-support.md) §7.2): a processor whose CPU facts row
   (§6.4) is in the 13th and 14th generation desktop group (i5-13600K to i9-14900K), with `cpu.model` 0xB7 or 0xBF
-  when written, is compared with Intel's 2024 fix of the voltage increase, revision 0x12F, a lower bound like the AMD
-  fix. Below it: "Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the revision Intel released
-  for 13th and 14th generation desktop processors to stop a voltage increase that can make them unstable over time."
-  The revision and the list of models are *unverified* (offline knowledge) until a facts review: the evidence says
-  so and the confidence is medium (since 250 the severity is a Warning as for AMD's fix; it was Info until a facts
-  review, `cpus::INTEL_FACTS_CONFIRMED`, which D14 still reads). A model of the table on another CPUID
-  model, a 12th generation or Core Ultra part, and an Intel part outside the table get a note instead. On an Intel
-  processor (`cpu.vendor` `GenuineIntel`, else the name) the flash steps say "firmware TPM (Intel PTT)", "XMP" and
-  "Intel VT-x" instead of "firmware TPM (AMD fTPM)", "EXPO" and "SVM Mode", and Re-Size BAR points to "Resizable
-  BAR"; AMD texts are unchanged.
+  when written, is compared with Intel's 2024 fix of the voltage increase, in its latest revision, 0x12F of May 2025, a
+  lower bound like the AMD fix. Below it: "Update the BIOS: the processor runs microcode 0x12B, older than 0x12F, the
+  revision Intel released for 13th and 14th generation desktop processors to stop a voltage increase that can make
+  them unstable over time." Intel's announcement of 0x12F was read again on 2027-01-01 and names nothing later. The
+  list of models is *unverified* (offline knowledge) until a facts review: the evidence says so and the confidence is
+  medium (since 250 the severity is a Warning as for AMD's fix; it was Info until a facts review,
+  `cpus::INTEL_FACTS_CONFIRMED`, which D14 still reads). A model of the table on another CPUID model, a 12th
+  generation or Core Ultra part, and an Intel part outside the table get a note instead. On an Intel processor
+  (`cpu.vendor` `GenuineIntel`, else the name) the flash steps say "firmware TPM (Intel PTT)", "XMP" and "Intel VT-x"
+  instead of "firmware TPM (AMD fTPM)", "EXPO" and "SVM Mode", and Re-Size BAR points to "Resizable BAR"; AMD texts
+  are unchanged.
 - Family titles and names (CS-C6, next step 60): an item may carry a title for the processor's family
   (`Item::family_title`; the window, the wire and the report use `Item::title`). On Intel: D2 "Memory profile (XMP)",
   a kit with both profiles enabled as XMP, no UCLK step and no SoC-voltage note (both AMD); D3 "Resizable BAR" with
@@ -771,7 +779,7 @@ the reference desktop's state (dummy values, as of 2026-10-03); at runtime each 
   | Tool | Minimum | Advisory | Provenance |
   |---|---|---|---|
   | Dell Command \| Update | 5.7.1 | DSA-2026-309 (11 CVEs) | dell.com KB 000501378, published 2026-08-18: "Versions prior to 5.7.1" affected (DSA-2026-190 before it: 5.7.0) |
-  | HP Support Assistant | 9.11 | HPSBHF03809 rev. 2 (CVE-2022-38395) | released 2022-09-06: "versions earlier than 9.11"; HPSBGN03762 (2022-01-21) gives the same bound. *Caveat: read from search-engine excerpts of the support.hp.com bulletins, which did not load; the HPSF.exe file version is taken as the product version* (confidence Medium) |
+  | HP Support Assistant | 9.55.10.0 | HPSBGN04141 (CVE-2026-19915) | HP's CVE record, published 2026-09-22, updated 2026-09-29, read 2027-01-01: "versions prior to 9.55.10.0" (HPSBGN04131 of 2026-09-03 before it: 9.53.2.0; until 724 the minimum was 9.11, of 2022). *Caveat: the bulletin itself did not load from support.hp.com; the HPSF.exe file version is taken as the product version* (confidence Medium) |
   | HP Image Assistant | none | - | HP's HPIA page notes "Fixes a potential security vulnerability" in 5.3.3 (2025-11-17) without a bulletin ID; HPIA is not detected anyway |
   | Lenovo System Update, Lenovo Vantage | none | - | Lenovo's advisory pages (support.lenovo.com) refuse automated reads (HTTP 403) and download.lenovo.com disallows robots, so no fixed version was read from an official page; the Vantage Service version is not the Vantage app or add-in version the advisories list |
 
@@ -2315,6 +2323,13 @@ Every fact with an end is in one list, `perfy_analyze::advice::fact_dates`, buil
 end dates of the AMD and NVIDIA library windows: `cargo xtask facts --dates` prints it, and `cargo xtask msi` names
 each fact that ends within 60 days of the build and refuses a package with one that has ended (item 724).
 
+A lower bound only (`Fact::is_lower_bound_only`, item 724): when a reading cannot show that nothing newer exists (a
+catalog that states an old date of its own, a source that is not the vendor's), the fact is as of the source's own date
+and the day it was read is kept beside it (`Fact::read_on`). If the source was already more than 120 days old on that
+day, the fact never confirms "current" and has no end to watch for: both commands name it, with its two days, and the
+package is not refused. Today these are the AMD microcode fix (a source of 2025-11-13) and Dell's catalog (of
+2026-06-12), both read on 2027-01-01. A newer source makes each an ordinary fact again.
+
 **OEM systems (DEC-113).** A Dell, HP or Lenovo PC carries the vendor's own board, whose SMBIOS type 2 product is not a
 retail board name, so its BIOS fact is matched by system manufacturer plus the key of the vendor's update catalog
 (`perfy_analyze::advice::oem`). A recognised OEM system never falls back to the board facts.
@@ -2330,11 +2345,12 @@ retail board name, so its BIOS fact is matched by system manufacturer plus the k
   ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)); a few models just outside the scope pass, a few
   Lenovo desktops inside it are left out. Lenovo consumer lines (IdeaPad, Yoga, Legion, LOQ) are not in the catalog.
 - Data: `crates/perfy-analyze/data/oem.tsv` (vendor, key, model, BIOS version, BIOS date, source domain; one
-  `# as_of` line per vendor), at most 256 KB (178 KB today), built by `cargo xtask facts` with every row validated
-  (key form per vendor, ISO dates, ASCII-printable text within length caps, `https` sources on the vendor's catalog
-  domains); an invalid row fails the build, none is dropped. A row with `-` as BIOS fields names the system without a
-  BIOS claim: a Lenovo machine type listed under two models with different BIOS images (13E1, 30FR), or a BIOS
-  dated after the as-of date (none today; a `# future_bios` header line names them).
+  `# as_of` line per vendor, and a `# read_on` line for a catalog that states an earlier date of its own), at most 256
+  KB (178 KB today), built by `cargo xtask facts` with every row validated (key form per vendor, ISO dates,
+  ASCII-printable text within length caps, `https` sources on the vendor's catalog domains); an invalid row fails the
+  build, none is dropped. A row with `-` as BIOS fields names the system without a BIOS claim: a Lenovo machine type
+  listed under two models with different BIOS images (13E1, 30FR), or a BIOS dated after the as-of date (none today; a
+  `# future_bios` header line names them).
 - Rule: the lower-bound table above, with one addition: catalog dates can be package dates, days after the ROM date
   that `bios.date` reports, so an installed `bios.version` that shows the listed release as a whole word (HP
   `T95 Ver. 01.25.00`; ThinkPad `N3BET48W (1.48 )` for `1.48_1.28`; ThinkCentre `M2WKT65A` for `M2WKT65A_1.101`) is
@@ -2471,10 +2487,10 @@ step use laptop texts for them) follow.
   `12400F`) matches the row without integrated graphics. No part of a word matches (`13900KS` and `7600` find no row).
 - Provenance: "AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor
   page" on every desktop row until a facts review with network access (next step 5 of cpu-support.md). Specifications
-  never expire (CS-D8). The Intel default profiles and the D1 microcode fix (0x12F, `MicrocodeGroup::RaptorLakeVmin`,
-  CPUID models 0xB7 and 0xBF) are lower bounds; while `cpus::INTEL_FACTS_CONFIRMED` is false (CS-D6), D1's Intel
-  finding (until 250, which made a microcode fix a Warning on both vendors) and D14 stay Info and say "unverified" in
-  their evidence.
+  never expire (CS-D8). The Intel default profiles and the D1 microcode fix (0x12F, as of 2027-01-01,
+  `MicrocodeGroup::RaptorLakeVmin`, CPUID models 0xB7 and 0xBF) are lower bounds; while `cpus::INTEL_FACTS_CONFIRMED`
+  is false (CS-D6), D1's Intel finding (until 250, which made a microcode fix a Warning on both vendors) and D14 stay
+  Info and say "unverified" in their evidence.
 - Tests (`advice/cpus_tests.rs`): names as Windows writes them, texts that find no row, F variants, unique tokens,
   per-family consistency (AMD SMT threads, V-Cache layouts against CCDs and L3, Intel threads with and without
   Hyper-Threading, base power at most the maximum turbo power, default profiles and the D1 group exactly on 13th and
@@ -2637,9 +2653,9 @@ facts table is `advice::cpus` (§6.4, CS-C1).
   change events, summary telemetry (`advice::inputs`: memory and commit statistics, disk models with their
   `disk.crc_errors` span, the primary network link with `wifi_degraded` and `wan_bound` episode counts, System-log
   events) and the platform facts (`advice::facts`, 90-day validity, BIOS and microcode facts as lower bounds;
-  `PlatformFacts::builtin()` holds the §3 and §6.4 entries as of 2026-10-03, the D9 slot preference as of 2026-10-04,
-  and the retail board and OEM system facts of `data/boards.tsv` and `data/oem.tsv`). A rule whose inputs are absent
-  reports "insufficient evidence" and lists them.
+  `PlatformFacts::builtin()` holds the §3 and §6.4 entries, each with its own as-of date, and the retail board and OEM
+  system facts of `data/boards.tsv` and `data/oem.tsv`). A rule whose inputs are absent reports "insufficient
+  evidence" and lists them.
 
   | Rule | Inventory keys | Telemetry and facts | Fires when | Thresholds |
   |---|---|---|---|---|

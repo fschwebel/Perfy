@@ -33,7 +33,7 @@ fn as_of() -> Date {
 fn facts() -> PlatformFacts {
     PlatformFacts {
         oem: oem::parse(OEM).expect("parses"),
-        tools: builtin_minimums(as_of()),
+        tools: builtin_minimums(),
         ..PlatformFacts::none()
     }
 }
@@ -447,12 +447,27 @@ fn hp_with_an_old_hpsa_is_advised_to_update_with_the_caveated_fact() {
     assert_eq!(i.state, State::Advised);
     assert_eq!(i.severity, Severity::Warning);
     assert_eq!(i.confidence, Some(ConfidenceClass::Medium), "caveated fact");
-    assert!(i.summary.contains("HPSBHF03809"), "{}", i.summary);
+    assert!(i.summary.contains("HPSBGN04141"), "{}", i.summary);
+}
+
+/// 724 (BC-3997): the minimum was of 2022, so a version that HP's bulletins of September 2026 name as open to attack
+/// was ok.
+#[test]
+fn an_hpsa_below_the_newest_bulletin_is_advised_to_update() {
+    for version in ["9.42.7.0", "9.53.2.0", "9.55.9.99"] {
+        let i = d10_of(&hp("HP Pavilion Laptop 15-eg0xxx", version));
+        assert_eq!(i.state, State::Advised, "{version}");
+        assert!(
+            i.summary.contains("is older than 9.55.10.0"),
+            "{}",
+            i.summary
+        );
+    }
 }
 
 #[test]
 fn hp_with_a_current_hpsa_is_ok() {
-    let i = d10_of(&hp("HP Pavilion Laptop 15-eg0xxx", "9.42.7.0"));
+    let i = d10_of(&hp("HP Pavilion Laptop 15-eg0xxx", "9.55.10.0"));
     assert_eq!(i.state, State::Ok);
     assert_eq!(i.confidence, Some(ConfidenceClass::Medium));
 }
@@ -532,8 +547,26 @@ fn the_builtin_minimums_name_their_advisory_and_lenovo_has_none() {
     let facts = PlatformFacts::builtin();
     let tools: Vec<Tool> = facts.tools.iter().map(|f| f.value.tool).collect();
     assert_eq!(tools, [Tool::DellCommandUpdate, Tool::HpSupportAssistant]);
-    for f in &facts.tools {
-        assert!(!f.value.advisory.is_empty());
-        assert_eq!(f.as_of.to_string(), "2026-10-06");
-    }
+    let known: Vec<(String, &str, String)> = facts
+        .tools
+        .iter()
+        .map(|f| {
+            (
+                version_text(&f.value.version),
+                f.value.advisory.as_str(),
+                f.as_of.to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        known,
+        [
+            ("5.7.1".to_owned(), "DSA-2026-309", "2026-10-06".to_owned()),
+            (
+                "9.55.10.0".to_owned(),
+                "HPSBGN04141 (CVE-2026-19915)",
+                "2027-01-01".to_owned()
+            ),
+        ]
+    );
 }

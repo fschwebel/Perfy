@@ -100,9 +100,9 @@ pub fn advice() -> AdviceReply {
     // and a microcode below AMD's security fix: a Warning).
     d1.summary = l(
         "Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the \
-         facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404032, the \
-         first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read \
-         from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; \
+         facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404035, the \
+         first revision with AMD's security fixes AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign). Confidence \
+         medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; \
          a fact used comes with a caveat (see its evidence line).",
     );
     d1.evidence = vec![

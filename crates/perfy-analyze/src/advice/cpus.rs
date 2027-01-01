@@ -235,21 +235,21 @@ impl MicrocodeGroup {
         }
     }
 
-    /// The first fixed revision, a lower bound (DEC-113): Intel's 0x12F of 2024, the latest of the revisions of
-    /// that fix *(revision and list unverified, CS-D6)*.
+    /// The first fixed revision, a lower bound (DEC-113): Intel's 0x12F of May 2025, the latest revision of its fix
+    /// of 2024 (724: Intel's announcement read again on 2027-01-01, nothing later) *(list unverified, CS-D6)*.
     pub fn fix(self) -> Fact<MicrocodeFix> {
-        let (y, m, d) = AS_OF;
         match self {
             MicrocodeGroup::RaptorLakeVmin => Fact::new(
                 MicrocodeFix {
                     revision: 0x12F,
                     advisory: "Intel's fix of the voltage increase of 13th and 14th generation desktop processors \
-                               (2024)"
+                               (2024, latest revision of May 2025)"
                         .to_owned(),
+                    later: None,
                 },
-                Date::new(y, m, d).unwrap_or_else(|| Date::from_days(0)),
-                "Intel statements of 2024",
-                Some("unverified: the revision and the list of models are to be confirmed at a facts review"),
+                Date::new(2027, 1, 1).unwrap_or_else(|| Date::from_days(0)),
+                "Intel's announcement of microcode 0x12F (community.intel.com, 2025-05-01)",
+                Some("unverified: the list of models is to be confirmed at a facts review"),
             ),
         }
     }

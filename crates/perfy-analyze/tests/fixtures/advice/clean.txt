@@ -4,7 +4,7 @@
 bios.date = 2026-09-03
 bios.version = 1.A93
 board.product = MPG X870E CARBON WIFI (MS-7E49)
-cpu.microcode = 0x0B404032
+cpu.microcode = 0x0B404035
 cpu.name = AMD Ryzen 9 9950X3D 16-Core Processor
 display.0.mode = 3840x2160 144.00 Hz
 display.0.vrr = 48-144 Hz

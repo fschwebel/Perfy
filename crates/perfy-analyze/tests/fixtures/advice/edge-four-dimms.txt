@@ -3,7 +3,7 @@
 # populated; a PATH folder writable by a service account only (placeholder SID). Synthetic.
 bios.date = 2026-09-03
 board.product = MPG X870E CARBON WIFI (MS-7E49)
-cpu.microcode = 0x0B404032
+cpu.microcode = 0x0B404035
 cpu.name = AMD Ryzen 9 9950X3D 16-Core Processor
 game_mode = on
 gpu.0.bar_max = 16 GiB

@@ -5,7 +5,7 @@ use super::boards;
 use super::cause::{Attribution, Quantity};
 use super::cpus::{self, CpuMatch, CpuVendor, MicrocodeGroup, VCache};
 use super::date::{Date, utc_text};
-use super::facts::{CURRENT_DAYS, Fact, PlatformFacts};
+use super::facts::{CURRENT_DAYS, Fact, LaterFix, PlatformFacts};
 use super::inputs::{
     ChangeEvent, DiskProtocol, FLAT_AT_LIMIT_RATIO, LinkKind, MemorySummary, NotRead,
     SOC_SUSTAINED_MINUTES, SOC_SUSTAINED_SECONDS, SocVoltageSummary, Telemetry,
@@ -534,12 +534,8 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                 fix_included = Some(f.value.advisory.clone());
                 Some(false)
             } else {
-                notes.push(format!(
-                    "The microcode includes {}, but the microcode fact is {} days old: a later advisory may \
-                     need a newer revision.",
-                    f.value.advisory,
-                    today.days_since(f.as_of)
-                ));
+                notes.push(old_fix_note(&f.value.advisory, f.as_of, today));
+                fix_included = Some(f.value.advisory.clone());
                 None
             }
         }
@@ -563,16 +559,16 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
                         f.value.revision
                     ));
                     Some(true)
+                } else if let Some(later) = &f.value.later {
+                    notes.push(later_fix_note(&fix, later));
+                    fix_included = Some(fix);
+                    None
                 } else if f.confirms_current_on(today) {
                     fix_included = Some(fix);
                     Some(false)
                 } else {
-                    notes.push(format!(
-                        "The microcode includes the {} fix, but the microcode fact is {} days old: a later \
-                          advisory may need a newer revision.",
-                        f.value.advisory,
-                        today.days_since(f.as_of)
-                    ));
+                    notes.push(old_fix_note(&fix, f.as_of, today));
+                    fix_included = Some(fix);
                     None
                 }
             }
@@ -751,11 +747,19 @@ pub fn d1(inv: Inv<'_>, facts: &PlatformFacts, today: Date) -> Item {
               {CURRENT_DAYS} days: Perfy cannot confirm it is current."
         );
         item.actions = vec![check_action(oem_match, board_vendor)];
-    } else if let Some(fix) = fix_included.filter(|_| micro_behind == Some(false)) {
-        // 382/T1-03: the microcode passed; only the BIOS has nothing to be compared with.
-        item.summary = format!(
-            "The microcode includes {fix}, but the BIOS cannot be compared with a known release."
-        );
+    } else if let Some(fix) = fix_included {
+        // 382/T1-03: the microcode passed; only the BIOS has nothing to be compared with. 724: a microcode that has the
+        // fix but may miss a later one (the note says why) was called "cannot be compared".
+        item.summary = if micro_behind == Some(false) {
+            format!(
+                "The microcode includes {fix}, but the BIOS cannot be compared with a known release."
+            )
+        } else {
+            format!(
+                "The microcode includes {fix}, but Perfy cannot say whether it has every later fix, and the BIOS \
+                 cannot be compared with a known release."
+            )
+        };
     } else {
         item.summary = "The BIOS and microcode cannot be compared with known releases.".to_owned();
     }
@@ -936,10 +940,33 @@ fn recorded(as_of: Date, today: Date) -> String {
     }
 }
 
+/// The note on a microcode that has `fix` when the fact is too old to say more.
+fn old_fix_note(fix: &str, as_of: Date, today: Date) -> String {
+    format!(
+        "The microcode includes {fix}, but the microcode fact is {} days old: a later advisory may need a newer \
+         revision.",
+        today.days_since(as_of)
+    )
+}
+
+/// 724: the note on a microcode that has `fix` when the vendor's `later` fix has no known revision: what is not known,
+/// and where the reader finds it.
+fn later_fix_note(fix: &str, later: &LaterFix) -> String {
+    format!(
+        "The microcode includes {fix}. AMD has since published another security fix, {}, and Perfy does not know which \
+         microcode revision contains it, so it cannot say whether this processor has it. To check, open the support \
+         page of your board or PC and read the release notes of its BIOS versions: a BIOS contains this fix when they \
+         name {}.",
+        later.advisory, later.firmware
+    )
+}
+
 /// The fix a microcode fact names, in a sentence (382/T1-15): "AMD's security fix AMD-SB-7033 (EntrySign)" for an AMD
-/// security bulletin, else "the fix <advisory>".
+/// security bulletin, "AMD's security fixes AMD-SB-... and AMD-SB-..." for two, else "the fix <advisory>".
 fn fix_name(advisory: &str) -> String {
-    if advisory.starts_with("AMD-SB-") {
+    if advisory.starts_with("AMD-SB-") && advisory.contains(" and AMD-SB-") {
+        format!("AMD's security fixes {advisory}")
+    } else if advisory.starts_with("AMD-SB-") {
         format!("AMD's security fix {advisory}")
     } else {
         format!("the fix {advisory}")

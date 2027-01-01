@@ -4,7 +4,9 @@
 use super::*;
 use crate::advice::boards::Vendor as BoardVendor;
 use crate::advice::cause::EpisodeStats;
-use crate::advice::facts::{BiosRelease, CURRENT_DAYS, Fact, PlatformFacts, SmrDrive};
+use crate::advice::facts::{
+    BiosRelease, CURRENT_DAYS, Fact, MicrocodeFix, PlatformFacts, SmrDrive,
+};
 use crate::advice::inputs::{
     CommitDetail, CommitHolder, CounterSpan, DiskSummary, EpisodeDays, MemorySummary,
     NetworkSummary, NotRead, StressCommit, WorkloadUse,
@@ -158,7 +160,7 @@ fn every_script_a_shipped_text_names_exists() {
 
 #[test]
 fn d1_is_ok_for_a_current_bios_and_microcode() {
-    let s = bios("2026-09-03", "0x0B404032");
+    let s = bios("2026-09-03", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), today());
     assert_eq!(item.state, State::Ok);
 }
@@ -168,7 +170,7 @@ fn d1_is_ok_for_a_current_bios_and_microcode() {
 #[test]
 fn d1_words_ages_of_zero_days_and_reads_a_current_bios_whole() {
     let today_bios = d1(
-        Inv(Some(&bios("2026-10-04", "0x0B404032"))),
+        Inv(Some(&bios("2026-10-04", "0x0B404035"))),
         &pinned(),
         today(),
     );
@@ -178,7 +180,7 @@ fn d1_words_ages_of_zero_days_and_reads_a_current_bios_whole() {
         today_bios.evidence
     );
     let current = d1(
-        Inv(Some(&bios("2026-09-03", "0x0B404032"))),
+        Inv(Some(&bios("2026-09-03", "0x0B404035"))),
         &pinned(),
         days_after_as_of(0),
     );
@@ -232,14 +234,14 @@ fn has_evidence(item: &Item, text: &str) -> bool {
 
 #[test]
 fn d1_uses_a_121_day_old_fact_to_confirm_an_outdated_bios() {
-    let s = bios("2025-02-14", "0x0B404032");
+    let s = bios("2025-02-14", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
     assert_eq!(item.state, State::Advised);
 }
 
 #[test]
 fn d1_states_an_old_bios_fact_as_a_lower_bound() {
-    let s = bios("2025-02-14", "0x0B404032");
+    let s = bios("2025-02-14", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
     assert!(has_evidence(
         &item,
@@ -249,14 +251,14 @@ fn d1_states_an_old_bios_fact_as_a_lower_bound() {
 
 #[test]
 fn d1_uses_a_fact_of_any_age_to_confirm_an_outdated_bios() {
-    let s = bios("2025-02-14", "0x0B404032");
+    let s = bios("2025-02-14", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(3650));
     assert_eq!(item.state, State::Advised);
 }
 
 #[test]
 fn d1_cannot_confirm_a_current_bios_from_a_fact_older_than_120_days() {
-    let s = bios("2026-09-03", "0x0B404032");
+    let s = bios("2026-09-03", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
     assert_eq!(
         (item.state, item.summary.as_str()),
@@ -270,7 +272,7 @@ fn d1_cannot_confirm_a_current_bios_from_a_fact_older_than_120_days() {
 
 #[test]
 fn d1_names_the_age_of_a_fact_too_old_to_confirm_a_current_bios() {
-    let s = bios("2026-09-03", "0x0B404032");
+    let s = bios("2026-09-03", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
     assert!(
         item.missing
@@ -281,14 +283,14 @@ fn d1_names_the_age_of_a_fact_too_old_to_confirm_a_current_bios() {
 
 #[test]
 fn d1_confirms_a_current_bios_from_a_fact_exactly_120_days_old() {
-    let s = bios("2026-09-03", "0x0B404032");
+    let s = bios("2026-09-03", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(120));
     assert_eq!(item.state, State::Ok);
 }
 
 #[test]
 fn d1_states_a_fresh_fact_as_current_as_of_its_date() {
-    let s = bios("2026-09-03", "0x0B404032");
+    let s = bios("2026-09-03", "0x0B404035");
     let item = d1(Inv(Some(&s)), &pinned(), today());
     assert!(has_evidence(
         &item,
@@ -309,10 +311,48 @@ fn d1_uses_an_old_microcode_fact_to_confirm_microcode_below_the_fix() {
 #[test]
 fn d1_does_not_call_microcode_current_from_a_microcode_fact_older_than_120_days() {
     let s = bios("2026-09-03", "0x0B404032");
-    let item = d1(Inv(Some(&s)), &pinned(), days_after_as_of(121));
-    assert!(item.notes.iter().any(|n| n
-        == "The microcode includes the AMD-SB-7033 (EntrySign) fix, but the microcode fact is 121 days old: \
-             a later advisory may need a newer revision."));
+    let mut facts = pinned();
+    facts.microcode = vec![Fact::new(
+        MicrocodeFix {
+            revision: 0x0B40_4032,
+            advisory: "AMD-SB-7033 (EntrySign)".to_owned(),
+            later: None,
+        },
+        days_after_as_of(0),
+        "test source",
+        None,
+    )];
+    let item = d1(Inv(Some(&s)), &facts, days_after_as_of(121));
+    let note = "The microcode includes AMD's security fix AMD-SB-7033 (EntrySign), but the microcode fact is 121 days \
+                old: a later advisory may need a newer revision.";
+    assert!(item.notes.iter().any(|n| n == note), "{:?}", item.notes);
+    let fresh = d1(Inv(Some(&s)), &facts, days_after_as_of(120));
+    assert!(
+        !fresh.notes.iter().any(|n| n.contains("days old")),
+        "{:?}",
+        fresh.notes
+    );
+}
+
+/// 724: AMD published a later fix without a revision Perfy knows: a microcode with the known fixes is not called
+/// current, the note names the later fix and where to read whether a BIOS has it, and a BIOS that is the newest known
+/// one stays ok.
+#[test]
+fn d1_names_a_later_amd_fix_that_it_cannot_check() {
+    let s = bios("2026-09-03", "0x0B404035");
+    let item = d1(Inv(Some(&s)), &pinned(), today());
+    assert_eq!(item.state, State::Ok);
+    let note = "The microcode includes AMD's security fixes AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign). AMD has \
+                since published another security fix, AMD-SB-7073 (August 2026), and Perfy does not know which \
+                microcode revision contains it, so it cannot say whether this processor has it. To check, open the \
+                support page of your board or PC and read the release notes of its BIOS versions: a BIOS contains this \
+                fix when they name AMD AGESA ComboAM5PI 1.2.0.3l, 1.3.0.1d or a later version.";
+    assert!(item.notes.iter().any(|n| n == note), "{:?}", item.notes);
+    assert!(has_evidence(
+        &item,
+        "0x0B404035, AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign) (Linux kernel patch"
+    ));
+    assert!(has_evidence(&item, "as of 2025-11-13, read on 2027-01-01"));
 }
 
 #[test]
@@ -474,13 +514,27 @@ fn d1_names_intels_2024_fix_as_a_check_only_for_13th_and_14th_generation_desktop
 /// 382/T1-03: the microcode passed its fact and only the BIOS had none: the summary said neither could be compared.
 #[test]
 fn d1_says_the_microcode_passed_when_only_the_bios_has_no_fact() {
-    let s = bios("2025-02-14", "0x0B404032");
+    let s = bios("2025-02-14", "0x0B404035");
     let mut facts = pinned();
     facts.bios.clear();
+    // 724: a later fix without a known revision: the microcode has the known fixes and is not called complete.
+    let item = d1(Inv(Some(&s)), &facts, today());
+    assert_eq!(
+        (item.state, item.summary.as_str()),
+        (
+            State::InsufficientEvidence,
+            "The microcode includes AMD's security fixes AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign), but Perfy \
+             cannot say whether it has every later fix, and the BIOS cannot be compared with a known release."
+        )
+    );
+    let fix = &mut facts.microcode[0];
+    fix.as_of = today();
+    fix.value.later = None;
     let item = d1(Inv(Some(&s)), &facts, today());
     assert_eq!(item.state, State::InsufficientEvidence);
     assert!(
-        item.summary.starts_with("The microcode includes"),
+        item.summary
+            .ends_with("(EntrySign), but the BIOS cannot be compared with a known release."),
         "{}",
         item.summary
     );
@@ -492,8 +546,8 @@ fn d1_never_states_a_negative_age_of_a_fact() {
     let before_as_of = Date::new(2026, 10, 1).expect("valid");
     for (date, microcode) in [
         ("2025-02-14", "0x0B404027"),
-        ("2026-09-03", "0x0B404032"),
-        ("2026-09-20", "0x0B404032"),
+        ("2026-09-03", "0x0B404035"),
+        ("2026-09-20", "0x0B404035"),
     ] {
         let item = d1(Inv(Some(&bios(date, microcode))), &pinned(), before_as_of);
         assert!(
@@ -504,7 +558,7 @@ fn d1_never_states_a_negative_age_of_a_fact() {
     }
     // The BIOS age evidence of a BIOS dated after the day of the advice.
     let item = d1(
-        Inv(Some(&bios("2026-10-02", "0x0B404032"))),
+        Inv(Some(&bios("2026-10-02", "0x0B404035"))),
         &pinned(),
         before_as_of,
     );
@@ -525,7 +579,7 @@ fn d1_names_the_running_and_the_fixed_amd_microcode() {
     );
     assert!(
         item.summary
-            .contains("runs microcode 0xB404027, older than 0xB404032"),
+            .contains("runs microcode 0xB404027, older than 0xB404035"),
         "{}",
         item.summary
     );

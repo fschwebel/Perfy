@@ -2,7 +2,7 @@ Time offset: Times in UTC+02:00
 Advice count: 5 to act on
 Advice as of: computed 0 s ago, at 14:00:00
 BIOS update: state: Advised
-BIOS update: summary: Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404032, the first revision with AMD's security fix AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
+BIOS update: summary: Update the BIOS: the BIOS is older than 1.B60 dated 2026-09-03, the newest release for this board in the facts file (recorded on 2026-10-03), and the processor runs microcode 0xB404027, older than 0xB404035, the first revision with AMD's security fixes AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign). Confidence medium: the BIOS date is read from the firmware and the microcode from Windows, and both are compared with the releases in the facts file; a fact used comes with a caveat (see its evidence line).
 BIOS update: cost: Setup · Free
 BIOS update: action 1: 1. Confirm the newest BIOS for this board on the board vendor's support page (Perfy has no network access; the facts file can be outdated).
 BIOS update: action 2: 2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.

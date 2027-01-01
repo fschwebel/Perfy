@@ -17,6 +17,9 @@ that day Perfy still names an older BIOS, but no longer says "current". Slot cou
   60 days is three times the longest time between two packages since November 2026 (20 days, `docs/dev/releases.tsv`),
   so the builds of at least two packages name a fact before it ends. `--accept-ended "<part of its name>"` lets one
   through, for a vendor whose site can no longer be read.
+- A fact that is only as of its source's own date, when that date was already more than 120 days old on the day of the
+  reading, never confirms "current": it is a lower bound only and has no end. Both commands name it with the two days,
+  and no package is refused for it. Today: Dell's catalog and the AMD microcode fix. Look for a newer source at each refresh.
 - The list (`crates/perfy-analyze/src/advice/fact_dates.rs`) holds no date of its own: it reads the facts and the
   constants, and its tests fail when a dated fact, an `# as_of` line or a library window is missing from it.
 
@@ -26,7 +29,8 @@ that day Perfy still names an older BIOS, but no longer says "current". Slot cou
   date. A fetcher that finds nothing stops with an error and writes no table.
 - The as-of date is the day the source was read (`as_of.txt` beside the table, or the day of the download for HP and
   Lenovo). Dell is the exception: its catalog states its own date, which `fetch-dell.ps1` writes, because Dell can leave
-  a catalog unchanged for months, and a row is no newer than its catalog.
+  a catalog unchanged for months, and a row is no newer than its catalog. `cargo xtask facts` then keeps the day of the
+  download beside it, in a `# read_on` line.
 - An empty memory type, slot count or maximum keeps the committed value of the same board: the same product and
   chipset and, for MSI, the same BIOS line. Nothing is kept when the input states one of the three with another value
   (a revised board). The vendor's as-of date then covers these values too, so read the specifications again (for MSI
@@ -49,9 +53,27 @@ that day Perfy still names an older BIOS, but no longer says "current". Slot cou
 | NZXT | 2026-10-06, kept | 11, 11 | not read | The help center's API answers every request with HTTP 404. The script wrote an empty table without an error; it now stops. |
 | MSI | 2026-10-06, kept | 348, 348 | not read yet | The download takes about 6 hours and was still running. |
 
-A package with an ended fact needs an explicit acceptance. Until Dell publishes a newer catalog, that is
-`cargo xtask msi --accept-ended "Dell systems"`. From 2027-02-04 on, each vendor marked "kept" above that has not been
-read again needs one too, for example `--accept-ended NZXT`.
+A package with an ended fact needs an explicit acceptance: from 2027-02-04 on, one for each vendor marked "kept" above
+that has not been read again, for example `cargo xtask msi --accept-ended NZXT`. Dell's facts need none: its catalog was
+203 days old when it was read, so they are a lower bound only until Dell publishes a newer one.
+
+## Facts entered by hand
+
+A few facts have no fetcher: they are written in `crates/perfy-analyze/src/advice/`. To refresh one, start from the
+vendor's **newest** advisory for the product and go back from there, then write its number, its value and its date; a
+search that stops at the first advisory found leaves an old minimum in place (HP Support Assistant kept 9.11, of 2022,
+until 2027-01-01). The as-of date is the day on which the vendor's newest advisory was read and nothing later was found.
+When that cannot be said (the source is not the vendor's, or a later fix is known without its version), the as-of date
+is the source's own date and `Fact::read_on` holds the day of the reading; a later fix without its version is named in
+the fact (`MicrocodeFix::later`).
+
+| Fact | Where | Value | Source, and the day it was read |
+|---|---|---|---|
+| Dell Command \| Update, first fixed version | `oemtool.rs` | 5.7.1 | DSA-2026-309 of 2026-08-18, read 2026-10-06. On 2027-01-01 the advisory page answered HTTP 403 and only search-engine excerpts name it as the newest, so the day is unchanged. |
+| HP Support Assistant, first fixed version | `oemtool.rs` | 9.55.10.0 | CVE-2026-19915 (<https://cveawg.mitre.org/api/cve/CVE-2026-19915>), published 2026-09-22, updated 2026-09-29, which names HP's bulletin HPSBGN04141; read 2027-01-01. HPSBGN04131 (CVE-2026-15431, 2026-09-03) came before it, with 9.53.2.0. |
+| Intel 13th and 14th generation desktop, first fixed microcode | `cpus.rs` | 0x12F | "Intel Core 13th and 14th Gen Vmin Shift Instability Update - New Microcode Update (0x12F)", community.intel.com, 2025-05-01; read 2027-01-01, nothing later. |
+| AMD Ryzen 9000 desktop (family 1Ah, model 44h, stepping 0), first fixed microcode | `facts.rs` | 0x0B404035 | Linux kernel patch "x86/CPU/AMD: Add additional fixed RDSEED microcode revisions", 2025-11-13 (<https://lkml.iu.edu/hypermail/linux/kernel/2511.1/05352.html>), for AMD-SB-7055; read 2027-01-01. It also contains the fix of AMD-SB-7033. AMD-SB-7073 (August 2026, ComboAM5PI 1.2.0.3l and 1.3.0.1d) came later: amd.com did not answer, and the excerpts give no revision. |
+| Processor line-up around the 9950X3D | `facts.rs` | - | AMD's product pages, 2026-12-31. |
 
 ## OEM system BIOS fact fetchers
 

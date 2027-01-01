@@ -94,6 +94,38 @@ fn the_committed_file_parses_whole() {
     assert_eq!(facts.len(), rows);
 }
 
+/// 724 (BC-3995): a catalog that states its own date keeps the day it was read beside it; the others have none.
+#[test]
+fn a_read_on_line_gives_the_facts_of_its_vendor_the_day_of_the_reading() {
+    let row = |v: &str| format!("{v}\t8870\tModel\t01.25.00\t2026-05-12\tftp.hp.com\n");
+    let head = "# as_of\tDell\t2026-06-12\tcatalog\n# read_on\tDell\t2027-01-01\n# as_of\tHP\t2027-01-01\tcatalog\n";
+    let facts = parse(&format!("{head}{}{}", row("Dell"), row("HP"))).expect("parses");
+    let found: Vec<(Vendor, String, Option<String>, bool)> = facts
+        .iter()
+        .map(|f| {
+            (
+                f.value.vendor,
+                f.as_of.to_string(),
+                f.read_on.map(|d| d.to_string()),
+                f.is_lower_bound_only(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (
+                Vendor::Dell,
+                "2026-06-12".to_owned(),
+                Some("2027-01-01".to_owned()),
+                true
+            ),
+            (Vendor::Hp, "2027-01-01".to_owned(), None, false),
+        ]
+    );
+    assert!(parse("# read_on\tDell\tlater\n").is_err());
+}
+
 #[test]
 fn the_committed_file_has_an_hp_and_a_lenovo_system() {
     let facts = parse(OEM_TSV).expect("parses");

@@ -34,6 +34,9 @@ pub struct Fact<T> {
     pub caveat: Option<String>,
     /// Days the fact stays valid after `as_of` ([`VALID_DAYS`] by default).
     pub valid_days: i64,
+    /// The day the source was last read, when the fact is only as of the source's own, earlier date (BC-3995: a catalog
+    /// that its vendor no longer updates); `None` when `as_of` is the day it was read.
+    pub read_on: Option<Date>,
 }
 
 impl<T> Fact<T> {
@@ -44,7 +47,22 @@ impl<T> Fact<T> {
             source: source.to_owned(),
             caveat: caveat.map(str::to_owned),
             valid_days: VALID_DAYS,
+            read_on: None,
         }
+    }
+
+    /// The fact as of its source's own date, with the later `day` on which the source was read.
+    pub fn read_on(mut self, day: Date) -> Fact<T> {
+        self.read_on = Some(day);
+        self
+    }
+
+    /// 724: whether the source was already more than [`CURRENT_DAYS`] old on the day it was read. Such a fact is a lower
+    /// bound only: from that day on it shows that an older installed version is outdated, and never that a version is
+    /// current ([`Fact::confirms_current_on`]), so it has no end to watch for.
+    pub fn is_lower_bound_only(&self) -> bool {
+        self.read_on
+            .is_some_and(|day| !self.confirms_current_on(day))
     }
 
     /// The fact with another validity: `days` after its as-of date.
@@ -92,9 +110,13 @@ impl<T> Fact<T> {
         today <= self.confirms_current_until()
     }
 
-    /// "source, as of D", then "; caveat": the provenance of a lower-bound fact, which has no expiry.
+    /// "source, as of D", then ", read on R" for a source that states its own date, then "; caveat": the provenance of
+    /// a lower-bound fact, which has no expiry.
     pub fn lower_bound_provenance(&self) -> String {
         let mut s = format!("{}, as of {}", self.source, self.as_of);
+        if let Some(day) = self.read_on {
+            s.push_str(&format!(", read on {day}"));
+        }
         if let Some(c) = &self.caveat {
             s.push_str(&format!("; {c}"));
         }
@@ -143,13 +165,25 @@ pub struct BiosRelease {
     pub date: Date,
 }
 
-/// The first microcode revision with a fix (for example AMD-SB-7033). AMD patch levels encode the CPU family,
+/// The first microcode revision with a fix (for example AMD-SB-7055). AMD patch levels encode the CPU family,
 /// model and stepping above the low byte, so a revision is compared only with revisions sharing its upper
 /// 24 bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MicrocodeFix {
     pub revision: u64,
+    /// The advisory, or the newest one and an earlier one that the revision contains too ("A and B").
     pub advisory: String,
+    /// A later fix of the vendor whose microcode revision is not known: no revision is then called current.
+    pub later: Option<LaterFix>,
+}
+
+/// A fix that came after a [`MicrocodeFix`], known by its advisory and the BIOS code that contains it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaterFix {
+    /// The advisory with its month ("AMD-SB-7073 (August 2026)").
+    pub advisory: String,
+    /// The versions of the processor vendor's BIOS code that contain the fix, as BIOS release notes name them.
+    pub firmware: String,
 }
 
 impl MicrocodeFix {
@@ -276,8 +310,9 @@ impl PlatformFacts {
     }
 
     /// The facts of advisor.md §3 and §6.4. The specifications (memory speed, SMR models, the D9 slot preference, a
-    /// graphics card's memory) are fixed and do not expire; the microcode fix is a lower bound; the CPU line-up, as
-    /// of 2026-12-31, is valid until 2027-03-31 and has to be checked again before that. The graphics card and CPU
+    /// graphics card's memory) are fixed and do not expire; the microcode fix is a lower bound only (724: its
+    /// source is of 2025-11-13, and a later fix has no known revision); the CPU line-up, as of 2026-12-31, is valid
+    /// until 2027-03-31 and has to be checked again before that. The graphics card and CPU
     /// line-up facts serve the telemetry rules (§6). The retail board facts (BIOS releases and capacities) come from
     /// the committed `data/boards.tsv`, the OEM system facts from `data/oem.tsv` (tests check that both parse whole).
     pub fn builtin() -> PlatformFacts {
@@ -287,15 +322,7 @@ impl PlatformFacts {
         let (bios, boards) = boards::facts(&boards::parse(boards::BOARDS_TSV).unwrap_or_default());
         PlatformFacts {
             bios,
-            microcode: vec![Fact::new(
-                MicrocodeFix {
-                    revision: 0x0B40_4032,
-                    advisory: "AMD-SB-7033 (EntrySign)".to_owned(),
-                },
-                as_of,
-                "ComboAM5PI 1.2.0.3c release notes",
-                Some("revision number from secondary sources"),
-            )],
+            microcode: vec![amd_zen5_desktop_fix()],
             memory: vec![Fact::new(
                 MemorySpec {
                     cpu: "9950X3D".to_owned(),
@@ -335,9 +362,33 @@ impl PlatformFacts {
             )],
             boards,
             oem: oem::parse(oem::OEM_TSV).unwrap_or_default(),
-            tools: oemtool::builtin_minimums(Date::new(2026, 10, 6).unwrap_or_else(|| Date::from_days(0))),
+            tools: oemtool::builtin_minimums(),
         }
     }
+}
+
+/// The microcode of the Ryzen 9000 desktop processors (family 1Ah, model 44h, stepping 0) with the newest fix whose
+/// revision is known. Revisions are cumulative: this one also contains AMD-SB-7033, first fixed in 0x0B404032. The
+/// as-of date is the source's own (BC-3995), and AMD-SB-7073 came later, so the fact never confirms "current".
+fn amd_zen5_desktop_fix() -> Fact<MicrocodeFix> {
+    let day = |y, m, d| Date::new(y, m, d).unwrap_or_else(|| Date::from_days(0));
+    Fact::new(
+        MicrocodeFix {
+            revision: 0x0B40_4035,
+            advisory: "AMD-SB-7055 (RDSEED) and AMD-SB-7033 (EntrySign)".to_owned(),
+            later: Some(LaterFix {
+                advisory: "AMD-SB-7073 (August 2026)".to_owned(),
+                firmware: "AMD AGESA ComboAM5PI 1.2.0.3l, 1.3.0.1d or a later version".to_owned(),
+            }),
+        },
+        day(2025, 11, 13),
+        "Linux kernel patch of an AMD engineer, \"x86/CPU/AMD: Add additional fixed RDSEED microcode revisions\"",
+        Some(
+            "AMD-SB-7073 and its AGESA versions are from search-engine excerpts of the bulletin, because amd.com did \
+             not answer",
+        ),
+    )
+    .read_on(day(2027, 1, 1))
 }
 
 /// The desktop hard disks their vendors list as SMR (device-managed shingled recording), as of `as_of`, named as
@@ -437,16 +488,44 @@ mod tests {
 
     #[test]
     fn a_lower_bound_fact_confirms_current_for_120_days_and_has_no_expiry_in_its_provenance() {
-        let facts = PlatformFacts::builtin();
-        let f = facts.microcode.first().expect("fact");
         let as_of = Date::new(2026, 10, 3).expect("valid");
+        let f = Fact::new((), as_of, "a bulletin", Some("an excerpt"));
         assert!(f.confirms_current_on(as_of.add_days(120)));
         assert!(!f.confirms_current_on(as_of.add_days(121)));
-        assert!(
-            f.lower_bound_provenance()
-                .starts_with("ComboAM5PI 1.2.0.3c release notes, as of 2026-10-03; ")
+        assert_eq!(
+            f.lower_bound_provenance(),
+            "a bulletin, as of 2026-10-03; an excerpt"
         );
-        assert!(!f.lower_bound_provenance().contains("valid until"));
+    }
+
+    /// 724 (BC-3995): a source that was already older than 120 days on the day it was read confirms nothing as current.
+    #[test]
+    fn a_source_read_more_than_120_days_after_its_own_date_is_a_lower_bound_only() {
+        let as_of = Date::new(2026, 6, 12).expect("valid");
+        let f = || Fact::new((), as_of, "a catalog", None);
+        assert!(!f().is_lower_bound_only(), "read on its as-of date");
+        assert!(!f().read_on(as_of.add_days(120)).is_lower_bound_only());
+        let old = f().read_on(as_of.add_days(121));
+        assert!(old.is_lower_bound_only());
+        assert_eq!(
+            old.lower_bound_provenance(),
+            "a catalog, as of 2026-06-12, read on 2026-10-11"
+        );
+    }
+
+    /// 724 (BC-3997): the revision is the one of the newest fix with a known revision, and it does not stand for the
+    /// later fix without one.
+    #[test]
+    fn the_built_in_amd_microcode_fix_names_both_advisories_and_the_later_one() {
+        let facts = PlatformFacts::builtin();
+        let f = facts.microcode.first().expect("fact");
+        assert_eq!(f.value.revision, 0x0B40_4035);
+        assert!(
+            f.value.advisory.contains("AMD-SB-7055") && f.value.advisory.contains("AMD-SB-7033")
+        );
+        let later = f.value.later.as_ref().expect("a later fix");
+        assert!(later.advisory.starts_with("AMD-SB-7073"));
+        assert!(f.is_lower_bound_only());
     }
 
     #[test]

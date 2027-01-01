@@ -9,10 +9,21 @@ fn day(text: &str) -> Date {
 }
 
 /// The entry of `list` with these dates whose name holds `name`.
-fn entry<'l>(list: &'l [DatedFact], name: &str, as_of: Date, last_day: Date) -> &'l DatedFact {
+fn entry<'l>(
+    list: &'l [DatedFact],
+    name: &str,
+    as_of: Date,
+    last_day: impl Into<Option<Date>>,
+) -> &'l DatedFact {
+    let last_day = last_day.into();
     list.iter()
         .find(|d| d.name.contains(name) && d.as_of == as_of && d.last_day == last_day)
-        .unwrap_or_else(|| panic!("no entry for {name}, {as_of} to {last_day}: {list:#?}"))
+        .unwrap_or_else(|| panic!("no entry for {name}, {as_of} to {last_day:?}: {list:#?}"))
+}
+
+/// The last day on which a release or a fixed version confirms "current"; none for a lower bound only.
+fn current_until<T>(f: &Fact<T>) -> Option<Date> {
+    (!f.is_lower_bound_only()).then(|| f.confirms_current_until())
 }
 
 /// The `.rs` files under `dir` that are not test files, with their text.
@@ -40,39 +51,19 @@ fn every_fact_that_is_not_fixed_is_in_the_list_until_the_day_the_rules_use() {
     let list = of(&facts);
     let mut listed = 0usize;
     for f in &facts.bios {
-        entry(
-            &list,
-            f.value.vendor.name(),
-            f.as_of,
-            f.confirms_current_until(),
-        );
+        entry(&list, f.value.vendor.name(), f.as_of, current_until(f));
         listed += 1;
     }
     for f in facts.oem.iter().filter(|f| f.value.bios.is_some()) {
-        entry(
-            &list,
-            f.value.vendor.name(),
-            f.as_of,
-            f.confirms_current_until(),
-        );
+        entry(&list, f.value.vendor.name(), f.as_of, current_until(f));
         listed += 1;
     }
     for f in &facts.microcode {
-        entry(
-            &list,
-            &f.value.advisory,
-            f.as_of,
-            f.confirms_current_until(),
-        );
+        entry(&list, &f.value.advisory, f.as_of, current_until(f));
         listed += 1;
     }
     for f in &facts.tools {
-        entry(
-            &list,
-            f.value.tool.name(),
-            f.as_of,
-            f.confirms_current_until(),
-        );
+        entry(&list, f.value.tool.name(), f.as_of, current_until(f));
         listed += 1;
     }
     for f in &facts.cpus {
@@ -86,8 +77,34 @@ fn every_fact_that_is_not_fixed_is_in_the_list_until_the_day_the_rules_use() {
     // The other kinds are fixed specifications, so the list holds nothing else.
     assert_eq!(list.iter().map(|d| d.count).sum::<usize>(), listed);
     for d in &list {
-        assert!(d.last_day > d.as_of, "{}", d.name);
+        match d.last_day {
+            Some(last_day) => assert!(last_day > d.as_of, "{}", d.name),
+            None => assert!(d.read_on.is_some_and(|r| r > d.as_of), "{}", d.name),
+        }
     }
+}
+
+/// 724: a source that was already too old on the day it was read has no end, and its entry says both days.
+#[test]
+fn a_lower_bound_only_is_listed_without_an_end_after_the_facts_that_end() {
+    let list = builtin();
+    let without: Vec<&DatedFact> = list.iter().filter(|d| d.last_day.is_none()).collect();
+    assert!(
+        without
+            .iter()
+            .any(|d| d.name.contains("the fix of AMD-SB-7055")),
+        "{without:#?}"
+    );
+    let first = list
+        .iter()
+        .position(|d| d.last_day.is_none())
+        .expect("one without an end");
+    assert!(list.iter().skip(first).all(|d| d.last_day.is_none()));
+    let text = table(&without.into_iter().cloned().collect::<Vec<_>>());
+    assert!(
+        text.contains("\n-\t2025-11-13\t2027-01-01\tfirst microcode with the fix of AMD-SB-7055"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -116,7 +133,7 @@ fn facts_with_one_name_and_date_are_one_entry_and_fixed_ones_are_left_out() {
     };
     let found: Vec<(String, usize, String)> = of(&facts)
         .into_iter()
-        .map(|d| (d.name, d.count, d.last_day.to_string()))
+        .map(|d| (d.name, d.count, d.last_day.expect("an end").to_string()))
         .collect();
     let name = |cpu: &str| format!("processor line-up around the {cpu}");
     assert_eq!(
@@ -140,12 +157,19 @@ fn every_as_of_line_of_the_data_files_is_in_the_list() {
             let mut f = line.split('\t');
             let (vendor, as_of) = (f.next().expect("vendor"), f.next().expect("date"));
             let as_of = day(as_of);
-            entry(
+            let last_day = as_of.add_days(crate::advice::facts::CURRENT_DAYS);
+            // A catalog read after that day (`# read_on`) has no end.
+            let read = text
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("# read_on\t{vendor}\t")))
+                .map(day);
+            let found = entry(
                 &list,
                 &format!("newest BIOS releases of {vendor} "),
                 as_of,
-                as_of.add_days(crate::advice::facts::CURRENT_DAYS),
+                read.is_none_or(|r| r <= last_day).then_some(last_day),
             );
+            assert_eq!(found.read_on, read, "{vendor}");
             lines += 1;
         }
     }
@@ -215,24 +239,25 @@ fn every_library_window_of_the_sources_is_in_the_list() {
             .iter()
             .find(|d| d.name.contains(dll))
             .unwrap_or_else(|| panic!("{dll}"));
-        assert_eq!(d.last_day.add_days(1).start(), Timestamp::from_secs(ends));
+        assert_eq!(
+            d.last_day.expect("an end").add_days(1).start(),
+            Timestamp::from_secs(ends)
+        );
     }
 }
 
 #[test]
-fn the_list_is_sorted_by_the_last_day_and_its_table_has_five_plain_columns() {
+fn the_list_is_sorted_by_the_last_day_and_its_table_has_six_plain_columns() {
     let list = builtin();
-    assert!(
-        list.windows(2)
-            .all(|w| matches!(w, [a, b] if a.last_day <= b.last_day))
-    );
+    let ends: Vec<Date> = list.iter().filter_map(|d| d.last_day).collect();
+    assert!(ends.is_sorted());
     assert!(list.iter().any(|d| d.name.contains("Intel's fix")));
     let text = table(&list);
     let mut lines = text.lines();
     assert_eq!(lines.next(), Some(COLUMNS));
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
-        assert_eq!(f.len(), 5, "{line}");
+        assert_eq!(f.len(), 6, "{line}");
         assert!(f.iter().all(|c| !c.is_empty()), "{line}");
     }
     assert_eq!(text.lines().count(), list.len() + 1);

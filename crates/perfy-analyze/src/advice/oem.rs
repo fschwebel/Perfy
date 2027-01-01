@@ -184,21 +184,27 @@ pub fn find<'a>(
     }
 }
 
-/// The systems of an `oem.tsv` text as facts with their vendor's as-of date. A malformed line is an error:
-/// the committed file is validated by `cargo xtask facts` and by a test.
+/// The systems of an `oem.tsv` text as facts with their vendor's as-of date and, for a catalog that states its own date
+/// (`# read_on`), the day it was read. A malformed line is an error: the committed file is validated by
+/// `cargo xtask facts` and by a test.
 pub fn parse(text: &str) -> Result<Vec<Fact<OemSystem>>, String> {
     let mut as_of: Vec<(Vendor, Date)> = Vec::new();
+    let mut read_on: Vec<(Vendor, Date)> = Vec::new();
     let mut out = Vec::new();
+    let vendor_date = |rest: &str| {
+        let mut f = rest.split('\t');
+        Some((
+            f.next().and_then(Vendor::from_name)?,
+            f.next().and_then(Date::parse)?,
+        ))
+    };
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("# as_of\t") {
-            let f: Vec<&str> = rest.split('\t').collect();
-            let (Some(v), Some(d)) = (
-                f.first().and_then(|n| Vendor::from_name(n)),
-                f.get(1).and_then(|d| Date::parse(d)),
-            ) else {
-                return Err(format!("bad as_of line {line:?}"));
-            };
-            as_of.push((v, d));
+            as_of.push(vendor_date(rest).ok_or_else(|| format!("bad as_of line {line:?}"))?);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("# read_on\t") {
+            read_on.push(vendor_date(rest).ok_or_else(|| format!("bad read_on line {line:?}"))?);
             continue;
         }
         if line.starts_with('#') || line.is_empty() || line.starts_with("vendor\t") {
@@ -227,7 +233,7 @@ pub fn parse(text: &str) -> Result<Vec<Fact<OemSystem>>, String> {
             })
         };
         let source = format!("{} update catalog ({domain})", vendor.name());
-        out.push(Fact::new(
+        let fact = Fact::new(
             OemSystem {
                 vendor,
                 key: (*key).to_owned(),
@@ -238,7 +244,11 @@ pub fn parse(text: &str) -> Result<Vec<Fact<OemSystem>>, String> {
             *vendor_as_of,
             &source,
             None,
-        ));
+        );
+        out.push(match read_on.iter().find(|(v, _)| *v == vendor) {
+            Some((_, day)) => fact.read_on(*day),
+            None => fact,
+        });
     }
     Ok(out)
 }

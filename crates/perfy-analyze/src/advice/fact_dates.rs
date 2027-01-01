@@ -1,7 +1,8 @@
 //! The built-in facts that end (item 724, BC-3986): every fact compiled into Perfy with a day after which it no longer
 //! counts, in one list for the developer. `cargo xtask facts --dates` prints it, and `cargo xtask msi` names what ends
 //! soon and refuses what has ended; both read it from the example `fact_dates` of this crate, because xtask links no
-//! Perfy crate. The shipped programs do not use it.
+//! Perfy crate. The shipped programs do not use it. A fact that is a lower bound only ([`Fact::is_lower_bound_only`])
+//! is listed without an end: nothing it says stops being true on a day.
 //!
 //! No date is written here: each comes from the fact itself ([`PlatformFacts::builtin`], [`MicrocodeGroup::fix`]) or
 //! from the constants the library loaders read (`perfy_model::amd_runtime`, `perfy_model::nvml_runtime`). [`of`] takes
@@ -17,7 +18,7 @@ use perfy_model::time::Timestamp;
 use perfy_model::{amd_runtime, nvml_runtime};
 
 /// The columns of [`table`], which `xtask/src/factdates.rs` reads.
-pub const COLUMNS: &str = "last_day\tas_of\tfact\tafter\trefresh";
+pub const COLUMNS: &str = "last_day\tas_of\tread_on\tfact\tafter\trefresh";
 
 /// One fact, or the facts of one kind and source that share their dates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,11 +27,13 @@ pub struct DatedFact {
     pub name: String,
     /// How many facts the entry stands for.
     pub count: usize,
-    /// The day it was last checked.
+    /// The day it was last checked, or the date its source states.
     pub as_of: Date,
-    /// The last day it counts.
-    pub last_day: Date,
-    /// What Perfy does after that day.
+    /// The day a source that states its own date was read.
+    pub read_on: Option<Date>,
+    /// The last day it counts; `None` for a lower bound only.
+    pub last_day: Option<Date>,
+    /// What Perfy does after that day, and always with a lower bound only.
     pub after: &'static str,
     /// How a developer refreshes it.
     pub refresh: String,
@@ -43,12 +46,18 @@ struct Kind {
     refresh: String,
 }
 
-/// Every dated fact built into this Perfy, the first to end first.
+/// Every dated fact built into this Perfy, the first to end first and the lower bounds without an end last.
 pub fn builtin() -> Vec<DatedFact> {
     let mut all = of(&PlatformFacts::builtin());
     all.extend(processor_groups());
     all.extend(library_windows());
-    all.sort_by(|a, b| (a.last_day, &a.name).cmp(&(b.last_day, &b.name)));
+    all.sort_by(|a, b| {
+        (a.last_day.is_none(), a.last_day, &a.name).cmp(&(
+            b.last_day.is_none(),
+            b.last_day,
+            &b.name,
+        ))
+    });
     all
 }
 
@@ -91,13 +100,16 @@ pub fn of(facts: &PlatformFacts) -> Vec<DatedFact> {
         Kind {
             name: format!("first microcode with the fix of {}", m.advisory),
             after: AFTER_MICROCODE,
-            refresh: set_in("AMD's security bulletins", "facts.rs"),
+            refresh: set_in("the newest of AMD's security bulletins", "facts.rs"),
         }
     });
     add(&mut out, tools, Fact::confirms_current_until, |t| Kind {
         name: format!("first fixed version of {}", t.tool.name()),
         after: "Advice still compares the installed version with it, and adds that a later advisory may raise it",
-        refresh: set_in("the vendor's security advisories", "oemtool.rs"),
+        refresh: set_in(
+            "the newest of the vendor's security advisories for it",
+            "oemtool.rs",
+        ),
     });
     add(&mut out, cpus, Fact::expires, |c| Kind {
         name: format!("processor line-up around the {}", c.cpu),
@@ -143,7 +155,7 @@ fn processor_groups() -> Vec<DatedFact> {
     add(&mut out, &fixes, Fact::confirms_current_until, |m| Kind {
         name: format!("first microcode with {}", m.advisory),
         after: AFTER_MICROCODE,
-        refresh: set_in("Intel's microcode statements", "cpus.rs"),
+        refresh: set_in("the newest of Intel's microcode announcements", "cpus.rs"),
     });
     out
 }
@@ -154,8 +166,9 @@ fn library_windows() -> [DatedFact; 2] {
         name: name.to_owned(),
         count: 1,
         as_of: Date::of(Timestamp::from_secs(reviewed)),
+        read_on: None,
         // The loader refuses the file after this second, a midnight: the last whole day is the one before.
-        last_day: Date::of(Timestamp::from_secs(ends.saturating_sub(1))),
+        last_day: Some(Date::of(Timestamp::from_secs(ends.saturating_sub(1)))),
         after,
         refresh: format!(
             "audit the newest driver's file as the last audit in docs/security/audits did, then set the dates in \
@@ -189,16 +202,19 @@ fn add<'f, T: 'f>(
 ) {
     for f in facts.into_iter().filter(|f| !f.is_fixed()) {
         let k = kind(&f.value);
-        let last_day = last_day(f);
-        match out
-            .iter_mut()
-            .find(|d| d.name == k.name && d.as_of == f.as_of && d.last_day == last_day)
-        {
+        let last_day = (!f.is_lower_bound_only()).then(|| last_day(f));
+        match out.iter_mut().find(|d| {
+            d.name == k.name
+                && d.as_of == f.as_of
+                && d.read_on == f.read_on
+                && d.last_day == last_day
+        }) {
             Some(d) => d.count = d.count.saturating_add(1),
             None => out.push(DatedFact {
                 name: k.name,
                 count: 1,
                 as_of: f.as_of,
+                read_on: f.read_on,
                 last_day,
                 after: k.after,
                 refresh: k.refresh,
@@ -233,8 +249,10 @@ fn set_in(source: &str, file: &str) -> String {
     )
 }
 
-/// The list as tab-separated lines under [`COLUMNS`], an entry of several facts with their number.
+/// The list as tab-separated lines under [`COLUMNS`], an entry of several facts with their number and `-` for a day that
+/// does not apply.
 pub fn table(facts: &[DatedFact]) -> String {
+    let day = |d: Option<Date>| d.map_or_else(|| "-".to_owned(), |d| d.to_string());
     let mut out = format!("{COLUMNS}\n");
     for f in facts {
         let number = if f.count > 1 {
@@ -243,8 +261,13 @@ pub fn table(facts: &[DatedFact]) -> String {
             String::new()
         };
         out.push_str(&format!(
-            "{}\t{}\t{}{number}\t{}\t{}\n",
-            f.last_day, f.as_of, f.name, f.after, f.refresh
+            "{}\t{}\t{}\t{}{number}\t{}\t{}\n",
+            day(f.last_day),
+            f.as_of,
+            day(f.read_on),
+            f.name,
+            f.after,
+            f.refresh
         ));
     }
     out

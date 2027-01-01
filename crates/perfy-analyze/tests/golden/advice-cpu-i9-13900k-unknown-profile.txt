@@ -14,7 +14,7 @@ D1 BIOS update: advised (Warning, free, confidence medium)
     - inventory cpu.vendor: GenuineIntel
     - fact CPU facts table: Core i9-13900K (Raptor Lake, 13th generation): 8P + 16E cores, 32 threads, 36 MiB L3, base power 125 W, maximum turbo power 253 W, default profile PL1 253 W and PL2 253 W, TjMax 100 °C, integrated graphics UHD Graphics 770 (AMD and Intel product specifications, as of 2026-10-15; offline knowledge, not checked at the vendor page)
     - inventory cpu.model: 0xB7
-    - fact first fixed microcode for this CPU: 0x0000012F, Intel's fix of the voltage increase of 13th and 14th generation desktop processors (2024) (Intel statements of 2024, as of 2026-10-15; unverified: the revision and the list of models are to be confirmed at a facts review)
+    - fact first fixed microcode for this CPU: 0x0000012F, Intel's fix of the voltage increase of 13th and 14th generation desktop processors (2024, latest revision of May 2025) (Intel's announcement of microcode 0x12F (community.intel.com, 2025-05-01), as of 2027-01-01; unverified: the list of models is to be confirmed at a facts review)
   Actions:
     1. Confirm the newest BIOS for this board on ASUS's support page (Perfy has no network access; the facts file can be outdated).
     2. Read the release notes before flashing: BIOS updates are often one-way (many boards refuse to go back to an older version), and a release can reset or remove settings.

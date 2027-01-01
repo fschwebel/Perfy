@@ -777,7 +777,7 @@ fn flash_history() -> Vec<ChangeEvent> {
         c(2, "game_mode", "on", "off"),
         c(1, "bios.date", "2025-02-14", "2026-09-03"),
         c(1, "bios.version", "1.A50", "1.A93"),
-        c(1, "cpu.microcode", "0x0B404027", "0x0B404032"),
+        c(1, "cpu.microcode", "0x0B404027", "0x0B404035"),
         c(1, "gpu.1.bar_max", "16 GiB", "256 MiB"),
         c(1, "gpu.1.resizable_bar", "on", "off"),
         c(1, "memory.0.configured_speed", "6000 MT/s", "4800 MT/s"),
@@ -832,7 +832,7 @@ fn igpu_off_history() -> Vec<ChangeEvent> {
     vec![
         c(5, "bios.date", Some("2025-02-14"), Some("2026-09-03")),
         c(5, "bios.version", Some("1.A50"), Some("1.A93")),
-        c(5, "cpu.microcode", Some("0x0B404027"), Some("0x0B404032")),
+        c(5, "cpu.microcode", Some("0x0B404027"), Some("0x0B404035")),
         c(2, "gpu.0.bar_max", Some("256 MiB"), Some("16 GiB")),
         c(2, "gpu.0.device", Some("1002:13C0"), Some("1002:7550")),
         c(2, "gpu.0.kind", Some("integrated"), Some("discrete")),
@@ -1313,6 +1313,7 @@ const POOL: &[(&str, &[&str])] = &[
         &[
             "0x0B404027",
             "0x0B404032",
+            "0x0B404035",
             "0x0A601209",
             "zz",
             "0x0000012B",
