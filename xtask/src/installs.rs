@@ -6,7 +6,8 @@
 //! a commit message, across a line end too:
 //!
 //! - "installed" directly before a Perfy version: "on the installed 0.x.y the page showed ...";
-//! - a Perfy version followed by "installed" and a date or the development PC: "0.x.y installed on <date>";
+//! - a Perfy version with "installed" and a date: "0.x.y installed on <date>", "the release installed on <date> is
+//!   0.x.y";
 //! - a Perfy version "as installed": "Register 0.x.y as installed";
 //! - "installed on", followed by the development PC, whatever it is.
 //!
@@ -125,9 +126,14 @@ pub fn lines(text: &[u8]) -> Vec<usize> {
         let version_before = before.iter().any(|w| is_version(&w.text));
         let registered = before.last().is_some_and(|w| w.text == "as") && version_before;
         let dated = after.iter().any(|w| is_date(&w.text));
+        let version_after = after.iter().any(|w| is_version(&w.text));
         let directly_on_it = after.first().is_some_and(|w| w.text == "on")
             && on_the_development_pc(after.get(..4).unwrap_or(after));
-        if version_next || registered || directly_on_it || (version_before && dated) {
+        if version_next
+            || registered
+            || directly_on_it
+            || (dated && (version_before || version_after))
+        {
             out.push(word.line);
         }
     }
@@ -173,6 +179,7 @@ mod tests {
             "0.2.963 {i} 2026-11-20 at 16:45Z",
             "0.3.485, {i} since 2026-12-29, holds it",
             "0.4.24+b96d67a was {i} on 2027-01-01",
+            "the release {i} on 2026-10-16 is 0.1.361",
             "92 RELEASE Register 0.4.24 as {i} and published",
             "a compiler was {i} on the {pc} last week",
         ] {

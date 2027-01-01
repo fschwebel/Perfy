@@ -107,6 +107,7 @@ that commit has the command; the branches, `github-snapshot` included, are share
 | 2026-11-04 | 0.1.818 | First use of `cargo xtask snapshot`; made before the release's live audit (section 2, step 1), which follows (PROGRESS #137) |
 | 2026-11-13 | 0.2.3 | Last aggregated snapshot (DEC-192): the tree of the package commit, made on 2026-11-12 before the release's live audit; the replay of section 5 starts from that commit |
 | 2026-11-13 | history rewrite | The public history rebuilt once: a personal detail removed from `scripts/dev/facts/README.md` in the eight published commits that held it; every other file, message, identity and date unchanged, and the newest tree identical; force-pushed with a lease. Clones made before must be cloned again or reset to the new `main` |
+| 2027-01-01 | history rewrite | The records of what the development PC has installed or set (item 737, BC-4005) taken out of every public commit: the texts of the documents and comments that held them, and the messages of the commits that registered a release. Every other file, message, identity and date unchanged, and the newest tree identical; force-pushed with a lease, with the tags of the releases moved to the commits that replace theirs. Clones made before must be cloned again or reset to the new `main` |
 
 ## 5. Replaying main's commits (`--replay`)
 

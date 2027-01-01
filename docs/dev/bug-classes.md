@@ -26726,4 +26726,5 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   security documents; the release procedure.
 - **Prevention**: the rule of AGENTS.md section 8; the leak check refuses the usual forms in files and messages.
 - **Regression test**: xtask `installs::tests`.
-- **Instances**: 2027-01-01 (737), fixed in the current files.
+- **Instances**: 2027-01-01 (737), fixed in the current files and in the public history
+  ([publishing.md](publishing.md) section 4).
