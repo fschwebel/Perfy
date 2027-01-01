@@ -26634,8 +26634,12 @@ as the collector reads them); BC-3268 (R475b-2, fa1955e6: the purge examined the
   no row, and reports each row lost.
 - **Regression test**: `xtask` `boards_tests::an_input_without_rows_keeps_the_committed_boards_and_date`,
   `facts::tests::an_input_without_rows_keeps_the_committed_systems_and_losses_are_reported`; `NzxtFetcher.Tests.ps1` and
-  `EvgaFetcher.Tests.ps1` in `scripts/dev/tests`.
-- **Instances**: item 724, 2027-01-01, fixed.
+  `EvgaFetcher.Tests.ps1` in `scripts/dev/tests`; `BoardFetchers.Tests.ps1` for the boards that a narrower search misses.
+- **Instances**:
+  - item 724, 2027-01-01, fixed: NZXT and EVGA.
+  - item 724, 2027-01-01, fixed: a refresh of MSI searched less widely than the run that had built the table, and lost 9
+    boards without a message. `fetch-msi.ps1` now searches wider for each committed board that it misses, and names
+    those that still have no release.
 
 ### BC-3997 A minimum version taken from the first bulletin found
 
