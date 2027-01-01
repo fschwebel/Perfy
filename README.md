@@ -12,94 +12,110 @@ Developer guide:
 
 ## Screenshots
 
-Now shows the current values by domain, each with its unit, source and age. CPU limits appear as value / limit (PPT,
-TDC, EDC, and Tctl with its headroom). Once you set your power supply in Settings, the page also shows the estimated
-power of the whole PC with today's energy and, with a price per kWh set, its cost. It shows the load per CCD and per
-logical processor, the GPU panel and the current limiter; the memory and frame-timing panels follow further down.
+### Now: what is my PC doing at this moment?
+
+The processor (CPU), the graphics card (GPU), memory, the frame rate of your game, the drives, the network and the
+power used, each in its own tile. Further down the page, bars show how close the processor is to its power and
+temperature limits. Tell Perfy which power supply you have, and it also estimates what the whole PC draws and, with
+your electricity price, what today has cost.
 
 ![Now page](docs/screenshots/now-dark.png)
 
-Advice is one list ranked by what to do first: the setup checks (BIOS and microcode age, memory running below its
-EXPO rating, Resizable BAR, X3D configuration, PATH folder permissions and others) and the advice for each workload.
-Each item states its cost, confidence and evidence, names the likely cause (the programs that used the resource most,
-the activity at the time, the largest episodes with their dates), and says what to do. **Free fixes come first;
-an item is advised only when the problem comes back, and a purchase only after enough evidence.**
+### Advice: what should I change first?
+
+One list, with the most useful change at the top and free fixes before purchases. Perfy checks how your PC is set up,
+for example whether the memory runs at the speed it was sold for, and what slows down your games and your work. Open
+an item to read why it is there, what it costs, how sure Perfy is and what to do. **Perfy suggests buying something
+only when the same problem keeps coming back.**
 
 ![Advice page](docs/screenshots/advice-dark.png)
 
-Measurements shows stacked charts over a chosen range, from 15 minutes to all stored data, with linked cursors and
-zoom. Views answer common questions, such as "Is memory running out?" or "Is it running hot?". The PPT, TDC, EDC and
-HTC limits are drawn as lines, aggregated samples show their minimum-maximum band, and gaps are shaded and labelled
-with their cause. "Whole history overview" opens an overview of all stored data to pick the range, and the lanes of
-Bottlenecks (workload and limiter) can sit above the charts. Both pages share the range and the selected second.
+### Measurements: what happened last night, or last month?
+
+Charts of everything Perfy has recorded, from the last 15 minutes to the whole history. You do not need to know which
+values to look at: pick a question, such as "Is it running hot?" or "Is memory running out?", and Perfy shows the
+charts that answer it. Where a chart has a hole, Perfy says why, for example because the PC was asleep.
 
 ![Measurements page with the memory view](docs/screenshots/history-dark.png)
 
-Bottlenecks shows the limiter of every second as one lane per resource, together with the workload, confidence,
-episodes, sessions and marks. Clicking a second opens Explain: the verdict, each resource's saturation highest first,
-and the classifier's trace in a fold.
+### Bottlenecks: what was holding my PC back?
+
+A coloured strip shows, second by second, which part set the pace. In this picture it is the graphics card (orange)
+during a game, then the processor (blue) while a program is being built. Click any moment, and Perfy explains what
+limited the PC just then, how sure it is, and how close the other parts were to their limits.
 
 ![Bottlenecks page with one second explained](docs/screenshots/timeline-dark.png)
 
-Compare compares two windows of time per workload session or per `perfy run` run. The windows can be before and
-after a change, two groups of runs of one label, or two chosen periods. Each result has a 95 % bootstrap confidence
-interval, and the page warns when the two windows are not comparable.
+### Compare: did that change help?
+
+Pick a change, such as a new driver or a faster memory setting, and Perfy puts the time before it and the time after
+it side by side: frame rate, temperatures and more. Each result comes with its margin of error, and Perfy warns you
+when the two periods are too different for a fair comparison. You can also compare any two periods of your choice.
 
 ![Compare page](docs/screenshots/compare-dark.png)
 
-Know your PC explains what the parts of this PC are and how they work, chosen by the hardware Perfy has read and
-quoting this PC's own values. "For your PC" lists the topics that apply here first, those an Advice item points to
-marked so; each topic has its essentials, a "More detail" part and a link to the Advice check it explains.
+### Know your PC: how do its parts work?
+
+Short explanations of the parts inside your PC, with its own values as examples. The topics that matter most for your
+PC come first, and a label marks those that explain an item of your Advice page. Each topic starts with the essentials
+and has more detail for the curious.
 
 ![Know your PC page](docs/screenshots/learn-dark.png)
 
-Settings holds the colour mode (auto, dark, light), the number style, the text size and the accent colour, the power
-supply's certification and rated power for the power estimate with an optional price per kWh, the units Perfy uses,
-how much history the service keeps (with the size each choice reaches on your PC) and the button that stops recording.
+### Settings: make Perfy yours
+
+Dark or light colours (or the same as Windows), the size of the text, the way numbers are written, your power supply
+and your electricity price. You also choose how long Perfy keeps its history, and see how much disk space each choice
+takes. One button stops the recording.
 
 ![Settings page](docs/screenshots/settings-dark.png)
 
-Components is the page about the hardware: one row per component with its device, its key values and how fully
-Perfy reads it; a row opens to the component's details, live values and sources, with the reason for anything
-Perfy cannot read.
+### Components: what is in my PC, and what can Perfy read?
+
+One line per part, with its name, its main values and how completely Perfy can read it. Open a line for the details.
+When Perfy cannot read something, it tells you why.
 
 ![Components page](docs/screenshots/components-dark.png)
 
-The other pages: Sessions & events lists the workload sessions and the events of a range; About shows Perfy's
-version, data folder, retention and licence notices, its own health and cost, the agent, every source with its status,
-and the installation.
+### And two more pages
+
+Sessions & events lists your games and longer tasks one by one, and events such as a driver update or the PC going to
+sleep. About shows Perfy's version and licence, how much of your PC Perfy itself uses, and whether everything it reads
+from is working.
 
 ## What Perfy does
 
-- For every second, Perfy decides which resource sets the pace: the GPU, one CPU thread, all CPU cores, VRAM,
-  memory, storage, the network or a frame-rate cap. Each decision has a confidence level and a written explanation;
-  click a second on Bottlenecks to read it.
-- Compare **measures the effect of a change**, such as a driver update, enabling EXPO or a new setting, from the data
-  recorded during normal use. It puts the days before and after the change side by side with 95 % confidence
-  intervals, and says when the two periods cannot be compared fairly.
-- Advice starts with free fixes: BIOS options, memory speed, Resizable BAR and Windows settings. It suggests a
-  purchase only after enough sessions of evidence, with the speed-up as a bound Perfy can measure, or says that it
-  cannot estimate the gain. What the hardware does by design is shown as information, not as advice.
-- In games, frame timing shows whether the GPU, the CPU or a vsync cap limits the frame rate. For local language
-  models, Perfy reports when a model spills from VRAM into system RAM.
-- You choose how much history to keep, so you can go back to the evening a game started to stutter. Settings shows
-  the size each choice reaches on your PC, estimated from the days Perfy has measured there.
-- The background processes are designed to use **at most 1.5 % of one CPU thread** on average (15 ms of CPU time per
-  second; the window is measured separately, and PresentMon, while it measures a game, has its own budget of the same
-  size). On an 8-core, 16-thread processor, 1.5 % of one thread is less than 0.1 % of the processor.
-- The data stays on the PC ([Privacy and security](#privacy-and-security)). The parts that need administrator rights
-  are small, they only read the hardware, and every change to them gets a security review before it runs elevated.
+- **Finds what sets the pace.** For every second, Perfy works out which part holds the PC back: the graphics card and
+  its memory, the processor (all of it, or the one core that does most of the work), the main memory, a drive, the
+  network, or a limit on the frame rate. It tells you how sure it is, and why.
+- **Measures whether a change helped.** Perfy compares the time before and after a new driver or a new setting, from
+  your normal use of the PC: there is no test to run.
+- **Starts with what is free.** Settings of Windows and of the motherboard (its BIOS) come before anything you have to
+  buy. When Perfy suggests a purchase, it says how much faster the PC could get at most, or that it cannot tell.
+- **Explains games and local AI.** In a game, you see whether the graphics card, the processor or the screen's refresh
+  rate limits the frame rate. With an AI model on your PC, you see when the model no longer fits in the graphics
+  card's memory and slows down.
+- **Keeps the history you want.** Choose how long Perfy keeps its records, so you can go back to the evening a game
+  started to stutter.
+- **Stays out of the way.** The background parts are designed to use less than 0.1 % of a processor with 8 cores
+  and 16 threads, on average. While you play, the tool that measures the frame rate may use as much again.
+- **Keeps your data on your PC.** Nothing is sent anywhere ([Privacy and security](#privacy-and-security)). The parts
+  that need administrator rights are small, they only read the hardware, and every change to them gets a security
+  review before it runs with those rights.
 
-## Features
+## Features in detail
+
+This part is for readers who know the technical terms.
 
 - Sampling once per second for most metrics:
-  - CPU: load, clocks, power, PPT, TDC and EDC, Tctl and CCD temperatures, per-core voltages.
+  - CPU: load, clocks, power, AMD's limits for power (PPT) and current (TDC and EDC), the temperature the processor
+    regulates itself by (Tctl), the temperature of each block of cores (CCD), per-core voltages.
   - GPU: load, clocks, power, temperatures, VRAM, fan.
   - Memory: use, commit, DIMM temperatures.
   - Storage: throughput, latency, NVMe health.
   - Network, motherboard sensors and fans, supported AIO coolers, the foreground application and the top processes.
-- Frame timing of the foreground game through PresentMon: frame rate, p50 and p99 frame times, CPU and GPU busy time
-  per frame, and latencies.
+- Frame timing of the foreground game through PresentMon, Intel's open-source tool: frame rate, median (p50) and slow
+  (p99) frame times, CPU and GPU busy time per frame, and latencies.
 - Estimated power of the whole PC at the wall, from the CPU and graphics card power and the power supply's
   efficiency, with the energy and its cost per day and per session.
 - A classifier that labels each second with the workload (game, build, render, AI, VR, virtual machine, media,
@@ -108,6 +124,8 @@ and the installation.
 - Advice from stored evidence: checks that apply from the first day (BIOS age, memory speed, Resizable BAR and
   others) and advice per workload.
 - Before and after comparison with bootstrap confidence intervals. `perfy run` and `perfy mark` label benchmark runs.
+- A budget of 1.5 % of one CPU thread on average for the background processes (15 ms of CPU time per second), and the
+  same again for PresentMon while it measures a game. The window is measured separately.
 - Compact storage of less than 1 byte per sample, with summaries kept for a year and longer
   ([Data and retention](#data-and-retention)).
 - Markdown reports and CSV exports, redacted by default.
