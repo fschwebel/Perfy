@@ -22,8 +22,9 @@ use perfy_win::pe::FileVersion;
 use perfy_win::trust::SignatureKind;
 use perfy_win::vendor::{Links, SignerRange};
 
-/// The library's file name, recorded once in `perfy_model` for the window's local check (HR-5).
-pub use perfy_model::nvml_runtime::NVML_DLL;
+/// The library's file name and the dates of the range, recorded once in `perfy_model` for the window's local check
+/// (HR-5) and the list of the built-in facts that end (item 724).
+pub use perfy_model::nvml_runtime::{NVML_DLL, RANGE_ENDS, RANGE_REVIEWED};
 /// The NVSMI folder below the 64-bit Program Files folder.
 pub const NVSMI_DIR: &str = "NVIDIA Corporation\\NVSMI";
 /// The leaf signer of the embedded signature.
@@ -32,10 +33,6 @@ pub const SIGNER: &str = "NVIDIA Corporation";
 pub const MIN: FileVersion = FileVersion([8, 17, 15, 5000]);
 /// The first version outside the range: driver 700.00, a generation after the reviewed 5xx and 6xx.
 pub const BELOW: FileVersion = FileVersion([8, 17, 17, 0]);
-/// Review date of the range (2026-10-10, CP.1), UTC Unix seconds.
-pub const RANGE_REVIEWED: i64 = 1_791_590_400;
-/// End of the range: 2027-10-10 00:00 UTC.
-pub const RANGE_ENDS: i64 = 1_823_126_400;
 
 /// The trust entry of `nvml.dll`.
 pub const RANGE: SignerRange<'static> = SignerRange {

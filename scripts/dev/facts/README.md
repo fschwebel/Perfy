@@ -3,6 +3,23 @@
 OEM system BIOS facts (Dell, HP, Lenovo) and retail board facts (ASUS, MSI, Colorful, Maxsun, Supermicro, EVGA,
 NZXT; Gigabyte through an assisted session); see the parts below.
 
+## When the facts end
+
+A BIOS release confirms that an installed BIOS is the newest one for 120 days after the vendor's as-of date; after
+that day Perfy still names an older BIOS, but no longer says "current". Slot counts and maximum memory count for
+2 years. Nothing in Perfy can refresh them, since it has no network access, so the dates are watched here:
+
+- `cargo xtask facts --dates` lists every fact built into Perfy with an end date, first to end first: these facts per
+  vendor, the microcode fixes, the minimum versions of the vendors' update tools, the processor line-up and the
+  accepted versions of AMD's and NVIDIA's driver libraries. Each line gives the last day it counts, what Perfy does
+  after it and how to refresh it.
+- `cargo xtask msi` names those that end within 60 days of the build and refuses a package with one that has ended.
+  60 days is three times the longest time between two packages since November 2026 (20 days, `docs/dev/releases.tsv`),
+  so the builds of at least two packages name a fact before it ends. `--accept-ended "<part of its name>"` lets one
+  through, for a vendor whose site can no longer be read.
+- The list (`crates/perfy-analyze/src/advice/fact_dates.rs`) holds no date of its own: it reads the facts and the
+  constants, and its tests fail when a dated fact, an `# as_of` line or a library window is missing from it.
+
 ## OEM system BIOS fact fetchers
 
 Developer tools that read the official Dell, HP and Lenovo update catalogs and write one TSV per vendor

@@ -18,6 +18,7 @@ mod conversation;
 mod docrefs;
 mod elevnames;
 mod envpins;
+mod factdates;
 mod facts;
 mod gaterun;
 mod gatescope;
@@ -99,10 +100,14 @@ commands:
              [--as-of <Vendor>=<yyyy-mm-dd>]... (default inputs target/facts/oem/<vendor>/<vendor>.tsv and
              target/facts/boards/<vendor>/<vendor>.tsv or target/facts/gigabyte/gigabyte.tsv, with as_of.txt
              or --as-of; a vendor without input keeps its rows)
+             facts --dates: every fact built into Perfy that stops counting on a day, with that day, what
+             Perfy does after it and how to refresh it
   graph      check that each binary links only the crates on its allow-list
   manifests  build the binaries and check their embedded application manifests
   msi        build, validate and lint the per-machine package (target/msi/perfy-<version>-x64.msi):
-             msi [--version x.y.z] [--bless]; with --version, CHANGELOG.md must have an entry for it
+             msi [--version x.y.z] [--bless] [--accept-ended <text>]...; with --version, CHANGELOG.md must
+             have an entry for it; names the built-in facts that end within 60 days (facts --dates) and refuses
+             a package with one that has ended, unless --accept-ended gives a part of its name
   hardening  build release binaries, check hardening flags and imported DLLs, check the elevated
              tests' source and record each release test binary's hash with its commit
              (target/hardening/<file>.names.json, which stage requires)

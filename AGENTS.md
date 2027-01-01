@@ -71,7 +71,8 @@ Status: v1, written 2026-10-03, checked against the code 2026-12-31 (0.3.485)
   target folder (`target\llvm-cov-target`); it never builds a shipped binary and is not the gate
   ([testing.md](docs/dev/testing.md#19-measuring-the-tests)).
 - `xtask` uses the standard library only. Commands: `bench-format`, `calibrate`, `changelog`, `check`,
-  `compare-hwinfo`, `facts`, `gate-stamp` (run by the pre-commit hook), `graph`, `hardening` (`--list-imports`),
+  `compare-hwinfo`, `facts` (`--dates`: the built-in facts that stop counting on a day, which `msi` names from
+  60 days before), `gate-stamp` (run by the pre-commit hook), `graph`, `hardening` (`--list-imports`),
   `icon` (`--check`), `leakcheck` (`--artefacts`), `licence` (`--notices`), `manifests`, `msi`, `screenshots`,
   `scrub`, `snapshot` (the publication commit of [docs/dev/publishing.md](docs/dev/publishing.md); it never pushes,
   the user does), `stage`, `tools`. Run `cargo xtask help` for what each one does.

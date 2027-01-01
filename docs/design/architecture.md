@@ -1110,7 +1110,8 @@ TM-84). Installs always run from a local copy (network drives are not reachable 
 
 ### 7.8 Table lint and installer tests
 
-- `cargo xtask msi` pipeline: environment pin check, re-hash of the build tool, build, the hardening check of every
+- `cargo xtask msi` pipeline: environment pin check, the built-in facts that end (names one that ends within 60
+  days, refuses one that has ended, `xtask/src/factdates.rs`), re-hash of the build tool, build, the hardening check of every
   Perfy PE file, ICE validation (zero errors; warnings only from a reasoned allow-list), table lint with the audit
   (diff of all tables with the reviewed golden file `installer/expected/tables.txt`; extraction of the cabinet; the
   SHA-256 of every payload file and of the custom-action DLL against the release outputs; summary-information check),

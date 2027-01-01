@@ -80,10 +80,16 @@ impl<T> Fact<T> {
         self.is_fixed() || today <= self.expires()
     }
 
+    /// The last day on which a lower-bound fact confirms that an installed version is current
+    /// ([`CURRENT_DAYS`] after its as-of date).
+    pub fn confirms_current_until(&self) -> Date {
+        self.as_of.add_days(CURRENT_DAYS)
+    }
+
     /// Whether a lower-bound fact is young enough on `today` to confirm that an installed version at least as
-    /// new is current (at most [`CURRENT_DAYS`] old).
+    /// new is current.
     pub fn confirms_current_on(&self, today: Date) -> bool {
-        today <= self.as_of.add_days(CURRENT_DAYS)
+        today <= self.confirms_current_until()
     }
 
     /// "source, as of D", then "; caveat": the provenance of a lower-bound fact, which has no expiry.

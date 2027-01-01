@@ -2311,6 +2311,10 @@ releases and fixed microcode revisions are lower bounds instead (DEC-113): a fac
 | D or newer (at or above the fixed revision) | current as of <as-of> (ok, with the fact's age) | cannot confirm it is current (insufficient evidence; the fact's age is listed as missing evidence) |
 | newer than D and not the listed release (250, AR-10) | the fact is stale: "Perfy cannot say whether a newer one exists" (insufficient evidence, a check step), never "current" | the same |
 
+Every fact with an end is in one list, `perfy_analyze::advice::fact_dates`, built from the facts themselves, with the
+end dates of the AMD and NVIDIA library windows: `cargo xtask facts --dates` prints it, and `cargo xtask msi` names
+each fact that ends within 60 days of the build and refuses a package with one that has ended (item 724).
+
 **OEM systems (DEC-113).** A Dell, HP or Lenovo PC carries the vendor's own board, whose SMBIOS type 2 product is not a
 retail board name, so its BIOS fact is matched by system manufacturer plus the key of the vendor's update catalog
 (`perfy_analyze::advice::oem`). A recognised OEM system never falls back to the board facts.

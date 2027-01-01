@@ -41,7 +41,9 @@
 //! `cargo xtask msi --version <x.y.z>` sets the version and builds a release: before anything else the build
 //! refuses a version that has no entry in `CHANGELOG.md` (`changelog::require`; an `Unreleased` entry does not
 //! count). A build without `--version` gets a time-derived development version and no entry is needed; its lint
-//! record says `changelog: none (development version)`. `--bless` rewrites `installer/expected/tables.txt`
+//! record says `changelog: none (development version)`. Before anything is built too, the build names every
+//! built-in fact that ends within 60 days, with what follows and how to refresh it, and refuses a package with a fact
+//! that has ended unless `--accept-ended <text>` gives a part of its name (`factdates`, item 724). `--bless` rewrites `installer/expected/tables.txt`
 //! after a reviewed change. `--test-variant` builds the test-only injected-failure package of MSI-T3
 //! (`target\msi\test\perfy-<version>-x64-test-injected-failure.msi`, SG2-42): steps 1 to 5 as above, then
 //! step 6 must see the lint refuse it for its marker, and no lint record is written, so `cargo xtask stage`
@@ -576,6 +578,8 @@ struct Options {
     version: Option<String>,
     bless: bool,
     test_variant: bool,
+    /// Item 724: parts of the names of the facts that have ended and stay as they are.
+    accept_ended: Vec<String>,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -583,6 +587,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         version: None,
         bless: false,
         test_variant: false,
+        accept_ended: Vec::new(),
     };
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -593,6 +598,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
                     return Err(format!("--version {v} is not x.y.z within 255.255.65535"));
                 }
                 o.version = Some(v.clone());
+            }
+            "--accept-ended" => {
+                let name = it
+                    .next()
+                    .filter(|n| !n.trim().is_empty() && !n.starts_with("--"))
+                    .ok_or("--accept-ended needs a part of the fact's name")?;
+                o.accept_ended.push(name.clone());
             }
             "--bless" => o.bless = true,
             "--test-variant" => o.test_variant = true,
@@ -872,6 +884,13 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let options = parse(args)?;
     let repo = crate::repo_root();
     let changelog = changelog_status(&repo, &options)?;
+    // Item 724: the test-only variant is never installed as a package.
+    if !options.test_variant {
+        let facts = crate::factdates::read(&repo)?;
+        for line in crate::factdates::judge(&facts, crate::facts::today(), &options.accept_ended)? {
+            println!("msi: {line}");
+        }
+    }
     let msi_dir = repo.join("target").join("msi");
     std::fs::create_dir_all(&msi_dir).map_err(|e| e.to_string())?;
 
@@ -1256,6 +1275,7 @@ mod tests {
             version: version.map(str::to_owned),
             bless: false,
             test_variant,
+            accept_ended: Vec::new(),
         };
         assert_eq!(
             changelog_status(&dir, &options(Some("0.1.5"), false)).as_deref(),
@@ -1577,6 +1597,11 @@ mod tests {
         assert!(parse(&args(&["--test-variant"])).unwrap().test_variant);
         assert!(!parse(&args(&[])).unwrap().test_variant);
         assert!(parse(&args(&["--test-variant", "--bless"])).is_err());
+        // Item 724: each fact that has ended is accepted by name.
+        let named = parse(&args(&["--accept-ended", "EVGA", "--accept-ended", "NZXT"])).unwrap();
+        assert_eq!(named.accept_ended, ["EVGA", "NZXT"]);
+        assert!(parse(&args(&["--accept-ended"])).is_err());
+        assert!(parse(&args(&["--accept-ended", "--bless"])).is_err());
     }
 
     #[test]

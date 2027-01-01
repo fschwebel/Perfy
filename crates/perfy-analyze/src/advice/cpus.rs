@@ -225,6 +225,8 @@ pub enum MicrocodeGroup {
 }
 
 impl MicrocodeGroup {
+    pub const ALL: [MicrocodeGroup; 1] = [MicrocodeGroup::RaptorLakeVmin];
+
     /// The CPUID models (family 6) of the group's dies, as `cpu.model` writes them (cpu-support.md §3.1,
     /// *unverified*).
     pub fn models(self) -> &'static [u64] {

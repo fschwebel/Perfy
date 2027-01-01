@@ -23,6 +23,7 @@ pub mod cpus;
 pub mod crashes;
 pub mod date;
 mod devices;
+pub mod fact_dates;
 pub mod facts;
 pub mod inputs;
 pub mod lookback;

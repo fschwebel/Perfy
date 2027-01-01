@@ -49,7 +49,7 @@ pub struct Walker {
 }
 
 /// The folder walkers of the test code.
-pub const EXTRA_READERS: [Walker; 5] = [
+pub const EXTRA_READERS: [Walker; 6] = [
     // Every script under scripts/, for the commands that advice names.
     Walker {
         patterns: &["scripts/**"],
@@ -71,6 +71,11 @@ pub const EXTRA_READERS: [Walker; 5] = [
     Walker {
         patterns: &["crates/*/src/**"],
         filter: "package(=perfy-collector) & test(/(^|::)the_privileged_account_rule_has_one_copy$/)",
+    },
+    // Every crate's sources: the end date of each library window is in the list of the facts that end (item 724).
+    Walker {
+        patterns: &["crates/*/src/**"],
+        filter: "package(=perfy-analyze) & test(/(^|::)every_library_window_of_the_sources_is_in_the_list$/)",
     },
     // Every crate's manifest and root files: the lints of the workspace and of each crate.
     Walker {
@@ -566,7 +571,7 @@ mod tests {
     ];
 
     /// The file and test function of each walker filter ("" for a whole test binary).
-    const WALKER_FILES: [(&str, &str, &str); 4] = [
+    const WALKER_FILES: [(&str, &str, &str); 5] = [
         (
             "package(=perfy-analyze) & test(/(^|::)every_script_a_shipped_text_names_exists$/)",
             "crates/perfy-analyze/src/advice/rules_tests.rs",
@@ -576,6 +581,11 @@ mod tests {
             "package(=perfy-collector) & test(/(^|::)the_privileged_account_rule_has_one_copy$/)",
             "crates/perfy-collector/src/doctor_tests.rs",
             "the_privileged_account_rule_has_one_copy",
+        ),
+        (
+            "package(=perfy-analyze) & test(/(^|::)every_library_window_of_the_sources_is_in_the_list$/)",
+            "crates/perfy-analyze/src/advice/fact_dates_tests.rs",
+            "every_library_window_of_the_sources_is_in_the_list",
         ),
         (
             "binary_id(=perfy-model::lint_guard)",
@@ -717,6 +727,10 @@ mod tests {
             "crates/perfy-collector/src/doctor_tests.rs",
             "the_privileged_account_rule_has_one_copy",
         );
+        let windows = filter_of(
+            "crates/perfy-analyze/src/advice/fact_dates_tests.rs",
+            "every_library_window_of_the_sources_is_in_the_list",
+        );
         let lints = filter_of("crates/perfy-model/tests/lint_guard.rs", "");
         let traces = filter_of("crates/perfy-replay/tests/committed_traces.rs", "");
         let scripts = filter_of(
@@ -727,7 +741,7 @@ mod tests {
         assert_eq!(names(&s), ["perfy-broker"]);
         assert_eq!(
             s.walkers,
-            BTreeSet::from([doctor.clone(), lints.clone(), scripts])
+            BTreeSet::from([doctor.clone(), windows, lints.clone(), scripts])
         );
         let s = scope(&["crates/perfy-gpu-nvidia/Cargo.toml"]);
         assert_eq!(s.walkers, BTreeSet::from([lints]));

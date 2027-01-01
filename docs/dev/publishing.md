@@ -156,7 +156,12 @@ The command needs a clean working tree, like section 3, and never pushes or cont
 
 A release is two commits around a staged upgrade (PROGRESS row 92), then its publication on GitHub and a third commit:
 
-1. "Prepare": a CHANGELOG.md entry `## 0.<m>.<n> - <date>`, where `<m>` is the number of months since 2026-09 (UTC;
+1. "Facts": `cargo xtask facts --dates` lists every fact built into Perfy that stops counting on a day (the newest
+   BIOS releases, the processor line-up, the accepted versions of the graphics drivers' libraries), with what Perfy
+   does after that day and how to refresh it. Refresh what ends within 60 days
+   ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md), "When the facts end") before the next step: a
+   refresh is a commit, and nothing may be committed between "Prepare" and the package.
+2. "Prepare": a CHANGELOG.md entry `## 0.<m>.<n> - <date>`, where `<m>` is the number of months since 2026-09 (UTC;
    item 226: November 2026 is 0.2) and `<n>` the number of commits of that UTC month reachable from the packaged
    commit, the "Prepare" commit itself included (item 287, from 2026-11-15; `msi::commits_this_month`, `git
    rev-list --count --since=<month start> HEAD`). `cargo xtask changelog` prints the heading (HEAD's count plus the
@@ -165,14 +170,16 @@ A release is two commits around a staged upgrade (PROGRESS row 92), then its pub
    time (R475-F7, `msi::dev_version_in`): a package rebuilt later from an older commit gets that commit's number, so
    it never installs over a newer package. Before item 287, `<n>` was the month's release number (0.2.1 to 0.2.5, item 227); before
    item 226, 0.1.<hours since 2026-10-01T00:00Z>, up to 0.1.1007. Row 92; gate, commit.
-2. With `AMDRMSDKPATH` unset: `PERFY_RMSDK_DIR='C:\Program Files\AMD\RyzenMasterMonitoringSDK' cargo xtask msi
-   --version 0.<m>.<n>`, which prints the package SHA-256. A change to the broker, collector, wire or installer needs a
+3. With `AMDRMSDKPATH` unset: `PERFY_RMSDK_DIR='C:\Program Files\AMD\RyzenMasterMonitoringSDK' cargo xtask msi
+   --version 0.<m>.<n>`, which prints the package SHA-256. It names the facts of step 1 that end within 60 days
+   and refuses a package with one that has ended; for a fact whose source can no longer be read, add
+   `--accept-ended "<part of its name>"`. A change to the broker, collector, wire or installer needs a
    security review of its diff before it is packaged (AGENTS.md section 6).
-3. `cargo xtask stage msi-upgrade-pawnio --payload target/msi/perfy-0.<m>.<n>-x64.msi=<sha256>` prints the bootstrap
+4. `cargo xtask stage msi-upgrade-pawnio --payload target/msi/perfy-0.<m>.<n>-x64.msi=<sha256>` prints the bootstrap
    the user pastes into an elevated `pwsh -NoProfile`; the result is
    `C:\ProgramData\PerfyAdmin-<UTC>-<hex>\results\msi-upgrade-pawnio-*.result.json` (exitCode, steps).
-4. "Register": `docs/dev/releases.tsv` and row 92; gate, commit.
-5. "Publish": the user publishes the package as a GitHub release through the web interface (no `gh` command). Its
+5. "Register": `docs/dev/releases.tsv` and row 92; gate, commit.
+6. "Publish": the user publishes the package as a GitHub release through the web interface (no `gh` command). Its
    notes, given in a fenced code block, start with one simple sentence that sums up the main changes or the focus of
    the version (the window, fixes, advice). Then they cover every CHANGELOG.md entry newer than the last version of
    [github-releases.txt](github-releases.txt), not only the package's own entry: one list of at most 10 bullets, a

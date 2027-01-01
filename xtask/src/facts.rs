@@ -9,6 +9,8 @@
 //! A vendor without an input file keeps its rows and as-of date from the committed file. The as-of date of a
 //! vendor is the modification date (UTC) of its downloaded catalog in `raw\`, or `--as-of <Vendor>=<date>`.
 //! The file is at most 256 KB; a larger result is an error that states the size.
+//!
+//! `cargo xtask facts --dates` builds nothing: it prints every built-in fact with an end date ([`crate::factdates`]).
 
 use crate::perfycsv::{civil_from_days, days_from_civil};
 use std::collections::BTreeSet;
@@ -328,7 +330,7 @@ pub fn render(blocks: &[Block]) -> String {
 }
 
 /// Today's UTC date as days since 1970-01-01.
-fn today() -> i64 {
+pub fn today() -> i64 {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -483,6 +485,9 @@ pub fn build(
 }
 
 pub fn run(args: &[String], root: &Path) -> bool {
+    if args == ["--dates"] {
+        return crate::envpins::require_clean("facts") && crate::factdates::run(root, today());
+    }
     let o = match options(args, root) {
         Ok(o) => o,
         Err(e) => {
