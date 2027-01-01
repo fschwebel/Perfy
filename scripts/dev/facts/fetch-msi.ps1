@@ -11,10 +11,12 @@
 #                   is the SMBIOS BIOS version (E7E49AMSI.1A50 = 1.A50) and whose date is the BIOS build date that
 #                   Windows reports. Each BIOS line (1.x, 2.x) is walked to its newest version; each line can be a
 #                   different board sharing the MS code. -Deep re-probes codes without a hit with a wider finder
-#                   (early versions are sometimes removed). Result: raw\boards\<code>.json.
+#                   (early versions are sometimes removed); the codes of the committed boards (-Committed) get it
+#                   without -Deep too. Result: raw\boards\<code>.json.
 #   Phase manuals : guesses each in-scope board's user-guide PDF under archive/mnu_exe/mb/, keeps the text of the
 #                   first 40 pages (raw\manual\*.txt, with pdftotext) and deletes the PDF unless -KeepPdf.
-#   Phase parse   : builds msi.tsv, msi-bios-detail.tsv and as_of.txt from the cache, with no network access.
+#   Phase parse   : builds msi.tsv, msi-bios-detail.tsv and as_of.txt from the cache, with no network access, and
+#                   names the committed boards' codes without a hit, with the command that searches them again.
 # Versions with one extra digit (1R1, 1A91) are MSI's sub-releases (beta or hotfix) and are excluded. bios_date is
 # the ROM build date (what SMBIOS reports), else the release-note date. smbios_product is MSI's own spelling from
 # the release note, "<model> (MS-xxxx)", as Windows reports it (Win32_BaseBoard.Product).
@@ -25,6 +27,7 @@
 #        [-Codes 7E49,7D75] [-KeepPdf] [-MaxMinutes <n>] [-PdfToText <exe>] [-OutDir <dir>]
 #   -Refresh  delete the board records and "not found" markers first, so that newer BIOS files are seen; the
 #             BIOS archive heads already fetched are kept. A full refresh takes about 6 hours.
+#   -Committed the committed boards.tsv, by default crates\perfy-analyze\data\boards.tsv of this repository
 #   -OutDir   default target\facts\boards\msi (gitignored): raw\, msi.tsv, msi-bios-detail.tsv, as_of.txt,
 #             fetch.log, progress.txt
 # At most one request per 1.1 s, a generic User-Agent, no cookies; HTTP 403 or 429: 120 s back-off and one
@@ -39,11 +42,13 @@ param(
     [switch]$Deep,
     [int]$MaxMinutes = 0,
     [string]$PdfToText = 'C:\Program Files\Git\mingw64\bin\pdftotext.exe',
+    [string]$Committed = '',
     [string]$OutDir = ''
 )
 $ErrorActionPreference = 'Stop'
 # BC-190: $PSScriptRoot is empty in a param() default under Windows PowerShell 5.1, so the default is set here.
 if ($OutDir -eq '') { $OutDir = Join-Path $PSScriptRoot '..\..\..\target\facts\boards\msi' }
+if ($Committed -eq '') { $Committed = Join-Path $PSScriptRoot '..\..\..\crates\perfy-analyze\data\boards.tsv' }
 $Inv = [Globalization.CultureInfo]::InvariantCulture
 $Raw = Join-Path $OutDir 'raw'
 $BiosDir = Join-Path $Raw 'bios'
@@ -322,6 +327,20 @@ function Get-CodeList {
     foreach ($r in $ranges) { for ($c = $r[1]; $c -le $r[2]; $c++) { '{0}{1:00}' -f $r[0], $c } }
 }
 
+function Get-MissedCode([string]$Path) {
+    # The MS codes of the committed MSI boards whose record in $BoardDir holds no release: the first versions of these
+    # boards are no longer on the server, and the plain finder starts from them.
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $codes = @{}
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        if ($line -cmatch '^MSI\t[^\t]*\(MS-([0-9A-Z]{4})\)\t') { $codes[$Matches[1]] = $true }
+    }
+    foreach ($code in $codes.Keys | Sort-Object) {
+        $bj = Join-Path $BoardDir "$code.json"
+        if ((Test-Path -LiteralPath $bj) -and (Get-Content -LiteralPath $bj -Raw) -match '"status":\s*"none"') { $code }
+    }
+}
+
 function Write-ProgressFile([string]$Step) {
     $boards = @(Get-ChildItem -LiteralPath $BoardDir -Filter *.json)
     $inScope = @($boards | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match '"status":\s*"in_scope"' }).Count
@@ -493,6 +512,16 @@ function Export-MsiTable {
         [IO.File]::WriteAllText((Join-Path $OutDir 'as_of.txt'), $asOf.ToString('yyyy-MM-dd', $Inv) + "`n", $enc)
     }
     Write-Output ('msi.tsv: {0} rows; as of {1}' -f ($rows.Count - 1), $(if ($asOf) { $asOf.ToString('yyyy-MM-dd', $Inv) } else { '-' }))
+    $missed = @(Get-MissedCode $Committed)
+    $gone = @($missed | Where-Object { Test-Path -LiteralPath (Join-Path $BoardDir "$_.deep") })
+    $again = @($missed | Where-Object { $gone -notcontains $_ })
+    if ($again.Count -gt 0) {
+        Write-Output ('Rows of committed boards are missing: the plain search found no release for the MS codes {0}. Run ' -f ($again -join ', ') +
+            ('-Phase bios -Codes "{0}", which searches them wider, then -Phase parse.' -f ($again -join ',')))
+    }
+    if ($gone.Count -gt 0) {
+        Write-Output ('Rows of committed boards are missing: the wider search found no release either for the MS codes {0}.' -f ($gone -join ', '))
+    }
 }
 
 Add-LogLine "start phase=$Phase"
@@ -506,9 +535,11 @@ if ($Phase -in 'bios', 'all') {
         Find-Board $code
         if ((++$n % 10) -eq 0) { Write-ProgressFile 'bios' }
     }
-    # Second pass: codes without a hit, with the wider finder.
-    if ($Deep -or $Phase -eq 'all') {
-        foreach ($code in Get-CodeList) {
+    # Second pass: codes without a hit, with the wider finder; without -Deep only those of the committed boards.
+    $wide = @(if ($Deep -or $Phase -eq 'all') { Get-CodeList }
+        else { $missed = @(Get-MissedCode $Committed); Get-CodeList | Where-Object { $missed -contains $_ } })
+    if ($wide.Count -gt 0) {
+        foreach ($code in $wide) {
             $bj = Join-Path $BoardDir "$code.json"
             $dj = Join-Path $BoardDir "$code.deep"
             if ((Test-Path -LiteralPath $dj) -or -not (Test-Path -LiteralPath $bj)) { continue }

@@ -11,7 +11,7 @@
 #     bios : each board's download page: BIOS table with version and date (MM/DD/YYYY or YYYY/MM/DD); a beta is
 #            marked in the version or description cell and is excluded
 #     spec : list.php?catid=25|124|38[&page=N] (product lists) -> product pages (spec row for memory; the link
-#            a.qudongxiazai names the board's download page)
+#            a.qudongxiazai names the board's download page, which is read too when the download lists lack it)
 #   www.maxsun.com (English Shopify store, UTF-8)
 #     list : products.json?limit=250&page=N (the store's catalogue JSON)
 #     spec : products/<handle> (spec text such as "Memory 2x DDR4 DIMM slots; up to 64GB")
@@ -37,10 +37,18 @@
 # release" was observed).
 #
 # Usage, from the repository root:
-#   pwsh -NoProfile -File scripts\dev\facts\fetch-maxsun.ps1 [-Refresh] [-ParseOnly] [-OutDir <dir>]
+#   pwsh -NoProfile -File scripts\dev\facts\fetch-maxsun.ps1 [-Refresh] [-SkipStore] [-ParseOnly] [-OutDir <dir>]
 #   -Refresh   delete the cached lists (CN download and product lists, store catalogue) and the cached download
 #              pages first (product and store spec pages are kept; delete raw\ for a full refresh), to see new
 #              boards and releases; without it, a run resumes from the cache and fetches only what is missing
+#   -SkipStore leave the English store out, for a day on which it refuses the requests: nothing is asked of
+#              www.maxsun.com and its cached pages are not read. The BIOS releases all come from the Chinese site.
+#              What only the store states comes from the committed file (-Committed): a board that has no download
+#              page keeps its row, without its BIOS release if it had one (this run did not see that release), and
+#              a variant name ("D5/D5 WIFI") counts when the file lists it.
+#              cargo xtask facts keeps the committed slot counts and maximums that the Chinese pages do not state.
+#              maxsun-notes.tsv says that the store was left out.
+#   -Committed the committed boards.tsv, by default crates\perfy-analyze\data\boards.tsv of this repository
 #   -ParseOnly rebuild maxsun.tsv from the cache, with no network access
 #   -OutDir    default target\facts\boards\maxsun (gitignored): raw\, maxsun.tsv, maxsun-notes.tsv, as_of.txt,
 #              fetch.log
@@ -50,7 +58,9 @@
 [CmdletBinding()]
 param(
     [switch]$Refresh,
+    [switch]$SkipStore,
     [switch]$ParseOnly,
+    [string]$Committed = '',
     [string]$OutDir = ''
 )
 
@@ -59,6 +69,7 @@ Set-StrictMode -Version 3.0
 
 # BC-190: $PSScriptRoot is empty in a param() default under Windows PowerShell 5.1, so the default is set here.
 if ($OutDir -eq '') { $OutDir = Join-Path $PSScriptRoot '..\..\..\target\facts\boards\maxsun' }
+if ($Committed -eq '') { $Committed = Join-Path $PSScriptRoot '..\..\..\crates\perfy-analyze\data\boards.tsv' }
 if (-not $ParseOnly -and $PSVersionTable.PSVersion.Major -lt 7) {
     throw 'Fetching needs PowerShell 7 (pwsh; Invoke-WebRequest -SkipHttpErrorCheck). -ParseOnly also runs in Windows PowerShell 5.1.'
 }
@@ -124,14 +135,19 @@ function Get-CachePath([string]$Url) {
 
 function Get-Page([string]$Url, [Text.Encoding]$Encoding) {
     # The cached response of $Url decoded with $Encoding, fetched first unless offline; $null when absent offline
-    # or when the server answers neither 200 nor 403/429 (not cached: the next run retries it).
+    # or when the server answers neither 200 nor 403/429 (not cached: the next run retries it). With -SkipStore,
+    # $null for every address of the store, whoever links to it.
+    if ($SkipStore -and $Url.StartsWith($ShopBase, [StringComparison]::OrdinalIgnoreCase)) { return $null }
     $p = Get-CachePath $Url
     if (Test-Path -LiteralPath $p) { return $Encoding.GetString([IO.File]::ReadAllBytes($p)) }
     if ($script:Offline) { return $null }
     $wait = 1100 - ([DateTime]::UtcNow - $script:LastFetch).TotalMilliseconds
     if ($wait -gt 0) { Start-Sleep -Milliseconds ([int]$wait) }
     $script:LastFetch = [DateTime]::UtcNow
-    $r = Invoke-WebRequest -Uri $Url -UserAgent $Ua -TimeoutSec 60 -MaximumRedirection 3 -SkipHttpErrorCheck
+    # With -SkipStore no redirect is followed, since it could lead to the store: the page then counts as not cached.
+    $hops = @{ MaximumRedirection = 3 }
+    if ($SkipStore) { $hops = @{ MaximumRedirection = 0; ErrorAction = 'SilentlyContinue' } }
+    $r = Invoke-WebRequest -Uri $Url -UserAgent $Ua -TimeoutSec 60 -SkipHttpErrorCheck @hops
     $code = [int]$r.StatusCode
     Add-LogLine ("{0}`t{1}" -f $code, $Url)
     if ($code -eq 403 -or $code -eq 429) { throw "Stopped: HTTP $code from $Url. The cache is kept; re-run later to resume." }
@@ -357,6 +373,34 @@ function Get-SmbiosProduct([string]$Model, [string]$Socket) {
     @($p.Trim(), 'no')
 }
 
+function Get-ProductKey([string]$Model, [string]$Product) {
+    # The board's product as cargo xtask facts stores it (the model when there is none), without case or white space.
+    $p = $Product
+    if (-not $p) { $p = $Model }
+    ($p -replace '\s+', '').ToUpperInvariant()
+}
+
+function Get-CommittedBoard([string]$Path) {
+    # The Maxsun rows of the committed boards.tsv by product key: vendor, product, chipset, socket, memory type,
+    # slots, maximum, BIOS version, BIOS date, product_verified ("-" = not stated).
+    $rows = @{}
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        $f = $line.Split("`t")
+        if ($f[0] -ceq 'Maxsun' -and $f.Count -eq 10) { $rows[(Get-ProductKey '' $f[1])] = $f }
+    }
+    if ($rows.Count -eq 0) { throw "-SkipStore needs the committed Maxsun rows, and $Path has none: nothing was written." }
+    $rows
+}
+
+function Test-KnownVariant([string]$Model) {
+    # Whether a board of that exact name exists: in the store's catalogue, or with -SkipStore in the committed file.
+    if (-not $SkipStore) { return $shopByKey.ContainsKey((Get-Key $Model)) }
+    $chip = Find-Chipset $Model
+    if (-not $chip) { return $false }
+    $smb = Get-SmbiosProduct $Model $SocketOf[$chip]
+    $committedRows.ContainsKey((Get-ProductKey $Model $smb[0]))
+}
+
 function Get-Clip([string]$Text, [int]$Length) {
     $t = $Text -replace '[\t\r\n]', ' '
     if ($t.Length -gt $Length) { return $t.Substring(0, $Length) }
@@ -365,7 +409,7 @@ function Get-Clip([string]$Text, [int]$Length) {
 
 function Expand-Variant([string]$Title) {
     # "MS-Challenger B760ITX D5/D5 WIFI" -> board names. Candidates for each "/" part are built in several ways and
-    # kept only when the English catalogue lists that exact board; the first part is always kept.
+    # kept only when that exact board is known (Test-KnownVariant); the first part is always kept.
     $parts = @($Title -split '\s*/\s*')
     $first = $parts[0].Trim()
     $first
@@ -381,17 +425,20 @@ function Expand-Variant([string]$Title) {
         if ($bt.Count -gt 1) { $cands.Add((@($bt[0..($bt.Count - 2)]) + $st) -join ' ') }
         if ($first -match '^(.*)\s+(V\d+)$') { $cands.Add("$($Matches[1]) $s") }
         $hit = $null
-        foreach ($c in $cands) { if ($shopByKey.ContainsKey((Get-Key $c))) { $hit = $c; break } }
+        foreach ($c in $cands) { if (Test-KnownVariant $c) { $hit = $c; break } }
         if ($hit) { $hit } else { $script:VariantMisses.Add("$Title -> $s") }
     }
 }
+
+$committedRows = @{}
+if ($SkipStore) { $committedRows = Get-CommittedBoard $Committed }
 
 # 1. Refresh: drop the cached lists and the download pages they name (spec pages are kept).
 if ($Refresh -and -not $ParseOnly) {
     $script:Offline = $true
     $old = @(Get-DownloadEntry)
     $null = @(Get-ProductEntry)
-    $null = @(Get-ShopEntry)
+    if (-not $SkipStore) { $null = @(Get-ShopEntry) }
     $script:Offline = $false
     $drop = @($script:ListUrls) + @($old | ForEach-Object { $_.Url })
     foreach ($u in $drop) { Remove-Item -LiteralPath (Get-CachePath $u) -Force -ErrorAction SilentlyContinue }
@@ -404,7 +451,8 @@ if ($downAll.Count -eq 0) { throw 'The CN download lists are not cached and coul
 $downScope = @(Select-UniqueUrl @($downAll | Where-Object { Find-Chipset $_.Title }))
 $prodAll = @(Get-ProductEntry)
 $prodScope = @(Select-UniqueUrl @($prodAll | Where-Object { Find-Chipset $_.Title }))
-$shopScope = @(Select-UniqueUrl @(Get-ShopEntry))
+$shopScope = @()
+if (-not $SkipStore) { $shopScope = @(Select-UniqueUrl @(Get-ShopEntry)) }
 Add-LogLine ("lists: CN download entries {0} (in scope {1}), CN product entries {2} (in scope {3}), store boards in scope {4}" -f
     $downAll.Count, $downScope.Count, $prodAll.Count, $prodScope.Count, $shopScope.Count)
 
@@ -419,6 +467,10 @@ foreach ($e in $prodScope) {
     $s = Get-CnSpec $h; $s.Url = $e.Url
     if ($s.DownUrl) { $specByDown[$s.DownUrl] = $s }
     $specByKey[(Get-Key $e.Title)] = $s
+    # A download page that the lists no longer name (two AM4 boards on 2027-01-01).
+    if ($s.DownUrl -and $s.DownUrl.StartsWith($Base) -and @($downScope | Where-Object { $_.Url -ceq $s.DownUrl }).Count -eq 0) {
+        $downScope += [pscustomobject]@{ Url = $s.DownUrl; Title = $e.Title }
+    }
 }
 $shopByKey = @{}; $shopByKeyNoRev = @{}
 $i = 0
@@ -438,6 +490,7 @@ $script:VariantMisses = [Collections.Generic.List[string]]::new()
 $records = [Collections.Generic.List[object]]::new()
 $notes = [Collections.Generic.List[string]]::new()
 $notes.Add((@('model', 'source_url', 'note') -join "`t"))
+if ($SkipStore) { $notes.Add("(every board)`t$ShopBase`tthe store was left out (-SkipStore): what only it states comes from the committed file") }
 $asOfByUrl = @{}
 foreach ($e in @(Select-UniqueUrl @($downAll | Where-Object { -not (Find-Chipset $_.Title) }))) {
     if ($e.Title.ToUpperInvariant() -notmatch $AnyChipsetRegex) { $notes.Add("$($e.Title)`t$($e.Url)`tleft out: no chipset in the name (SoC board)") }
@@ -492,7 +545,7 @@ foreach ($e in $shopScope) {
         })
     $notes.Add("$($e.Title)`t$($e.Url)`tonly in the English store: no download page found, BIOS unknown")
 }
-foreach ($v in $script:VariantMisses) { $notes.Add("$v`t`tvariant name not resolved (not in the English catalogue)") }
+foreach ($v in $script:VariantMisses) { $notes.Add("$v`t`tvariant name not resolved (no such board is known)") }
 # Duplicates (the same model on several pages): keep the page with the newest non-beta release.
 $best = [ordered]@{}
 foreach ($r in $records) {
@@ -507,6 +560,7 @@ foreach ($r in $records) {
 $asOf = $null
 $lines = [Collections.Generic.List[string]]::new()
 $sortKeys = [Collections.Generic.List[string]]::new()
+$written = @{}
 foreach ($r in $best.Values) {
     $socket = $SocketOf[$r.Chip]
     $key = Get-Key $r.Model
@@ -540,9 +594,21 @@ foreach ($r in $best.Values) {
     }
     if (-not $mem) { $notes.Add("$($r.Model)`t$($r.Url)`tmemory type unknown (no D4/D5 in the name or spec)") }
     $smb = Get-SmbiosProduct $r.Model $socket
+    $written[(Get-ProductKey $r.Model $smb[0])] = $true
     $vals = 'Maxsun', $r.Model, $smb[0], $r.Chip, $socket, $mem, $slots, $maxGib, $r.Ver, $r.Date, $r.Url, $smb[1]
     $lines.Add((($vals | ForEach-Object { ([string]$_) -replace '[\t\r\n]', ' ' }) -join "`t"))
     $sortKeys.Add(("{0}`t{1}`t{2}" -f $socket, $r.Chip, $r.Model))
+}
+# With -SkipStore, the committed boards that no download page gave keep their row: the store may still list them. A BIOS
+# release is not repeated, since this run did not see it.
+foreach ($k in @($committedRows.Keys | Sort-Object)) {
+    if ($written.ContainsKey($k)) { continue }
+    $f = @($committedRows[$k] | ForEach-Object { if ($_ -ceq '-') { '' } else { $_ } })
+    $gone = ''
+    if ($f[7]) { $gone = ", without its BIOS release $($f[7])" }
+    $notes.Add("$($f[1])`t$ShopBase`tkept from the committed file${gone}: no download page, and the store was left out")
+    $lines.Add((('Maxsun', $f[1], $f[1], $f[2], $f[3], $f[4], $f[5], $f[6], '', '', $ShopBase, $f[9]) -join "`t"))
+    $sortKeys.Add(("{0}`t{1}`t{2}" -f $f[3], $f[2], $f[1]))
 }
 if ($lines.Count -eq 0) { throw 'No board in scope was found: nothing was written. Read fetch.log; the site may have changed.' }
 $order = [int[]](0..($lines.Count - 1))

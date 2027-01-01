@@ -47,15 +47,15 @@ that day Perfy still names an older BIOS, but no longer says "current". Slot cou
 | Lenovo | 2027-01-01 | 1,323, 1,329 | 376 newer, 928 as old as before | Nothing lost. 18 ThinkStation types list an older release than in November, because Lenovo's catalog no longer lists the newer one: P5 (30G9, 30GA, 30GB, 30GF), P8 (30HF, 30HH, 30HJ, 30HM), P2 and P3 Tower Gen 2 (30JQ, 30JR, 30HS, 30HT, 30HX, 30J0) and P3 Ultra SFF Gen 2 (30J3 to 30J6). The table follows the catalog. |
 | ASUS | 2027-01-01 | 661, 661 | 452 newer, 209 unchanged | Nothing lost. 7 boards got a slot count and a maximum. The page of ROG STRIX B650E-E GAMING WIFI, an AM5 board, names the Intel chipset Z690: the script now keeps the chipset of the name when the page names one of another socket. |
 | Colorful | 2027-01-01 | 280, 289 | 48 newer, 1 new, 231 unchanged | Nothing lost. 9 AM5 boards added. The maximum of 21 AM5 boards rose from 192 to 256 GiB. |
-| Maxsun | 2026-10-06, kept | 231, 231 | not read | www.maxsun.com answered HTTP 429 (too many requests) to the first page of its store catalogue, twice. The cache is kept: start the script again on a later day, without `-Refresh`. |
+| Maxsun | 2027-01-01 | 231, 240 | 35 newer, 8 new, 178 unchanged | No board lost, 9 added. www.maxsun.com answered HTTP 429 (too many requests) to the first page of its store catalogue, twice, so the store was left out (`-SkipStore`): every BIOS release comes from www.maxsun.com.cn, and what only the store states stays as committed. 10 boards lose their BIOS release. The download pages of 6 AM4 boards are gone: MS-Challenger A520M, A520M-K and A520M-K WIFI, MS-iCraft B550M, MS-Terminator B550M 2.5G and B550M V2. 4 boards have revisions with different releases: MS-B760M GAMING WIFI ACE D4, MS-B760M GAMING WIFI GANK, MS-Challenger B650M WIFI ICE and MS-Terminator B760M D4 WIFI6E. 5 boards lose their slot count or maximum, because a revision of the same name states none. |
 | Supermicro | 2027-01-01 | 38, 38 | 13 newer, 25 unchanged | Nothing lost. The sitemap and the product selector no longer list six boards whose pages still exist (C9B860-MW, C9Q870-M, C9Z790-CG, C9Z790-CGW, C9Z890-MW, CARAM5-M): the script now asks for them by name. |
 | EVGA | 2026-10-06, kept | 12, 12 | not read | www.evga.com answers the address of `data.json` with its home page and HTTP 200, and that page says that EVGA is closed until 2027-01-03. The script now refuses a page in place of the data. Start it again with `-Refresh` from 2027-01-04 on. |
 | NZXT | 2026-10-06, kept | 11, 11 | not read | The help center's API answers every request with HTTP 404. The script wrote an empty table without an error; it now stops. |
-| MSI | 2026-10-06, kept | 348, 348 | not read yet | The download takes about 6 hours and was still running. |
+| MSI | 2027-01-01 | 348, 352 | 105 newer, 243 unchanged | Nothing lost, 4 boards added. Only the BIOS releases were read (`-Phase bios`, about 3 hours); the memory type, slots and maximum of 215 boards stay as committed. MSI removed the first BIOS versions of 6 MS codes (7D36, 7D69, 7D70, 7D77, 7E32, 7F04; 9 boards), so only the wider search found them. |
 
 A package with an ended fact needs an explicit acceptance: from 2027-02-04 on, one for each vendor marked "kept" above
-that has not been read again, for example `cargo xtask msi --accept-ended NZXT`. Dell's facts need none: its catalog was
-203 days old when it was read, so they are a lower bound only until Dell publishes a newer one.
+that has not been read again (EVGA and NZXT), for example `cargo xtask msi --accept-ended NZXT`. Dell's facts need
+none: its catalog was 203 days old when it was read, so they are a lower bound only until Dell publishes a newer one.
 
 ## Facts entered by hand
 
@@ -278,9 +278,9 @@ as-of dates are in "The refresh of 2027-01-01"):
 | Vendor | Script | Boards | Coverage | Product |
 |---|---|---|---|---|
 | ASUS | `fetch-asus.ps1` | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 85.9 % / 85.3 % | verified convention |
-| MSI | `fetch-msi.ps1` | 348 (31 / 118 / 66 / 83 / 50) | 99.7 % / 61.8 % / 61.8 % | verified convention |
+| MSI | `fetch-msi.ps1` | 352 (32 / 119 / 66 / 84 / 51) | 99.7 % / 61.1 % / 61.1 % | verified convention |
 | Colorful | `fetch-colorful.ps1` | 289 (16 / 54 / 67 / 126 / 26) | 99.3 % / 99.7 % / 99.7 % | unverified |
-| Maxsun | `fetch-maxsun.ps1` | 231 (13 / 36 / 38 / 107 / 37), from 262 rows | 82.3 % / 68.0 % / 51.5 % | 7 verified, the rest unverified |
+| Maxsun | `fetch-maxsun.ps1` | 240 (13 / 37 / 38 / 112 / 40), from 278 rows | 82.1 % / 63.8 % / 48.3 % | 7 verified, the rest unverified |
 | Supermicro | `fetch-supermicro.ps1` | 38 (0 / 2 / 14 / 12 / 10), from 41 rows | 100 % / 100 % / 100 % | unverified |
 | EVGA | `fetch-evga.ps1` | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % | 10 verified |
 | NZXT | `fetch-nzxt.ps1` | 11 (1 / 3 / 2 / 3 / 2) | 63.6 % / 100 % / 90.9 % | unverified (model name) |
@@ -298,9 +298,9 @@ Blocked vendors, no fetcher:
 | Script | Source | Refresh | Rebuild from the cache |
 |---|---|---|---|
 | `fetch-asus.ps1` | `odinapi.asus.com` board list and tech specs (the APIs behind www.asus.com), `rog.asus.com` spec pages, `www.asus.com/support/webapi/ProductV2/GetPDBIOS` (the support page's BIOS list; `IsRelease=0` = beta, excluded) | `-Refresh` (board and BIOS lists re-fetched, spec pages kept; about 15 minutes) | `-ParseOnly` |
-| `fetch-msi.ps1` | `download-2.msi.com` only (www.msi.com answers HTTP 403): the release note and ROM entry in the first 4 KiB of each BIOS archive, and the user guides (text of the first 40 pages, with Git's `pdftotext`) | `-Refresh` (about 6 hours) | `-Phase parse` |
+| `fetch-msi.ps1` | `download-2.msi.com` only (www.msi.com answers HTTP 403): the release note and ROM entry in the first 4 KiB of each BIOS archive, and the user guides (text of the first 40 pages, with Git's `pdftotext`) | `-Refresh` (about 6 hours), or `-Refresh -Phase bios` for the BIOS releases alone (about 3 hours), then `-Phase parse` | `-Phase parse` |
 | `fetch-colorful.ps1` | the JSON endpoints behind `www.colorfulgroup.com/en` and `www.colorful.cn` (`GetProductPageList`, `GetAttrbuteValue`, `GetProductDownload`), EN and CN merged; the BIOS archives sit behind a Referer check and are never fetched. Also writes `colorful-bios-history.tsv` (every release with its earliest date) | `-Refresh` (lists and downloads; specifications kept) | `-ParseOnly` |
-| `fetch-maxsun.ps1` | `www.maxsun.com.cn` download lists and pages (BIOS tables; GB18030) and product pages, the `www.maxsun.com` store catalogue (`products.json`) and product pages | `-Refresh` (lists and download pages; spec pages kept) | `-ParseOnly` |
+| `fetch-maxsun.ps1` | `www.maxsun.com.cn` download lists and pages (BIOS tables; GB18030) and product pages, the `www.maxsun.com` store catalogue (`products.json`) and product pages | `-Refresh` (lists and download pages; spec pages kept); `-SkipStore` leaves the store out when it refuses the requests | `-ParseOnly` (with `-SkipStore` after such a run) |
 | `fetch-supermicro.ps1` | `www.supermicro.com` sitemap, product selector, ten boards asked for by name, product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | `-Refresh` (lists and download entries; product pages kept) | `-ParseOnly` |
 | `fetch-nzxt.ps1` | `support.nzxt.com` help-center API (article search, Downloads and Specs articles), `nzxt.com` product pages | `-Refresh` (search and articles; product pages kept) | `-ParseOnly` |
 | `fetch-evga.ps1` | `www.evga.com` support `data.json`, the manual index and the `update.bat` of each newest BIOS package (the zip is not kept); memory from a fixed table taken from the manuals | `-Refresh` (data.json and manual index) | `-ParseOnly` |
@@ -313,6 +313,11 @@ since its CDN answered 403 to the other on 2026-10-06), no cookies and no Refere
 after one 120 s back-off); a re-run resumes from the cache. robots.txt (2026-10-06): www.asus.com allows every path
 used; `odinapi.asus.com`, `download-2.msi.com`, the Colorful hosts and `www.evga.com` publish none; the Maxsun and
 NZXT files disallow no path used; Supermicro's disallows `/wftp/`, `/wdl/`, `/wdlt/` and `/Bios/`, never fetched.
+
+MSI removes old BIOS files from its server, and the plain search of `fetch-msi.ps1` starts from a board's first
+versions. Every MS code of a committed board that it does not find gets the wider search by itself, which starts from
+later versions; `-Deep` and a run of all phases do the same for every code without a release. `-Phase parse` names the
+codes of committed boards that still have none.
 
 Vendor conventions (what the inventory's `board.manufacturer` and `board.product` show; *unverified* = not read in
 SMBIOS):
@@ -327,18 +332,18 @@ SMBIOS):
 | EVGA | `EVGA` *(unverified: update.bat checks no manufacturer)* | the `MB_Model` string EVGA's update.bat passes to its board check before flashing (`Z690 DARK KINGPIN`); the X570 boards: empty (their packages were not read) | `2.13`; the date of data.json |
 | NZXT | `NZXT` *(unverified; the boards are built by ASRock)* | empty: stored as the model name (`N7 B550`) *(unverified)* | listed as `3.90`; the firmware shows `P3.90` (ASRock Instant Flash naming, per NZXT's articles), which Perfy ignores when comparing; the article's build date |
 
-Tests, with no network access, in both shells as part of `cargo xtask check`: `scripts\dev\tests\BoardFetchers.Tests.ps1`
-rebuilds the ASUS and MSI TSVs from cache fixtures (beta and sub-release exclusion, ROM date, two boards on one MS
-code); `ColorfulFetcher`, `MaxsunFetcher`, `SupermicroFetcher`, `NzxtFetcher` and `EvgaFetcher.Tests.ps1` rebuild
-each vendor's TSV from a small synthetic cache (beta exclusion, newest release, the product rule and
-`smbios_verified`, `as_of.txt`), and check that a source without any board (NZXT) or a web page in place of EVGA's
-`data.json` ends in an error.
+Tests, with no network access, in both shells as part of `cargo xtask check`:
+`scripts\dev\tests\BoardFetchers.Tests.ps1` rebuilds the ASUS and MSI TSVs from cache fixtures (beta and sub-release
+exclusion, ROM date, two boards on one MS code, the wider search of a committed board); `ColorfulFetcher`,
+`MaxsunFetcher`, `SupermicroFetcher`, `NzxtFetcher` and `EvgaFetcher.Tests.ps1` rebuild each vendor's TSV from a small
+synthetic cache (beta exclusion, newest release, the product rule and `smbios_verified`, `as_of.txt`), and check that
+a source without any board (NZXT) or a web page in place of EVGA's `data.json` ends in an error.
 
 Known gaps (2027-01-01): ASUS states no slot count or maximum memory for about 100 older boards; MSI user guides
-were found for about 62 % of the rows; MSI release notes carry typos copied as published (`MEG X670 ACE` for the
+were found for about 61 % of the rows; MSI release notes carry typos copied as published (`MEG X670 ACE` for the
 X670E board, `MAG Z490 TOMAHAWKI`), which Perfy's match by MS code and BIOS line tolerates for the BIOS fact.
-Colorful's 3 X570 boards are outside its script's scope (not fetched yet). Maxsun: 22 boards are only on the store
-(no BIOS), revisions sharing one product are merged and lose a differing BIOS release (262 rows, 231 boards), and
+Colorful's 3 X570 boards are outside its script's scope (not fetched yet). Maxsun: 18 boards have no download
+page (no BIOS), revisions sharing one product are merged and lose a differing BIOS release (278 rows, 240 boards), and
 `maxsun-notes.tsv` lists the boards without a spec page or a parsable memory spec. Supermicro: 3 boards without a
 chipset (SoC, or none stated) are dropped. NZXT: 4 articles give no build date, so no BIOS fact. EVGA: the X570
 boards have no memory facts or product yet.

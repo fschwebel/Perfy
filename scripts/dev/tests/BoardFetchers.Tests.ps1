@@ -103,9 +103,17 @@ try {
         '"lines":[],"versions":[' + $versions + ']}')
     Write-Fixture (Join-Path $boards '7E98.json') ('{"code":"7E98","status":"out_of_scope","title":"","model":"","chipset":"",' +
         '"lines":[],"versions":[]}')
-    $null = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-msi.ps1') `
-        -Phase parse -OutDir $msi
+    # The committed file: a board without a release in this run (MS-7E96), one with a release, another vendor's.
+    Write-Fixture (Join-Path $boards '7E96.json') '{"code":"7E96","status":"none","title":"","lines":[],"versions":[]}'
+    Write-Fixture (Join-Path $boards '7E95.json') '{"code":"7E95","status":"none","title":"","lines":[],"versions":[]}'
+    $committed = Join-Path $msi 'boards.tsv'
+    $row = "{0}`tPRO BOARD (MS-{1})`tX870`tAM5`tDDR5`t4`t256`t1.A10`t2026-01-01`tyes`n"
+    Write-Fixture $committed (($row -f 'MSI', '7E96') + ($row -f 'MSI', '7E99') + ($row -f 'ASUS', '7E95'))
+    $said = (& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-msi.ps1') `
+            -Phase parse -OutDir $msi -Committed $committed) -join ' '
     Assert-That ($LASTEXITCODE -eq 0) "fetch-msi.ps1 -Phase parse exits 0 (got $LASTEXITCODE)"
+    Assert-That ($said -cmatch 'plain search found no release for the MS codes 7E96\. .* -Codes "7E96"') `
+        "fetch-msi.ps1 names the committed board's code without a release (got '$said')"
     $lines = Read-Tsv (Join-Path $msi 'msi.tsv')
     Assert-That ($lines.Count -eq 3) "msi.tsv has a header and two rows (got $($lines.Count) lines)"
     if ($lines.Count -ge 3) {
@@ -117,6 +125,25 @@ try {
         Assert-That ($lines[1] -ceq $want1) "msi.tsv line 1: newest base release, ROM date (got '$($lines[1])')"
         Assert-That ($lines[2] -ceq $want2) "msi.tsv line 2: the second board of the MS code (got '$($lines[2])')"
     }
+
+    # Without -Deep the codes of committed MSI boards still get the wider search, which starts from later versions. Every
+    # version is marked as absent in the cache, so no request is made; the proxy of this run would refuse one.
+    foreach ($v in '11', '10', '1A1', '1A', '12', '13', '15', '18', '1B', '1E', '1H', '1K', '1N', '1Q', '1T', '1A2', '1A4') {
+        foreach ($c in '7E95', '7E96') { Write-Fixture (Join-Path $msi "raw\bios\${c}v$v.404") '' }
+    }
+    $proxy = $env:HTTPS_PROXY
+    $env:HTTPS_PROXY = 'http://127.0.0.1:9'
+    try {
+        $said = (& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-msi.ps1') `
+                -Phase bios -Codes '7E95,7E96' -OutDir $msi -Committed $committed) -join ' '
+    } finally { $env:HTTPS_PROXY = $proxy }
+    Assert-That ($LASTEXITCODE -eq 0) "fetch-msi.ps1 -Phase bios exits 0 from the cache (got $LASTEXITCODE, '$said')"
+    $searched = @(Get-ChildItem -LiteralPath $boards -Filter '*.deep' | ForEach-Object { $_.Name }) -join ' '
+    Assert-That ($searched -ceq '7E96.deep') "only the committed MSI board gets the wider search (got '$searched')"
+    $said = (& $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-msi.ps1') `
+            -Phase parse -OutDir $msi -Committed $committed) -join ' '
+    Assert-That ($said -cmatch 'wider search found no release either for the MS codes 7E96\.') `
+        "fetch-msi.ps1 says when the wider search failed too (got '$said')"
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -35,14 +35,14 @@ D14 Power limits: not applicable (Info, confidence high)
     - inventory cpu.vendor: AuthenticAMD
 
 D1 BIOS update: insufficient evidence (Info, free)
-  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2026-10-06): the fact is out of date, so Perfy cannot say whether a newer release exists.
+  The installed BIOS is newer than 1.A80 dated 2026-01-08, the newest release for this board in the facts file (recorded on 2027-01-01): the fact is out of date, so Perfy cannot say whether a newer release exists.
   Evidence:
     - inventory bios.version: 1.A93
     - inventory bios.date: 2026-09-03
     - inventory board.product: MPG X870E CARBON WIFI (MS-7E49)
     - inventory cpu.microcode: 0x0A705206
     - derived BIOS age: 31 days on 2026-10-04
-    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2026-10-06; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
+    - fact BIOS release known for this board: at least 1.A80 dated 2026-01-08 existed on 2027-01-01; a newer one may exist (official MSI BIOS release notes and user guides on download-2.msi.com)
   Actions:
     1. Check the board vendor's support page for a newer BIOS (Perfy has no network access).
   Notes:

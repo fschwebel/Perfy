@@ -134,6 +134,54 @@ try {
     }
     $notes = Read-Tsv (Join-Path $tmp 'maxsun-notes.tsv')
     Assert-That (@($notes | Where-Object { $_ -like 'MS-N150 ITX*left out*' }).Count -eq 1) 'the SoC board is named in the notes'
+
+    # -SkipStore: the same cache, store pages included, which must not be read. One more download page names two
+    # boards, the second only as a variant; another is named by a product page alone. Committed file: that variant, a
+    # board of the store (no BIOS release), a board whose download page is gone, two boards of the lists and another
+    # vendor's board.
+    $firstRaw = $raw
+    $skip = Join-Path $tmp 'skip'
+    $raw = Join-Path $skip 'raw'
+    $null = New-Item -ItemType Directory -Path $raw -Force
+    Get-ChildItem -LiteralPath $firstRaw -File | Copy-Item -Destination $raw
+    $variant = '<li> <span class="newstitle"><a href="2026/0105/9005.html" class="url">MS-Challenger B760ITX D5/D5 WIFI</a></span></li>'
+    Write-Fixture -Url "${cn}down/mb/intel/" -Text ('<div class="msnewslist">' + $list + $variant + '</div>') -Encoding $gbk
+    Write-Fixture -Url "${cn}2026/0105/9005.html" -Encoding $gbk -Written '2026-10-01' -Text (Format-BiosPage `
+            -Title 'MS-Challenger B760ITX D5/D5 WIFI' -Row @(Format-Row -Version 'H1.2G' -Date '2026/06/01' -Note 'first'))
+    Write-Fixture -Url "${cn}list.php?catid=124" -Encoding $gbk -Text ('<a href="2026/0202/9102.html" ' +
+        'data-url1="2026/0202/9102.html" data-url2="">MS-iCraft B550M</a>')
+    Write-Fixture -Url "${cn}2026/0202/9102.html" -Encoding $gbk -Text ('<a class="qudongxiazai" href="' + $cn +
+        '2026/0106/9006.html" target="_blank">BIOS</a>')
+    Write-Fixture -Url "${cn}2026/0106/9006.html" -Encoding $gbk -Written '2026-10-01' -Text (Format-BiosPage `
+            -Title 'MS-iCraft B550M' -Row @(Format-Row -Version 'H2.4G' -Date '2023/08/08' -Note 'first'))
+    $committed = Join-Path $skip 'boards.tsv'
+    [System.IO.File]::WriteAllText($committed, ((@(
+                    "# as_of`tMaxsun`t2026-10-06`tofficial Maxsun pages",
+                    "vendor`tproduct`tchipset`tsocket`tmemory`tslots`tmax_gib`tbios_version`tbios_date`tproduct_verified",
+                    "ASUS`tPRIME B550M-X`tB550`tAM4`tDDR4`t4`t128`t-`t-`tyes",
+                    "Maxsun`tMS-Challenger B550M Store`tB550`tAM4`tDDR4`t2`t64`t-`t-`tno",
+                    "Maxsun`tMS-Challenger B760ITX D5 WIFI`tB760`tLGA1700`tDDR5`t2`t96`tH1.1G`t2026-03-01`tno",
+                    "Maxsun`tMS-Challenger B860M WIFI`tB860`tLGA1851`tDDR5`t4`t256`tE1.0D`t2026-03-02`tno",
+                    "Maxsun`tMS-Milestone B760M WIFI`tB760`tLGA1700`tDDR5`t-`t-`t-`t-`tno",
+                    "Maxsun`tMS-Old B760M`tB760`tLGA1700`tDDR5`t2`t96`tH1.0G`t2025-01-01`tno") -join "`n") + "`n"), $utf8)
+    $null = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $facts 'fetch-maxsun.ps1') `
+        -ParseOnly -SkipStore -Committed $committed -OutDir $skip
+    Assert-That ($LASTEXITCODE -eq 0) "fetch-maxsun.ps1 -SkipStore exits 0 (got $LASTEXITCODE)"
+    $got = @(Read-Tsv (Join-Path $skip 'maxsun.tsv') | Select-Object -Skip 1)
+    $models = @($got | ForEach-Object { ($_ -split "`t")[1] })
+    $want = 'MS-Challenger B550M Store', 'MS-iCraft B550M', 'MS-Challenger B760ITX D5', 'MS-Challenger B760ITX D5 WIFI',
+        'MS-Milestone B760M WIFI', 'MS-Old B760M', 'MS-Terminator B760M D4', 'MS-Challenger B860M WIFI V2'
+    Assert-That (($models -join '|') -ceq ($want -join '|')) "-SkipStore: the boards of the Chinese site, the known variant and the committed rest (got $($models -join '|'))"
+    Assert-That (@($got | Where-Object { $_ -like '*iCraft B550M*H2.4G*' }).Count -eq 1) 'a download page that only a product page names is read'
+    $old = @($got | Where-Object { $_ -like '*MS-Old B760M*' } | ForEach-Object { ($_ -split "`t")[5..9] -join '|' })
+    Assert-That (($old -join ' ') -ceq 'DDR5|2|96||') "-SkipStore: a committed board whose download page is gone keeps its memory facts, not its BIOS release (got '$old')"
+    $store = "Maxsun`tMS-Challenger B550M Store`tMS-Challenger B550M Store`tB550`tAM4`tDDR4`t2`t64`t`t`thttps://www.maxsun.com/`tno"
+    Assert-That ($got -ccontains $store) "-SkipStore: a board that only the store has keeps its committed row (got '$($got | Select-Object -First 1)')"
+    $b860 = @($got | Where-Object { $_ -like '*B860M WIFI V2*' } | ForEach-Object { ($_ -split "`t")[6, 7, 8] -join '|' })
+    Assert-That (($b860 -join ' ') -ceq '||E1.2D') "-SkipStore: no memory fact from the cached store page, the newest BIOS from the Chinese site (got '$b860')"
+    $notes = Read-Tsv (Join-Path $skip 'maxsun-notes.tsv')
+    Assert-That (@($notes | Where-Object { $_ -like '*the store was left out (-SkipStore)*' }).Count -eq 1) '-SkipStore: the notes say that the store was left out'
+    Assert-That (@($notes | Where-Object { $_ -like 'MS-Old B760M*without its BIOS release H1.0G*' }).Count -eq 1) '-SkipStore: the notes name the BIOS release that was not seen'
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

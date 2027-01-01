@@ -2391,9 +2391,9 @@ capacity for the telemetry rules.
   | Vendor | Sources | Boards (AM4 / AM5 / LGA1200 / LGA1700 / LGA1851) | BIOS / slots / maximum |
   |---|---|---|---|
   | ASUS | www.asus.com listing and tech-spec APIs, rog.asus.com spec pages, the support page's BIOS list (betas excluded); release dates | 661 (70 / 176 / 122 / 228 / 65) | 99.4 % / 85.9 % / 85.3 % |
-  | MSI | download-2.msi.com only (www.msi.com answers HTTP 403): BIOS release notes and ROM entries in the BIOS archives, user guides; sub-releases (1A91) excluded; ROM build dates | 348 (31 / 118 / 66 / 83 / 50) | 99.7 % / 61.8 % / 61.8 % |
+  | MSI | download-2.msi.com only (www.msi.com answers HTTP 403): BIOS release notes and ROM entries in the BIOS archives, user guides; sub-releases (1A91) excluded; ROM build dates | 352 (32 / 119 / 66 / 84 / 51) | 99.7 % / 61.1 % / 61.1 % |
   | Colorful | the JSON endpoints behind www.colorfulgroup.com/en and www.colorful.cn (list, specification, downloads); the BIOS archives sit behind a Referer check and are not fetched | 289 (16 / 54 / 67 / 126 / 26) | 99.3 % / 99.7 % / 99.7 % |
-  | Maxsun | www.maxsun.com.cn download and product pages, the www.maxsun.com store catalogue | 231 (13 / 36 / 38 / 107 / 37) | 82.3 % / 68.0 % / 51.5 % |
+  | Maxsun | www.maxsun.com.cn download and product pages, the www.maxsun.com store catalogue | 240 (13 / 37 / 38 / 112 / 40) | 82.1 % / 63.8 % / 48.3 % |
   | Supermicro | www.supermicro.com product pages, BIOS download entries (build date in the file name) and the BIOS RSS feed (publication date of BIOS+BMC bundles) | 38 (0 / 2 / 14 / 12 / 10) | 100 % / 100 % / 100 % |
   | EVGA | www.evga.com data.json, manuals (memory, as a fixed table: EVGA no longer makes boards) and the update.bat of each BIOS package | 12 (2 / 0 / 6 / 4 / 0) | 100 % / 75.0 % / 75.0 % |
   | NZXT | support.nzxt.com Downloads and Specs articles | 11 (1 / 3 / 2 / 3 / 2) | 63.6 % / 100 % / 90.9 % |
@@ -2429,7 +2429,7 @@ capacity for the telemetry rules.
   articles; not yet seen in an SMBIOS dump): the comparison ignores it on NZXT boards.
 - Expiry: a BIOS fact confirms "current" for 120 days after its as-of date and stays a lower bound afterwards; a
   capacity fact (slots, maximum memory) is valid 2 years (a BIOS update can raise the supported maximum).
-- Size budget: at most 256 KB, checked by `cargo xtask facts` (114,274 bytes today for 1,590 boards, about 72 bytes
+- Size budget: at most 256 KB, checked by `cargo xtask facts` (115,183 bytes today for 1,603 boards, about 72 bytes
   per board). The file is
   compiled into `perfy-analyze` and so into `perfy-collector`.
 - Validation (`cargo xtask facts`): the input's structure is strict (header, 11 fields or 12 with `smbios_verified`
@@ -2441,18 +2441,18 @@ capacity for the telemetry rules.
   "196 GB" for ROG STRIX B660-F GAMING WIFI); a BIOS release with a malformed version, a date before 2019 or after the
   as-of date is dropped from its row (Maxsun's `E1.2G&A9`). Rows with the same product are merged, differing fields
   emptied (MSI's PRO B660M-A CEC WIFI DDR4 sits on two BIOS lines: no single release; Maxsun board revisions share
-  one product: 262 rows give 231 boards), verified when any of them is. A
+  one product: 278 rows give 240 boards), verified when any of them is. A
   memory type, slot count or maximum that no input row states keeps the committed value of the same board (the same
   product and chipset and, for MSI, the same BIOS line), unless the input states another of the three differently (item
   724). In Perfy the parser is bounded (1 MiB, 20,000 lines, 128-byte fields) and a property test feeds it mutated windows of the file.
-- Gaps: ASUS states no slot count or maximum for about 100 older boards; MSI user guides were found for about 62 % of
-  the rows; boards whose early MSI BIOS files were removed from the server can be missing (MS-7D76); MSI's beta status
-  of sub-releases is inferred from the version form, not read on the blocked support page. Colorful's 3 X570 boards
-  are outside its fetcher's scope (not fetched yet); 22 Maxsun boards are only on the store (no BIOS) and their
-  revisions merged under one product lose their BIOS release; 4 NZXT articles give no build date; Supermicro BIOS+BMC
-  bundles carry the RSS publication date, which moves when only the BMC part changes; EVGA's X570 boards have no
-  memory facts. Most products of Colorful, Maxsun, Supermicro and NZXT are unverified (see Matching): a board whose
-  SMBIOS product differs simply has no fact.
+- Gaps: ASUS states no slot count or maximum for about 100 older boards; MSI user guides were found for about 61 % of
+  the rows; boards whose early MSI BIOS files were removed from the server can be missing when they were never found
+  before (MS-7D76); MSI's beta status of sub-releases is inferred from the version form, not read on the blocked
+  support page. Colorful's 3 X570 boards are outside its fetcher's scope (not fetched yet); 18 Maxsun boards have no
+  download page (no BIOS) and revisions merged under one product lose their BIOS release; 4 NZXT articles give no
+  build date; Supermicro BIOS+BMC bundles carry the RSS publication date, which moves when only the BMC part changes;
+  EVGA's X570 boards have no memory facts. Most products of Colorful, Maxsun, Supermicro and NZXT are unverified (see
+  Matching): a board whose SMBIOS product differs simply has no fact.
 - Refresh ([scripts/dev/facts/README.md](../../scripts/dev/facts/README.md)): `pwsh -NoProfile -File
   scripts\dev\facts\fetch-asus.ps1 -Refresh` (about 15 minutes), `fetch-msi.ps1 -Refresh` (about 6 hours) and the
   same for `fetch-colorful.ps1`, `fetch-maxsun.ps1`, `fetch-supermicro.ps1`, `fetch-nzxt.ps1` and `fetch-evga.ps1`,
