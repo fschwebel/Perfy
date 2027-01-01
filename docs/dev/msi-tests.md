@@ -459,7 +459,7 @@ that fails to the end of the run, so it holds the failed step and the whole roll
 | MSI-T3, `T3-failed-install` | on a clean PC: exit 1603 and nothing left | as expected |
 | MSI-T17, `T17-upgrade-closes-agent`, User Account Control on | one dialog of the Restart Manager, the agent of 0.3.485 closed, exit 0 | as expected. The Restart Manager then started the new agent, so the later start with `--replace` left that one alone (it closes only a supervisor that has run for 30 s) |
 | MSI-T17b, off | as MSI-T17, with the agent of another account | as expected: one dialog, exit 0, no agent of 0.3.485 left |
-| MSI-T25, off | a standard account changes nothing | as expected: every attempt refused, nothing changed. **Not measured with User Account Control on**: the attempt `first-install-other-ui-reader` shows Windows' request for an administrator, and the request was answered during the run, so the case's result counts neither as a pass nor as a failure. That request needs no answer: the case ends it after 300 s. The runs of item 716 (section 2) are the last ones in that state |
+| MSI-T25, off | a standard account changes nothing | as expected: every attempt refused, nothing changed. **Not measured with User Account Control on**: the attempt `first-install-other-ui-reader` shows Windows' request for an administrator, and the request was answered during the run, so the case's result counts neither as a pass nor as a failure. That request needs no answer: the case ends it after 300 s. Measured in that state with the released package (below) |
 | MSI-T29, off and on | every upgrade and removal exit 0, the service running between them | as expected, from 0.3.485 to 0.4.17 and from 0.4.17 to 0.4.900: an administrator, the same with `ADDLOCAL`, SYSTEM and, with User Account Control on, an administrator without elevation, whose request the policy of the Sandbox grants without a dialog |
 | MSI-T22, `T22-maintenance-page`, off and on | the page's Repair, Change components and Remove Perfy do what they say; a standard account's page offers nothing where User Account Control is off | as expected. Repair brings a deleted `perfy.exe` back; Change components removes Frame timing; Remove Perfy removes the product and keeps the data; with the data box, and the hardware sensors service installed, it deletes the data too. A standard account's page: no choice enabled with User Account Control off, every choice with it on (opened and cancelled only); no text clipped. The buttons are pressed in a setup that an elevated administrator started, so no request appears. Off, a program which that account starts with "Run as administrator" starts without a question and without administrator rights |
 | the same with 0.3.485, off | the case finds the defects of 733 and 735 | Remove Perfy ends with exit code 1603 ("Perfy's core feature cannot be removed on its own; uninstall Perfy instead.") and nothing is removed, with and without the data box; Repair is enabled for the standard account, whose repair the package refuses |
@@ -468,6 +468,11 @@ The first package of item 732 could not be installed on a clean PC: Windows Inst
 because InstallExecute ran in upgrades only (R732-F5 in the
 [review](../security/audits/R732-review-2027-01-01.md)). The package's checks and the truth table had passed; the
 first installs of `T3-failed-removal` and MSI-T25 showed it.
+
+The released package, 0.4.24 (commit b96d67a2), ran on 2027-01-01 with User Account Control on, over 0.3.485 where a case
+upgrades: `T10-baseline`, `T17-upgrade-closes-agent`, `T22-maintenance-page`, `T25-standard-user-maintenance` and
+`T29-upgrade-by-account`, all as expected. In T25, the 22 attempts of the standard account changed nothing; the request for an
+administrator of `first-install-other-ui-reader` stayed unanswered, and the case ended it after 300 s.
 
 What the runs do not show: the elevation prompt itself (MSI-T2b "declined" and the prompt that a standard account gets),
 because the cases run silently or as an administrator; and the readings of the hardware sensors service, which needs
