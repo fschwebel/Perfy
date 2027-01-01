@@ -590,8 +590,8 @@ const PASSING: [ReasonCode; 9] = [
 /// The steps that open Perfy's setup from the window (item 619, R-B-05, decided 2026-12-28): About's Installation
 /// card shows Change components to every account and starts the setup with Windows' "runas" verb, which asks an
 /// administrator to approve (an administrator's consent, or a standard account's administrator credentials); the
-/// setup's maintenance page then enables its check boxes. Settings > Apps is not named: for a standard account
-/// that page disables Change components and sends the reader back to Perfy's window (DEC-194 item 10).
+/// setup's maintenance page then enables its check boxes. Where User Account Control is off, Windows asks a standard
+/// account nothing; the page then disables its choices and names an administrator's account (735).
 macro_rules! open_setup {
     () => {
         "press Change components on About, under Installation; Windows will ask for an administrator's approval. \

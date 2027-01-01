@@ -169,6 +169,12 @@ public static class PerfyTestPipe {
     # Token: this process has its own account, one integrity level and at least one privilege.
     $token = Invoke-Probe -Name 'Token' -Out (Join-Path $work 'token.json') -More @('-ProcessId', [string]$PID)
     Assert-That ((@($token.token) -ccontains ('user ' + $me)) -and (@($token.token | Where-Object { $_ -cmatch '\Aintegrity S-1-16-[0-9]+\z' }).Count -eq 1) -and (@($token.token | Where-Object { $_ -cmatch '\Aprivilege SeChangeNotifyPrivilege 0x' }).Count -eq 1)) 'the token of a process is read: account, integrity, privileges'
+    $self = Invoke-Probe -Name 'Self' -Out (Join-Path $work 'self.json') -More @()
+    Assert-That (@($self.token) -ccontains ('user ' + $me)) 'the Self probe reads its own token'
+    # RunAs would ask for an administrator here, so it is never called: its guard comes before the start.
+    $text = [System.IO.File]::ReadAllText($probe)
+    $guard = $text.IndexOf("if (($" + "Probe -ceq 'RunAs') -and -not (Test-Path -LiteralPath 'C:\PerfyIn\perfy-sandbox-run.txt' -PathType Leaf)) {", [System.StringComparison]::Ordinal)
+    Assert-That (($guard -gt 0) -and ($guard -lt $text.IndexOf('-Verb RunAs', [System.StringComparison]::Ordinal))) 'the RunAs probe refuses to run outside the Sandbox'
     $null = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $probe -Probe Token -Out (Join-Path $work 'none.json') 2>&1
     Assert-That (($LASTEXITCODE -eq 2) -and -not (Test-Path -LiteralPath (Join-Path $work 'none.json'))) 'a probe without its parameter ends with 2 and writes nothing'
 }

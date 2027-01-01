@@ -327,7 +327,7 @@
       716: no run is left out. The removal of the old product in an upgrade has AdminUser (the upgrade runs as an
       administrator or as SYSTEM, or User Account Control is on), and a client passes UPGRADINGPRODUCTCODE.
     -->
-    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval." />
+    <CustomAction Id="PerfyRefuseStandardUserChange" Error="Changing, repairing or removing Perfy, or deleting its recorded data, needs an administrator. Nothing was changed. Sign in to Windows with an administrator account, open Settings &gt; Apps &gt; Installed apps, find Perfy and choose Modify." />
     <!--
       716: REMOVE=ALL with a property that keeps, adds or repairs one feature (REINSTALL, ADDSOURCE, ADDDEFAULT,
       FILEADDLOCAL: the engine evaluates them after REMOVE). With UPGRADINGPRODUCTCODE no Perfy action runs either, so
@@ -403,9 +403,9 @@
       literal text, in the installer's user-interface process (the user's own, never the elevated execute sequence);
       the link is hidden when that process runs elevated. The vendor-specific texts show only on that vendor's CPU
       (PERFY_CPU_VENDOR), and no vendor or optional-component condition decides whether Install is enabled. The
-      controls set only the five check-box properties, PERFY_RECONFIGURE and PERFY_UI_ACTION, and the feature states
-      of FrameTiming and Broker (Change), Reinstall (Repair) and Remove ALL (Remove); the lint (rule ui) holds the
-      exact list.
+      controls set only the six check-box properties, PERFY_RECONFIGURE, PERFY_UI_ACTION and REMOVE (Remove), the
+      feature states of FrameTiming and Broker (Change) and Reinstall (Repair); the lint (rule ui) holds the exact
+      list.
     -->
     <UI Id="PerfyUI">
       <TextStyle Id="PerfyFont" FaceName="Segoe UI" Size="9" />
@@ -520,13 +520,14 @@
         <Control Id="Intro" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
                  ShowCondition="AdminUser" HideCondition="NOT AdminUser"
                  Text="Perfy is installed. Each choice asks Windows for administrator approval." />
-        <!-- 211c: where User Account Control is off, the package refuses the changes of a user who is not an
-             administrator (PerfyRefuseStandardUserChange), so they are disabled, with the way that works; R475-F9:
-             Remove too. Where User Account Control is on, AdminUser is set in this client too: every choice
-             is offered and Windows asks for an administrator (measured, 716). -->
+        <!-- 211c: where User Account Control is off, the package refuses what a user who is not an administrator
+             starts here (PerfyRefuseStandardUserChange), so every choice is disabled (R475-F9: Remove too; 735:
+             Repair too). Windows asks nobody there, not even for "Run as administrator", so the text names the way
+             that works: an administrator's account (measured, 735). Where User Account Control is on, AdminUser is
+             set in this client too: every choice is offered and Windows asks for an administrator (measured, 716). -->
         <Control Id="IntroUser" Type="Text" X="15" Y="40" Width="340" Height="24" NoPrefix="yes" Hidden="yes"
                  ShowCondition="NOT AdminUser" HideCondition="AdminUser"
-                 Text="Changing components, removing Perfy and deleting the data need administrator approval: open Perfy, go to About and click Change components." />
+                 Text="Only an administrator can use this page. Sign in to Windows with an administrator account, open Settings &gt; Apps &gt; Installed apps, find Perfy and choose Modify." />
         <Control Id="FrameTiming" Type="CheckBox" X="15" Y="68" Width="340" Height="14" Property="PERFY_UI_CHANGE_FRAMETIMING" CheckBoxValue="1"
                  DisableCondition="NOT AdminUser" EnableCondition="AdminUser"
                  Text="&amp;Frame timing: frames per second in games, with PresentMon (included)" />
@@ -546,7 +547,8 @@
         </Control>
         <Control Id="RepairText" Type="Text" X="15" Y="128" Width="340" Height="24" NoPrefix="yes"
                  Text="Repair restores Perfy's files and services. It keeps the components, the reader account, the settings and the data." />
-        <Control Id="Repair" Type="PushButton" X="15" Y="154" Width="110" Height="17" Text="&amp;Repair">
+        <Control Id="Repair" Type="PushButton" X="15" Y="154" Width="110" Height="17" Text="&amp;Repair"
+                 DisableCondition="NOT AdminUser" EnableCondition="AdminUser">
           <Publish Event="ReinstallMode" Value="amus" Order="1" />
           <Publish Event="Reinstall" Value="ALL" Order="2" />
           <Publish Property="PERFY_UI_ACTION" Value="repair" Order="3" />
@@ -557,7 +559,10 @@
                  Text="Also &amp;delete Perfy's recorded data and settings (C:\ProgramData\Perfy)" />
         <Control Id="Remove" Type="PushButton" X="15" Y="200" Width="110" Height="17" Text="Re&amp;move Perfy"
                  DisableCondition="NOT AdminUser" EnableCondition="AdminUser">
-          <Publish Event="Remove" Value="ALL" Order="1" />
+          <!-- 733: the property, not the event Remove with ALL: that event names the features
+               (REMOVE=Broker,FrameTiming,Core), and only REMOVE=ALL is a removal of Perfy to the conditions above;
+               PerfyRefuseCoreRemoval ended every removal from this page. -->
+          <Publish Property="REMOVE" Value="ALL" Order="1" />
           <Publish Property="PERFY_UI_ACTION" Value="remove" Order="2" />
           <Publish Event="EndDialog" Value="Return" Order="3" />
         </Control>

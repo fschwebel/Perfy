@@ -89,9 +89,10 @@ pub const UNRECONFIGURED_CHANGE_MESSAGE: &str = "Perfy's components change only 
 /// (486, R475-F2 a).
 pub const PURGE_WITHOUT_ROLLBACK_MESSAGE: &str = "Perfy's recorded data cannot be deleted while Windows Installer rollback is turned off by the DisableRollback policy. Remove Perfy without deleting its data, then delete C:\\ProgramData\\Perfy as an administrator, or have the policy cleared first.";
 
-/// The message of the error action that refuses a standard user's component change, removal or data deletion
-/// (211c; the removal named since R475-F9).
-pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval.";
+/// The message of the error action that refuses a standard user's component change, repair, removal or data deletion
+/// (211c; the removal named since R475-F9, the repair since 735). It acts only where User Account Control is off, where
+/// Windows asks nobody for an approval: the way it names is an administrator's account.
+pub const STANDARD_USER_CHANGE_MESSAGE: &str = "Changing, repairing or removing Perfy, or deleting its recorded data, needs an administrator. Nothing was changed. Sign in to Windows with an administrator account, open Settings > Apps > Installed apps, find Perfy and choose Modify.";
 
 /// The message of the error action that refuses a removal which adds, keeps or repairs a component (716).
 pub const MIXED_REMOVAL_MESSAGE: &str = "Removing Perfy cannot be combined with adding, keeping or repairing a component. Nothing was changed. To remove Perfy, open Settings > Apps > Installed apps, find Perfy and choose Uninstall; to change its components, choose Modify.";
@@ -1859,8 +1860,15 @@ pub fn control_conditions() -> BTreeSet<String> {
     let m = MAINTENANCE_DIALOG;
     pair(&mut out, m, "Intro", show, "AdminUser", "NOT AdminUser");
     pair(&mut out, m, "IntroUser", show, "NOT AdminUser", "AdminUser");
-    // R475-F9: Remove too, which the package refuses for that user as well.
-    for control in ["FrameTiming", "Sensors", "Change", "Purge", "Remove"] {
+    // R475-F9: Remove too, and 735: Repair, which the package refuses for that user as well.
+    for control in [
+        "FrameTiming",
+        "Sensors",
+        "Change",
+        "Repair",
+        "Purge",
+        "Remove",
+    ] {
         pair(
             &mut out,
             m,
@@ -1944,7 +1952,7 @@ pub fn control_conditions() -> BTreeSet<String> {
 /// or is one of these: on the setup dialog's Install, the feature states of FrameTiming and Broker from the two check
 /// boxes (Broker only while its box is shown); on the maintenance dialog's Change, the same against the installed
 /// states, then PERFY_RECONFIGURE (the custom actions of a feature change need it) and PERFY_UI_ACTION; on Repair,
-/// ReinstallMode and Reinstall ALL; on Remove, Remove ALL (Core is never named alone); the Restart Manager dialog's
+/// ReinstallMode and Reinstall ALL; on Remove, the property REMOVE set to ALL (733); the Restart Manager dialog's
 /// Close and continue sets PERFY_RM_TRIED (211b) and asks for the shutdown (argument 0, as the engine's documentation
 /// and WiX's own dialog). Every button with several events orders them, EndDialog last: the engine applies events
 /// in their Ordering, and one published after EndDialog is lost.
@@ -1966,7 +1974,7 @@ pub const CONTROL_EVENTS: [&str; 39] = [
     "PerfyMaintenanceDlg | Repair | Reinstall | ALL | 1 | 2",
     "PerfyMaintenanceDlg | Repair | [PERFY_UI_ACTION] | repair | 1 | 3",
     "PerfyMaintenanceDlg | Repair | EndDialog | Return | 1 | 4",
-    "PerfyMaintenanceDlg | Remove | Remove | ALL | 1 | 1",
+    "PerfyMaintenanceDlg | Remove | [REMOVE] | ALL | 1 | 1",
     "PerfyMaintenanceDlg | Remove | [PERFY_UI_ACTION] | remove | 1 | 2",
     "PerfyMaintenanceDlg | Remove | EndDialog | Return | 1 | 3",
     "PerfyMaintenanceDlg | Cancel | EndDialog | Exit | 1 | 1",
@@ -2129,6 +2137,13 @@ pub fn ui(p: &Package) -> Vec<String> {
     // Item 207: Restart Manager's shutdown on its Close and continue button only.
     for row in p.rows(t) {
         let button = control_of(p, t, row);
+        // 733: this event sends the name of every feature, never the word ALL.
+        if p.cell(t, row, "Event") == "Remove" && p.cell(t, row, "Argument") == "ALL" {
+            out.push(format!(
+                "control event Remove of {button} with ALL names the features (REMOVE=Broker,FrameTiming,Core), which \
+                 is no removal of Perfy to the conditions on REMOVE~=\"ALL\": set the property REMOVE to ALL"
+            ));
+        }
         if p.cell(t, row, "Event") == RM_EVENT
             && button != format!("{RM_DIALOG}/{RM_CLOSE_CONTROL}")
         {
@@ -4471,6 +4486,18 @@ mod tests {
                     );
                 },
             ),
+            // 733: the page's Remove Perfy as it was up to 0.3.485, which ended every removal.
+            (
+                "control event Remove of PerfyMaintenanceDlg/Remove with ALL names the features",
+                |p| {
+                    let t = p.tables.get_mut("ControlEvent").unwrap();
+                    for r in &mut t.rows {
+                        if r[0] == s(MAINTENANCE_DIALOG) && r[2] == s("[REMOVE]") {
+                            r[2] = s("Remove");
+                        }
+                    }
+                },
+            ),
             (
                 "ControlEvent: unexpected PerfyMaintenanceDlg | Change | AddLocal | ALL",
                 |p| {
@@ -5191,6 +5218,15 @@ mod tests {
                     let t = p.tables.get_mut("ControlCondition").unwrap();
                     t.rows
                         .retain(|r| !(r[0] == s(MAINTENANCE_DIALOG) && r[1] == s("Remove")));
+                },
+            ),
+            // 735: Repair offered to that user, whose repair the package refuses too.
+            (
+                "ControlCondition: missing PerfyMaintenanceDlg | Repair | Disable | NOT AdminUser",
+                |p| {
+                    let t = p.tables.get_mut("ControlCondition").unwrap();
+                    t.rows
+                        .retain(|r| !(r[0] == s(MAINTENANCE_DIALOG) && r[1] == s("Repair")));
                 },
             ),
         ];

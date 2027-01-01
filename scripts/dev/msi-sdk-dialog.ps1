@@ -43,7 +43,7 @@ $Reader = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
 $Controls = @('Setup.TitleInstall', 'Setup.TitleUpgrade', 'Setup.Sensors', 'Setup.SensorsAmd', 'Setup.SensorsPawnio', 'Setup.AmdMissing',
     'Setup.Download', 'Setup.DownloadAddress', 'Setup.ReaderUser', 'Setup.ReaderElevated', 'Setup.ReaderGiven', 'Setup.ReaderUnknown', 'Setup.ReaderUnsupported',
     'Setup.UpgradeText', 'Setup.Install', 'Maintenance.Intro', 'Maintenance.IntroUser', 'Maintenance.FrameTiming', 'Maintenance.Sensors',
-    'Maintenance.Change', 'Maintenance.Purge', 'Maintenance.Remove', 'Setup.EarlierData', 'Setup.StartEmpty')
+    'Maintenance.Change', 'Maintenance.Repair', 'Maintenance.Purge', 'Maintenance.Remove', 'Setup.EarlierData', 'Setup.StartEmpty')
 $SetterValues = @('PERFY_UI_READER', 'PERFY_UI_SENSORS', 'PERFY_UI_FRAMETIMING', 'PERFY_SENSORS_FOUND')
 
 function Get-DialogCondition([string]$Path) {
@@ -231,10 +231,10 @@ $upgrade = @{ 'Setup.EarlierData' = 'hidden'; 'Setup.StartEmpty' = 'hidden'; 'Se
 Add-Scenario -Name 'major upgrade, double-clicked, AMD, SDK found, from a user folder' -Flags 1 -Before @{} -After (Join-Map @($firstInstall, @{ WIX_UPGRADE_DETECTED = $related; OriginalDatabase = 'C:\ProgramData\Perfy Setup\perfy-upgrade.msi' }, (Get-Machine -CpuVendor 'AuthenticAMD' -Sdk $true -Pawnio $false))) -Expect $upgrade
 Add-Scenario -Name 'major upgrade, double-clicked, Intel' -Flags 1 -Before @{} -After (Join-Map @($firstInstall, @{ WIX_UPGRADE_DETECTED = $related }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $false))) -Expect (Join-Map @($upgrade, @{ 'Setup.AmdMissing' = 'hidden'; 'Setup.Download' = 'hidden' }))
 # Maintenance (Installed set): the maintenance dialog, not the setup dialog. 211c: for an administrator (AdminUser
-# set) every choice is enabled; for a user who is not one, Change components, its boxes and the data deletion are
-# disabled and the intro says how to change components (PerfyRefuseStandardUserChange refuses them anyway).
-$maintAdmin = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'shown'; 'Maintenance.IntroUser' = 'hidden'; 'Maintenance.FrameTiming' = 'enabled'; 'Maintenance.Change' = 'enabled'; 'Maintenance.Purge' = 'enabled'; 'Maintenance.Remove' = 'enabled' }
-$maintUser = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'hidden'; 'Maintenance.IntroUser' = 'shown'; 'Maintenance.FrameTiming' = 'disabled'; 'Maintenance.Change' = 'disabled'; 'Maintenance.Purge' = 'disabled'; 'Maintenance.Remove' = 'disabled' }
+# set) every choice is enabled; for a user who is not one (AdminUser is unset only where User Account Control is off)
+# every choice is disabled and the intro names an administrator's account (PerfyRefuseStandardUserChange, 735).
+$maintAdmin = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'shown'; 'Maintenance.IntroUser' = 'hidden'; 'Maintenance.FrameTiming' = 'enabled'; 'Maintenance.Change' = 'enabled'; 'Maintenance.Repair' = 'enabled'; 'Maintenance.Purge' = 'enabled'; 'Maintenance.Remove' = 'enabled' }
+$maintUser = @{ 'dialog Setup' = 'hidden'; 'dialog Maintenance' = 'shown'; 'Maintenance.Intro' = 'hidden'; 'Maintenance.IntroUser' = 'shown'; 'Maintenance.FrameTiming' = 'disabled'; 'Maintenance.Change' = 'disabled'; 'Maintenance.Repair' = 'disabled'; 'Maintenance.Purge' = 'disabled'; 'Maintenance.Remove' = 'disabled' }
 Add-Scenario -Name 'maintenance (Modify), administrator, PawnIO found' -Flags 1 -Before @{} -After (Join-Map @(@{ Installed = '00/00/0000'; AdminUser = '1' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $true))) -Expect (Join-Map @($maintAdmin, @{ 'Maintenance.Sensors' = 'shown, enabled' }))
 Add-Scenario -Name 'maintenance (Modify), administrator, nothing found' -Flags 1 -Before @{} -After (Join-Map @(@{ Installed = '00/00/0000'; AdminUser = '1' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $false))) -Expect (Join-Map @($maintAdmin, @{ 'Maintenance.Sensors' = 'hidden, enabled' }))
 Add-Scenario -Name 'maintenance (Modify), standard user, PawnIO found' -Flags 1 -Before @{} -After (Join-Map @(@{ Installed = '00/00/0000'; AdminUser = '' }, (Get-Machine -CpuVendor 'GenuineIntel' -Sdk $false -Pawnio $true))) -Expect (Join-Map @($maintUser, @{ 'Maintenance.Sensors' = 'shown, disabled' }))

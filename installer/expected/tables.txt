@@ -118,7 +118,7 @@ row: PerfyMaintenanceDlg | Cancel | PushButton | 304 | 243 | 56 | 17 | 3 |  | Ca
 row: PerfyMaintenanceDlg | Change | PushButton | 15 | 102 | 110 | 17 | 3 |  | &Change components | Repair | 
 row: PerfyMaintenanceDlg | FrameTiming | CheckBox | 15 | 68 | 340 | 14 | 3 | PERFY_UI_CHANGE_FRAMETIMING | &Frame timing: frames per second in games, with PresentMon (included) | Sensors | 
 row: PerfyMaintenanceDlg | Intro | Text | 15 | 40 | 340 | 24 | 131074 |  | Perfy is installed. Each choice asks Windows for administrator approval. |  | 
-row: PerfyMaintenanceDlg | IntroUser | Text | 15 | 40 | 340 | 24 | 131074 |  | Changing components, removing Perfy and deleting the data need administrator approval: open Perfy, go to About and click Change components. |  | 
+row: PerfyMaintenanceDlg | IntroUser | Text | 15 | 40 | 340 | 24 | 131074 |  | Only an administrator can use this page. Sign in to Windows with an administrator account, open Settings > Apps > Installed apps, find Perfy and choose Modify. |  | 
 row: PerfyMaintenanceDlg | Purge | CheckBox | 15 | 182 | 340 | 14 | 3 | PERFY_PURGE | Also &delete Perfy's recorded data and settings (C:\\ProgramData\\Perfy) | Remove | 
 row: PerfyMaintenanceDlg | Remove | PushButton | 15 | 200 | 110 | 17 | 3 |  | Re&move Perfy | Cancel | 
 row: PerfyMaintenanceDlg | Repair | PushButton | 15 | 154 | 110 | 17 | 3 |  | &Repair | Purge | 
@@ -195,6 +195,8 @@ row: PerfyMaintenanceDlg | Purge | Disable | NOT AdminUser
 row: PerfyMaintenanceDlg | Purge | Enable | AdminUser
 row: PerfyMaintenanceDlg | Remove | Disable | NOT AdminUser
 row: PerfyMaintenanceDlg | Remove | Enable | AdminUser
+row: PerfyMaintenanceDlg | Repair | Disable | NOT AdminUser
+row: PerfyMaintenanceDlg | Repair | Enable | AdminUser
 row: PerfyMaintenanceDlg | Sensors | Disable | NOT AdminUser
 row: PerfyMaintenanceDlg | Sensors | Enable | AdminUser
 row: PerfyMaintenanceDlg | Sensors | Hide | NOT (PERFY_SENSORS_FOUND OR (!Broker=3))
@@ -261,8 +263,8 @@ row: PerfyMaintenanceDlg | Change | Remove | FrameTiming | NOT PERFY_UI_CHANGE_F
 row: PerfyMaintenanceDlg | Change | [PERFY_RECONFIGURE] | 1 | 1 | 5
 row: PerfyMaintenanceDlg | Change | [PERFY_UI_ACTION] | change | 1 | 6
 row: PerfyMaintenanceDlg | Remove | EndDialog | Return | 1 | 3
-row: PerfyMaintenanceDlg | Remove | Remove | ALL | 1 | 1
 row: PerfyMaintenanceDlg | Remove | [PERFY_UI_ACTION] | remove | 1 | 2
+row: PerfyMaintenanceDlg | Remove | [REMOVE] | ALL | 1 | 1
 row: PerfyMaintenanceDlg | Repair | EndDialog | Return | 1 | 4
 row: PerfyMaintenanceDlg | Repair | Reinstall | ALL | 1 | 2
 row: PerfyMaintenanceDlg | Repair | ReinstallMode | amus | 1 | 1
@@ -293,7 +295,7 @@ row: PerfyPurge | 3585 | PerfySetup | PerfyPurge |
 row: PerfyRefuseCoreRemoval | 19 |  | Perfy's core feature cannot be removed on its own; uninstall Perfy instead. | 
 row: PerfyRefuseMixedRemoval | 19 |  | Removing Perfy cannot be combined with adding, keeping or repairing a component. Nothing was changed. To remove Perfy, open Settings > Apps > Installed apps, find Perfy and choose Uninstall; to change its components, choose Modify. | 
 row: PerfyRefusePurgeWithoutRollback | 19 |  | Perfy's recorded data cannot be deleted while Windows Installer rollback is turned off by the DisableRollback policy. Remove Perfy without deleting its data, then delete C:\\ProgramData\\Perfy as an administrator, or have the policy cleared first. | 
-row: PerfyRefuseStandardUserChange | 19 |  | Changing or removing Perfy, or deleting its recorded data, needs an administrator. Open Perfy, go to About and click Change components: it asks for administrator approval. | 
+row: PerfyRefuseStandardUserChange | 19 |  | Changing, repairing or removing Perfy, or deleting its recorded data, needs an administrator. Nothing was changed. Sign in to Windows with an administrator account, open Settings > Apps > Installed apps, find Perfy and choose Modify. | 
 row: PerfyRefuseUnreconfiguredChange | 19 |  | Perfy's components change only through Modify for Perfy in Settings > Apps (or with PERFY_RECONFIGURE=1 on an administrator's command line), and never together with a repair. | 
 row: PerfyServicesRollback | 3329 | PerfySetup | PerfyServicesRollback | 
 row: PerfyUnconfigure | 3073 | PerfySetup | PerfyUnconfigure | 

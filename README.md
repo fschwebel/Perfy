@@ -247,8 +247,7 @@ on a newer package upgrades Perfy and keeps its components, reader, settings and
 
 In Perfy's window, About, Installation, **Change components** opens Perfy's setup, where you can change the
 components, repair Perfy or remove it; Windows asks for an administrator's approval (an administrator's name and
-password on a standard account). Settings > Apps > Perfy > Modify opens the same page, but a standard account can
-only repair there.
+password on a standard account). Settings > Apps > Perfy > Modify opens the same page.
 [docs/install.md](docs/install.md) has the steps, and the staged commands for scripted installs (a short command
 pasted into a PowerShell window started with Run as administrator).
 

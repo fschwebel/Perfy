@@ -12,10 +12,14 @@
 #                                      taken; the probe ends after -Seconds, or when <Out>.stop appears
 #   -Probe Join -Pipe ... -Seconds n   tries all the time to add an instance to each name, as a program would that
 #                                      wants to receive one of Perfy's clients while Perfy runs: attempts and wins
-# Exit codes: 0 the result was written; 2 a parameter is missing.
+#   -Probe Self                        the access token of this program itself
+#   -Probe RunAs -Seconds n            starts itself as "Run as administrator" does and gives the token it got (item
+#                                      735). On a PC that would ask the person for an approval, so it runs only inside
+#                                      the Sandbox that sandbox-msi-tests.ps1 prepared
+# Exit codes: 0 the result was written; 2 a parameter is missing, or RunAs outside that Sandbox.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Token', 'Open', 'Squat', 'Join')][string]$Probe,
+    [Parameter(Mandatory)][ValidateSet('Token', 'Open', 'Squat', 'Join', 'Self', 'RunAs')][string]$Probe,
     [Parameter(Mandatory)][string]$Out,
     [ValidateRange(0, 2147483647)][int]$ProcessId = 0,
     [string[]]$Pipe = @(),
@@ -27,8 +31,9 @@ Set-StrictMode -Version 3.0
 $inv = [System.Globalization.CultureInfo]::InvariantCulture
 # Through -File, a list arrives as one comma-separated string.
 $Pipe = @($Pipe | ForEach-Object { $_ -split ',' } | Where-Object { $_ -ne '' })
+if (($Probe -ceq 'RunAs') -and -not (Test-Path -LiteralPath 'C:\PerfyIn\perfy-sandbox-run.txt' -PathType Leaf)) { Write-Output '-Probe RunAs runs only inside the prepared Windows Sandbox'; exit 2 }
 if (($Probe -ceq 'Token') -and ($ProcessId -eq 0)) { Write-Output '-Probe Token needs -ProcessId'; exit 2 }
-if (($Probe -cne 'Token') -and ($Pipe.Count -eq 0)) { Write-Output ('-Probe ' + $Probe + ' needs -Pipe'); exit 2 }
+if ((@('Open', 'Squat', 'Join') -ccontains $Probe) -and ($Pipe.Count -eq 0)) { Write-Output ('-Probe ' + $Probe + ' needs -Pipe'); exit 2 }
 
 Add-Type -TypeDefinition @'
 using System;
@@ -248,6 +253,19 @@ $result = [ordered]@{
 }
 try {
     switch ($Probe) {
+        'Self' { $result.token = [string[]][PerfyProbe.Native]::Token($PID) }
+        # A program started with Windows' "Run as administrator" (the verb of the window's Change components): its token,
+        # or nothing after -Seconds when a question waits.
+        'RunAs' {
+            $child = $Out + '.child'
+            $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Probe Self -Out "' + $child + '"'
+            $result.own = [string[]][PerfyProbe.Native]::Token($PID)
+            $null = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden
+            $deadline = [DateTime]::UtcNow.AddSeconds($Seconds)
+            while (-not (Test-Path -LiteralPath $child) -and ([DateTime]::UtcNow -lt $deadline)) { Start-Sleep -Milliseconds 200 }
+            Start-Sleep -Milliseconds 500
+            $result.started = [string[]]$(if (Test-Path -LiteralPath $child) { ([System.IO.File]::ReadAllText($child) | ConvertFrom-Json).token } else { 'nothing' })
+        }
         'Token' { $result.processId = $ProcessId; $result.token = [string[]][PerfyProbe.Native]::Token($ProcessId) }
         'Open' {
             $opens = New-Object System.Collections.ArrayList

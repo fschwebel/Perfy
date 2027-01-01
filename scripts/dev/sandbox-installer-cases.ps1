@@ -26,6 +26,7 @@ function Get-InstallerCase {
         @('T3-failed-removal', 'admin', 'the package installed with both services: a removal that fails at its end, then a removal of the hardware sensors service alone that fails, leave it as it was and running (732)', $false, $false),
         @('T5-older-package', 'admin', 'the package installed: the older package is refused and nothing changes; then each version''s program reads the other version''s service', $true, $false),
         @('T6-T9-standard-user', 'user', 'the cases of scripts\dev\msi-standard-user.ps1 as the standard account, with the install source present and then deleted; then the administrator''s removals of the service alone', $false, $false),
+        @('T22-maintenance-page', 'admin and user', 'Modify in Settings > Apps: the page''s Repair, Change components and Remove Perfy buttons, Remove with and without the data box (733); then the page as the standard account sees it (735)', $false, $false),
         @('T15-processes-and-windows', 'admin and user', 'the processes (Microsoft-Windows-Kernel-Process trace) and windows seen during an install, a standard user''s repair, an uninstall and an upgrade', $true, $false),
         @('SG2-installed-service', 'admin and user', 'the installed service''s token, mitigations, configuration and sources; the agent and the window connect; a low-integrity program cannot open the pipes; a copy of the program elsewhere does not start', $false, $false),
         @('SG2-pipe-squatters', 'user and LOCAL SERVICE', 'programs of another standard account and of LOCAL SERVICE take the pipe names before the service starts, and try to join them while it runs', $false, $false)
@@ -732,6 +733,136 @@ function Invoke-CaseT15([string]$Name, [System.Collections.IList]$Checks) {
     Invoke-Watched -Name $Name -Phase 'quiet-upgrade' -Checks $Checks -Do { Invoke-PackageInstall $Package ($Name + '-upgrade.log') } -WindowsExpected $false
 }
 
+function Open-MaintenancePage([string]$Log, [System.Management.Automation.PSCredential]$As = $null) {
+    # Opens Perfy's setup as Modify in Settings > Apps does, as the administrator or as an account given, and waits for
+    # its page: the process and the page as read.
+    Initialize-SetupUia
+    $more = @{}
+    if ($null -ne $As) { $more = @{ Credential = $As; LoadUserProfile = $true; WorkingDirectory = $script:sharedFolder } }
+    $p = Start-Process -FilePath $msiexec -ArgumentList ('/i ' + (Get-InstalledCode) + ' /l*vx ' + $Log) -PassThru @more
+    $null = $p.Handle
+    $deadline = [DateTime]::UtcNow.AddSeconds(120)
+    while (([DateTime]::UtcNow -lt $deadline) -and -not $p.HasExited) {
+        Start-Sleep -Milliseconds 500
+        foreach ($w in @(Get-SetupWindow)) {
+            $read = $null
+            try { $read = Read-SetupWindow $w } catch { continue }
+            if (@($read.buttons | Where-Object { $_.name -ceq 'Repair' }).Count -gt 0) {
+                # The page is read again once it is drawn.
+                Start-Sleep -Seconds 1
+                return [pscustomobject]@{ process = $p; window = $w; page = (Read-SetupWindow $w) }
+            }
+        }
+    }
+    if (-not $p.HasExited) { $p.Kill() }
+    throw 'the page Change, repair or remove Perfy did not open'
+}
+
+function Get-PageBox($Page, [string]$Start) {
+    # The page's check box whose text starts with -Start. UI Automation gives Windows Installer's check boxes the class
+    # Button and not always the type CheckBox, so both lists are searched.
+    $found = @(@($Page.boxes) + @($Page.buttons) | Where-Object { ($null -ne $_) -and $_.name.StartsWith($Start, [System.StringComparison]::Ordinal) })
+    if ($found.Count -eq 0) { throw ('the page has no check box ' + $Start + '; it has ' + ((@($Page.boxes) + @($Page.buttons) | ForEach-Object { $_.name }) -join ', ')) }
+    return $found[0].element
+}
+
+function Invoke-PageBox($Element) {
+    # Clicks a check box: BM_CLICK (0x00F5) to the box of the dialog in front, as a click does.
+    $h = [System.IntPtr][int]$Element.Current.NativeWindowHandle
+    $null = [PerfySandbox.Win32]::SetForegroundWindow([PerfySandbox.Win32]::GetParent($h))
+    Start-Sleep -Milliseconds 300
+    if (-not [PerfySandbox.Win32]::PostMessageW($h, 0x00F5, [System.IntPtr]::Zero, [System.IntPtr]::Zero)) { throw 'PostMessageW BM_CLICK failed' }
+    Start-Sleep -Milliseconds 700
+}
+
+function Invoke-MaintenanceButton([string]$Button, [string]$Log, [string]$Box = '') {
+    # Opens the page, changes one check box (the start of its text), presses a button, then OK on an error and Finish on
+    # the last page; the exit code and the texts of both.
+    $open = Open-MaintenancePage (Join-Path $Results $Log)
+    if ($Box -ne '') { Invoke-PageBox (Get-PageBox $open.page $Box) }
+    $null = Invoke-SetupButton (@($open.page.buttons | Where-Object { $_.name -ceq $Button })[0]) 60
+    $texts = @()
+    $deadline = [DateTime]::UtcNow.AddSeconds(300)
+    while (([DateTime]::UtcNow -lt $deadline) -and -not $open.process.HasExited) {
+        Start-Sleep -Milliseconds 500
+        foreach ($w in @(Get-SetupWindow)) {
+            $read = $null
+            try { $read = Read-SetupWindow $w } catch { continue }
+            $next = @($read.buttons | Where-Object { $_.enabled -and (@('OK', 'Finish') -ccontains $_.name) })
+            if ($next.Count -eq 0) { continue }
+            $texts += [string[]]$read.texts
+            try { $null = Invoke-SetupButton $next[0] 60 } catch { Write-Verbose $_.Exception.Message }
+            break
+        }
+    }
+    $exit = 'still running; ended'
+    if ($open.process.WaitForExit(60000)) { $exit = [string]$open.process.ExitCode } else { $open.process.Kill() }
+    return [pscustomobject]@{ exitCode = $exit; texts = ($texts -join ' / ') }
+}
+
+function Get-InstalledSummary {
+    # The installed features, the services and whether the data folder exists, in one line.
+    $code = Get-InstalledCode
+    $features = 'none'
+    if ($code -ne '') {
+        $installer = New-Object -ComObject WindowsInstaller.Installer
+        $features = @('Core', 'FrameTiming', 'Broker' | Where-Object { [int]$installer.FeatureState($code, $_) -eq 3 }) -join ','
+        $null = Wait-ServiceState 'Running'
+    }
+    $services = @(Get-Service -Name 'Perfy*' -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object { $_.Name + ' ' + [string]$_.Status }) -join ', '
+    return 'features ' + $features + '; services ' + $(if ($services -eq '') { 'none' } else { $services }) + '; data ' + $(if (Test-Path -LiteralPath (Join-Path $script:dataFolder 'data\perfy.db')) { 'kept' } else { 'none' })
+}
+
+function Add-MaintenanceCheck([System.Collections.IList]$Checks, [string]$Name, [string]$Expected, $Run) {
+    $now = Get-InstalledSummary
+    Add-CaseCheck -Checks $Checks -Name $Name -Expected ('exit code 0; ' + $Expected) -Observed ('exit code ' + $Run.exitCode + '; ' + $now + '; shown: ' + $Run.texts) -Ok (($Run.exitCode -ceq '0') -and ($now -ceq $Expected))
+}
+
+function Invoke-CaseMaintenancePage([string]$Name, [System.Collections.IList]$Checks) {
+    $install = 'READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming'
+    $exit = Invoke-PackageInstall -File $Package -Log ($Name + '-install.log') -More $install
+    Add-CaseCheck -Checks $Checks -Name 'the package installs' -Expected 'exit code 0' -Observed ('exit code ' + $exit) -Ok ($exit -eq 0)
+    # The page as the standard account sees it. Without User Account Control the package refuses what that account
+    # starts there, so every button but Cancel is disabled; with it, Windows asks for an administrator.
+    $on = Test-UserAccountControl
+    $log = Join-Path $script:sharedFolder ($Name + '-standard-user.log')
+    $open = Open-MaintenancePage $log $credential
+    Save-Screen (Join-Path $Results ($Name + '-standard-user.png'))
+    $enabled = @(@($open.page.buttons) | Where-Object { $_.enabled -and (@('Change components', 'Repair', 'Remove Perfy') -ccontains $_.name) } | ForEach-Object { $_.name })
+    foreach ($b in @('Frame timing', 'Also delete')) { if ([bool](Get-PageBox $open.page $b).Current.IsEnabled) { $enabled += $b } }
+    $expected = if ($on) { 'Also delete, Change components, Frame timing, Remove Perfy, Repair' } else { '' }
+    Add-CaseCheck -Checks $Checks -Name 'the page of a standard user' -Expected ('enabled: ' + $(if ($on) { $expected } else { 'no choice' }) + '; each text fits') -Observed ('enabled: ' + (($enabled | Sort-Object) -join ', ') + '; clipped: ' + ((Get-TextOverflow $open.window) -join '; ') + '; texts: ' + ($open.page.texts -join ' / ')) -Ok (((($enabled | Sort-Object) -join ', ') -ceq $expected) -and (@(Get-TextOverflow $open.window).Count -eq 0))
+    $null = Invoke-SetupButton (@($open.page.buttons | Where-Object { $_.name -ceq 'Cancel' })[0]) 60
+    foreach ($w in @(Get-SetupWindow)) { try { foreach ($b in @((Read-SetupWindow $w).buttons | Where-Object { $_.name -ceq 'Finish' })) { $null = Invoke-SetupButton $b 60 } } catch { Write-Verbose $_.Exception.Message } }
+    if (-not $open.process.WaitForExit(60000)) { $open.process.Kill() }
+    # What "Run as administrator" does for that account there: the window's Change components starts the setup that way.
+    if (-not $on) {
+        $out = Join-Path $script:sharedFolder 'runas.json'
+        $null = Invoke-AsReader -File (Join-Path $PSHOME 'powershell.exe') -Arguments (Get-ProbeArgument -Probe 'RunAs' -Out $out -More '-Seconds 30') -Seconds 90
+        $read = Get-ProbeResult $out 5
+        $started = @('no result')
+        if (($null -ne $read) -and ($null -ne $read.PSObject.Properties['started'])) { $started = @($read.started) }
+        $reader = 'user ' + $readerSid
+        Add-CaseCheck -Checks $Checks -Name 'a program that a standard user starts as an administrator, User Account Control off' -Expected 'no question: it runs as that user, without administrator rights' -Observed ($started -join '; ') -Ok (($started -ccontains $reader) -and (@($started | Where-Object { $_ -cmatch '\Agroup S-1-5-32-544\b' }).Count -eq 0))
+    }
+    # Repair brings a deleted file back.
+    Stop-Process -Name 'perfy' -Force -ErrorAction SilentlyContinue
+    $exe = Join-Path $script:programFolder 'perfy.exe'
+    Remove-Item -LiteralPath $exe -Force
+    $run = Invoke-MaintenanceButton -Button 'Repair' -Log ($Name + '-repair.log')
+    Add-MaintenanceCheck -Checks $Checks -Name 'Repair' -Expected 'features Core,FrameTiming; services Perfy Running; data kept' -Run $run
+    Add-CaseCheck -Checks $Checks -Name 'Repair restores a deleted perfy.exe' -Expected 'the file' -Observed ([string](Test-Path -LiteralPath $exe)) -Ok (Test-Path -LiteralPath $exe)
+    $run = Invoke-MaintenanceButton -Button 'Change components' -Log ($Name + '-change.log') -Box 'Frame timing'
+    Add-MaintenanceCheck -Checks $Checks -Name 'Change components, Frame timing cleared' -Expected 'features Core; services Perfy Running; data kept' -Run $run
+    $run = Invoke-MaintenanceButton -Button 'Remove Perfy' -Log ($Name + '-remove.log')
+    Add-MaintenanceCheck -Checks $Checks -Name 'Remove Perfy' -Expected 'features none; services none; data kept' -Run $run
+    # The same with the hardware sensors service and the data box.
+    $exit = Invoke-PackageInstall -File $Package -Log ($Name + '-install-2.log') -More ($install + ',Broker')
+    Add-CaseCheck -Checks $Checks -Name 'the package installs with the hardware sensors service' -Expected 'exit code 0' -Observed ('exit code ' + $exit + '; ' + (Get-InstalledSummary)) -Ok ($exit -eq 0)
+    $run = Invoke-MaintenanceButton -Button 'Remove Perfy' -Log ($Name + '-remove-data.log') -Box 'Also delete'
+    Add-MaintenanceCheck -Checks $Checks -Name 'Remove Perfy with its recorded data' -Expected 'features none; services none; data none' -Run $run
+}
+
 function Invoke-CaseInstalledService([string]$Name, [System.Collections.IList]$Checks) {
     $since = [DateTime]::Now
     $exit = Invoke-PackageInstall -File $Package -Log ($Name + '-install.log') -More ('READER_SID=' + $readerSid + ' ADDLOCAL=Core,FrameTiming')
@@ -939,6 +1070,7 @@ function Invoke-InstallerCase([string]$Name) {
             'T3-failed-removal' { Invoke-CaseT3Removal $Name $checks }
             'T5-older-package' { Invoke-CaseT5 $Name $checks }
             'T6-T9-standard-user' { Invoke-CaseStandardUser $Name $checks }
+            'T22-maintenance-page' { Invoke-CaseMaintenancePage $Name $checks }
             'T15-processes-and-windows' { Invoke-CaseT15 $Name $checks }
             'SG2-installed-service' { Invoke-CaseInstalledService $Name $checks }
             'SG2-pipe-squatters' { Invoke-CaseSquatter $Name $checks }

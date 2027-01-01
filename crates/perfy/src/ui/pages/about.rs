@@ -449,20 +449,19 @@ mod tests {
         assert!(data_folder(Some(&Endpoint::service())).starts_with(SERVICE_DATA_DIR));
     }
 
-    /// Item 707 (BC-3985): the setup's texts that send a standard user to Change components (the maintenance page and
-    /// one refusal) name the page that draws the button. They said Settings after DEC-212 had moved it to About.
+    /// Item 735 (BC-4003): the setup's two texts for a user who is not an administrator (the maintenance page and one
+    /// refusal) show only where User Account Control is off. Change components asks nobody for an approval there and
+    /// opens the same page again, so they name an administrator's account and Settings, and never this button.
     #[test]
-    fn the_setups_texts_name_the_page_of_change_components() {
+    fn the_setups_texts_for_a_standard_user_name_a_way_that_works() {
         let wxs = include_str!("../../../../../installer/perfy.wxs");
-        let way = format!(
-            "go to {} and click {CHANGE_COMPONENTS}",
-            crate::ui::app::Page::About.title()
-        );
-        let texts: Vec<&str> = wxs
+        let way = "Sign in to Windows with an administrator account, open Settings &gt; Apps &gt; Installed apps, \
+                   find Perfy and choose Modify.";
+        assert_eq!(wxs.matches(way).count(), 2);
+        let wrong: Vec<&str> = wxs
             .lines()
             .filter(|l| l.contains(&format!("click {CHANGE_COMPONENTS}")))
             .collect();
-        let wrong: Vec<&&str> = texts.iter().filter(|l| !l.contains(&way)).collect();
-        assert_eq!((texts.len(), wrong), (2, Vec::new()));
+        assert_eq!(wrong, Vec::<&str>::new());
     }
 }

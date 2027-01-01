@@ -246,9 +246,11 @@ changes components and before Uninstall in Settings removes Perfy. A silent comm
 ask, so Windows Installer refuses it (error 1730). Repair runs without a question.
 
 On a PC where User Account Control is turned off, Windows asks nobody. Perfy's package then refuses a change, a removal
-and a repair by such an account (MSI-T25). The page disables Change components, Remove Perfy and the data box, and
-says to open Perfy, go to About and click **Change components** (the packages up to 0.3.485 name Settings instead of
-About). An administrator makes the change from an administrator's account.
+and a repair by such an account (MSI-T25). The page disables every choice but Cancel and says what to do: sign in to
+Windows with an administrator account, open Settings > Apps > Installed apps, find Perfy and choose Modify.
+
+In the packages up to 0.3.485, **Remove Perfy** on this page ends with "Perfy setup stopped" and removes nothing (733):
+use Uninstall in Settings > Apps there.
 
 Uninstall in Settings removes Perfy and keeps `C:\ProgramData\Perfy`; the last page of Remove says so. To delete the
 data afterwards, delete that folder from an administrator window, or use Modify, Remove with the box checked instead.
