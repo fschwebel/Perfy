@@ -560,7 +560,9 @@ Specifications of the controls under test:
   - low integrity: denied, to read and write, to read only and with no data access (the pipe's label, item 726).
 - **First instance**: a second server using `FILE_FLAG_FIRST_PIPE_INSTANCE` fails with `ERROR_ACCESS_DENIED` and a
   clear "pipe in use" message. **Remote clients** (`hw`): a connection through `\\127.0.0.1\pipe\<name>` is refused.
-- **Pipe squatting** (ADV-02, `crates/perfy-collector/tests/ipc_security.rs`), with squatters of the same user: every
+- **Pipe squatting** (ADV-02, `crates/perfy-collector/tests/ipc_security.rs`), with squatters of the same user
+  (another standard account and a service account with SeImpersonatePrivilege: in Windows Sandbox,
+  [msi-tests.md](msi-tests.md) §8): every
   client (UI, CLI, agent, collector to broker) refuses before writing a byte (owner SID check; server PID check in
   production) and nothing above Identification level is obtained (SQOS). A host whose name is taken before its start
   refuses to start ("pipe in use") and names the holder's PID. A host that cannot create an instance of its own name

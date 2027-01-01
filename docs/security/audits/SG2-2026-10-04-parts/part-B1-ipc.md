@@ -160,7 +160,8 @@ needed while the major version is part of the pipe name.
 
 ### B1-F04 Squatting tests do not cover another real account or a service account with SeImpersonatePrivilege (Minor)
 
-- Status: open
+- Status: fixed 2027-01-01 (item 727): both squatters run against the installed package in Windows Sandbox
+  (`SG2-pipe-squatters`); 0 bytes received, identification level, no instance added to a running service's pipes
 - Location: crates/perfy-collector/tests/ipc_security.rs:6-8, 233-238; crates/perfy-elevated-tests/src/lib.rs.
 - Finding: SG2-02 requires a standard user and a service account holding SeImpersonatePrivilege as squatters, with
   every client refusing and nothing above Identification obtained. The tests use the test's own token restricted
@@ -214,7 +215,8 @@ needed while the major version is part of the pipe name.
 
 ### B1-F07 The low-integrity DACL test checks only the client mask; a read-only open is not tested (Minor)
 
-- Status: fixed 2027-01-01 (item 726): the read-only open was allowed; the recommended label and both tests are in
+- Status: fixed 2027-01-01 (item 726): the read-only open was allowed; the recommended label and both tests are in;
+  confirmed on the installed service (item 727)
 - Location: crates/perfy-ipc/tests/dacl.rs:98-109; crates/perfy-collector/tests/ipc_security.rs:313-330.
 - Finding: T3 opens with `GENERIC_READ | FILE_WRITE_DATA`; the write bit is what the default medium label's
   no-write-up policy denies. A low-integrity process of the reader opening with `GENERIC_READ` only is expected to pass

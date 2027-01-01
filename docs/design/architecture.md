@@ -1069,6 +1069,9 @@ Custom actions (one first-party Rust DLL):
   wrong account in any case.
 - Rollback: if any step fails, including a custom action returning 1603, Windows Installer restores the previous
   version (MSI-T3 uses a test-only package variant with an injected failure; the release lint rejects that variant).
+  Measured on 2027-01-01 (MSI-T3, [../dev/msi-tests.md](../dev/msi-tests.md) §8.1), open: the previous version's service
+  comes back without its required privileges, SID type, preshutdown time and failure actions, and refuses to start
+  until a repair or an upgrade that succeeds.
 - No auto-updater: Perfy has no network access by design. An update is one staged `msiexec` run, or (DEC-114,
   M3b.18; DEC-115) a double-clicked newer package opened from any folder (§7.5, [docs/install.md](../install.md)
   §5.2): a full-UI run without command-line properties, elevated by the Windows
@@ -1349,7 +1352,8 @@ Not built:
 
 - the administrative image (`msiexec /a`, SG2-32);
 - the V1 hook (`cargo xtask msi` in the per-commit gate when `installer/` or the setup code changes);
-- a staged step that runs the test-only injected-failure package for MSI-T3 (the package exists: `cargo xtask msi
+- a staged step that runs the test-only injected-failure package for MSI-T3, which runs in Windows Sandbox instead
+  (item 727, [../dev/msi-tests.md](../dev/msi-tests.md) §8; the package exists: `cargo xtask msi
   --test-variant` builds it into `target\msi\test\`, a deferred action with an entry point the DLL does not export
   fails the transaction after `PublishProduct`; the lint refuses it by its markers `PERFY_TEST_VARIANT` and
   `PerfyTestInjectedFailure`, and no lint record is written, so `cargo xtask stage` refuses it; SG2-42, C1-F01);
